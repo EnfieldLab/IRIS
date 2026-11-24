@@ -90,6 +90,10 @@ class BoundaryService:
                     t_layer = ctx.viewer.layers[layer_name]
                     t_layer.data = [hull_vertices]
                     t_layer.scale = (scale_val, scale_val)
+                    if isinstance(getattr(t_layer, "metadata", None), dict):
+                        t_layer.metadata.setdefault("sample_name", sample_name)
+                        t_layer.metadata.setdefault("layer_type", "tissue_boundary")
+                        t_layer.metadata["base_name"] = "Tissue Boundaries"
                     if bounds_layer:
                         t_layer.translate = bounds_layer.translate
                 else:
@@ -102,7 +106,11 @@ class BoundaryService:
                         face_color='white',
                         opacity=0.5,
                         scale=(scale_val, scale_val),
-                        metadata={"sample_name": sample_name, "layer_type": "tissue_boundary"},
+                        metadata={
+                            "sample_name": sample_name,
+                            "layer_type": "tissue_boundary",
+                            "base_name": "Tissue Boundaries",
+                        },
                     )
                     if bounds_layer:
                         t_layer.translate = bounds_layer.translate
@@ -110,6 +118,21 @@ class BoundaryService:
                     ctx.legend_widget.add_ref_row(
                         t_layer, layer_name, "#FFFFFF", layer_type='shapes'
                     )
+                    ms_svc = getattr(ctx, "multi_sample_svc", None)
+                    if (
+                        ms_svc is not None
+                        and callable(getattr(ms_svc, "_register_layer", None))
+                        and (
+                            len(samples) > 1
+                            or bool(getattr(ctx.state, "multi_sample_images", None))
+                        )
+                    ):
+                        ms_svc._register_layer(t_layer, "Tissue Boundaries")
+                        t_layer.visible = True
+                        if hasattr(ctx.state, "persistent_settings"):
+                            ctx.state.persistent_settings.setdefault(
+                                "Tissue Boundaries", {}
+                            )["visible"] = True
 
                     # Dynamic recomputation on vertex edit
                     self._bind_boundary_change_event(t_layer, sample_name, m_shape)

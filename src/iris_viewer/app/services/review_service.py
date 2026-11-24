@@ -56,6 +56,7 @@ class ReviewService:
         self.ctx = ctx
         self._active_flicker_method: Optional[str] = None
         self._curated_states: Dict[str, CuratedMaskState] = {}
+        self._updating_threshold: bool = False
 
     def _get_scale(self) -> float:
         cw = getattr(self.ctx, "control_widget", None)
@@ -145,60 +146,81 @@ class ReviewService:
 
     def update_disagreement_overlay(self, threshold: float) -> Optional[DisagreementReport]:
         """Recompute multi-model disagreement at *threshold* and refresh viewer layers."""
-        ctx = self.ctx
-        state = getattr(ctx, "state", None)
-        if state is None or not getattr(state, "segmentation_results", None):
+        if getattr(self, "_updating_threshold", False):
             return None
 
-        dp = getattr(ctx, "disagreement_panel", None)
-        compare_mode = (
-            dp.combo_compare.currentText()
-            if dp is not None and hasattr(dp, "combo_compare")
-            else "Nuclear Masks"
-        )
-        ref_method = (
-            dp.get_reference_method()
-            if dp is not None and hasattr(dp, "get_reference_method")
-            else None
-        ) or None
-        selected_methods: Optional[List[str]] = None
-        if dp is not None and hasattr(dp, "get_selected_methods") and getattr(dp, "_methods", []):
-            selected_methods = dp.get_selected_methods()
-            if not selected_methods:
+        threshold = max(0.0, min(1.0, float(threshold)))
+        self._updating_threshold = True
+        try:
+            ctx = self.ctx
+            dp = getattr(ctx, "disagreement_panel", None)
+            if dp is not None and hasattr(dp, "set_threshold"):
+                dp.set_threshold(threshold, emit=False)
+
+            state = getattr(ctx, "state", None)
+            if state is None or not getattr(state, "segmentation_results", None):
                 return None
 
-        seg_results: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
-        for name, res in state.segmentation_results.items():
-            if name == FINAL_CURATED_MASK_NAME and (
-                selected_methods is None or name not in selected_methods
+            compare_mode = (
+                dp.combo_compare.currentText()
+                if dp is not None and hasattr(dp, "combo_compare")
+                else "Nuclear Masks"
+            )
+            ref_method = (
+                dp.get_reference_method()
+                if dp is not None and hasattr(dp, "get_reference_method")
+                else None
+            ) or None
+            selected_methods: Optional[List[str]] = None
+            if (
+                dp is not None
+                and hasattr(dp, "get_selected_methods")
+                and getattr(dp, "_methods", [])
             ):
-                continue
-            if selected_methods is not None and name not in selected_methods:
-                continue
-            if compare_mode == "Nuclear Masks" and res.get("nuclear") is not None:
-                seg_results[name] = {"nuclear": res["nuclear"], "cytoplasm": None}
-            elif compare_mode == "Cytoplasm Masks" and res.get("cytoplasm") is not None:
-                seg_results[name] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
-            elif compare_mode == "Both" and (
-                res.get("nuclear") is not None or res.get("cytoplasm") is not None
-            ):
-                seg_results[name] = res
+                selected_methods = dp.get_selected_methods()
+                if not selected_methods:
+                    return None
 
-        if not seg_results:
-            return None
+            seg_results: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
+            for name, res in state.segmentation_results.items():
+                if name == FINAL_CURATED_MASK_NAME and (
+                    selected_methods is None or name not in selected_methods
+                ):
+                    continue
+                if selected_methods is not None and name not in selected_methods:
+                    continue
+                if compare_mode == "Nuclear Masks" and res.get("nuclear") is not None:
+                    seg_results[name] = {"nuclear": res["nuclear"], "cytoplasm": None}
+                elif compare_mode == "Cytoplasm Masks" and res.get("cytoplasm") is not None:
+                    seg_results[name] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
+                elif compare_mode == "Both" and (
+                    res.get("nuclear") is not None or res.get("cytoplasm") is not None
+                ):
+                    seg_results[name] = res
 
-        if ref_method not in seg_results:
-            ref_method = None
+            if not seg_results:
+                return None
 
-        report = compute_model_disagreement(
-            seg_results,
-            compare_mode=compare_mode,
-            reference_method=ref_method,
-            iou_threshold=float(threshold),
-            selected_methods=selected_methods,
-        )
-        self.render_disagreement_overlays(report)
-        return report
+            if ref_method not in seg_results:
+                ref_method = None
+
+            report = compute_model_disagreement(
+                seg_results,
+                compare_mode=compare_mode,
+                reference_method=ref_method,
+                iou_threshold=float(threshold),
+                selected_methods=selected_methods,
+            )
+            self.render_disagreement_overlays(report)
+
+            sp = getattr(ctx, "segmentation_panel", None)
+            popup = getattr(sp, "popup_dialog", None) if sp is not None else None
+            if popup is not None and hasattr(popup, "isVisible") and popup.isVisible():
+                if hasattr(popup, "refresh_data"):
+                    popup.refresh_data()
+            return report
+        finally:
+            self._updating_threshold = False
 
     def _refresh_canvas_legend(self) -> None:
         cw = getattr(self.ctx, "control_widget", None)

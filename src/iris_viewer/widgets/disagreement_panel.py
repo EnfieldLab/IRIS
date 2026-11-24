@@ -12,21 +12,27 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import QEvent, Qt, QTimer, Signal
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -133,8 +139,24 @@ def resolve_patch_channels_from_ctx(
         if lyr is not None and bool(getattr(lyr, "visible", False)):
             active_indices.append(idx)
 
+        if lyr is not None and hasattr(lyr, "contrast_limits"):
+            try:
+                cl = tuple(float(v) for v in lyr.contrast_limits[:2])
+                if len(cl) == 2 and cl[1] > cl[0]:
+                    contrast_limits[idx] = (cl[0], cl[1])
+            except Exception:
+                pass
+
         resolved_hex: Optional[str] = None
-        if lyr is not None and hasattr(lyr, "colormap"):
+        for key in (m_name, m_name.lower(), m_name.upper()):
+            cval = state_colors.get(key)
+            if isinstance(cval, str) and mcolors.is_color_like(cval):
+                resolved_hex = (
+                    "#D8DCE6" if cval.lower() in ("gray", "grey") else mcolors.to_hex(cval)
+                )
+                break
+
+        if resolved_hex is None and lyr is not None and hasattr(lyr, "colormap"):
             try:
                 cmap = lyr.colormap
                 colors = getattr(cmap, "colors", None)
@@ -144,13 +166,6 @@ def resolve_patch_channels_from_ctx(
                         resolved_hex = mcolors.to_hex(np.clip(rgb_top, 0.0, 1.0))
             except Exception:
                 pass
-            if hasattr(lyr, "contrast_limits"):
-                try:
-                    cl = tuple(float(v) for v in lyr.contrast_limits[:2])
-                    if len(cl) == 2 and cl[1] > cl[0]:
-                        contrast_limits[idx] = (cl[0], cl[1])
-                except Exception:
-                    pass
 
         if (
             resolved_hex is None
@@ -165,15 +180,6 @@ def resolve_patch_channels_from_ctx(
                     )
             except Exception:
                 pass
-
-        if resolved_hex is None:
-            for key in (m_name, m_name.lower(), m_name.upper()):
-                cval = state_colors.get(key)
-                if isinstance(cval, str) and mcolors.is_color_like(cval):
-                    resolved_hex = (
-                        "#D8DCE6" if cval.lower() in ("gray", "grey") else mcolors.to_hex(cval)
-                    )
-                    break
 
         if resolved_hex is None:
             resolved_hex = FALLBACK_PATCH_CHANNEL_COLORS[idx % len(FALLBACK_PATCH_CHANNEL_COLORS)]
@@ -354,6 +360,100 @@ def build_keep_button_stylesheet(
     )
 
 
+def _is_editable_input_focused() -> bool:
+    """Return True only when an editable text or spin widget holds keyboard focus."""
+    focus_w = QApplication.focusWidget()
+    return isinstance(focus_w, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
+
+
+def _is_hotspot_shortcut_key(key: int, text: str = "") -> bool:
+    """Return True when *key* / *text* maps to [0..9] or [Space] hotspot shortcuts."""
+    if Qt.Key_0 <= key <= Qt.Key_9 or key == Qt.Key_Space:
+        return True
+    if len(text) == 1 and text in "0123456789":
+        return True
+    return False
+
+
+def dispatch_hotspot_key(
+    ordered_keep_methods: Sequence[str],
+    hotspot_keep_buttons: Dict[str, QPushButton],
+    btn_keep_no_cell: QPushButton,
+    btn_skip_hotspot: QPushButton,
+    key: int,
+    text: str = "",
+) -> bool:
+    """Trigger Keep [1..9], No Cell [0], or Skip [Space] button if enabled."""
+    digit: Optional[str] = None
+    if Qt.Key_1 <= key <= Qt.Key_9:
+        digit = chr(ord("1") + (key - Qt.Key_1))
+    elif len(text) == 1 and text in "123456789":
+        digit = text
+
+    if digit is not None:
+        idx = ord(digit) - ord("1")
+        if 0 <= idx < len(ordered_keep_methods):
+            btn = hotspot_keep_buttons.get(ordered_keep_methods[idx])
+            if btn is not None and btn.isEnabled():
+                btn.click()
+                return True
+        return False
+
+    if key == Qt.Key_0 or text == "0":
+        if btn_keep_no_cell.isEnabled():
+            btn_keep_no_cell.click()
+            return True
+        return False
+
+    if key == Qt.Key_Space:
+        if btn_skip_hotspot.isEnabled():
+            btn_skip_hotspot.click()
+            return True
+        return False
+
+    return False
+
+
+def build_marker_pill_widget(
+    marker_name: str,
+    color_hex: str,
+    *,
+    compact: bool = False,
+) -> QWidget:
+    """Build a compact color-coded ``[swatch] MarkerName`` pill widget."""
+    qc = QColor(color_hex)
+    safe_hex = qc.name() if qc.isValid() else "#E0E0E0"
+
+    pill = QWidget()
+    pill.setStyleSheet(
+        "QWidget { background-color: #232832; border: 1px solid #3c4352; "
+        "border-radius: 4px; }"
+    )
+    hl = QHBoxLayout(pill)
+    h_pad = 5 if compact else 6
+    v_pad = 1 if compact else 2
+    hl.setContentsMargins(h_pad, v_pad, h_pad + 1, v_pad)
+    hl.setSpacing(4 if compact else 5)
+
+    swatch_sz = 8 if compact else 10
+    swatch = QFrame()
+    swatch.setFixedSize(swatch_sz, swatch_sz)
+    swatch.setStyleSheet(
+        f"QFrame {{ background-color: {safe_hex}; border: 1px solid #E0E0E0; "
+        "border-radius: 2px; }"
+    )
+    hl.addWidget(swatch)
+
+    font_px = 10 if compact else 11
+    lbl = QLabel(str(marker_name))
+    lbl.setStyleSheet(
+        f"color: #F0F2F5; font-size: {font_px}px; font-weight: bold; "
+        "border: none; background-color: transparent;"
+    )
+    hl.addWidget(lbl)
+    return pill
+
+
 class DisagreementPanelWidget(QWidget):
     """Dock widget for multi-model segmentation disagreement QC and mask selection."""
 
@@ -414,8 +514,14 @@ class DisagreementPanelWidget(QWidget):
         self._method_row_widgets: Dict[str, Dict[str, Any]] = {}
         self.hotspot_keep_buttons: Dict[str, QPushButton] = {}
         self._ordered_keep_methods: List[str] = []
+        self._mini_marker_pill_widgets: List[QWidget] = []
         self._flicker_pair: Optional[tuple[str, str]] = None
         self._last_review_item: Any = None
+        self._pending_threshold_emit: bool = False
+        self._threshold_debounce_timer = QTimer(self)
+        self._threshold_debounce_timer.setSingleShot(True)
+        self._threshold_debounce_timer.setInterval(180)
+        self._threshold_debounce_timer.timeout.connect(self._flush_debounced_threshold)
         self.cached_review: Optional[Dict[str, Any]] = None
         self.cached_stats: Dict[str, Any] = {
             "total": 0,
@@ -449,6 +555,7 @@ class DisagreementPanelWidget(QWidget):
         self._build_final_mask_controls()
         self._build_statistics()
         self.main_layout.addStretch()
+        self._install_hotspot_event_filters()
 
     def _build_method_color_key_controls(self) -> None:
         group, gl = create_section_card(
@@ -558,8 +665,10 @@ class DisagreementPanelWidget(QWidget):
         self.spin_contour_width.setRange(1, 6)
         self.spin_contour_width.setValue(2)
         self.spin_contour_width.setSuffix(" px")
+        self.spin_contour_width.setFocusPolicy(Qt.ClickFocus)
         self.spin_contour_width.setToolTip("Boundary contour line thickness in pixels")
         self.spin_contour_width.valueChanged.connect(lambda _v: self.contourStyleChanged.emit())
+        self.spin_contour_width.editingFinished.connect(self.spin_contour_width.clearFocus)
         row_contour_style.addWidget(self.spin_contour_width)
 
         self.chk_keep_filled_mask = QCheckBox("Keep Filled Mask")
@@ -584,13 +693,28 @@ class DisagreementPanelWidget(QWidget):
             "Cells below this Intersection-over-Union (IoU) overlap are flagged as hotspots."
         )
         self.slider_threshold.valueChanged.connect(self._on_threshold_changed)
+        self.slider_threshold.sliderReleased.connect(self._on_threshold_slider_released)
         row_thresh.addWidget(self.slider_threshold)
+
+        self.spin_threshold = QDoubleSpinBox()
+        self.spin_threshold.setRange(0.00, 1.00)
+        self.spin_threshold.setDecimals(2)
+        self.spin_threshold.setSingleStep(0.05)
+        self.spin_threshold.setKeyboardTracking(False)
+        self.spin_threshold.setFocusPolicy(Qt.ClickFocus)
+        self.spin_threshold.setFixedWidth(68)
+        self.spin_threshold.setValue(0.65)
+        self.spin_threshold.setToolTip("IoU agreement threshold (0.00 - 1.00)")
+        self.spin_threshold.valueChanged.connect(self._on_spin_threshold_changed)
+        self.spin_threshold.editingFinished.connect(self.spin_threshold.clearFocus)
+        row_thresh.addWidget(self.spin_threshold)
 
         self.lbl_threshold_value = QLabel("0.65")
         self.lbl_threshold_value.setFixedWidth(40)
         self.lbl_threshold_value.setStyleSheet(
             "color: #F0F2F5; font-weight: bold; background-color: transparent;"
         )
+        self.lbl_threshold_value.setVisible(False)
         row_thresh.addWidget(self.lbl_threshold_value)
         gl.addLayout(row_thresh)
 
@@ -664,6 +788,14 @@ class DisagreementPanelWidget(QWidget):
         gl.addWidget(self.lbl_review_methods)
 
         # Embedded Hotspot Patch Preview (matches Segmentation Pop-up Hotspot Patch Inspector)
+        self.mini_marker_row = QWidget()
+        self.mini_marker_row.setStyleSheet("background-color: transparent;")
+        self.mini_marker_pills_layout = QHBoxLayout(self.mini_marker_row)
+        self.mini_marker_pills_layout.setContentsMargins(0, 0, 0, 0)
+        self.mini_marker_pills_layout.setSpacing(4)
+        self.mini_marker_pills_layout.addStretch(1)
+        gl.addWidget(self.mini_marker_row)
+
         self.fig_mini_hotspot = Figure(figsize=(3.2, 2.2), dpi=90)
         self.fig_mini_hotspot.patch.set_facecolor("#14161d")
         self.canvas_mini_hotspot = FigureCanvas(self.fig_mini_hotspot)
@@ -985,10 +1117,56 @@ class DisagreementPanelWidget(QWidget):
         if clean:
             self.qcSampleChanged.emit(clean)
 
+    def _sync_threshold_widgets(self, val: float) -> float:
+        clamped = round(max(0.0, min(1.0, float(val))), 2)
+        int_val = int(round(clamped * 100.0))
+        self.slider_threshold.blockSignals(True)
+        self.spin_threshold.blockSignals(True)
+        try:
+            self.slider_threshold.setValue(int_val)
+            self.spin_threshold.setValue(clamped)
+            self.lbl_threshold_value.setText(f"{clamped:.2f}")
+        finally:
+            self.slider_threshold.blockSignals(False)
+            self.spin_threshold.blockSignals(False)
+        return clamped
+
     def _on_threshold_changed(self, int_value: int) -> None:
-        val = int_value / 100.0
-        self.lbl_threshold_value.setText(f"{val:.2f}")
+        val = round(max(0.0, min(1.0, int_value / 100.0)), 2)
+        self.spin_threshold.blockSignals(True)
+        try:
+            self.spin_threshold.setValue(val)
+            self.lbl_threshold_value.setText(f"{val:.2f}")
+        finally:
+            self.spin_threshold.blockSignals(False)
+
+        if self.slider_threshold.isSliderDown():
+            self._pending_threshold_emit = True
+            self._threshold_debounce_timer.start()
+            return
+
+        self._pending_threshold_emit = False
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
         self.thresholdChanged.emit(val)
+
+    def _on_threshold_slider_released(self) -> None:
+        if self._pending_threshold_emit or self._threshold_debounce_timer.isActive():
+            self._flush_debounced_threshold()
+
+    def _flush_debounced_threshold(self) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        val = self._sync_threshold_widgets(self.slider_threshold.value() / 100.0)
+        self.thresholdChanged.emit(val)
+
+    def _on_spin_threshold_changed(self, value: float) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        clamped = self._sync_threshold_widgets(value)
+        self.thresholdChanged.emit(clamped)
 
     def _emit_overlay_visibility(self, _checked: bool = False) -> None:
         self.overlayVisibilityChanged.emit(
@@ -1148,8 +1326,17 @@ class DisagreementPanelWidget(QWidget):
                 "background-color: transparent;"
             )
 
+    def set_threshold(self, value: float, *, emit: bool = False) -> None:
+        """Set IoU threshold in [0.0, 1.0] across spinbox, slider, and hidden label."""
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        clamped = self._sync_threshold_widgets(value)
+        if emit:
+            self.thresholdChanged.emit(clamped)
+
     def get_threshold(self) -> float:
-        return self.slider_threshold.value() / 100.0
+        return round(float(self.spin_threshold.value()), 2)
 
     def get_category_filter(self) -> str:
         return self.combo_category_filter.currentText()
@@ -1464,6 +1651,26 @@ class DisagreementPanelWidget(QWidget):
         self._refresh_hotspot_curation_bar()
         self.regionReviewCleared.emit()
 
+    def _update_mini_marker_pills(
+        self, shown_markers: Sequence[Tuple[str, str]]
+    ) -> None:
+        while self.mini_marker_pills_layout.count():
+            child = self.mini_marker_pills_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        self._mini_marker_pill_widgets.clear()
+
+        for marker_name, color_hex in shown_markers:
+            pill = build_marker_pill_widget(marker_name, color_hex, compact=True)
+            self.mini_marker_pills_layout.addWidget(pill)
+            self._mini_marker_pill_widgets.append(pill)
+        self.mini_marker_pills_layout.addStretch(1)
+
+    def refresh_marker_channels_and_colors(self) -> None:
+        """Redraw mini hotspot preview and active marker color pills from live context."""
+        self._render_mini_hotspot_preview(self._last_review_item)
+
     def _render_mini_hotspot_preview(self, item: Any) -> None:
         """Render embedded Hotspot Patch Inspector preview inside the dock widget."""
         self.fig_mini_hotspot.clear()
@@ -1472,6 +1679,15 @@ class DisagreementPanelWidget(QWidget):
 
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         seg_results = getattr(state, "segmentation_results", {}) if state is not None else {}
+        marker_names, active_idxs, ch_colors, ch_limits = resolve_patch_channels_from_ctx(
+            self.ctx
+        )
+        shown_markers = [
+            (marker_names[i], ch_colors.get(i, "#E0E0E0"))
+            for i in active_idxs
+            if i < len(marker_names)
+        ]
+        self._update_mini_marker_pills(shown_markers)
 
         if item is None or not seg_results:
             ax.text(
@@ -1544,7 +1760,6 @@ class DisagreementPanelWidget(QWidget):
         if pr1 <= pr0 or pc1 <= pc0:
             pr0, pc0, pr1, pc1 = 0, 0, h, w
 
-        marker_names, active_idxs, ch_colors, ch_limits = resolve_patch_channels_from_ctx(self.ctx)
         raw_img = resolve_state_active_image(state)
         rgb_bg = compose_multichannel_patch_rgb(
             raw_img,
@@ -1580,8 +1795,8 @@ class DisagreementPanelWidget(QWidget):
                         alpha=0.95 if is_target else 0.40,
                     )
 
-        shown_markers = [marker_names[i] for i in active_idxs if i < len(marker_names)]
-        m_tag = ", ".join(shown_markers[:3]) + ("..." if len(shown_markers) > 3 else "")
+        m_names_only = [mn for mn, _ in shown_markers]
+        m_tag = ", ".join(m_names_only[:3]) + ("..." if len(m_names_only) > 3 else "")
         title_txt = f"Hotspot #{rid} ({cat})"
         if m_tag:
             title_txt = f"{title_txt} | {m_tag}"
@@ -1594,3 +1809,86 @@ class DisagreementPanelWidget(QWidget):
             spine.set_color("#4A5162")
         self.fig_mini_hotspot.tight_layout(pad=0.3)
         self.canvas_mini_hotspot.draw()
+
+    def _install_hotspot_event_filters(self) -> None:
+        for target in (
+            self,
+            self.scroll_area,
+            self.content_widget,
+            self.canvas_mini_hotspot,
+        ):
+            target.installEventFilter(self)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+            def _remove_app_filter(obj: Any = None, qapp_ref: Any = app) -> None:
+                if obj is not None:
+                    try:
+                        qapp_ref.removeEventFilter(obj)
+                    except Exception:
+                        pass
+
+            self.destroyed.connect(_remove_app_filter)
+
+    def trigger_hotspot_key(self, key: int, text: str = "") -> bool:
+        """Trigger Keep [1..9], No Cell [0], or Skip [Space] for the active hotspot."""
+        return dispatch_hotspot_key(
+            self._ordered_keep_methods,
+            self.hotspot_keep_buttons,
+            self.btn_keep_no_cell,
+            self.btn_skip_hotspot,
+            key,
+            text,
+        )
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        if event is not None and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            if (
+                self.isVisible()
+                and self._last_review_item is not None
+                and not (
+                    event.modifiers()
+                    & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+                )
+                and not _is_editable_input_focused()
+            ):
+                focus_w = QApplication.focusWidget()
+                targeted_at_self = watched is self or (
+                    isinstance(watched, QWidget) and self.isAncestorOf(watched)
+                )
+                same_window = (
+                    not isinstance(watched, QWidget)
+                    or watched.window() is self.window()
+                )
+                focus_in_panel = focus_w is self or (
+                    focus_w is not None and self.isAncestorOf(focus_w)
+                )
+                if targeted_at_self or (
+                    same_window and (focus_in_panel or self.underMouse())
+                ):
+                    if event.type() == QEvent.ShortcutOverride:
+                        if _is_hotspot_shortcut_key(event.key(), event.text()):
+                            event.accept()
+                            return True
+                    elif self.trigger_hotspot_key(event.key(), event.text()):
+                        event.accept()
+                        return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event is None:
+            return
+        if (
+            self.isVisible()
+            and self._last_review_item is not None
+            and not (
+                event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+            )
+            and not _is_editable_input_focused()
+            and self.trigger_hotspot_key(event.key(), event.text())
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)

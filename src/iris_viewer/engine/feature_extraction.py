@@ -78,13 +78,17 @@ def _compute_compartment_intensities(
                 out[f"{marker_name}{col_prefix}_{stat}"] = zeros.copy()
             continue
 
-        ch_data = raw_image[ch_idx]
+        plane = raw_image[ch_idx]
+        if hasattr(plane, "compute"):
+            plane = plane.compute()
+        ch_data = np.asarray(plane)
         ch_table = regionprops_table(
             comp_mask,
             intensity_image=ch_data,
             properties=["label"] + skimage_props,
             extra_properties=extra_props,
         )
+        del plane, ch_data
         lbls = ch_table["label"]
 
         for req_stat, ski_key in _INTENSITY_PROP_MAP.items():

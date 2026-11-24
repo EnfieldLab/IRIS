@@ -10,8 +10,10 @@ Sequence and pipeline builder widgets for segmentation methods:
 """
 from __future__ import annotations
 
+import copy
 import json
-from typing import Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
 
 from qtpy.QtCore import QTimer, Signal
 from qtpy.QtWidgets import (
@@ -19,12 +21,14 @@ from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -35,7 +39,12 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SampleScopeBar
+from iris_common.widgets.sample_scope import (
+    SCOPE_ACTIVE,
+    SCOPE_ALL,
+    SCOPE_SELECTED,
+    SampleScopeBar,
+)
 from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
@@ -49,6 +58,36 @@ from iris_viewer.widgets.styles import (
     configure_tab_widget,
     create_section_card,
 )
+
+
+def _set_combo_value(combo: QComboBox, value: str) -> None:
+    """Select *value* in *combo*, falling back to edit text when editable."""
+    idx = combo.findText(value)
+    if idx >= 0:
+        combo.setCurrentIndex(idx)
+    elif combo.isEditable():
+        combo.setEditText(value)
+
+
+def _resolve_channel_names(
+    names: Sequence[Any],
+    indices: Sequence[Any],
+    available_markers: List[str],
+) -> List[str]:
+    """Resolve channel selections by marker name first, falling back to channel indices."""
+    marker_set = set(available_markers)
+    matched = [str(name) for name in names if str(name) in marker_set]
+    if matched or not available_markers:
+        return matched
+    resolved: List[str] = []
+    for raw_idx in indices:
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(available_markers) and available_markers[idx] not in resolved:
+            resolved.append(available_markers[idx])
+    return resolved
 
 
 class MultiSelectButton(QPushButton):
@@ -993,6 +1032,222 @@ class StepWidget(QFrame):
 
         return SegmentationStep(method_name=method, params=params, rule=rule)
 
+    def to_config_dict(self, markers: List[str]) -> Dict[str, Any]:
+        """Serialize this step's UI state, channel names/indices, and params to a JSON dict."""
+        step = self.get_step_config(markers)
+        nuc_name = self.combo_nuc.currentText()
+        nuc_idx = (
+            markers.index(nuc_name)
+            if nuc_name in markers
+            else max(0, int(self.combo_nuc.currentIndex()))
+        )
+        mem_names = list(self.combo_mem.get_checked_items())
+        mem_indices = [markers.index(m) for m in mem_names if m in markers]
+        return {
+            "step_type": self.combo_type.currentText(),
+            "rule": step.rule,
+            "method_name": step.method_name,
+            "nuclear_channel_name": nuc_name,
+            "nuclear_channel_index": nuc_idx,
+            "membrane_channel_names": mem_names,
+            "membrane_channel_indices": mem_indices,
+            "params": copy.deepcopy(step.params),
+            "advanced_expanded": bool(self.btn_toggle_advanced.isChecked()),
+        }
+
+    def apply_config_dict(self, cfg: Dict[str, Any], markers: List[str]) -> None:
+        """Restore this step's UI state from a serialized config dict."""
+        if not isinstance(cfg, dict):
+            return
+        params = cfg.get("params") if isinstance(cfg.get("params"), dict) else cfg
+        if markers:
+            self.update_markers(list(markers))
+
+        prev_blocked = self.blockSignals(True)
+        try:
+            raw_type = str(cfg.get("step_type") or cfg.get("rule") or "Nuclear (Base)")
+            if raw_type == "Independent" and self.combo_type.findText(
+                "Independent (Whole-Cell / Dual)"
+            ) >= 0:
+                raw_type = "Independent (Whole-Cell / Dual)"
+            if self.combo_type.findText(raw_type) >= 0:
+                self.combo_type.setCurrentText(raw_type)
+            elif raw_type == "Cytoplasm (Sequential)":
+                self.combo_type.setCurrentText("Cytoplasm (Sequential)")
+            else:
+                self.combo_type.setCurrentText("Nuclear (Base)")
+
+            method = str(cfg.get("method_name") or "")
+            if method and self.combo_method.findText(method) >= 0:
+                self.combo_method.setCurrentText(method)
+            else:
+                method = self.combo_method.currentText()
+
+            nuc_name = cfg.get("nuclear_channel_name")
+            nuc_idx = cfg.get("nuclear_channel_index", params.get("nuclear_channel", 0))
+            if nuc_name is not None and self.combo_nuc.findText(str(nuc_name)) >= 0:
+                self.combo_nuc.setCurrentText(str(nuc_name))
+            elif isinstance(nuc_idx, int) and 0 <= nuc_idx < self.combo_nuc.count():
+                self.combo_nuc.setCurrentIndex(nuc_idx)
+            elif self.combo_nuc.count() > 0:
+                self.combo_nuc.setCurrentIndex(0)
+
+            mem_names = cfg.get("membrane_channel_names") or []
+            mem_indices = (
+                cfg["membrane_channel_indices"]
+                if cfg.get("membrane_channel_indices") is not None
+                else (params.get("membrane_channels") or [])
+            )
+            resolved_mems = _resolve_channel_names(mem_names, mem_indices, self.markers)
+            self.combo_mem.set_checked_items(resolved_mems)
+
+            self._apply_shared_params(params)
+            self._apply_method_params(method, params)
+
+            if "advanced_expanded" in cfg:
+                self.btn_toggle_advanced.setChecked(bool(cfg["advanced_expanded"]))
+
+            self._on_method_changed(self.combo_method.currentText())
+            self._on_type_changed(self.combo_type.currentText())
+        finally:
+            self.blockSignals(prev_blocked)
+
+    def _apply_shared_params(self, params: Dict[str, Any]) -> None:
+        if "dilation_radius" in params and params["dilation_radius"] is not None:
+            self.spin_dilate.setValue(max(1, int(params["dilation_radius"])))
+        if "dilation_mode" in params and params["dilation_mode"] is not None:
+            _set_combo_value(self.combo_dilate_mode, str(params["dilation_mode"]))
+        if "min_cell_area" in params and params["min_cell_area"] is not None:
+            self.spin_min_cell_area.setValue(int(params["min_cell_area"]))
+        if "max_cell_area" in params and params["max_cell_area"] is not None:
+            self.spin_max_cell_area.setValue(int(params["max_cell_area"]))
+        if "gaussian_sigma" in params and params["gaussian_sigma"] is not None:
+            self.spin_gaussian_sigma.setValue(float(params["gaussian_sigma"]))
+        if "norm_pmin" in params and params["norm_pmin"] is not None:
+            self.spin_norm_pmin.setValue(float(params["norm_pmin"]))
+        if "norm_pmax" in params and params["norm_pmax"] is not None:
+            self.spin_norm_pmax.setValue(float(params["norm_pmax"]))
+        if "expand_radius" in params and params["expand_radius"] is not None:
+            self.spin_expand_radius.setValue(int(params["expand_radius"]))
+        if "expansion_mode" in params and params["expansion_mode"] is not None:
+            _set_combo_value(self.combo_expansion_mode, str(params["expansion_mode"]))
+        if "extra_kwargs" in params:
+            extra = params["extra_kwargs"]
+            if isinstance(extra, dict):
+                self.txt_extra_kwargs.setText(json.dumps(extra) if extra else "")
+            elif isinstance(extra, str):
+                self.txt_extra_kwargs.setText(extra)
+            else:
+                self.txt_extra_kwargs.setText("")
+
+    def _apply_method_params(self, method: str, params: Dict[str, Any]) -> None:
+        if method == "Cellpose":
+            if "model_type" in params and params["model_type"] is not None:
+                _set_combo_value(self.combo_cp_model, str(params["model_type"]))
+            if "diameter" in params:
+                self.spin_cp_diam.setValue(int(params["diameter"] or 0))
+            if "flow_threshold" in params and params["flow_threshold"] is not None:
+                self.spin_cp_flow.setValue(float(params["flow_threshold"]))
+            if "cellprob_threshold" in params and params["cellprob_threshold"] is not None:
+                self.spin_cp_cellprob.setValue(float(params["cellprob_threshold"]))
+            if "tile_overlap" in params and params["tile_overlap"] is not None:
+                self.spin_cp_tile_overlap.setValue(float(params["tile_overlap"]))
+            if "resample" in params:
+                self.chk_cp_resample.setChecked(bool(params["resample"]))
+            if "augment" in params:
+                self.chk_cp_augment.setChecked(bool(params["augment"]))
+            if "niter" in params:
+                self.spin_cp_niter.setValue(int(params["niter"] or 0))
+            if "max_size_fraction" in params and params["max_size_fraction"] is not None:
+                self.spin_cp_max_size_frac.setValue(float(params["max_size_fraction"]))
+            if "batch_size" in params and params["batch_size"] is not None:
+                self.spin_cp_batch_size.setValue(int(params["batch_size"]))
+            if "bsize" in params:
+                self.spin_cp_bsize.setValue(int(params["bsize"] or 0))
+            if "stitch_threshold" in params and params["stitch_threshold"] is not None:
+                self.spin_cp_stitch.setValue(float(params["stitch_threshold"]))
+            if "cellpose_normalize" in params:
+                self.chk_cp_normalize.setChecked(bool(params["cellpose_normalize"]))
+        elif method == "StarDist":
+            if "model_name" in params and params["model_name"] is not None:
+                _set_combo_value(self.combo_sd_model, str(params["model_name"]))
+            if "use_model_default_thresholds" in params:
+                use_def = bool(params["use_model_default_thresholds"])
+                self.chk_sd_model_defaults.setChecked(use_def)
+                self._on_sd_defaults_toggled(use_def)
+            if params.get("prob_thresh") is not None:
+                self.spin_sd_prob.setValue(float(params["prob_thresh"]))
+            if params.get("nms_thresh") is not None:
+                self.spin_sd_nms.setValue(float(params["nms_thresh"]))
+            if "normalize_input" in params:
+                self.chk_sd_norm.setChecked(bool(params["normalize_input"]))
+            if "scale" in params and params["scale"] is not None:
+                self.spin_sd_scale.setValue(float(params["scale"]))
+            if "sparse" in params:
+                self.chk_sd_sparse.setChecked(bool(params["sparse"]))
+            if "n_tiles_grid" in params and params["n_tiles_grid"] is not None:
+                self.spin_sd_n_tiles.setValue(int(params["n_tiles_grid"]))
+        elif method == "InstanSeg":
+            if "model_name" in params and params["model_name"] is not None:
+                _set_combo_value(self.combo_is_model, str(params["model_name"]))
+            if "pixel_size" in params and params["pixel_size"] is not None:
+                self.spin_is_pixel_size.setValue(float(params["pixel_size"]))
+            if "cleanup_fragments" in params:
+                self.chk_is_cleanup.setChecked(bool(params["cleanup_fragments"]))
+            if "target" in params and params["target"] is not None:
+                _set_combo_value(self.combo_is_target, str(params["target"]))
+            if "resolve_cell_and_nucleus" in params:
+                self.chk_is_resolve.setChecked(bool(params["resolve_cell_and_nucleus"]))
+            if "normalise" in params:
+                self.chk_is_normalise.setChecked(bool(params["normalise"]))
+            if "rescale_output" in params:
+                self.chk_is_rescale_output.setChecked(bool(params["rescale_output"]))
+            if "tile_size" in params and params["tile_size"] is not None:
+                self.spin_is_tile_size.setValue(int(params["tile_size"]))
+            if "batch_size" in params and params["batch_size"] is not None:
+                self.spin_is_batch_size.setValue(int(params["batch_size"]))
+            if "seed_threshold" in params:
+                self.spin_is_seed_thresh.setValue(float(params["seed_threshold"] or 0.0))
+            if "mask_threshold" in params:
+                self.spin_is_mask_thresh.setValue(float(params["mask_threshold"] or 0.0))
+            if "peak_distance" in params:
+                self.spin_is_peak_dist.setValue(int(params["peak_distance"] or 0))
+            if "overlap_threshold" in params:
+                self.spin_is_overlap_thresh.setValue(
+                    float(params["overlap_threshold"] or 0.0)
+                )
+            if "window_size" in params:
+                self.spin_is_window_size.setValue(int(params["window_size"] or 0))
+        elif method == "CellSAM":
+            if "token" in params and params["token"] is not None:
+                self.txt_cs_token.setText(str(params["token"]))
+            if "bbox_threshold" in params and params["bbox_threshold"] is not None:
+                self.spin_cs_bbox.setValue(float(params["bbox_threshold"]))
+            if "model_path" in params and params["model_path"] is not None:
+                self.txt_cs_model_path.setText(str(params["model_path"]))
+            if "low_contrast_enhancement" in params:
+                self.chk_cs_low_contrast.setChecked(bool(params["low_contrast_enhancement"]))
+            if "use_wsi" in params and params["use_wsi"] is not None:
+                _set_combo_value(self.combo_cs_use_wsi, str(params["use_wsi"]))
+            if "gauge_cell_size" in params:
+                self.chk_cs_gauge_size.setChecked(bool(params["gauge_cell_size"]))
+            if "block_size" in params and params["block_size"] is not None:
+                self.spin_cs_block_size.setValue(int(params["block_size"]))
+            if "overlap" in params and params["overlap"] is not None:
+                self.spin_cs_overlap.setValue(int(params["overlap"]))
+            if "iou_depth" in params and params["iou_depth"] is not None:
+                self.spin_cs_iou_depth.setValue(int(params["iou_depth"]))
+            if "iou_threshold" in params and params["iou_threshold"] is not None:
+                self.spin_cs_iou_thresh.setValue(float(params["iou_threshold"]))
+            if "postprocess" in params:
+                self.chk_cs_postprocess.setChecked(bool(params["postprocess"]))
+            if "remove_boundaries" in params:
+                self.chk_cs_remove_bounds.setChecked(bool(params["remove_boundaries"]))
+            if "fast" in params:
+                self.chk_cs_fast.setChecked(bool(params["fast"]))
+            if "use_all_channels" in params:
+                self.chk_cs_all_channels.setChecked(bool(params["use_all_channels"]))
+
 
 class PipelineGroupWidget(QWidget):
     """Group container holding an ordered sequence of SegmentationSteps."""
@@ -1199,6 +1454,53 @@ class PipelineGroupWidget(QWidget):
             seq.fallback_membrane_channels = fallback_mem_channels
             return seq
 
+    def to_config_dict(self) -> Dict[str, Any]:
+        """Serialize this pipeline group and all steps to a JSON-compatible dict."""
+        return {
+            "name": self.txt_name.text().strip() or "Pipeline",
+            "auto_complete_cytoplasm": bool(self.chk_auto_complete_cyto.isChecked()),
+            "fallback_dilation_radius": int(self.spin_fallback_dilate.value()),
+            "fallback_dilation_mode": self.combo_fallback_mode.currentText(),
+            "fallback_membrane_names": list(self.combo_fallback_mem.get_checked_items()),
+            "fallback_membrane_indices": self._get_fallback_membrane_indices(),
+            "steps": [sw.to_config_dict(self.markers) for sw in self.step_widgets],
+        }
+
+    def apply_config_dict(self, cfg: Dict[str, Any]) -> None:
+        """Restore this pipeline group and its steps from a config dict."""
+        if not isinstance(cfg, dict):
+            return
+        prev_blocked = self.blockSignals(True)
+        try:
+            if cfg.get("name") is not None:
+                self.txt_name.setText(str(cfg["name"]))
+            if "auto_complete_cytoplasm" in cfg:
+                self.chk_auto_complete_cyto.setChecked(bool(cfg["auto_complete_cytoplasm"]))
+            if "fallback_dilation_radius" in cfg and cfg["fallback_dilation_radius"] is not None:
+                self.spin_fallback_dilate.setValue(int(cfg["fallback_dilation_radius"]))
+            if "fallback_dilation_mode" in cfg and cfg["fallback_dilation_mode"] is not None:
+                _set_combo_value(self.combo_fallback_mode, str(cfg["fallback_dilation_mode"]))
+
+            fb_names = cfg.get("fallback_membrane_names") or []
+            fb_indices = cfg.get("fallback_membrane_indices") or []
+            resolved_fb = _resolve_channel_names(fb_names, fb_indices, self.markers)
+            self.combo_fallback_mem.set_checked_items(resolved_fb)
+
+            if isinstance(cfg.get("steps"), list):
+                for old_sw in self.step_widgets:
+                    self.steps_layout.removeWidget(old_sw)
+                    old_sw.deleteLater()
+                self.step_widgets.clear()
+                for step_cfg in cfg["steps"]:
+                    if isinstance(step_cfg, dict):
+                        sw = self._add_step()
+                        sw.apply_config_dict(step_cfg, self.markers)
+
+            self._on_auto_complete_toggled(self.chk_auto_complete_cyto.isChecked())
+            self._on_fallback_mode_changed(self.combo_fallback_mode.currentText())
+        finally:
+            self.blockSignals(prev_blocked)
+
 
 class PipelineBuilderWidget(QWidget):
     """Sequence builder widget for configuring segmentation method groups."""
@@ -1207,6 +1509,7 @@ class PipelineBuilderWidget(QWidget):
     cancelSequence = Signal()
     previewRoiRequested = Signal(str, list)
     drawPreviewRoiRequested = Signal()
+    loadSavedMasksRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1215,6 +1518,8 @@ class PipelineBuilderWidget(QWidget):
         self.available_methods = ["Cellpose", "StarDist", "InstanSeg", "CellSAM"]
         self.markers: List[str] = []
         self.groups = {}
+        self._save_masks_user_overridden: bool = False
+        self._syncing_save_masks_chk: bool = False
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(8, 8, 8, 8)
@@ -1222,15 +1527,30 @@ class PipelineBuilderWidget(QWidget):
 
         # Header controls
         row_header = QHBoxLayout()
+        row_header.setSpacing(4)
         title = QLabel("Methods / Pipelines")
         title.setStyleSheet(SECTION_TITLE_STYLE)
         row_header.addWidget(title)
+
+        self.btn_save_preset = QPushButton("Save Preset")
+        self.btn_save_preset.setMinimumHeight(26)
+        self.btn_save_preset.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_save_preset.setToolTip("Save pipeline configurations to JSON preset")
+        self.btn_save_preset.clicked.connect(self._on_save_preset)
+
+        self.btn_load_preset = QPushButton("Load Preset")
+        self.btn_load_preset.setMinimumHeight(26)
+        self.btn_load_preset.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_load_preset.setToolTip("Load pipeline configurations from JSON preset")
+        self.btn_load_preset.clicked.connect(self._on_load_preset)
 
         self.btn_add_group = QPushButton("+ New Pipeline")
         self.btn_add_group.setMinimumHeight(26)
         self.btn_add_group.setStyleSheet(BUTTON_SECONDARY)
         self.btn_add_group.clicked.connect(self._add_group)
         row_header.addStretch()
+        row_header.addWidget(self.btn_save_preset)
+        row_header.addWidget(self.btn_load_preset)
         row_header.addWidget(self.btn_add_group)
         main_layout.addLayout(row_header)
 
@@ -1279,7 +1599,27 @@ class PipelineBuilderWidget(QWidget):
             label="Target Scope:",
             compact=True,
         )
+        self.sample_scope_bar.scopeChanged.connect(self._on_scope_changed)
         main_layout.addWidget(self.sample_scope_bar)
+
+        # Disk-batch & saved-mask loading controls
+        disk_row = QHBoxLayout()
+        disk_row.setSpacing(6)
+        self.chk_save_masks_to_disk = QCheckBox(
+            "Save masks to disk (background batch / low-RAM)"
+        )
+        self.chk_save_masks_to_disk.setChecked(False)
+        self.chk_save_masks_to_disk.toggled.connect(self._on_save_masks_toggled)
+
+        self.btn_load_saved_masks = QPushButton("Load Saved Masks...")
+        self.btn_load_saved_masks.setMinimumHeight(26)
+        self.btn_load_saved_masks.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_load_saved_masks.clicked.connect(
+            lambda: self.loadSavedMasksRequested.emit()
+        )
+        disk_row.addWidget(self.chk_save_masks_to_disk, 1)
+        disk_row.addWidget(self.btn_load_saved_masks)
+        main_layout.addLayout(disk_row)
 
         # Execution Row
         exec_row = QHBoxLayout()
@@ -1321,9 +1661,8 @@ class PipelineBuilderWidget(QWidget):
         """Backward-compatible alias for lbl_disagreement_status."""
         return self.lbl_disagreement_status
 
-    def _add_group(self) -> None:
-        idx = self.tab_widget.count() + 1
-        name = f"Pipeline {idx}"
+    def _create_group_tab(self, name: str) -> PipelineGroupWidget:
+        """Create a configured PipelineGroupWidget tab and attach its signals."""
         group_widget = PipelineGroupWidget(self.available_methods, self.markers)
         group_widget.txt_name.setText(name)
         group_widget.groupParamsChanged.connect(self._on_any_param_changed)
@@ -1336,6 +1675,112 @@ class PipelineBuilderWidget(QWidget):
 
         group_widget.txt_name.textChanged.connect(_on_name_changed)
         self.tab_widget.addTab(group_widget, name)
+        return group_widget
+
+    def _add_group(self) -> None:
+        idx = self.tab_widget.count() + 1
+        self._create_group_tab(f"Pipeline {idx}")
+
+    def _on_save_masks_toggled(self, _checked: bool) -> None:
+        if not self._syncing_save_masks_chk:
+            self._save_masks_user_overridden = True
+
+    def _on_scope_changed(self, mode: str, _samples: list) -> None:
+        if self._save_masks_user_overridden:
+            return
+        should_check = mode in (SCOPE_SELECTED, SCOPE_ALL)
+        self._syncing_save_masks_chk = True
+        try:
+            self.chk_save_masks_to_disk.setChecked(should_check)
+        finally:
+            self._syncing_save_masks_chk = False
+
+    def should_save_masks_to_disk(self) -> bool:
+        """Return whether completed masks should be saved to disk during runs."""
+        return bool(self.chk_save_masks_to_disk.isChecked())
+
+    def export_pipelines_config(self) -> List[Dict[str, Any]]:
+        """Export all configured pipeline groups and steps as JSON-serializable dicts."""
+        configs: List[Dict[str, Any]] = []
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if widget is None:
+                continue
+            cfg = widget.to_config_dict()
+            tab_name = self.tab_widget.tabText(i).strip()
+            if tab_name:
+                cfg["name"] = tab_name
+            configs.append(cfg)
+        return configs
+
+    def import_pipelines_config(self, configs: List[Dict[str, Any]]) -> None:
+        """Replace current pipeline tabs from a list of pipeline config dicts."""
+        if not configs:
+            return
+        valid_cfgs = [cfg for cfg in configs if isinstance(cfg, dict)]
+        if not valid_cfgs:
+            return
+        while self.tab_widget.count() > 0:
+            widget = self.tab_widget.widget(0)
+            self.tab_widget.removeTab(0)
+            if widget is not None:
+                widget.deleteLater()
+
+        for idx, cfg in enumerate(valid_cfgs):
+            name = str(cfg.get("name") or f"Pipeline {idx + 1}")
+            group_widget = self._create_group_tab(name)
+            group_widget.apply_config_dict(cfg)
+            final_name = group_widget.txt_name.text().strip() or name
+            tab_idx = self.tab_widget.indexOf(group_widget)
+            if tab_idx >= 0:
+                self.tab_widget.setTabText(tab_idx, final_name)
+
+    def _on_save_preset(self) -> None:
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Pipeline Preset",
+            "iris_pipelines_preset.json",
+            "JSON (*.json)",
+        )
+        if not filepath:
+            return
+        try:
+            target = Path(filepath)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as fh:
+                json.dump(self.export_pipelines_config(), fh, indent=2)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Save Preset Failed",
+                f"Could not save pipeline preset:\n{exc}",
+            )
+
+    def _on_load_preset(self) -> None:
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Pipeline Preset",
+            "",
+            "JSON (*.json)",
+        )
+        if not filepath:
+            return
+        try:
+            with open(filepath, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if isinstance(payload, dict):
+                configs = payload.get("pipeline_configs") or payload.get("pipelines")
+            else:
+                configs = payload
+            if not isinstance(configs, list):
+                raise ValueError("Preset JSON must be a list of pipeline configs.")
+            self.import_pipelines_config(configs)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Load Preset Failed",
+                f"Could not load pipeline preset:\n{exc}",
+            )
 
     def _on_any_param_changed(self) -> None:
         if self.chk_auto_preview.isChecked():
@@ -1412,6 +1857,10 @@ class PipelineBuilderWidget(QWidget):
         self.btn_run_active.setVisible(not is_running)
         self.btn_cancel.setVisible(is_running)
         self.btn_add_group.setEnabled(not is_running)
+        self.btn_save_preset.setEnabled(not is_running)
+        self.btn_load_preset.setEnabled(not is_running)
+        self.btn_load_saved_masks.setEnabled(not is_running)
+        self.chk_save_masks_to_disk.setEnabled(not is_running)
         self.btn_draw_roi.setEnabled(not is_running)
         self.btn_preview_roi.setEnabled(not is_running)
         self.sample_scope_bar.setEnabled(not is_running)

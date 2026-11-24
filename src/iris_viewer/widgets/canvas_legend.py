@@ -5,8 +5,12 @@ from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 class CanvasLegendOverlay(QWidget):
     def __init__(self, viewer: napari.Viewer):
-        qt_viewer = getattr(viewer.window, '_qt_viewer', None)
-        canvas_native = getattr(qt_viewer.canvas, 'native', None) if qt_viewer and hasattr(qt_viewer, 'canvas') else None
+        qt_viewer = getattr(viewer.window, "_qt_viewer", None)
+        canvas_native = (
+            getattr(qt_viewer.canvas, "native", None)
+            if qt_viewer and hasattr(qt_viewer, "canvas")
+            else None
+        )
         super().__init__(canvas_native)
 
         self.viewer = viewer
@@ -42,7 +46,8 @@ class CanvasLegendOverlay(QWidget):
         return super().eventFilter(obj, event)
 
     def _reposition(self):
-        if not self.parent(): return
+        if not self.parent():
+            return
         self.move(20, 20)
         self.raise_()
 
@@ -159,7 +164,7 @@ class CanvasLegendOverlay(QWidget):
                 continue
 
             # Skip bounding boxes or utility layers
-            if "Bounds" in layer.name:
+            if "Bounds" in layer.name or layer.name.startswith("Boundary -"):
                 continue
 
             meta = getattr(layer, "metadata", None)

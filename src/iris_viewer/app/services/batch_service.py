@@ -9,11 +9,12 @@ multi-model disagreement summaries + heatmaps when >= 2 groups succeed.
 """
 from __future__ import annotations
 
+import gc
 import threading
 import types
+from pathlib import Path
 from typing import Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 from napari.qt import thread_worker
 from qtpy.QtWidgets import QMessageBox
@@ -29,6 +30,40 @@ from iris_viewer.io.exporters import (
     export_segmentation_mask,
 )
 from iris_viewer.io.loaders import load_multichannel_tiff
+
+
+def _save_mask_to_store(
+    image_dir: Path,
+    sample_name: str,
+    pipeline_name: str,
+    nuclear_mask,
+    cytoplasm_mask=None,
+) -> Optional[Path]:
+    """Save a pipeline mask into ``<image_dir>/iris_masks/<sample_name>/``."""
+    try:
+        from iris_viewer.io.mask_store import (
+            get_default_mask_root,
+            save_pipeline_mask_for_sample,
+        )
+    except ImportError:
+        return None
+    mask_root = get_default_mask_root(image_dir)
+    return save_pipeline_mask_for_sample(
+        mask_root,
+        sample_name,
+        pipeline_name,
+        nuclear_mask,
+        cytoplasm_mask,
+    )
+
+
+def _get_default_mask_root_safe(image_dir: Path) -> Path:
+    try:
+        from iris_viewer.io.mask_store import get_default_mask_root
+
+        return get_default_mask_root(image_dir)
+    except ImportError:
+        return Path(image_dir) / "iris_masks"
 
 
 def _detect_device() -> str:
@@ -153,123 +188,142 @@ class BatchService:
 
         @thread_worker
         def _process_sample():
-            raw_image, _ = load_multichannel_tiff(img_path)
-            raw_image = np.asarray(raw_image)
-
+            raw_image = None
             batch_seg: Dict[str, Dict[str, Optional[object]]] = {}
-            for grp_name, sequence in group_sequences.items():
-                result = execute_group_sync(
-                    group_name=grp_name,
-                    sequence=sequence,
-                    image=raw_image,
-                    backends=backends,
-                    device=device,
-                    gpu_lock=gpu_lock,
+            saved_paths: Dict[str, str] = {}
+            try:
+                raw_image, _ = load_multichannel_tiff(img_path)
+
+                for grp_name, sequence in group_sequences.items():
+                    result = execute_group_sync(
+                        group_name=grp_name,
+                        sequence=sequence,
+                        image=raw_image,
+                        backends=backends,
+                        device=device,
+                        gpu_lock=gpu_lock,
+                    )
+                    nuc_g = result.get("nuclear")
+                    cyto_g = result.get("cytoplasm")
+                    if nuc_g is not None or cyto_g is not None:
+                        batch_seg[grp_name] = result
+                        saved_p = _save_mask_to_store(
+                            img_path.parent,
+                            sample_name,
+                            grp_name,
+                            nuc_g,
+                            cyto_g,
+                        )
+                        if saved_p is not None:
+                            saved_paths[grp_name] = str(saved_p)
+
+                if not batch_seg:
+                    return sample_name, None
+
+                active_name = (
+                    preferred_method
+                    if preferred_method and preferred_method in batch_seg
+                    else next(iter(batch_seg))
                 )
-                if result.get("nuclear") is not None or result.get("cytoplasm") is not None:
-                    batch_seg[grp_name] = result
+                active_res = batch_seg[active_name]
+                nuc = active_res.get("nuclear")
+                cyto = active_res.get("cytoplasm")
+                primary_mask = nuc if nuc is not None else cyto
+                cyto_arg = cyto if nuc is not None else None
 
-            if not batch_seg:
-                return sample_name, None
+                features_df = extract_cell_features(
+                    mask=primary_mask,
+                    raw_image=raw_image,
+                    markers=markers,
+                    scale_factor=scale_val,
+                    selected_morphology=selected_morphology,
+                    selected_intensity=selected_intensity,
+                    cytoplasm_mask=cyto_arg,
+                    compartments=compartments,
+                )
 
-            active_name = (
-                preferred_method
-                if preferred_method and preferred_method in batch_seg
-                else next(iter(batch_seg))
-            )
-            active_res = batch_seg[active_name]
-            nuc = active_res.get("nuclear")
-            cyto = active_res.get("cytoplasm")
-            primary_mask = nuc if nuc is not None else cyto
-            cyto_arg = cyto if nuc is not None else None
+                out_dir = img_path.parent
+                export_segmentation_mask(
+                    out_dir / f"{sample_name}_segmentation_mask.tiff",
+                    primary_mask,
+                    cyto_arg,
+                )
+                export_features_csv(
+                    out_dir / f"{sample_name}_features.csv",
+                    features_df,
+                    sample_name,
+                )
 
-            features_df = extract_cell_features(
-                mask=primary_mask,
-                raw_image=raw_image,
-                markers=markers,
-                scale_factor=scale_val,
-                selected_morphology=selected_morphology,
-                selected_intensity=selected_intensity,
-                cytoplasm_mask=cyto_arg,
-                compartments=compartments,
-            )
+                total_cells = int(len(features_df))
+                methods_used = list(batch_seg.keys())
 
-            out_dir = img_path.parent
-            export_segmentation_mask(
-                out_dir / f"{sample_name}_segmentation_mask.tiff",
-                primary_mask,
-                cyto_arg,
-            )
-            export_features_csv(
-                out_dir / f"{sample_name}_features.csv",
-                features_df,
-                sample_name,
-            )
+                if len(batch_seg) >= 2:
+                    # Filter segmentation dicts per compare_mode so missing compartments don't crash
+                    filtered_seg: Dict[str, Dict[str, Optional[object]]] = {}
+                    for m_name, res in batch_seg.items():
+                        if compare_mode == "Nuclear Masks" and res.get("nuclear") is not None:
+                            filtered_seg[m_name] = {"nuclear": res["nuclear"], "cytoplasm": None}
+                        elif compare_mode == "Cytoplasm Masks" and res.get("cytoplasm") is not None:
+                            filtered_seg[m_name] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
+                        elif compare_mode == "Both":
+                            filtered_seg[m_name] = res
 
-            total_cells = int(len(features_df))
-            methods_used = list(batch_seg.keys())
+                    if len(filtered_seg) >= 2:
+                        ref = active_name if active_name in filtered_seg else None
+                        report = compute_model_disagreement(
+                            filtered_seg,
+                            compare_mode=compare_mode,
+                            reference_method=ref,
+                            iou_threshold=threshold,
+                            selected_methods=selected_qc_methods,
+                        )
+                        export_disagreement_map(
+                            out_dir / f"{sample_name}_disagreement_map.tiff",
+                            report.disagreement_heatmap,
+                        )
+                        n_split = int(report.category_counts.get("Split", 0))
+                        n_merge = int(report.category_counts.get("Merge", 0))
+                        n_shift = int(report.category_counts.get("Boundary Shift", 0))
+                        n_excl = int(report.category_counts.get("Model-Exclusive", 0))
+                        return sample_name, {
+                            "active_method": active_name,
+                            "total_cells": total_cells,
+                            "agreed_cells": int(report.agreed_cells),
+                            "flagged_regions": int(report.flagged_regions),
+                            "mean_iou": float(report.mean_iou),
+                            "split_count": n_split,
+                            "merge_count": n_merge,
+                            "boundary_shift_count": n_shift,
+                            "model_exclusive_count": n_excl,
+                            "high_conf": int(report.agreed_cells),
+                            "med_conf": n_shift,
+                            "low_conf": n_split + n_merge + n_excl,
+                            "mean_confidence": float(report.mean_iou),
+                            "methods": methods_used,
+                            "saved_paths": saved_paths,
+                        }
 
-            if len(batch_seg) >= 2:
-                # Filter segmentation dicts per compare_mode so missing compartments don't crash
-                filtered_seg: Dict[str, Dict[str, Optional[object]]] = {}
-                for m_name, res in batch_seg.items():
-                    if compare_mode == "Nuclear Masks" and res.get("nuclear") is not None:
-                        filtered_seg[m_name] = {"nuclear": res["nuclear"], "cytoplasm": None}
-                    elif compare_mode == "Cytoplasm Masks" and res.get("cytoplasm") is not None:
-                        filtered_seg[m_name] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
-                    elif compare_mode == "Both":
-                        filtered_seg[m_name] = res
-
-                if len(filtered_seg) >= 2:
-                    ref = active_name if active_name in filtered_seg else None
-                    report = compute_model_disagreement(
-                        filtered_seg,
-                        compare_mode=compare_mode,
-                        reference_method=ref,
-                        iou_threshold=threshold,
-                        selected_methods=selected_qc_methods,
-                    )
-                    export_disagreement_map(
-                        out_dir / f"{sample_name}_disagreement_map.tiff",
-                        report.disagreement_heatmap,
-                    )
-                    n_split = int(report.category_counts.get("Split", 0))
-                    n_merge = int(report.category_counts.get("Merge", 0))
-                    n_shift = int(report.category_counts.get("Boundary Shift", 0))
-                    n_excl = int(report.category_counts.get("Model-Exclusive", 0))
-                    return sample_name, {
-                        "active_method": active_name,
-                        "total_cells": total_cells,
-                        "agreed_cells": int(report.agreed_cells),
-                        "flagged_regions": int(report.flagged_regions),
-                        "mean_iou": float(report.mean_iou),
-                        "split_count": n_split,
-                        "merge_count": n_merge,
-                        "boundary_shift_count": n_shift,
-                        "model_exclusive_count": n_excl,
-                        "high_conf": int(report.agreed_cells),
-                        "med_conf": n_shift,
-                        "low_conf": n_split + n_merge + n_excl,
-                        "mean_confidence": float(report.mean_iou),
-                        "methods": methods_used,
-                    }
-
-            return sample_name, {
-                "active_method": active_name,
-                "total_cells": total_cells,
-                "agreed_cells": total_cells,
-                "flagged_regions": 0,
-                "mean_iou": 1.0,
-                "split_count": 0,
-                "merge_count": 0,
-                "boundary_shift_count": 0,
-                "model_exclusive_count": 0,
-                "high_conf": total_cells,
-                "med_conf": 0,
-                "low_conf": 0,
-                "mean_confidence": 1.0,
-                "methods": methods_used,
-            }
+                return sample_name, {
+                    "active_method": active_name,
+                    "total_cells": total_cells,
+                    "agreed_cells": total_cells,
+                    "flagged_regions": 0,
+                    "mean_iou": 1.0,
+                    "split_count": 0,
+                    "merge_count": 0,
+                    "boundary_shift_count": 0,
+                    "model_exclusive_count": 0,
+                    "high_conf": total_cells,
+                    "med_conf": 0,
+                    "low_conf": 0,
+                    "mean_confidence": 1.0,
+                    "methods": methods_used,
+                    "saved_paths": saved_paths,
+                }
+            finally:
+                raw_image = None
+                batch_seg.clear()
+                gc.collect()
 
         worker = _process_sample()
         worker.returned.connect(lambda res: self._on_sample_done(res, groups))
@@ -318,6 +372,19 @@ class BatchService:
         ctx = self.ctx
         sample_name, stats = result
 
+        saved_paths = {}
+        if isinstance(stats, dict) and "saved_paths" in stats:
+            saved_paths = stats.pop("saved_paths") or {}
+
+        if saved_paths:
+            idx_map = getattr(ctx.state, "saved_mask_index", None)
+            if isinstance(idx_map, dict):
+                entry = idx_map.setdefault(sample_name, {})
+                for grp_name, p_str in saved_paths.items():
+                    entry[grp_name] = Path(p_str)
+            if getattr(ctx.state, "saved_masks_dir", None) is None and ctx.state.image_dir:
+                ctx.state.saved_masks_dir = _get_default_mask_root_safe(ctx.state.image_dir)
+
         ctx.state.batch_results[sample_name] = stats or {
             "active_method": "",
             "total_cells": 0,
@@ -344,6 +411,7 @@ class BatchService:
             f"[{done}/{total}] '{sample_name}' complete ({n_cells:,} cells).",
         )
         ctx.control_widget.btn_batch.setText(f"Processing {done}/{total}...")
+        gc.collect()
 
         self._batch_process_next(groups)
 

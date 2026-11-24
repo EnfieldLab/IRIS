@@ -12,6 +12,7 @@ large numpy arrays (images, masks) must be reloaded from disk.
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -78,6 +79,12 @@ class ViewerAppState:
 
         # Persistent UI Settings
         self.persistent_settings: Dict[str, Any] = {}
+
+        # User-Defined Channel Groups, Pipeline Presets & Saved Mask Index
+        self.channel_groups: Dict[str, List[str]] = {}
+        self.pipeline_configs: List[Dict[str, Any]] = []
+        self.saved_mask_index: Dict[str, Dict[str, Path]] = {}
+        self.saved_masks_dir: Optional[Path] = None
 
     # Active Mask Selection
 
@@ -159,6 +166,11 @@ class ViewerAppState:
             "persistent_settings": self.persistent_settings,
             "channel_colors": self.channel_colors,
             "celltype_colors": self.celltype_colors,
+            "channel_groups": {
+                str(group): [str(marker) for marker in members]
+                for group, members in self.channel_groups.items()
+            },
+            "pipeline_configs": copy.deepcopy(self.pipeline_configs),
         }
 
     @classmethod
@@ -174,6 +186,20 @@ class ViewerAppState:
         state.persistent_settings = dict(data.get("persistent_settings", {}))
         state.channel_colors = dict(data.get("channel_colors", {}))
         state.celltype_colors = dict(data.get("celltype_colors", {}))
+        raw_channel_groups = data.get("channel_groups") or {}
+        if isinstance(raw_channel_groups, dict):
+            state.channel_groups = {
+                str(group): [str(marker) for marker in members]
+                for group, members in raw_channel_groups.items()
+                if isinstance(members, (list, tuple))
+            }
+        raw_pipeline_configs = data.get("pipeline_configs") or []
+        if isinstance(raw_pipeline_configs, list):
+            state.pipeline_configs = [
+                copy.deepcopy(cfg)
+                for cfg in raw_pipeline_configs
+                if isinstance(cfg, dict)
+            ]
         return state
 
     def save_session(self, path: Path, disagreement_threshold: float = 0.65) -> None:

@@ -8,17 +8,17 @@ model flickering, active mask selection, and Figure Studio export.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from qtpy.QtCore import Qt
+from matplotlib.lines import Line2D
+from qtpy.QtCore import QEvent, Qt, QTimer
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
     QAbstractItemView,
-    QAbstractSpinBox,
     QAction,
     QApplication,
     QCheckBox,
@@ -31,9 +31,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMenu,
-    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -41,7 +39,6 @@ from qtpy.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -63,9 +60,13 @@ from iris_viewer.engine.disagreement import (
     compose_multichannel_patch_rgb,
 )
 from iris_viewer.widgets.disagreement_panel import (
+    _is_editable_input_focused,
+    _is_hotspot_shortcut_key,
     build_keep_button_stylesheet,
+    build_marker_pill_widget,
     compute_curation_progress,
     count_item_cells_for_method,
+    dispatch_hotspot_key,
     extract_item_region_id,
     resolve_curated_state_from_ctx,
     resolve_patch_channels_from_ctx,
@@ -108,10 +109,17 @@ class SegmentationStudioDialog(QDialog):
         self._current_hotspot_item: Any = None
         self._local_method_colors: Dict[str, str] = {}
         self._pill_widgets: List[QWidget] = []
+        self._hotspot_marker_pill_widgets: List[QWidget] = []
         self._hotspot_channel_indices: Optional[List[int]] = None
         self._hotspot_channel_actions: Dict[int, QAction] = {}
         self._hotspot_marker_names: List[str] = []
         self._in_table_selection: bool = False
+        self._syncing_threshold: bool = False
+        self._pending_threshold_emit: bool = False
+        self._threshold_debounce_timer = QTimer(self)
+        self._threshold_debounce_timer.setSingleShot(True)
+        self._threshold_debounce_timer.setInterval(180)
+        self._threshold_debounce_timer.timeout.connect(self._flush_debounced_threshold)
         self.hotspot_keep_buttons: Dict[str, QPushButton] = {}
         self._ordered_keep_methods: List[str] = []
 
@@ -122,6 +130,7 @@ class SegmentationStudioDialog(QDialog):
 
         self._build_ui()
         self._wire_signals()
+        self._install_hotspot_event_filters()
         self.refresh_data()
 
     def _build_ui(self) -> None:
@@ -158,19 +167,39 @@ class SegmentationStudioDialog(QDialog):
         top_bar.addWidget(QLabel("IoU:"))
         self.slider_threshold = QSlider(Qt.Horizontal)
         self.slider_threshold.setRange(0, 100)
-        init_val = 65
+        init_thresh = 0.65
         if self.disagreement_panel is not None:
-            init_val = self.disagreement_panel.slider_threshold.value()
+            if hasattr(self.disagreement_panel, "get_threshold"):
+                init_thresh = float(self.disagreement_panel.get_threshold())
+            else:
+                init_thresh = self.disagreement_panel.slider_threshold.value() / 100.0
+        init_thresh = round(max(0.0, min(1.0, init_thresh)), 2)
+        init_val = int(round(init_thresh * 100.0))
         self.slider_threshold.setValue(init_val)
         self.slider_threshold.setFixedWidth(110)
         self.slider_threshold.valueChanged.connect(self._on_slider_changed)
+        self.slider_threshold.sliderReleased.connect(self._on_slider_released)
         top_bar.addWidget(self.slider_threshold)
 
-        self.lbl_threshold_val = QLabel(f"{init_val / 100.0:.2f}")
+        self.spin_threshold = QDoubleSpinBox()
+        self.spin_threshold.setRange(0.00, 1.00)
+        self.spin_threshold.setDecimals(2)
+        self.spin_threshold.setSingleStep(0.05)
+        self.spin_threshold.setKeyboardTracking(False)
+        self.spin_threshold.setFocusPolicy(Qt.ClickFocus)
+        self.spin_threshold.setFixedWidth(68)
+        self.spin_threshold.setValue(init_thresh)
+        self.spin_threshold.setToolTip("IoU agreement threshold (0.00 - 1.00)")
+        self.spin_threshold.valueChanged.connect(self._on_spin_threshold_changed)
+        self.spin_threshold.editingFinished.connect(self.spin_threshold.clearFocus)
+        top_bar.addWidget(self.spin_threshold)
+
+        self.lbl_threshold_val = QLabel(f"{init_thresh:.2f}")
         self.lbl_threshold_val.setStyleSheet(
             "color: #F0F2F5; font-weight: bold; font-size: 12px; background-color: transparent;"
         )
         self.lbl_threshold_val.setFixedWidth(36)
+        self.lbl_threshold_val.setVisible(False)
         top_bar.addWidget(self.lbl_threshold_val)
 
         self.btn_recompute = QPushButton("Recompute Disagreements")
@@ -436,6 +465,8 @@ class SegmentationStudioDialog(QDialog):
         self.spin_hotspot_lw.setSingleStep(0.5)
         self.spin_hotspot_lw.setValue(2.2)
         self.spin_hotspot_lw.setSuffix(" px")
+        self.spin_hotspot_lw.setFocusPolicy(Qt.ClickFocus)
+        self.spin_hotspot_lw.editingFinished.connect(self.spin_hotspot_lw.clearFocus)
         self.spin_hotspot_lw.valueChanged.connect(self._on_hotspot_controls_changed)
         hs_ctrl_row.addWidget(self.spin_hotspot_lw)
 
@@ -448,6 +479,32 @@ class SegmentationStudioDialog(QDialog):
         hs_ctrl_row.addWidget(self.chk_hotspot_autocontrast)
         hs_ctrl_row.addStretch(1)
         th_lyt.addLayout(hs_ctrl_row)
+
+        self.hotspot_header_bar = QFrame()
+        self.hotspot_header_bar.setStyleSheet(
+            "QFrame { background-color: #1b1f27; border: 1px solid #3c4352; "
+            "border-radius: 6px; }"
+        )
+        hh_lyt = QVBoxLayout(self.hotspot_header_bar)
+        hh_lyt.setContentsMargins(10, 6, 10, 6)
+        hh_lyt.setSpacing(4)
+
+        self.lbl_hotspot_title = QLabel("Hotspot: None selected")
+        self.lbl_hotspot_title.setWordWrap(True)
+        self.lbl_hotspot_title.setStyleSheet(
+            "color: #FFFFFF; font-size: 12px; font-weight: bold; "
+            "border: none; background-color: transparent;"
+        )
+        hh_lyt.addWidget(self.lbl_hotspot_title)
+
+        self.hotspot_marker_row = QWidget()
+        self.hotspot_marker_row.setStyleSheet("border: none; background-color: transparent;")
+        self.hotspot_marker_pills_layout = QHBoxLayout(self.hotspot_marker_row)
+        self.hotspot_marker_pills_layout.setContentsMargins(0, 0, 0, 0)
+        self.hotspot_marker_pills_layout.setSpacing(6)
+        self.hotspot_marker_pills_layout.addStretch(1)
+        hh_lyt.addWidget(self.hotspot_marker_row)
+        th_lyt.addWidget(self.hotspot_header_bar)
 
         self.fig_hotspot = Figure(figsize=(6.0, 5.0), dpi=100)
         self.fig_hotspot.patch.set_facecolor("#14161d")
@@ -595,6 +652,10 @@ class SegmentationStudioDialog(QDialog):
             if hasattr(self.disagreement_panel, "curationStateChanged"):
                 self.disagreement_panel.curationStateChanged.connect(
                     self._on_curation_state_synced
+                )
+            if hasattr(self.disagreement_panel, "thresholdChanged"):
+                self.disagreement_panel.thresholdChanged.connect(
+                    self._on_panel_threshold_synced
                 )
         if self.feature_panel is not None:
             self.feature_panel.dataExtracted.connect(self._populate_feature_table)
@@ -870,15 +931,79 @@ class SegmentationStudioDialog(QDialog):
 
     # Event Handlers
 
+    def _sync_threshold_widgets(self, val: float) -> float:
+        clamped = round(max(0.0, min(1.0, float(val))), 2)
+        int_val = int(round(clamped * 100.0))
+        self.slider_threshold.blockSignals(True)
+        self.spin_threshold.blockSignals(True)
+        try:
+            self.slider_threshold.setValue(int_val)
+            self.spin_threshold.setValue(clamped)
+            self.lbl_threshold_val.setText(f"{clamped:.2f}")
+        finally:
+            self.slider_threshold.blockSignals(False)
+            self.spin_threshold.blockSignals(False)
+        return clamped
+
+    def _commit_threshold(self, val: float) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        clamped = self._sync_threshold_widgets(val)
+        self._syncing_threshold = True
+        try:
+            if self.disagreement_panel is not None:
+                if hasattr(self.disagreement_panel, "set_threshold"):
+                    self.disagreement_panel.set_threshold(clamped, emit=True)
+                else:
+                    self.disagreement_panel.slider_threshold.blockSignals(True)
+                    self.disagreement_panel.slider_threshold.setValue(
+                        int(round(clamped * 100.0))
+                    )
+                    self.disagreement_panel.lbl_threshold_value.setText(f"{clamped:.2f}")
+                    self.disagreement_panel.slider_threshold.blockSignals(False)
+                    self.disagreement_panel.thresholdChanged.emit(clamped)
+        finally:
+            self._syncing_threshold = False
+        self._draw_iou_and_category_plot()
+        self._populate_issues_table()
+
     def _on_slider_changed(self, int_val: int) -> None:
-        val = int_val / 100.0
-        self.lbl_threshold_val.setText(f"{val:.2f}")
-        if self.disagreement_panel is not None:
-            self.disagreement_panel.slider_threshold.blockSignals(True)
-            self.disagreement_panel.slider_threshold.setValue(int_val)
-            self.disagreement_panel.lbl_threshold_value.setText(f"{val:.2f}")
-            self.disagreement_panel.slider_threshold.blockSignals(False)
-            self.disagreement_panel.thresholdChanged.emit(val)
+        val = round(max(0.0, min(1.0, int_val / 100.0)), 2)
+        self.spin_threshold.blockSignals(True)
+        try:
+            self.spin_threshold.setValue(val)
+            self.lbl_threshold_val.setText(f"{val:.2f}")
+        finally:
+            self.spin_threshold.blockSignals(False)
+
+        if self.slider_threshold.isSliderDown():
+            self._pending_threshold_emit = True
+            self._threshold_debounce_timer.start()
+            return
+
+        self._commit_threshold(val)
+
+    def _on_slider_released(self) -> None:
+        if self._pending_threshold_emit or self._threshold_debounce_timer.isActive():
+            self._flush_debounced_threshold()
+
+    def _flush_debounced_threshold(self) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        self._commit_threshold(self.slider_threshold.value() / 100.0)
+
+    def _on_spin_threshold_changed(self, val: float) -> None:
+        self._commit_threshold(val)
+
+    def _on_panel_threshold_synced(self, val: float) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        self._sync_threshold_widgets(val)
+        if self._syncing_threshold:
+            return
         self._draw_iou_and_category_plot()
         self._populate_issues_table()
 
@@ -1322,6 +1447,13 @@ class SegmentationStudioDialog(QDialog):
 
     def refresh_data(self) -> None:
         """Refresh KPI badges, method color key, disputed table, plots, and feature preview."""
+        if (
+            self.disagreement_panel is not None
+            and not self._syncing_threshold
+            and not self.slider_threshold.isSliderDown()
+            and hasattr(self.disagreement_panel, "get_threshold")
+        ):
+            self._sync_threshold_widgets(self.disagreement_panel.get_threshold())
         self._sync_sample_combo()
         self._sync_method_combos()
         self._rebuild_method_color_pills()
@@ -1514,14 +1646,65 @@ class SegmentationStudioDialog(QDialog):
                     alpha=alpha,
                 )
 
+    def _resolve_shown_markers_for_patch(
+        self,
+    ) -> Tuple[
+        List[str],
+        List[int],
+        Dict[int, str],
+        Dict[int, Tuple[float, float]],
+        List[Tuple[str, str]],
+    ]:
+        marker_names, active_idxs, ch_colors, ch_limits = resolve_patch_channels_from_ctx(self.ctx)
+        if self._hotspot_channel_indices is None:
+            chosen_indices = list(active_idxs)
+        else:
+            chosen_indices = [
+                i for i in self._hotspot_channel_indices if 0 <= i < len(marker_names)
+            ]
+        shown_markers = [
+            (marker_names[i], ch_colors.get(i, "#E0E0E0")) for i in chosen_indices
+        ]
+        return marker_names, chosen_indices, ch_colors, ch_limits, shown_markers
+
+    def _update_hotspot_marker_pills(
+        self, shown_markers: Sequence[Tuple[str, str]]
+    ) -> None:
+        while self.hotspot_marker_pills_layout.count():
+            child = self.hotspot_marker_pills_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        self._hotspot_marker_pill_widgets.clear()
+
+        for marker_name, color_hex in shown_markers:
+            pill = build_marker_pill_widget(marker_name, color_hex, compact=False)
+            self.hotspot_marker_pills_layout.addWidget(pill)
+            self._hotspot_marker_pill_widgets.append(pill)
+        self.hotspot_marker_pills_layout.addStretch(1)
+
+    def refresh_marker_channels_and_colors(self) -> None:
+        """Sync hotspot marker channel menu, color pills, and patch canvas from live context."""
+        self._rebuild_hotspot_channel_menu()
+        self._draw_hotspot_patch(self._active_hotspot_item())
+
     def _draw_hotspot_patch(self, item: Any) -> None:
         """Render zoomed crop around *item* with selected markers and method contours."""
         self.fig_hotspot.clear()
 
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         seg_results = getattr(state, "segmentation_results", {}) if state is not None else {}
+        (
+            _marker_names,
+            chosen_indices,
+            ch_colors,
+            ch_limits,
+            shown_markers,
+        ) = self._resolve_shown_markers_for_patch()
+        self._update_hotspot_marker_pills(shown_markers)
 
         if item is None or not seg_results:
+            self.lbl_hotspot_title.setText("Hotspot: None selected")
             ax = self.fig_hotspot.add_subplot(111)
             ax.set_facecolor("#14161d")
             ax.text(
@@ -1556,6 +1739,11 @@ class SegmentationStudioDialog(QDialog):
             ov = float(getattr(item, "overlap_coeff", 0.0))
             bbox = getattr(item, "bbox", (0, 0, 32, 32))
             m_cell_ids = dict(getattr(item, "method_cell_ids", {}))
+
+        self.lbl_hotspot_title.setText(
+            f"Hotspot #{rid} ({cat}) | IoU={best_iou:.2f}, Dice={dice:.2f}, "
+            f"Overlap={ov * 100.0:.0f}%"
+        )
 
         compare_mode = self.combo_compare.currentText() or "Nuclear Masks"
         try:
@@ -1602,14 +1790,6 @@ class SegmentationStudioDialog(QDialog):
         if pr1 <= pr0 or pc1 <= pc0:
             pr0, pc0, pr1, pc1 = 0, 0, h, w
 
-        marker_names, active_idxs, ch_colors, ch_limits = resolve_patch_channels_from_ctx(self.ctx)
-        if self._hotspot_channel_indices is None:
-            chosen_indices = list(active_idxs)
-        else:
-            chosen_indices = [
-                i for i in self._hotspot_channel_indices if 0 <= i < len(marker_names)
-            ]
-
         raw_img = resolve_state_active_image(state)
         rgb_patch = compose_multichannel_patch_rgb(
             raw_img,
@@ -1625,7 +1805,6 @@ class SegmentationStudioDialog(QDialog):
         method_colors = self._get_method_colors()
         base_lw = float(self.spin_hotspot_lw.value())
         view_mode = self.combo_hotspot_view.currentText()
-        shown_markers = [(marker_names[i], ch_colors.get(i, "#E0E0E0")) for i in chosen_indices]
 
         if view_mode == "Side-by-Side Per Method" and len(masks) > 1:
             n_m = len(masks)
@@ -1649,15 +1828,31 @@ class SegmentationStudioDialog(QDialog):
                     fontsize=9.5,
                     fontweight="bold",
                 )
-            marker_summary = ", ".join(m for m, _ in shown_markers) or "None"
             self.fig_hotspot.suptitle(
                 f"Hotspot #{rid} ({cat}) | IoU={best_iou:.2f}, Dice={dice:.2f}, "
-                f"Overlap={ov * 100.0:.0f}% | Markers: {marker_summary}",
+                f"Overlap={ov * 100.0:.0f}%",
                 color="#FFFFFF",
                 fontsize=10,
                 fontweight="bold",
             )
-            self.fig_hotspot.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+            if shown_markers:
+                marker_handles = [
+                    Line2D([], [], color=mc, linewidth=4.0, label=mn)
+                    for mn, mc in shown_markers
+                ]
+                self.fig_hotspot.legend(
+                    handles=marker_handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, 0.94),
+                    ncol=min(6, max(1, len(shown_markers))),
+                    facecolor="#1f232b",
+                    edgecolor="#3c4352",
+                    labelcolor="#FFFFFF",
+                    fontsize=8,
+                )
+                self.fig_hotspot.tight_layout(rect=[0.0, 0.0, 1.0, 0.86])
+            else:
+                self.fig_hotspot.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
             self.canvas_hotspot.draw()
             return
 
@@ -1771,7 +1966,7 @@ class SegmentationStudioDialog(QDialog):
                 spine.set_color("#4A5162")
 
         # Top subplot: IoU histogram
-        thresh = self.slider_threshold.value() / 100.0
+        thresh = round(float(self.spin_threshold.value()), 2)
         ious = np.array(list(per_cell_iou.values()), dtype=float)
         if len(ious) > 0:
             bins = np.linspace(0.0, 1.0, 21)
@@ -1973,7 +2168,7 @@ class SegmentationStudioDialog(QDialog):
         )
 
         report = self._get_report()
-        thresh = self.slider_threshold.value() / 100.0
+        thresh = round(float(self.spin_threshold.value()), 2)
 
         per_cell_iou = dict(getattr(report, "per_cell_iou", {})) if report is not None else {}
         cat_counts = dict(getattr(report, "category_counts", {})) if report is not None else {}
@@ -2083,41 +2278,77 @@ class SegmentationStudioDialog(QDialog):
         self.publication_dialog.raise_()
         self.publication_dialog.activateWindow()
 
+    def _install_hotspot_event_filters(self) -> None:
+        for target in (
+            self,
+            self.table_issues,
+            self.table_issues.viewport(),
+            self.canvas_hotspot,
+            self.right_tabs,
+            self.combo_hotspot_view,
+            self.combo_category_filter,
+            self.combo_compare,
+            self.combo_ref_method,
+        ):
+            target.installEventFilter(self)
+
+    def trigger_hotspot_key(self, key: int, text: str = "") -> bool:
+        """Trigger Keep [1..9], No Cell [0], or Skip [Space] for the active hotspot."""
+        return dispatch_hotspot_key(
+            self._ordered_keep_methods,
+            self.hotspot_keep_buttons,
+            self.btn_keep_no_cell,
+            self.btn_skip_hotspot,
+            key,
+            text,
+        )
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        if event is not None and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            if (
+                self.isVisible()
+                and self._active_hotspot_item() is not None
+                and not (
+                    event.modifiers()
+                    & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+                )
+                and not _is_editable_input_focused()
+            ):
+                if event.type() == QEvent.ShortcutOverride:
+                    if _is_hotspot_shortcut_key(event.key(), event.text()):
+                        event.accept()
+                        return True
+                elif self.trigger_hotspot_key(event.key(), event.text()):
+                    event.accept()
+                    return True
+        return super().eventFilter(watched, event)
+
     def keyPressEvent(self, event) -> None:
         if event is None:
             return
         if event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
             super().keyPressEvent(event)
             return
-        focus_w = QApplication.focusWidget()
-        if isinstance(focus_w, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+        if _is_editable_input_focused():
             super().keyPressEvent(event)
             return
 
-        if self.right_tabs.currentIndex() == 1 or focus_w is None or self.isAncestorOf(focus_w):
-            key = event.key()
-            if Qt.Key_1 <= key <= Qt.Key_9:
-                idx = key - Qt.Key_1
-                if 0 <= idx < len(self._ordered_keep_methods):
-                    btn = self.hotspot_keep_buttons.get(self._ordered_keep_methods[idx])
-                    if btn is not None and btn.isEnabled():
-                        btn.click()
-                        event.accept()
-                        return
-            elif key == Qt.Key_0:
-                if self.btn_keep_no_cell.isEnabled():
-                    self.btn_keep_no_cell.click()
-                    event.accept()
-                    return
-            elif key == Qt.Key_Space:
-                if self.btn_skip_hotspot.isEnabled():
-                    self.btn_skip_hotspot.click()
-                    event.accept()
-                    return
+        focus_w = QApplication.focusWidget()
+        if self._active_hotspot_item() is not None and (
+            self.right_tabs.currentIndex() == 1
+            or focus_w is None
+            or focus_w is self
+            or self.isAncestorOf(focus_w)
+        ):
+            if self.trigger_hotspot_key(event.key(), event.text()):
+                event.accept()
+                return
 
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
         if self.publication_dialog is not None:
             try:
                 self.publication_dialog.close()

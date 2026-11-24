@@ -2,37 +2,239 @@
 IRIS-Viewer Legend Widget
 Layer visibility and color management, using the unified IRIS dark theme
 and Control-reference section cards.
-Extended with Segmentation Masks and Disagreement & QC (including per-method color rows).
+
+Extended with:
+- Non-exclusive user-defined channel grouping (many-to-many marker membership)
+- Searchable/active-filtered channel controls with context-menu assignment
+- 2-tier Global + Collapsible Per-Sample Segmentation Masks (for 20+ samples)
 """
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
 import numpy as np
 from napari.utils.colormaps import Colormap
 from qtpy.QtCore import Qt, Signal
+from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
+    QAction,
     QCheckBox,
     QColorDialog,
+    QDialog,
+    QDoubleSpinBox,
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from iris_viewer.core.layers import get_layer_base_name
+from iris_viewer.core.layers import (
+    get_layer_base_name,
+    get_layer_metadata,
+    get_layer_type,
+)
 from iris_viewer.widgets.styles import (
+    BUTTON_PRIMARY,
     BUTTON_SECONDARY,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    DEFAULT_CELLTYPE_PALETTE,
+    DIALOG_DARK_THEME,
     SECTION_SUBTITLE_STYLE,
     SECTION_TITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
 )
+
+_CHECKED_VAL = getattr(Qt.Checked, "value", Qt.Checked)
+_UNCHECKED_VAL = getattr(Qt.Unchecked, "value", Qt.Unchecked)
+_PARTIAL_VAL = getattr(Qt.PartiallyChecked, "value", Qt.PartiallyChecked)
+
+_CHEVRON_COLLAPSED = "\u25b8"
+_CHEVRON_EXPANDED = "\u25be"
+
+_TRISTATE_CHECKBOX_STYLE = """
+    QCheckBox::indicator:indeterminate {
+        border: 1px solid #4B82B5;
+        background-color: #2A4B6E;
+        border-radius: 3px;
+    }
+"""
+
+_FILTER_TOGGLE_STYLE = """
+    QPushButton {
+        background-color: #2A2E39;
+        color: #C8D0DC;
+        border: 1px solid #4B5364;
+        border-radius: 4px;
+        padding: 3px 8px;
+        font-size: 11px;
+        font-weight: bold;
+    }
+    QPushButton:hover {
+        background-color: #343A48;
+        color: #FFFFFF;
+    }
+    QPushButton:checked {
+        background-color: #3A6A9A;
+        color: #FFFFFF;
+        border: 1px solid #5B9BD5;
+    }
+"""
+
+_COMPACT_ICON_BTN_STYLE = """
+    QPushButton {
+        background-color: transparent;
+        color: #AEB7C4;
+        border: none;
+        border-radius: 3px;
+        padding: 0px 2px;
+        font-size: 13px;
+        font-weight: bold;
+    }
+    QPushButton:hover {
+        background-color: #323744;
+        color: #FFFFFF;
+    }
+"""
+
+_GROUP_CONTAINER_STYLE = """
+    QFrame#LegendSubGroup {
+        background-color: #262930;
+        border: 1px solid #363C49;
+        border-radius: 6px;
+    }
+"""
+
+_MASK_QUICKBAR_STYLE = """
+    QFrame#MaskQuickBar {
+        background-color: #262930;
+        border: 1px solid #363C49;
+        border-radius: 6px;
+    }
+"""
+
+
+def _state_matches(raw_state: Any, target: Qt.CheckState) -> bool:
+    """Compare Qt stateChanged integer or CheckState safely across Qt5/Qt6."""
+    target_val = getattr(target, "value", target)
+    raw_val = getattr(raw_state, "value", raw_state)
+    return raw_val == target_val
+
+
+def _unique_ordered(items: Sequence[str]) -> List[str]:
+    """Return unique stripped non-empty strings while preserving order."""
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in items:
+        clean = str(item or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _clear_layout(layout: QVBoxLayout) -> None:
+    """Detach and schedule deletion for all child widgets and nested layouts."""
+    while layout.count():
+        child = layout.takeAt(0)
+        w = child.widget()
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        elif child.layout() is not None:
+            _clear_layout(child.layout())
+
+
+def _is_labels_seg_layer(layer: Any) -> bool:
+    """Return True when *layer* behaves as a segmentation Labels layer."""
+    if layer is None:
+        return False
+    l_type = get_layer_type(layer)
+    if l_type in (
+        "bounds",
+        "tissue_boundary",
+        "centroids",
+        "channel",
+        "phenotype",
+        "disagreement",
+        "disagreement_method_overlay",
+        "disagreement_isolation",
+    ):
+        return False
+    return (
+        hasattr(layer, "contour")
+        or type(layer).__name__ == "Labels"
+        or l_type == "segmentation"
+    )
+
+
+def _resolve_seg_global_name(layer: Any, name: str) -> str:
+    """Map per-sample Bounds/Boundary or layer names to consolidated Tier 1 keys."""
+    if name.startswith("Bounds - ") or name == "Bounds":
+        return "Sample Bounds"
+    if name.startswith("Boundary - ") or name == "Tissue Boundary":
+        return "Tissue Boundaries"
+    if layer is not None:
+        l_type = get_layer_type(layer)
+        if l_type == "bounds":
+            return "Sample Bounds"
+        if l_type == "tissue_boundary":
+            return "Tissue Boundaries"
+        meta_base = get_layer_metadata(layer, "base_name")
+        if meta_base:
+            return str(meta_base).strip()
+    return name
+
+
+def _resolve_seg_sample_info(layer: Any, name: str) -> Tuple[Optional[str], str]:
+    """Return ``(sample_name, tier2_display_name)`` for segmentation/ref layers."""
+    meta_sample = get_layer_metadata(layer, "sample_name") if layer is not None else None
+    sample_name = str(meta_sample).strip() if meta_sample else None
+
+    if name.startswith("Bounds - ") or (
+        layer is not None and get_layer_type(layer) == "bounds"
+    ):
+        if not sample_name and name.startswith("Bounds - "):
+            suffix = name[len("Bounds - "):].strip()
+            sample_name = suffix or None
+        return sample_name, "Bounds"
+
+    if name.startswith("Boundary - ") or (
+        layer is not None and get_layer_type(layer) == "tissue_boundary"
+    ):
+        if not sample_name and name.startswith("Boundary - "):
+            suffix = name[len("Boundary - "):].strip()
+            sample_name = suffix or None
+        return sample_name, "Tissue Boundary"
+
+    display = (
+        get_layer_metadata(layer, "base_name") if layer is not None else None
+    ) or name
+    return sample_name, str(display).strip()
+
+
+class _TriStateCheckBox(QCheckBox):
+    """CheckBox whose interactive clicks toggle cleanly without getting stuck in partial."""
+
+    def nextCheckState(self) -> None:
+        if self.isTristate() and self.checkState() == Qt.PartiallyChecked:
+            self.setCheckState(Qt.Checked)
+        elif self.checkState() == Qt.Checked:
+            self.setCheckState(Qt.Unchecked)
+        else:
+            self.setCheckState(Qt.Checked)
 
 
 class ViewerLegendRow(QWidget):
@@ -49,6 +251,7 @@ class ViewerLegendRow(QWidget):
         hex_color: str,
         initial_visible: bool = True,
         is_clickable: bool = True,
+        tristate: bool = False,
     ):
         super().__init__()
         self.name = name
@@ -58,6 +261,7 @@ class ViewerLegendRow(QWidget):
         self._vis_callback = None
         self._layer_type = "image"
         self._shapes_click_wired = False
+        self._channel_group_name: Optional[str] = None
 
         self.layout = QHBoxLayout()
         self.layout.setContentsMargins(2, 2, 2, 2)
@@ -65,9 +269,12 @@ class ViewerLegendRow(QWidget):
         self.setLayout(self.layout)
         self.setStyleSheet("QWidget { background-color: transparent; color: #E0E0E0; }")
 
-        self.checkbox = QCheckBox()
+        self.checkbox = _TriStateCheckBox()
+        self.checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
+        if tristate:
+            self.checkbox.setTristate(True)
         self.checkbox.setChecked(initial_visible)
-        self.checkbox.toggled.connect(self._on_toggle)
+        self.checkbox.stateChanged.connect(self._on_state_changed)
         self.layout.addWidget(self.checkbox)
 
         self.swatch = QLabel()
@@ -88,17 +295,41 @@ class ViewerLegendRow(QWidget):
         self.layout.addWidget(self.label)
         self.layout.addStretch()
 
-    def _on_label_click(self, event):
+    @property
+    def color_btn(self) -> QLabel:
+        """Compatibility alias exposing the color swatch widget."""
+        return self.swatch
+
+    @property
+    def layer(self) -> Any:
+        """Compatibility alias exposing the bound Napari layer."""
+        return self._bound_layer
+
+    def update_color(self, color_val: Any) -> None:
+        """Compatibility alias updating the row's displayed color swatch."""
+        self.update_swatch_display(color_val)
+
+    def set_check_state_silent(self, state: Qt.CheckState) -> None:
+        """Update checkbox CheckState without emitting visibilityChanged."""
+        self.checkbox.blockSignals(True)
+        self.checkbox.setCheckState(state)
+        self.checkbox.blockSignals(False)
+
+    def set_checked_silent(self, checked: bool) -> None:
+        """Update checkbox checked boolean without emitting visibilityChanged."""
+        self.set_check_state_silent(Qt.Checked if checked else Qt.Unchecked)
+
+    def _on_label_click(self, event) -> None:
         if event.button() == Qt.LeftButton:
             self.layerClicked.emit(self.name)
         QLabel.mousePressEvent(self.label, event)
 
-    def _on_double_click(self, event):
+    def _on_double_click(self, event) -> None:
         if event.button() == Qt.LeftButton:
             self.layerDoubleClicked.emit(self.name)
         QLabel.mouseDoubleClickEvent(self.label, event)
 
-    def update_swatch_display(self, color_val):
+    def update_swatch_display(self, color_val: Any) -> None:
         """Update the color swatch widget dynamically."""
         is_transparent = False
 
@@ -121,12 +352,14 @@ class ViewerLegendRow(QWidget):
             f"background-color: {css_color}; border: {border}; border-radius: 3px;"
         )
 
-    def _on_toggle(self, checked: bool):
-        self.visibilityChanged.emit(self.name, checked)
+    def _on_state_changed(self, state: int) -> None:
+        if _state_matches(state, Qt.PartiallyChecked):
+            return
+        self.visibilityChanged.emit(self.name, _state_matches(state, Qt.Checked))
 
-    def _on_swatch_click(self, event):
-        from qtpy.QtGui import QColor
-
+    def _on_swatch_click(self, event) -> None:
+        if hasattr(event, "button") and event.button() != Qt.LeftButton:
+            return
         new_color = QColorDialog.getColor(
             QColor(self.hex_color), self, f"Select Color: {self.name}"
         )
@@ -135,21 +368,339 @@ class ViewerLegendRow(QWidget):
             self.colorChanged.emit(self.name, new_color.name())
 
 
+class _ChannelGroupDialog(QDialog):
+    """Dark-themed modal dialog to create or edit a user-defined channel group."""
+
+    def __init__(
+        self,
+        markers: Sequence[str],
+        initial_name: str = "",
+        selected_markers: Optional[Sequence[str]] = None,
+        title: str = "New Channel Group",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(340)
+        self.setMinimumHeight(400)
+        self.setStyleSheet(DIALOG_DARK_THEME)
+
+        selected_set = set(selected_markers or [])
+        all_markers = _unique_ordered(list(markers) + list(selected_markers or []))
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        lbl_name = QLabel("Group Name:")
+        lbl_name.setStyleSheet("font-weight: bold;")
+        layout.addWidget(lbl_name)
+
+        self.txt_name = QLineEdit(initial_name)
+        self.txt_name.setPlaceholderText("e.g., Tumor Panel, Immune Checkpoint")
+        layout.addWidget(self.txt_name)
+
+        lbl_markers = QLabel("Select Channels (markers can belong to multiple groups):")
+        lbl_markers.setWordWrap(True)
+        lbl_markers.setStyleSheet("font-weight: bold;")
+        layout.addWidget(lbl_markers)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.txt_filter = QLineEdit()
+        self.txt_filter.setPlaceholderText("Filter markers...")
+        filter_row.addWidget(self.txt_filter, stretch=1)
+
+        self.btn_all = QPushButton("All")
+        self.btn_none = QPushButton("None")
+        self.btn_all.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_none.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_all.setFixedHeight(24)
+        self.btn_none.setFixedHeight(24)
+        filter_row.addWidget(self.btn_all)
+        filter_row.addWidget(self.btn_none)
+        layout.addLayout(filter_row)
+
+        self.list_markers = QListWidget()
+        for m in all_markers:
+            item = QListWidgetItem(m)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if m in selected_set else Qt.Unchecked)
+            self.list_markers.addItem(item)
+        layout.addWidget(self.list_markers, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_ok = QPushButton("Save Group")
+        self.btn_ok.setStyleSheet(BUTTON_PRIMARY)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_ok)
+        layout.addLayout(btn_row)
+
+        self.txt_filter.textChanged.connect(self._filter_items)
+        self.btn_all.clicked.connect(lambda: self._set_visible_checked(True))
+        self.btn_none.clicked.connect(lambda: self._set_visible_checked(False))
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok.clicked.connect(self._on_accept)
+
+    def _filter_items(self, text: str) -> None:
+        query = text.strip().lower()
+        for idx in range(self.list_markers.count()):
+            item = self.list_markers.item(idx)
+            item.setHidden(bool(query) and query not in item.text().lower())
+
+    def _set_visible_checked(self, checked: bool) -> None:
+        state = Qt.Checked if checked else Qt.Unchecked
+        for idx in range(self.list_markers.count()):
+            item = self.list_markers.item(idx)
+            if not item.isHidden():
+                item.setCheckState(state)
+
+    def _on_accept(self) -> None:
+        if not self.txt_name.text().strip():
+            self.txt_name.setFocus()
+            return
+        self.accept()
+
+    def get_group_name(self) -> str:
+        """Return the trimmed group name entered by the user."""
+        return self.txt_name.text().strip()
+
+    def get_selected_markers(self) -> List[str]:
+        """Return ordered marker names checked in the dialog."""
+        out: List[str] = []
+        for idx in range(self.list_markers.count()):
+            item = self.list_markers.item(idx)
+            if item.checkState() == Qt.Checked:
+                out.append(item.text())
+        return out
+
+
+class _ChannelGroupSection(QFrame):
+    """Collapsible channel group card with tri-state checkbox and count label."""
+
+    def __init__(
+        self,
+        group_name: str,
+        expanded: bool = True,
+        show_solo: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.group_name = group_name
+        self.expanded = expanded
+        self.rows: List[ViewerLegendRow] = []
+
+        self.setObjectName("LegendSubGroup")
+        self.setStyleSheet(_GROUP_CONTAINER_STYLE)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 5, 6, 5)
+        outer.setSpacing(4)
+
+        self.header_widget = QWidget()
+        self.header_widget.setStyleSheet("background-color: transparent;")
+        header = QHBoxLayout(self.header_widget)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(5)
+
+        self.btn_expand = QPushButton(_CHEVRON_EXPANDED if expanded else _CHEVRON_COLLAPSED)
+        self.btn_expand.setStyleSheet(_COMPACT_ICON_BTN_STYLE)
+        self.btn_expand.setFixedSize(20, 20)
+        self.btn_expand.clicked.connect(self.toggle_expanded)
+        header.addWidget(self.btn_expand)
+
+        self.checkbox = _TriStateCheckBox()
+        self.checkbox.setTristate(True)
+        self.checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
+        header.addWidget(self.checkbox)
+
+        self.lbl_title = QLabel(f"{group_name} (0/0)")
+        self.lbl_title.setStyleSheet(
+            "color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent;"
+        )
+        header.addWidget(self.lbl_title, stretch=1)
+
+        self.btn_solo: Optional[QPushButton] = None
+        if show_solo:
+            self.btn_solo = QPushButton("Solo")
+            self.btn_solo.setStyleSheet(BUTTON_SECONDARY)
+            self.btn_solo.setFixedHeight(20)
+            self.btn_solo.setToolTip(f"Show only channels in '{group_name}'")
+            header.addWidget(self.btn_solo)
+
+        outer.addWidget(self.header_widget)
+
+        self.body_widget = QWidget()
+        self.body_widget.setStyleSheet("background-color: transparent;")
+        self.body_layout = QVBoxLayout(self.body_widget)
+        self.body_layout.setContentsMargins(14, 2, 2, 2)
+        self.body_layout.setSpacing(2)
+        self.body_widget.setVisible(expanded)
+        outer.addWidget(self.body_widget)
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Expand or collapse the group's channel list."""
+        self.expanded = bool(expanded)
+        self.btn_expand.setText(_CHEVRON_EXPANDED if self.expanded else _CHEVRON_COLLAPSED)
+        self.body_widget.setVisible(self.expanded)
+
+    def toggle_expanded(self) -> None:
+        """Toggle collapsed/expanded state."""
+        self.set_expanded(not self.expanded)
+
+    def update_summary(self, active_count: int, total_count: int) -> None:
+        """Refresh the header count label and tri-state checkbox without signal loops."""
+        self.lbl_title.setText(f"{self.group_name} ({active_count}/{total_count})")
+        if total_count <= 0 or active_count <= 0:
+            state = Qt.Unchecked
+        elif active_count >= total_count:
+            state = Qt.Checked
+        else:
+            state = Qt.PartiallyChecked
+        self.checkbox.blockSignals(True)
+        self.checkbox.setCheckState(state)
+        self.checkbox.blockSignals(False)
+
+
+class _SampleMaskGroupWidget(QFrame):
+    """Collapsible per-sample segmentation/reference accordion group (collapsed by default)."""
+
+    def __init__(
+        self,
+        sample_name: str,
+        on_zoom: Callable[[str], None],
+        on_master_toggle: Callable[[str, bool], None],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.sample_name = sample_name
+        self.expanded = False
+        self._on_master_toggle = on_master_toggle
+        self.child_rows: Dict[str, ViewerLegendRow] = {}
+        self.child_layers: Dict[str, List[Any]] = {}
+
+        self.setObjectName("LegendSubGroup")
+        self.setStyleSheet(_GROUP_CONTAINER_STYLE)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(3)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(5)
+
+        self.btn_expand = QPushButton(_CHEVRON_COLLAPSED)
+        self.btn_expand.setStyleSheet(_COMPACT_ICON_BTN_STYLE)
+        self.btn_expand.setFixedSize(20, 20)
+        self.btn_expand.clicked.connect(self.toggle_expanded)
+        header.addWidget(self.btn_expand)
+
+        self.master_checkbox = _TriStateCheckBox()
+        self.master_checkbox.setTristate(True)
+        self.master_checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
+        self.master_checkbox.stateChanged.connect(self._handle_master_state_changed)
+        header.addWidget(self.master_checkbox)
+
+        self.lbl_name = QLabel(sample_name)
+        self.lbl_name.setToolTip(sample_name)
+        self.lbl_name.setStyleSheet(
+            "color: #F0F2F5; font-size: 11px; font-weight: bold; background-color: transparent;"
+        )
+        header.addWidget(self.lbl_name, stretch=1)
+
+        self.btn_zoom = QPushButton("Zoom")
+        self.btn_zoom.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_zoom.setFixedHeight(20)
+        self.btn_zoom.setToolTip(f"Zoom canvas to '{sample_name}'")
+        self.btn_zoom.clicked.connect(lambda: on_zoom(self.sample_name))
+        header.addWidget(self.btn_zoom)
+
+        outer.addLayout(header)
+
+        self.body_widget = QWidget()
+        self.body_widget.setStyleSheet("background-color: transparent;")
+        self.body_layout = QVBoxLayout(self.body_widget)
+        self.body_layout.setContentsMargins(14, 2, 2, 2)
+        self.body_layout.setSpacing(2)
+        self.body_widget.setVisible(False)
+        outer.addWidget(self.body_widget)
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Show or hide per-sample child layer toggles."""
+        self.expanded = bool(expanded)
+        self.btn_expand.setText(_CHEVRON_EXPANDED if self.expanded else _CHEVRON_COLLAPSED)
+        self.body_widget.setVisible(self.expanded)
+
+    def toggle_expanded(self) -> None:
+        """Toggle expanded state."""
+        self.set_expanded(not self.expanded)
+
+    def _handle_master_state_changed(self, state: int) -> None:
+        if _state_matches(state, Qt.PartiallyChecked):
+            return
+        self._on_master_toggle(self.sample_name, _state_matches(state, Qt.Checked))
+
+    def refresh_master_state(self) -> None:
+        """Compute tri-state CheckState from child rows without emitting signals."""
+        if not self.child_rows:
+            state = Qt.Unchecked
+        else:
+            vis_flags = [
+                r.checkbox.checkState() != Qt.Unchecked for r in self.child_rows.values()
+            ]
+            if all(vis_flags):
+                state = Qt.Checked
+            elif any(vis_flags):
+                state = Qt.PartiallyChecked
+            else:
+                state = Qt.Unchecked
+        self.master_checkbox.blockSignals(True)
+        self.master_checkbox.setCheckState(state)
+        self.master_checkbox.blockSignals(False)
+
+
 class ViewerLegendWidget(QWidget):
     """
     Layer legend panel for IRIS-Viewer with groups for:
-    - Channels (fluorescence channels)
-    - Segmentation Masks (one row per method)
+    - Channels (with non-exclusive user-defined groups, search, active filter, solo)
+    - Segmentation Masks (2-tier global controls + collapsible per-sample accordion)
     - Disagreement & QC (disagreement heatmap, contours, and per-method comparison colors)
     - Phenotypes & Cellular Neighborhoods
     """
 
     layerSelected = Signal(str)
+    channelColorChanged = Signal(str, str)
+    celltypeColorChanged = Signal(str, str)
+    channelGroupsChanged = Signal(dict)
+    sampleZoomRequested = Signal(str)
 
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
         self.viewer = viewer
         self.setStyleSheet(SHARED_DARK_THEME)
+
+        # Channel grouping & synchronization state
+        self.channel_groups: Dict[str, List[str]] = {}
+        self._group_expanded: Dict[str, bool] = {}
+        self._ungrouped_expanded: bool = True
+        self._channel_registry: Dict[str, Dict[str, Any]] = {}
+        self._channel_row_mirrors: Dict[str, List[ViewerLegendRow]] = {}
+        self._channel_group_widgets: Dict[str, _ChannelGroupSection] = {}
+        self._ungrouped_section: Optional[_ChannelGroupSection] = None
+        self._bound_channel_layers: List[Tuple[Any, Callable]] = []
+        self._syncing_channel_vis = False
+        self._syncing_channel_color = False
+
+        # Segmentation Tier 1 & Tier 2 tracking state
+        self._mask_render_mode: str = "filled"
+        self._global_seg_layers: Dict[str, List[Any]] = {}
+        self._bound_seg_layers: List[Tuple[Any, Callable]] = []
+        self.sample_group_widgets: Dict[str, _SampleMaskGroupWidget] = {}
+        self._syncing_seg_vis = False
 
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(10, 10, 10, 10)
@@ -174,8 +725,22 @@ class ViewerLegendWidget(QWidget):
         self.main_layout.addWidget(self.scroll)
 
         # Initialize Groups
-        self.channel_group, self.channel_layout, self.channel_rows = self._create_group("Channels")
-        self.seg_group, self.seg_layout, self.seg_rows = self._create_group("Segmentation Masks")
+        (
+            self.channel_group,
+            self.channel_layout,
+            self.channel_rows,
+            self._channel_card_vbox,
+        ) = self._create_group("Channels", return_vbox=True)
+        self._init_channel_controls(self._channel_card_vbox)
+
+        (
+            self.seg_group,
+            self.seg_layout,
+            self.seg_rows,
+            self._seg_card_vbox,
+        ) = self._create_group("Segmentation Masks", return_vbox=True)
+        self._init_segmentation_controls(self._seg_card_vbox)
+
         (
             self.disagreement_group,
             self.disagreement_layout,
@@ -187,7 +752,12 @@ class ViewerLegendWidget(QWidget):
             "Cellular Neighborhoods"
         )
 
-    def _create_group(self, title_text: str):
+    @property
+    def celltype_rows(self) -> List[ViewerLegendRow]:
+        """Compatibility alias returning phenotype/cell-type rows."""
+        return self.ref_ct_rows
+
+    def _create_group(self, title_text: str, return_vbox: bool = False):
         """Create a Control-styled card group with Show/Hide All buttons."""
         group, vbox = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
@@ -215,35 +785,202 @@ class ViewerLegendWidget(QWidget):
 
         self.content_layout.addWidget(group)
         group.hide()
-        row_list = []
+        row_list: List[ViewerLegendRow] = []
 
         btn_show.clicked.connect(lambda: self._toggle_group(row_list, True))
         btn_hide.clicked.connect(lambda: self._toggle_group(row_list, False))
 
+        if return_vbox:
+            return group, row_container, row_list, vbox
         return group, row_container, row_list
 
-    def _toggle_group(self, row_list: list, state: bool):
-        for row in row_list:
-            row.checkbox.setChecked(state)
+    def _init_channel_controls(self, card_vbox: QVBoxLayout) -> None:
+        """Insert the persistent channel search / Active / + Group bar into Channels card."""
+        ctrl_bar = QHBoxLayout()
+        ctrl_bar.setContentsMargins(0, 0, 0, 0)
+        ctrl_bar.setSpacing(5)
+
+        self.txt_channel_search = QLineEdit()
+        self.txt_channel_search.setPlaceholderText("Filter markers...")
+        self.txt_channel_search.setClearButtonEnabled(True)
+        self.txt_channel_search.textChanged.connect(lambda _t: self._apply_channel_filters())
+        ctrl_bar.addWidget(self.txt_channel_search, stretch=1)
+
+        self.btn_filter_active_channels = QPushButton("Active")
+        self.btn_filter_active_channels.setCheckable(True)
+        self.btn_filter_active_channels.setFixedHeight(24)
+        self.btn_filter_active_channels.setStyleSheet(_FILTER_TOGGLE_STYLE)
+        self.btn_filter_active_channels.setToolTip("Show only currently visible markers")
+        self.btn_filter_active_channels.toggled.connect(
+            lambda _checked: self._apply_channel_filters()
+        )
+        ctrl_bar.addWidget(self.btn_filter_active_channels)
+
+        self.btn_new_channel_group = QPushButton("+ Group")
+        self.btn_new_channel_group.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_new_channel_group.setFixedHeight(24)
+        self.btn_new_channel_group.setToolTip("Create a custom channel marker group")
+        self.btn_new_channel_group.clicked.connect(self._on_new_channel_group_clicked)
+        ctrl_bar.addWidget(self.btn_new_channel_group)
+
+        # Insert right above self.channel_layout (index 1 after header)
+        card_vbox.insertLayout(1, ctrl_bar)
+
+    def _init_segmentation_controls(self, card_vbox: QVBoxLayout) -> None:
+        """Insert Tier 1 rendering quick-bar and Tier 2 collapsible sample accordion."""
+        quick_frame = QFrame()
+        quick_frame.setObjectName("MaskQuickBar")
+        quick_frame.setStyleSheet(_MASK_QUICKBAR_STYLE)
+        quick_vbox = QVBoxLayout(quick_frame)
+        quick_vbox.setContentsMargins(6, 5, 6, 5)
+        quick_vbox.setSpacing(4)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(5)
+        lbl_mode = QLabel("Mask Mode:")
+        lbl_mode.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
+        mode_row.addWidget(lbl_mode)
+
+        self.btn_mask_filled = QPushButton("Filled")
+        self.btn_mask_filled.setCheckable(True)
+        self.btn_mask_filled.setChecked(True)
+        self.btn_mask_filled.setFixedHeight(22)
+        self.btn_mask_filled.setStyleSheet(_FILTER_TOGGLE_STYLE)
+        self.btn_mask_filled.clicked.connect(lambda: self.set_mask_render_mode("filled"))
+        mode_row.addWidget(self.btn_mask_filled)
+
+        self.btn_mask_outline = QPushButton("Outline")
+        self.btn_mask_outline.setCheckable(True)
+        self.btn_mask_outline.setChecked(False)
+        self.btn_mask_outline.setFixedHeight(22)
+        self.btn_mask_outline.setStyleSheet(_FILTER_TOGGLE_STYLE)
+        self.btn_mask_outline.clicked.connect(lambda: self.set_mask_render_mode("outline"))
+        mode_row.addWidget(self.btn_mask_outline)
+        mode_row.addStretch()
+        quick_vbox.addLayout(mode_row)
+
+        opac_row = QHBoxLayout()
+        opac_row.setContentsMargins(0, 0, 0, 0)
+        opac_row.setSpacing(6)
+
+        lbl_nuc = QLabel("Nuc:")
+        lbl_nuc.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
+        opac_row.addWidget(lbl_nuc)
+
+        self.spin_nuc_opacity = QDoubleSpinBox()
+        self.spin_nuc_opacity.setRange(0.0, 1.0)
+        self.spin_nuc_opacity.setSingleStep(0.05)
+        self.spin_nuc_opacity.setDecimals(2)
+        self.spin_nuc_opacity.setValue(0.80)
+        self.spin_nuc_opacity.setFixedWidth(64)
+        self.spin_nuc_opacity.valueChanged.connect(
+            lambda val: self._apply_mask_opacity("nuclear", float(val))
+        )
+        opac_row.addWidget(self.spin_nuc_opacity)
+
+        lbl_cyto = QLabel("Cyto:")
+        lbl_cyto.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
+        opac_row.addWidget(lbl_cyto)
+
+        self.spin_cyto_opacity = QDoubleSpinBox()
+        self.spin_cyto_opacity.setRange(0.0, 1.0)
+        self.spin_cyto_opacity.setSingleStep(0.05)
+        self.spin_cyto_opacity.setDecimals(2)
+        self.spin_cyto_opacity.setValue(0.50)
+        self.spin_cyto_opacity.setFixedWidth(64)
+        self.spin_cyto_opacity.valueChanged.connect(
+            lambda val: self._apply_mask_opacity("cytoplasm", float(val))
+        )
+        opac_row.addWidget(self.spin_cyto_opacity)
+        opac_row.addStretch()
+        quick_vbox.addLayout(opac_row)
+
+        # Insert quick bar above self.seg_layout
+        card_vbox.insertWidget(1, quick_frame)
+
+        # Tier 2 — Searchable Collapsible Per-Sample Accordion (below Tier 1 seg_layout)
+        self.sample_masks_section = QWidget()
+        self.sample_masks_section.setStyleSheet("background-color: transparent;")
+        sample_vbox = QVBoxLayout(self.sample_masks_section)
+        sample_vbox.setContentsMargins(0, 6, 0, 0)
+        sample_vbox.setSpacing(5)
+
+        sample_hdr = QHBoxLayout()
+        sample_hdr.setContentsMargins(0, 0, 0, 0)
+        sample_hdr.setSpacing(6)
+        self.lbl_samples_header = QLabel("Samples (0)")
+        self.lbl_samples_header.setStyleSheet(
+            f"color: {COLOR_PRIMARY}; font-size: 12px; font-weight: bold;"
+        )
+        sample_hdr.addWidget(self.lbl_samples_header)
+        sample_hdr.addStretch()
+
+        self.btn_show_all_samples = QPushButton("Show All")
+        self.btn_show_all_samples.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_show_all_samples.setFixedHeight(24)
+        self.btn_show_all_samples.clicked.connect(
+            lambda: self.set_all_samples_visibility(True)
+        )
+        sample_hdr.addWidget(self.btn_show_all_samples)
+
+        self.btn_hide_all_samples = QPushButton("Hide All")
+        self.btn_hide_all_samples.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_hide_all_samples.setFixedHeight(24)
+        self.btn_hide_all_samples.clicked.connect(
+            lambda: self.set_all_samples_visibility(False)
+        )
+        sample_hdr.addWidget(self.btn_hide_all_samples)
+        sample_vbox.addLayout(sample_hdr)
+
+        self.txt_sample_search = QLineEdit()
+        self.txt_sample_search.setPlaceholderText("Filter samples...")
+        self.txt_sample_search.setClearButtonEnabled(True)
+        self.txt_sample_search.textChanged.connect(self._filter_sample_groups)
+        sample_vbox.addWidget(self.txt_sample_search)
+
+        self.sample_accordion_layout = QVBoxLayout()
+        self.sample_accordion_layout.setContentsMargins(0, 0, 0, 0)
+        self.sample_accordion_layout.setSpacing(4)
+        sample_vbox.addLayout(self.sample_accordion_layout)
+
+        self.sample_masks_section.hide()
+        card_vbox.addWidget(self.sample_masks_section)
+
+    def _toggle_group(self, row_list: list, state: bool) -> None:
+        target = Qt.Checked if state else Qt.Unchecked
+        for row in list(row_list):
+            if row.checkbox.checkState() != target:
+                row.checkbox.setCheckState(target)
         if row_list is self.disagreement_rows:
-            for row in self.disagreement_method_rows:
-                row.checkbox.setChecked(state)
+            for row in list(self.disagreement_method_rows):
+                if row.checkbox.checkState() != target:
+                    row.checkbox.setCheckState(target)
+
+    # ------------------------------------------------------------------
+    # Layer event helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _disconnect_layer_callback(layer: Any, cb: Any) -> None:
+        if layer is None or cb is None:
+            return
+        events = getattr(layer, "events", None)
+        vis_ev = getattr(events, "visible", None)
+        if vis_ev is not None and hasattr(vis_ev, "disconnect"):
+            try:
+                vis_ev.disconnect(cb)
+            except Exception:
+                pass
 
     def _unbind_layer_visibility(self, row: ViewerLegendRow) -> None:
         old_layer = getattr(row, "_bound_layer", None)
         old_cb = getattr(row, "_vis_callback", None)
-        if old_layer is not None and old_cb is not None:
-            events = getattr(old_layer, "events", None)
-            vis_ev = getattr(events, "visible", None)
-            if vis_ev is not None and hasattr(vis_ev, "disconnect"):
-                try:
-                    vis_ev.disconnect(old_cb)
-                except Exception:
-                    pass
+        self._disconnect_layer_callback(old_layer, old_cb)
         row._bound_layer = None
         row._vis_callback = None
 
-    def _bind_layer_visibility(self, row: ViewerLegendRow, layer) -> None:
+    def _bind_layer_visibility(self, row: ViewerLegendRow, layer: Any) -> None:
         if getattr(row, "_bound_layer", None) is layer and getattr(row, "_vis_callback", None):
             return
         self._unbind_layer_visibility(row)
@@ -255,9 +992,7 @@ class ViewerLegendWidget(QWidget):
                 if hasattr(target_lyr, "visible"):
                     vis = bool(target_lyr.visible)
                     if target_row.checkbox.isChecked() != vis:
-                        target_row.checkbox.blockSignals(True)
-                        target_row.checkbox.setChecked(vis)
-                        target_row.checkbox.blockSignals(False)
+                        target_row.set_checked_silent(vis)
 
             layer.events.visible.connect(on_layer_vis_change)
             row._vis_callback = on_layer_vis_change
@@ -269,9 +1004,1118 @@ class ViewerLegendWidget(QWidget):
             row.label.setCursor(Qt.PointingHandCursor)
             row.label.setToolTip("Click to select and edit ROI on canvas")
 
+    # ------------------------------------------------------------------
+    # PART A: Non-Exclusive User-Defined Channel Grouping
+    # ------------------------------------------------------------------
+
+    def get_channel_groups(self) -> Dict[str, List[str]]:
+        """Return a deep-ish copy of user-defined channel groups."""
+        return {g: list(ms) for g, ms in self.channel_groups.items()}
+
+    def set_channel_groups(
+        self, groups: Optional[Dict[str, Sequence[str]]], emit: bool = False
+    ) -> None:
+        """Replace user-defined channel groups and rebuild channel display."""
+        normalized: Dict[str, List[str]] = {}
+        if isinstance(groups, dict):
+            for g_name, members in groups.items():
+                clean_g = str(g_name or "").strip()
+                if not clean_g:
+                    continue
+                if isinstance(members, (list, tuple, set)):
+                    normalized[clean_g] = _unique_ordered(list(members))
+                else:
+                    normalized[clean_g] = []
+        self.channel_groups = normalized
+        for g_name in normalized:
+            self._group_expanded.setdefault(g_name, True)
+        self._rebuild_channel_panel()
+        if emit:
+            self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def create_channel_group(
+        self, group_name: str, markers: Optional[List[str]] = None
+    ) -> None:
+        """Create a user-defined channel group (or append markers if it exists)."""
+        clean_g = str(group_name or "").strip()
+        if not clean_g:
+            return
+        new_markers = _unique_ordered(markers or [])
+        if clean_g not in self.channel_groups:
+            self.channel_groups[clean_g] = new_markers
+        elif new_markers:
+            existing = self.channel_groups[clean_g]
+            for m in new_markers:
+                if m not in existing:
+                    existing.append(m)
+        self._group_expanded[clean_g] = True
+        self._rebuild_channel_panel()
+        self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def assign_marker_to_group(
+        self, marker: str, group_name: str, member: bool = True
+    ) -> None:
+        """Add or remove *marker* from *group_name* without affecting other groups."""
+        clean_m = str(marker or "").strip()
+        clean_g = str(group_name or "").strip()
+        if not clean_m or not clean_g:
+            return
+        changed = False
+        if member:
+            if clean_g not in self.channel_groups:
+                self.channel_groups[clean_g] = [clean_m]
+                self._group_expanded[clean_g] = True
+                changed = True
+            elif clean_m not in self.channel_groups[clean_g]:
+                self.channel_groups[clean_g].append(clean_m)
+                changed = True
+        else:
+            if clean_g in self.channel_groups and clean_m in self.channel_groups[clean_g]:
+                self.channel_groups[clean_g].remove(clean_m)
+                changed = True
+        if changed:
+            self._rebuild_channel_panel()
+            self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def remove_channel_group(self, group_name: str) -> None:
+        """Delete a user-defined channel group (markers stay registered)."""
+        if group_name in self.channel_groups:
+            del self.channel_groups[group_name]
+            self._group_expanded.pop(group_name, None)
+            self._rebuild_channel_panel()
+            self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def rename_channel_group(self, old_name: str, new_name: str) -> None:
+        """Rename a user-defined channel group cleanly while preserving order."""
+        clean_new = str(new_name or "").strip()
+        if old_name not in self.channel_groups or not clean_new or clean_new == old_name:
+            return
+        rebuilt: Dict[str, List[str]] = {}
+        old_markers = list(self.channel_groups[old_name])
+        old_exp = self._group_expanded.pop(old_name, True)
+        if clean_new in self.channel_groups:
+            for g, ms in self.channel_groups.items():
+                if g == old_name:
+                    continue
+                if g == clean_new:
+                    rebuilt[g] = _unique_ordered(list(ms) + old_markers)
+                else:
+                    rebuilt[g] = list(ms)
+        else:
+            for g, ms in self.channel_groups.items():
+                if g == old_name:
+                    rebuilt[clean_new] = old_markers
+                else:
+                    rebuilt[g] = list(ms)
+        self.channel_groups = rebuilt
+        self._group_expanded[clean_new] = old_exp
+        self._rebuild_channel_panel()
+        self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def clear_channel_groups(self, emit: bool = True) -> None:
+        """Clear all user-defined channel group definitions and render flat."""
+        if not self.channel_groups:
+            return
+        self.channel_groups.clear()
+        self._group_expanded.clear()
+        self._rebuild_channel_panel()
+        if emit:
+            self.channelGroupsChanged.emit({})
+
+    def solo_channel_group(self, group_name: str) -> None:
+        """Show every registered marker in *group_name* and hide all other channels."""
+        if group_name not in self.channel_groups:
+            return
+        target_set = set(self.channel_groups[group_name])
+        for marker in list(self._channel_registry.keys()):
+            self._set_channel_visibility(marker, marker in target_set)
+
+    def solo_single_channel(self, marker: str) -> None:
+        """Show only *marker* and hide all other registered channels."""
+        for m in list(self._channel_registry.keys()):
+            self._set_channel_visibility(m, m == marker)
+
+    def _on_new_channel_group_clicked(self) -> None:
+        markers = list(self._channel_registry.keys())
+        dlg = _ChannelGroupDialog(
+            markers=markers,
+            title="Create Channel Group",
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            g_name = dlg.get_group_name()
+            if g_name:
+                self.create_channel_group(g_name, dlg.get_selected_markers())
+
+    def _open_edit_group_dialog(self, group_name: str) -> None:
+        if group_name not in self.channel_groups:
+            return
+        current_members = list(self.channel_groups[group_name])
+        dlg = _ChannelGroupDialog(
+            markers=list(self._channel_registry.keys()),
+            initial_name=group_name,
+            selected_markers=current_members,
+            title=f"Edit Group: {group_name}",
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            new_name = dlg.get_group_name()
+            new_members = _unique_ordered(dlg.get_selected_markers())
+            if not new_name:
+                return
+            if new_name != group_name:
+                self.channel_groups[group_name] = new_members
+                self.rename_channel_group(group_name, new_name)
+            else:
+                self.channel_groups[group_name] = new_members
+                self._rebuild_channel_panel()
+                self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def _prompt_rename_channel_group(self, group_name: str) -> None:
+        if group_name not in self.channel_groups:
+            return
+        dlg = QInputDialog(self)
+        dlg.setStyleSheet(DIALOG_DARK_THEME)
+        dlg.setWindowTitle("Rename Channel Group")
+        dlg.setLabelText(f"New name for '{group_name}':")
+        dlg.setTextValue(group_name)
+        if dlg.exec_() == QInputDialog.Accepted:
+            new_name = dlg.textValue().strip()
+            if new_name and new_name != group_name:
+                self.rename_channel_group(group_name, new_name)
+
+    def _prompt_add_marker_to_new_group(self, marker: str) -> None:
+        dlg = QInputDialog(self)
+        dlg.setStyleSheet(DIALOG_DARK_THEME)
+        dlg.setWindowTitle("Add to New Group")
+        dlg.setLabelText(f"New group name for '{marker}':")
+        if dlg.exec_() == QInputDialog.Accepted:
+            g_name = dlg.textValue().strip()
+            if g_name:
+                self.create_channel_group(g_name, [marker])
+
+    def _remove_marker_from_all_groups(self, marker: str) -> None:
+        changed = False
+        for g_name in list(self.channel_groups.keys()):
+            if marker in self.channel_groups[g_name]:
+                self.channel_groups[g_name].remove(marker)
+                changed = True
+        if changed:
+            self._rebuild_channel_panel()
+            self.channelGroupsChanged.emit(self.get_channel_groups())
+
+    def _build_group_context_menu(self, group_name: str) -> QMenu:
+        """Build right-click context menu for a channel group header."""
+        menu = QMenu(self)
+        menu.setStyleSheet(DIALOG_DARK_THEME)
+
+        act_rename = QAction("Rename Group...", menu)
+        act_rename.triggered.connect(lambda: self._prompt_rename_channel_group(group_name))
+        menu.addAction(act_rename)
+
+        act_edit = QAction("Edit Group Markers...", menu)
+        act_edit.triggered.connect(lambda: self._open_edit_group_dialog(group_name))
+        menu.addAction(act_edit)
+
+        menu.addSeparator()
+
+        act_delete = QAction("Delete Group", menu)
+        act_delete.triggered.connect(lambda: self.remove_channel_group(group_name))
+        menu.addAction(act_delete)
+        return menu
+
+    def _show_group_context_menu(self, section: _ChannelGroupSection, pos) -> None:
+        menu = self._build_group_context_menu(section.group_name)
+        menu.exec_(section.header_widget.mapToGlobal(pos))
+
+    def _build_channel_context_menu(
+        self, marker: str, current_group: Optional[str] = None
+    ) -> QMenu:
+        """Build right-click context menu for assigning a channel to groups."""
+        menu = QMenu(self)
+        menu.setStyleSheet(DIALOG_DARK_THEME)
+
+        act_new_grp = QAction("+ Add to New Group...", menu)
+        act_new_grp.triggered.connect(lambda: self._prompt_add_marker_to_new_group(marker))
+        menu.addAction(act_new_grp)
+
+        assign_sub = QMenu("Assign to Groups", menu)
+        assign_sub.setStyleSheet(DIALOG_DARK_THEME)
+        if not self.channel_groups:
+            act_empty = QAction("(No groups defined)", assign_sub)
+            act_empty.setEnabled(False)
+            assign_sub.addAction(act_empty)
+        else:
+            for g_name, members in self.channel_groups.items():
+                act_g = QAction(g_name, assign_sub)
+                act_g.setCheckable(True)
+                act_g.setChecked(marker in members)
+                act_g.toggled.connect(
+                    lambda checked, m=marker, g=g_name: self.assign_marker_to_group(
+                        m, g, bool(checked)
+                    )
+                )
+                assign_sub.addAction(act_g)
+        menu.addMenu(assign_sub)
+
+        if current_group and marker in self.channel_groups.get(current_group, []):
+            act_rem_cur = QAction(f'Remove from "{current_group}"', menu)
+            act_rem_cur.triggered.connect(
+                lambda: self.assign_marker_to_group(marker, current_group, False)
+            )
+            menu.addAction(act_rem_cur)
+
+        if any(marker in ms for ms in self.channel_groups.values()):
+            act_rem_all = QAction("Remove from All Groups", menu)
+            act_rem_all.triggered.connect(lambda: self._remove_marker_from_all_groups(marker))
+            menu.addAction(act_rem_all)
+
+        return menu
+
+    def _show_channel_context_menu(self, row: ViewerLegendRow, pos) -> None:
+        menu = self._build_channel_context_menu(
+            row.name, current_group=getattr(row, "_channel_group_name", None)
+        )
+        menu.exec_(row.mapToGlobal(pos))
+
+    def _pick_channel_color(self, marker: str) -> None:
+        entry = self._channel_registry.get(marker)
+        cur_hex = entry["color"] if entry else "#FFFFFF"
+        new_color = QColorDialog.getColor(
+            QColor(cur_hex), self, f"Select Color: {marker}"
+        )
+        if new_color.isValid():
+            self._apply_channel_color(marker, new_color.name())
+
+    def _create_channel_row_instance(
+        self, marker: str, group_name: Optional[str] = None
+    ) -> ViewerLegendRow:
+        entry = self._channel_registry[marker]
+        row = ViewerLegendRow(
+            marker,
+            entry["color"],
+            initial_visible=bool(entry["visible"]),
+        )
+        row._layer_type = "image"
+        row._bound_layer = entry["layer"]
+        row._channel_group_name = group_name
+        row.setContextMenuPolicy(Qt.CustomContextMenu)
+        row.customContextMenuRequested.connect(
+            lambda pos, r=row: self._show_channel_context_menu(r, pos)
+        )
+        row.layerDoubleClicked.connect(self.layerSelected.emit)
+        row.visibilityChanged.connect(
+            lambda m, is_vis: self._set_channel_visibility(m, is_vis)
+        )
+        row.colorChanged.connect(lambda m, hex_c: self._apply_channel_color(m, hex_c))
+        self._channel_row_mirrors.setdefault(marker, []).append(row)
+        return row
+
+    def _clear_channel_ui(self) -> None:
+        self.channel_rows.clear()
+        self._channel_row_mirrors.clear()
+        self._channel_group_widgets.clear()
+        self._ungrouped_section = None
+        _clear_layout(self.channel_layout)
+
+    def _rebuild_channel_panel(self) -> None:
+        """Rebuild Channels card widgets for current markers and user groups."""
+        self._clear_channel_ui()
+        if not self._channel_registry:
+            self.channel_group.hide()
+            return
+
+        self.channel_group.show()
+        canonical_by_marker: Dict[str, ViewerLegendRow] = {}
+
+        if not self.channel_groups:
+            for marker in self._channel_registry:
+                row = self._create_channel_row_instance(marker, group_name=None)
+                self.channel_layout.addWidget(row)
+                canonical_by_marker[marker] = row
+        else:
+            assigned_markers: set[str] = set()
+            for g_name, members in self.channel_groups.items():
+                expanded = self._group_expanded.get(g_name, True)
+                section = _ChannelGroupSection(g_name, expanded=expanded, show_solo=False)
+                section.btn_expand.clicked.connect(
+                    lambda _checked=False, g=g_name, s=section: self._on_group_expand_toggled(
+                        g, s.expanded
+                    )
+                )
+                if section.btn_solo is not None:
+                    section.btn_solo.clicked.connect(
+                        lambda _checked=False, g=g_name: self.solo_channel_group(g)
+                    )
+                section.checkbox.stateChanged.connect(
+                    lambda st, g=g_name: self._on_channel_group_master_changed(g, st)
+                )
+                section.header_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+                section.header_widget.customContextMenuRequested.connect(
+                    lambda pos, s=section: self._show_group_context_menu(s, pos)
+                )
+
+                for marker in members:
+                    if marker not in self._channel_registry:
+                        continue
+                    assigned_markers.add(marker)
+                    row = self._create_channel_row_instance(marker, group_name=g_name)
+                    section.body_layout.addWidget(row)
+                    section.rows.append(row)
+                    if marker not in canonical_by_marker:
+                        canonical_by_marker[marker] = row
+
+                self._channel_group_widgets[g_name] = section
+                self.channel_layout.addWidget(section)
+
+            ungrouped = [m for m in self._channel_registry if m not in assigned_markers]
+            if ungrouped:
+                u_sec = _ChannelGroupSection(
+                    "Channels",
+                    expanded=self._ungrouped_expanded,
+                    show_solo=False,
+                )
+                u_sec.btn_expand.clicked.connect(
+                    lambda _checked=False, s=u_sec: setattr(
+                        self, "_ungrouped_expanded", s.expanded
+                    )
+                )
+                u_sec.checkbox.stateChanged.connect(self._on_ungrouped_master_changed)
+                for marker in ungrouped:
+                    row = self._create_channel_row_instance(marker, group_name=None)
+                    u_sec.body_layout.addWidget(row)
+                    u_sec.rows.append(row)
+                    if marker not in canonical_by_marker:
+                        canonical_by_marker[marker] = row
+                self._ungrouped_section = u_sec
+                self.channel_layout.addWidget(u_sec)
+
+        # Keep self.channel_rows holding exactly 1 canonical row per unique marker
+        for marker in self._channel_registry:
+            if marker in canonical_by_marker:
+                self.channel_rows.append(canonical_by_marker[marker])
+
+        self._refresh_channel_group_headers()
+        self._apply_channel_filters()
+
+    def _on_group_expand_toggled(self, group_name: str, expanded: bool) -> None:
+        self._group_expanded[group_name] = expanded
+
+    def _on_channel_group_master_changed(self, group_name: str, state: int) -> None:
+        if _state_matches(state, Qt.PartiallyChecked):
+            return
+        target_vis = _state_matches(state, Qt.Checked)
+        for marker in self.channel_groups.get(group_name, []):
+            if marker in self._channel_registry:
+                self._set_channel_visibility(marker, target_vis)
+
+    def _on_ungrouped_master_changed(self, state: int) -> None:
+        if _state_matches(state, Qt.PartiallyChecked) or self._ungrouped_section is None:
+            return
+        target_vis = _state_matches(state, Qt.Checked)
+        for row in self._ungrouped_section.rows:
+            self._set_channel_visibility(row.name, target_vis)
+
+    def _refresh_channel_group_headers(self) -> None:
+        for g_name, section in self._channel_group_widgets.items():
+            registered_members = [
+                m for m in self.channel_groups.get(g_name, []) if m in self._channel_registry
+            ]
+            active = sum(
+                1 for m in registered_members if self._channel_registry[m]["visible"]
+            )
+            section.update_summary(active, len(registered_members))
+
+        if self._ungrouped_section is not None:
+            rows = self._ungrouped_section.rows
+            active = sum(
+                1
+                for r in rows
+                if self._channel_registry.get(r.name, {}).get("visible", False)
+            )
+            self._ungrouped_section.update_summary(active, len(rows))
+
+    def _apply_channel_filters(self) -> None:
+        query = self.txt_channel_search.text().strip().lower()
+        active_only = self.btn_filter_active_channels.isChecked()
+
+        def _row_matches(marker: str) -> bool:
+            if query and query not in marker.lower():
+                return False
+            if active_only and not self._channel_registry.get(marker, {}).get("visible", False):
+                return False
+            return True
+
+        if not self.channel_groups:
+            for row in self.channel_rows:
+                row.setVisible(_row_matches(row.name))
+            return
+
+        filtering = bool(query) or active_only
+        for section in list(self._channel_group_widgets.values()) + (
+            [self._ungrouped_section] if self._ungrouped_section is not None else []
+        ):
+            visible_in_sec = 0
+            for row in section.rows:
+                match = _row_matches(row.name)
+                row.setVisible(match)
+                if match:
+                    visible_in_sec += 1
+            if filtering:
+                section.setVisible(visible_in_sec > 0)
+                if visible_in_sec > 0:
+                    section.body_widget.setVisible(True)
+                    section.btn_expand.setText(_CHEVRON_EXPANDED)
+            else:
+                section.setVisible(True)
+                section.set_expanded(
+                    self._group_expanded.get(section.group_name, True)
+                    if section is not self._ungrouped_section
+                    else self._ungrouped_expanded
+                )
+
+    def _bind_channel_layer_visibility(self, marker: str, layer: Any) -> None:
+        if layer is None:
+            return
+        for existing_lyr, _cb in self._bound_channel_layers:
+            if existing_lyr is layer:
+                return
+        events = getattr(layer, "events", None)
+        vis_ev = getattr(events, "visible", None)
+        if vis_ev is not None and hasattr(vis_ev, "connect"):
+            def _on_layer_vis(_event=None, target_lyr=layer, target_marker=marker) -> None:
+                if self._syncing_channel_vis:
+                    return
+                if hasattr(target_lyr, "visible"):
+                    self._sync_channel_vis_from_external(
+                        target_marker, bool(target_lyr.visible)
+                    )
+
+            vis_ev.connect(_on_layer_vis)
+            self._bound_channel_layers.append((layer, _on_layer_vis))
+
+    def _sync_channel_vis_from_external(self, marker: str, is_vis: bool) -> None:
+        entry = self._channel_registry.get(marker)
+        if entry is None:
+            return
+        entry["visible"] = bool(is_vis)
+        for row in self._channel_row_mirrors.get(marker, []):
+            if row.checkbox.isChecked() != bool(is_vis):
+                row.set_checked_silent(bool(is_vis))
+        self._refresh_channel_group_headers()
+        if self.btn_filter_active_channels.isChecked():
+            self._apply_channel_filters()
+
+    def _set_channel_visibility(self, marker: str, is_vis: bool) -> None:
+        entry = self._channel_registry.get(marker)
+        if entry is None:
+            return
+        if self._syncing_channel_vis:
+            return
+        self._syncing_channel_vis = True
+        try:
+            vis = bool(is_vis)
+            entry["visible"] = vis
+            if self.viewer is not None:
+                for lyr in getattr(self.viewer, "layers", []):
+                    if get_layer_base_name(lyr) == marker:
+                        lyr.visible = vis
+            for lyr in entry.get("layers", []):
+                if hasattr(lyr, "visible") and bool(lyr.visible) != vis:
+                    lyr.visible = vis
+            for row in self._channel_row_mirrors.get(marker, []):
+                if row.checkbox.isChecked() != vis:
+                    row.set_checked_silent(vis)
+            self._refresh_channel_group_headers()
+            if self.btn_filter_active_channels.isChecked():
+                self._apply_channel_filters()
+        finally:
+            self._syncing_channel_vis = False
+
+    def _apply_channel_color(self, marker: str, hex_c: str) -> None:
+        if self._syncing_channel_color:
+            return
+        self._syncing_channel_color = True
+        try:
+            entry = self._channel_registry.get(marker)
+            if entry is not None:
+                entry["color"] = hex_c
+                for lyr in entry.get("layers", []):
+                    self._apply_image_colormap(lyr, hex_c)
+            if self.viewer is not None:
+                for target_layer in getattr(self.viewer, "layers", []):
+                    if get_layer_base_name(target_layer) == marker:
+                        self._apply_image_colormap(target_layer, hex_c)
+
+            self._persist_color_to_ctx(marker, hex_c, "image")
+
+            for row in self._channel_row_mirrors.get(marker, []):
+                row.update_swatch_display(hex_c)
+            self.channelColorChanged.emit(marker, hex_c)
+        finally:
+            self._syncing_channel_color = False
+
+    @staticmethod
+    def _apply_image_colormap(layer: Any, hex_c: str) -> None:
+        if layer is None or not hasattr(layer, "colormap"):
+            return
+        try:
+            colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+            layer.colormap = Colormap(colors, name=f"custom_{getattr(layer, 'name', 'layer')}")
+        except Exception:
+            pass
+
+    def _persist_color_to_ctx(self, name: str, hex_c: str, cur_type: str) -> None:
+        ctx = getattr(self, "ctx", None)
+        if not ctx:
+            return
+        if cur_type == "image":
+            if hasattr(ctx, "state"):
+                if hasattr(ctx.state, "channel_colors"):
+                    ctx.state.channel_colors[name] = hex_c
+                    ctx.state.channel_colors[name.lower()] = hex_c
+                    ctx.state.channel_colors[name.upper()] = hex_c
+                if hasattr(ctx.state, "persistent_settings"):
+                    colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+                    cmap = Colormap(colors, name=f"custom_{name}")
+                    ctx.state.persistent_settings.setdefault(name, {})["colormap"] = cmap
+                    ctx.state.persistent_settings.setdefault(name.lower(), {})[
+                        "colormap"
+                    ] = cmap
+                    ctx.state.persistent_settings.setdefault(name.upper(), {})[
+                        "colormap"
+                    ] = cmap
+            if hasattr(ctx, "color_svc"):
+                ctx.color_svc.default_colors[name] = hex_c
+                ctx.color_svc.default_colors[name.lower()] = hex_c
+                ctx.color_svc.default_colors[name.upper()] = hex_c
+            if hasattr(ctx, "multi_sample_svc"):
+                ctx.multi_sample_svc.DEFAULT_COLORS[name] = hex_c
+                ctx.multi_sample_svc.DEFAULT_COLORS[name.lower()] = hex_c
+                ctx.multi_sample_svc.DEFAULT_COLORS[name.upper()] = hex_c
+        elif cur_type != "shapes":
+            if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
+                ctx.state.celltype_colors[name] = hex_c
+                ctx.state.celltype_colors[name.lower()] = hex_c
+            if hasattr(ctx, "color_svc"):
+                ctx.color_svc.celltype_colors[name.lower()] = hex_c
+            if hasattr(ctx, "multi_sample_svc"):
+                ctx.multi_sample_svc.CELLTYPE_COLORS[name.lower()] = hex_c
+
+    def add_channel_row(self, layer: Any, name: str, initial_color: str) -> None:
+        """Add or update an imaging channel entry in the channels section."""
+        self.channel_group.show()
+        initial_vis = (
+            bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
+        )
+
+        if name in self._channel_registry:
+            entry = self._channel_registry[name]
+            if initial_color:
+                entry["color"] = initial_color
+            if layer is not None:
+                entry["layer"] = layer
+                if all(lyr is not layer for lyr in entry["layers"]):
+                    entry["layers"].append(layer)
+                self._bind_channel_layer_visibility(name, layer)
+            if layer is not None and hasattr(layer, "visible"):
+                entry["visible"] = bool(layer.visible)
+            for row in self._channel_row_mirrors.get(name, []):
+                row._bound_layer = entry["layer"]
+                if initial_color:
+                    row.update_swatch_display(initial_color)
+                row.set_checked_silent(bool(entry["visible"]))
+            self._refresh_channel_group_headers()
+            self._apply_channel_filters()
+            return
+
+        self._channel_registry[name] = {
+            "layer": layer,
+            "color": initial_color or "#FFFFFF",
+            "visible": initial_vis,
+            "layers": [layer] if layer is not None else [],
+        }
+        self._bind_channel_layer_visibility(name, layer)
+
+        if not self.channel_groups:
+            row = self._create_channel_row_instance(name, group_name=None)
+            self.channel_layout.addWidget(row)
+            self.channel_rows.append(row)
+            self._apply_channel_filters()
+            return
+
+        # Append incrementally to matching groups or Channels section
+        matching_groups = [g for g, ms in self.channel_groups.items() if name in ms]
+        if matching_groups:
+            canonical: Optional[ViewerLegendRow] = None
+            for g_name in matching_groups:
+                section = self._channel_group_widgets.get(g_name)
+                if section is None:
+                    self._rebuild_channel_panel()
+                    return
+                row = self._create_channel_row_instance(name, group_name=g_name)
+                section.body_layout.addWidget(row)
+                section.rows.append(row)
+                if canonical is None:
+                    canonical = row
+            if canonical is not None:
+                self.channel_rows.append(canonical)
+            self._refresh_channel_group_headers()
+            self._apply_channel_filters()
+        else:
+            if self._ungrouped_section is None:
+                self._rebuild_channel_panel()
+                return
+            row = self._create_channel_row_instance(name, group_name=None)
+            self._ungrouped_section.body_layout.addWidget(row)
+            self._ungrouped_section.rows.append(row)
+            self.channel_rows.append(row)
+            self._refresh_channel_group_headers()
+            self._apply_channel_filters()
+
+    def add_grouped_channel_row(
+        self, layer: Any, name: str, initial_color: str, group_name: str = "Channels"
+    ) -> None:
+        """Register channel row without creating an automatic dictionary group."""
+        self.add_channel_row(layer, name, initial_color)
+
+    # ------------------------------------------------------------------
+    # PART B: 2-Tier Global + Collapsible Per-Sample Segmentation Masks
+    # ------------------------------------------------------------------
+
+    def set_mask_render_mode(self, mode: str) -> None:
+        """Toggle segmentation Labels layers between 'filled' (0) and 'outline' (2)."""
+        norm = str(mode or "filled").strip().lower()
+        is_outline = norm == "outline"
+        self._mask_render_mode = "outline" if is_outline else "filled"
+        contour_val = 2 if is_outline else 0
+
+        self.btn_mask_filled.blockSignals(True)
+        self.btn_mask_outline.blockSignals(True)
+        self.btn_mask_filled.setChecked(not is_outline)
+        self.btn_mask_outline.setChecked(is_outline)
+        self.btn_mask_filled.blockSignals(False)
+        self.btn_mask_outline.blockSignals(False)
+
+        for lyr in self._iter_all_seg_layers():
+            if _is_labels_seg_layer(lyr):
+                try:
+                    lyr.contour = contour_val
+                except Exception:
+                    pass
+
+    def _apply_mask_opacity(self, compartment: str, value: float) -> None:
+        is_cyto = compartment == "cytoplasm"
+        for lyr in self._iter_all_seg_layers():
+            if not _is_labels_seg_layer(lyr) or not hasattr(lyr, "opacity"):
+                continue
+            l_name = str(getattr(lyr, "name", "") or "").lower()
+            l_base = get_layer_base_name(lyr)
+            l_base_lower = l_base.lower()
+            layer_is_cyto = "cyto" in l_name or "cyto" in l_base_lower
+            if layer_is_cyto == is_cyto:
+                try:
+                    lyr.opacity = float(value)
+                except Exception:
+                    pass
+                ctx = getattr(self, "ctx", None)
+                if ctx is not None and hasattr(ctx, "state") and hasattr(
+                    ctx.state, "persistent_settings"
+                ):
+                    ctx.state.persistent_settings.setdefault(l_base, {})["opacity"] = float(
+                        value
+                    )
+
+    def _iter_all_seg_layers(self) -> List[Any]:
+        seen_ids: set[int] = set()
+        out: List[Any] = []
+        if self.viewer is not None:
+            for lyr in getattr(self.viewer, "layers", []):
+                if id(lyr) not in seen_ids:
+                    seen_ids.add(id(lyr))
+                    out.append(lyr)
+        for layers in self._global_seg_layers.values():
+            for lyr in layers:
+                if lyr is not None and id(lyr) not in seen_ids:
+                    seen_ids.add(id(lyr))
+                    out.append(lyr)
+        for sg in self.sample_group_widgets.values():
+            for layers in sg.child_layers.values():
+                for lyr in layers:
+                    if lyr is not None and id(lyr) not in seen_ids:
+                        seen_ids.add(id(lyr))
+                        out.append(lyr)
+        return out
+
+    def _find_matching_global_layers(self, global_name: str) -> List[Any]:
+        seen_ids: set[int] = set()
+        matches: List[Any] = []
+        for lyr in self._global_seg_layers.get(global_name, []):
+            if lyr is not None and id(lyr) not in seen_ids:
+                seen_ids.add(id(lyr))
+                matches.append(lyr)
+        if self.viewer is not None:
+            for lyr in getattr(self.viewer, "layers", []):
+                if id(lyr) in seen_ids:
+                    continue
+                l_name = getattr(lyr, "name", "")
+                if _resolve_seg_global_name(lyr, l_name) == global_name:
+                    seen_ids.add(id(lyr))
+                    matches.append(lyr)
+        return matches
+
+    def _find_sample_layers_for_display(
+        self, sample_name: str, display_name: str
+    ) -> List[Any]:
+        sg = self.sample_group_widgets.get(sample_name)
+        seen_ids: set[int] = set()
+        matches: List[Any] = []
+        if sg is not None:
+            for lyr in sg.child_layers.get(display_name, []):
+                if lyr is not None and id(lyr) not in seen_ids:
+                    seen_ids.add(id(lyr))
+                    matches.append(lyr)
+        if self.viewer is not None:
+            for lyr in getattr(self.viewer, "layers", []):
+                if id(lyr) in seen_ids:
+                    continue
+                l_sn, l_disp = _resolve_seg_sample_info(lyr, getattr(lyr, "name", ""))
+                if l_sn == sample_name and l_disp == display_name:
+                    seen_ids.add(id(lyr))
+                    matches.append(lyr)
+        return matches
+
+    def _bind_seg_layer_visibility(self, layer: Any) -> None:
+        if layer is None:
+            return
+        for existing_lyr, _cb in self._bound_seg_layers:
+            if existing_lyr is layer:
+                return
+        events = getattr(layer, "events", None)
+        vis_ev = getattr(events, "visible", None)
+        if vis_ev is not None and hasattr(vis_ev, "connect"):
+            def _on_seg_layer_vis(_event=None, target_lyr=layer) -> None:
+                if self._syncing_seg_vis:
+                    return
+                self._sync_seg_ui_from_layer(target_lyr)
+
+            vis_ev.connect(_on_seg_layer_vis)
+            self._bound_seg_layers.append((layer, _on_seg_layer_vis))
+
+    def _sync_seg_ui_from_layer(self, layer: Any) -> None:
+        if layer is None:
+            return
+        l_name = getattr(layer, "name", "")
+        global_name = _resolve_seg_global_name(layer, l_name)
+        sample_name, display_name = _resolve_seg_sample_info(layer, l_name)
+        if sample_name and sample_name in self.sample_group_widgets:
+            sg = self.sample_group_widgets[sample_name]
+            child_row = sg.child_rows.get(display_name)
+            if child_row is not None and hasattr(layer, "visible"):
+                child_row.set_checked_silent(bool(layer.visible))
+            sg.refresh_master_state()
+        self._refresh_tier1_seg_checkboxes(only_name=global_name)
+
+    def _refresh_tier1_seg_checkboxes(self, only_name: Optional[str] = None) -> None:
+        for row in self.seg_rows:
+            if only_name is not None and row.name != only_name:
+                continue
+            layers = self._find_matching_global_layers(row.name)
+            vis_list = [bool(lyr.visible) for lyr in layers if hasattr(lyr, "visible")]
+            if not vis_list:
+                continue
+            if all(vis_list):
+                state = Qt.Checked
+            elif any(vis_list):
+                state = Qt.PartiallyChecked
+            else:
+                state = Qt.Unchecked
+            if row.checkbox.checkState() != state:
+                row.set_check_state_silent(state)
+
+    def _on_tier1_seg_toggled(self, global_name: str, is_vis: bool) -> None:
+        if self._syncing_seg_vis:
+            return
+        self._syncing_seg_vis = True
+        try:
+            vis = bool(is_vis)
+            for lyr in self._find_matching_global_layers(global_name):
+                if hasattr(lyr, "visible"):
+                    lyr.visible = vis
+            for sg in self.sample_group_widgets.values():
+                for disp_name, child_row in sg.child_rows.items():
+                    if _resolve_seg_global_name(child_row._bound_layer, disp_name) == global_name:
+                        child_row.set_checked_silent(vis)
+                sg.refresh_master_state()
+            self._refresh_tier1_seg_checkboxes(only_name=global_name)
+        finally:
+            self._syncing_seg_vis = False
+
+    def _on_sample_child_toggled(
+        self, sample_name: str, display_name: str, is_vis: bool
+    ) -> None:
+        if self._syncing_seg_vis:
+            return
+        self._syncing_seg_vis = True
+        ms = getattr(getattr(self, "ctx", None), "multi_sample_svc", None)
+        prev_suppress = getattr(ms, "_suppress_global_vis_sync", False) if ms else False
+        try:
+            if ms is not None:
+                ms._suppress_global_vis_sync = True
+            vis = bool(is_vis)
+            for lyr in self._find_sample_layers_for_display(sample_name, display_name):
+                if hasattr(lyr, "visible"):
+                    lyr.visible = vis
+            sg = self.sample_group_widgets.get(sample_name)
+            if sg is not None:
+                sg.refresh_master_state()
+            self._refresh_tier1_seg_checkboxes()
+        finally:
+            if ms is not None:
+                ms._suppress_global_vis_sync = prev_suppress
+            self._syncing_seg_vis = False
+
+    def _set_samples_visibility_impl(
+        self, sample_names: Sequence[str], visible: bool
+    ) -> None:
+        if self._syncing_seg_vis:
+            return
+        targets = [sn for sn in sample_names if sn in self.sample_group_widgets]
+        if not targets:
+            return
+        self._syncing_seg_vis = True
+        ms = getattr(getattr(self, "ctx", None), "multi_sample_svc", None)
+        prev_suppress = getattr(ms, "_suppress_global_vis_sync", False) if ms else False
+        try:
+            if ms is not None:
+                ms._suppress_global_vis_sync = True
+            vis = bool(visible)
+            target_set = set(targets)
+            for sample_name in targets:
+                sg = self.sample_group_widgets[sample_name]
+                for disp_name, child_row in sg.child_rows.items():
+                    for lyr in sg.child_layers.get(disp_name, []):
+                        if lyr is not None and hasattr(lyr, "visible"):
+                            lyr.visible = vis
+                    bound_lyr = getattr(child_row, "_bound_layer", None)
+                    if bound_lyr is not None and hasattr(bound_lyr, "visible"):
+                        bound_lyr.visible = vis
+                    child_row.set_checked_silent(vis)
+                sg.refresh_master_state()
+            # Also catch any sample-tagged mask/bounds/boundary layers in viewer
+            if self.viewer is not None:
+                for lyr in getattr(self.viewer, "layers", []):
+                    l_type = get_layer_type(lyr)
+                    if l_type in ("channel", "phenotype"):
+                        continue
+                    l_sn, _ = _resolve_seg_sample_info(lyr, getattr(lyr, "name", ""))
+                    if l_sn in target_set and hasattr(lyr, "visible"):
+                        lyr.visible = vis
+            self._refresh_tier1_seg_checkboxes()
+        finally:
+            if ms is not None:
+                ms._suppress_global_vis_sync = prev_suppress
+            self._syncing_seg_vis = False
+
+    def _on_sample_master_toggled(self, sample_name: str, is_vis: bool) -> None:
+        self._set_samples_visibility_impl([sample_name], is_vis)
+
+    def set_all_samples_visibility(self, visible: bool) -> None:
+        """Set visibility of all per-sample segmentation/reference layers and sync UI."""
+        self._set_samples_visibility_impl(list(self.sample_group_widgets.keys()), visible)
+
+    def _on_seg_color_changed(
+        self, global_name: str, hex_c: str, cur_type: str
+    ) -> None:
+        for target_layer in self._find_matching_global_layers(global_name):
+            self._apply_seg_layer_color(target_layer, hex_c, cur_type)
+        for row in self.seg_rows:
+            if row.name == global_name:
+                row.update_swatch_display(hex_c)
+        for sg in self.sample_group_widgets.values():
+            for disp_name, child_row in sg.child_rows.items():
+                if _resolve_seg_global_name(child_row._bound_layer, disp_name) == global_name:
+                    child_row.update_swatch_display(hex_c)
+
+    @staticmethod
+    def _apply_seg_layer_color(target_layer: Any, hex_c: str, cur_type: str) -> None:
+        if target_layer is None:
+            return
+        if cur_type == "image" and hasattr(target_layer, "colormap"):
+            colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+            target_layer.colormap = Colormap(colors, name=f"custom_{target_layer.name}")
+        elif cur_type == "labels" and hasattr(target_layer, "refresh"):
+            target_layer.refresh()
+        elif cur_type == "shapes":
+            target_layer.edge_color = hex_c
+            target_layer.face_color = list(mcolors.to_rgb(hex_c)) + [0.08]
+
+    def _upsert_tier1_seg_row(
+        self,
+        layer: Any,
+        global_name: str,
+        initial_color: str,
+        layer_type: str = "labels",
+    ) -> ViewerLegendRow:
+        self.seg_group.show()
+        if layer is not None:
+            tracked = self._global_seg_layers.setdefault(global_name, [])
+            if all(lyr is not layer for lyr in tracked):
+                tracked.append(layer)
+            self._bind_seg_layer_visibility(layer)
+
+        for existing in self.seg_rows:
+            if existing.name == global_name:
+                existing._layer_type = layer_type
+                if layer is not None and existing._bound_layer is None:
+                    existing._bound_layer = layer
+                if initial_color:
+                    existing.update_swatch_display(initial_color)
+                if layer_type == "shapes":
+                    self._wire_shapes_click(existing)
+                self._refresh_tier1_seg_checkboxes(only_name=global_name)
+                return existing
+
+        initial_vis = (
+            bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
+        )
+        row = ViewerLegendRow(
+            global_name,
+            initial_color,
+            initial_visible=initial_vis,
+            tristate=True,
+        )
+        row._layer_type = layer_type
+        row._bound_layer = layer
+        row.layerDoubleClicked.connect(self.layerSelected.emit)
+        if layer_type == "shapes":
+            self._wire_shapes_click(row)
+
+        row.visibilityChanged.connect(
+            lambda n, is_vis: self._on_tier1_seg_toggled(n, is_vis)
+        )
+        row.colorChanged.connect(
+            lambda n, hex_c, r=row: self._on_seg_color_changed(
+                n, hex_c, getattr(r, "_layer_type", layer_type)
+            )
+        )
+        self.seg_layout.addWidget(row)
+        self.seg_rows.append(row)
+        self._refresh_tier1_seg_checkboxes(only_name=global_name)
+        return row
+
+    def register_sample_mask_layer(
+        self,
+        sample_name: str,
+        layer: Any,
+        display_name: str,
+        color: str,
+        layer_type: str = "labels",
+    ) -> None:
+        """Register a per-sample mask/bounds/boundary layer in Tier 2 (collapsed) and Tier 1."""
+        clean_sample = str(sample_name or "").strip()
+        if not clean_sample:
+            return
+        self.seg_group.show()
+        self.sample_masks_section.show()
+
+        global_name = _resolve_seg_global_name(layer, display_name)
+        self._upsert_tier1_seg_row(layer, global_name, color, layer_type=layer_type)
+
+        if clean_sample not in self.sample_group_widgets:
+            sg = _SampleMaskGroupWidget(
+                clean_sample,
+                on_zoom=self.sampleZoomRequested.emit,
+                on_master_toggle=self._on_sample_master_toggled,
+            )
+            self.sample_group_widgets[clean_sample] = sg
+            self.sample_accordion_layout.addWidget(sg)
+            self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
+            self._filter_sample_groups(self.txt_sample_search.text())
+        else:
+            sg = self.sample_group_widgets[clean_sample]
+
+        if layer is not None:
+            s_layers = sg.child_layers.setdefault(display_name, [])
+            if all(lyr is not layer for lyr in s_layers):
+                s_layers.append(layer)
+            self._bind_seg_layer_visibility(layer)
+
+        initial_vis = (
+            bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
+        )
+        if display_name in sg.child_rows:
+            child_row = sg.child_rows[display_name]
+            child_row._layer_type = layer_type
+            if layer is not None:
+                child_row._bound_layer = layer
+            if color:
+                child_row.update_swatch_display(color)
+            if layer is not None and hasattr(layer, "visible"):
+                child_row.set_checked_silent(initial_vis)
+        else:
+            child_row = ViewerLegendRow(
+                display_name, color, initial_visible=initial_vis
+            )
+            child_row._layer_type = layer_type
+            child_row._bound_layer = layer
+            child_row.visibilityChanged.connect(
+                lambda _n, is_vis, sn=clean_sample, dn=display_name: self._on_sample_child_toggled(
+                    sn, dn, is_vis
+                )
+            )
+            child_row.colorChanged.connect(
+                lambda _n, hex_c, sn=clean_sample, dn=display_name, r=child_row: [
+                    self._apply_seg_layer_color(
+                        lyr, hex_c, getattr(r, "_layer_type", layer_type)
+                    )
+                    for lyr in self._find_sample_layers_for_display(sn, dn)
+                ]
+            )
+            sg.body_layout.addWidget(child_row)
+            sg.child_rows[display_name] = child_row
+
+        sg.refresh_master_state()
+        self._refresh_tier1_seg_checkboxes(only_name=global_name)
+
+    def _collapse_all_samples(self) -> None:
+        for sg in self.sample_group_widgets.values():
+            sg.set_expanded(False)
+
+    def _filter_sample_groups(self, text: str) -> None:
+        query = text.strip().lower()
+        for sample_name, sg in self.sample_group_widgets.items():
+            sg.setVisible(not query or query in sample_name.lower())
+
+    def add_segmentation_row(
+        self,
+        layer: Any,
+        name: str,
+        initial_color: str,
+        layer_type: str = "labels",
+    ) -> None:
+        """Add a single-cell segmentation mask or ROI entry to the segmentation section."""
+        global_name = _resolve_seg_global_name(layer, name)
+        self._upsert_tier1_seg_row(layer, global_name, initial_color, layer_type=layer_type)
+        sample_name, display_name = _resolve_seg_sample_info(layer, name)
+        if sample_name:
+            self.register_sample_mask_layer(
+                sample_name, layer, display_name, initial_color, layer_type=layer_type
+            )
+
+    def add_ref_row(
+        self, layer: Any, name: str, initial_color: str, layer_type: str = "labels"
+    ) -> None:
+        """Add a segmentation/reference/bounds/boundary row to the segmentation section."""
+        self.add_segmentation_row(layer, name, initial_color, layer_type=layer_type)
+
+    # ------------------------------------------------------------------
+    # Generic Group Rows (Disagreement & QC, Phenotypes, Neighborhoods)
+    # ------------------------------------------------------------------
+
     def _add_layer_row(
         self,
-        layer,
+        layer: Any,
         name: str,
         initial_color: str,
         target_group: QGroupBox,
@@ -288,10 +2132,7 @@ class ViewerLegendWidget(QWidget):
                 if initial_color:
                     existing.update_swatch_display(initial_color)
                 if layer is not None and hasattr(layer, "visible"):
-                    vis = bool(layer.visible)
-                    existing.checkbox.blockSignals(True)
-                    existing.checkbox.setChecked(vis)
-                    existing.checkbox.blockSignals(False)
+                    existing.set_checked_silent(bool(layer.visible))
                 self._bind_layer_visibility(existing, layer)
                 if layer_type == "shapes":
                     self._wire_shapes_click(existing)
@@ -310,62 +2151,18 @@ class ViewerLegendWidget(QWidget):
             if not self.viewer:
                 return
             for lyr in self.viewer.layers:
-                l_base = get_layer_base_name(lyr)
-                if l_base == n:
+                if get_layer_base_name(lyr) == n:
                     lyr.visible = is_vis
 
         def on_ui_col_change(n: str, hex_c: str) -> None:
-            if not self.viewer:
-                return
             cur_type = getattr(row, "_layer_type", layer_type)
-            for target_layer in self.viewer.layers:
-                l_base = get_layer_base_name(target_layer)
-                if l_base == n:
-                    if cur_type == "image":
-                        colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
-                        target_layer.colormap = Colormap(
-                            colors, name=f"custom_{target_layer.name}"
-                        )
-                    elif cur_type == "labels":
-                        target_layer.refresh()
-                    elif cur_type == "shapes":
-                        target_layer.edge_color = hex_c
-                        target_layer.face_color = list(mcolors.to_rgb(hex_c)) + [0.08]
-
-            ctx = getattr(self, "ctx", None)
-            if ctx:
-                if cur_type == "image":
-                    if hasattr(ctx, "state"):
-                        if hasattr(ctx.state, "channel_colors"):
-                            ctx.state.channel_colors[n] = hex_c
-                            ctx.state.channel_colors[n.lower()] = hex_c
-                            ctx.state.channel_colors[n.upper()] = hex_c
-                        if hasattr(ctx.state, "persistent_settings"):
-                            colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
-                            cmap = Colormap(colors, name=f"custom_{n}")
-                            ctx.state.persistent_settings.setdefault(n, {})["colormap"] = cmap
-                            ctx.state.persistent_settings.setdefault(n.lower(), {})[
-                                "colormap"
-                            ] = cmap
-                            ctx.state.persistent_settings.setdefault(n.upper(), {})[
-                                "colormap"
-                            ] = cmap
-                    if hasattr(ctx, "color_svc"):
-                        ctx.color_svc.default_colors[n] = hex_c
-                        ctx.color_svc.default_colors[n.lower()] = hex_c
-                        ctx.color_svc.default_colors[n.upper()] = hex_c
-                    if hasattr(ctx, "multi_sample_svc"):
-                        ctx.multi_sample_svc.DEFAULT_COLORS[n] = hex_c
-                        ctx.multi_sample_svc.DEFAULT_COLORS[n.lower()] = hex_c
-                        ctx.multi_sample_svc.DEFAULT_COLORS[n.upper()] = hex_c
-                elif cur_type != "shapes":
-                    if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
-                        ctx.state.celltype_colors[n] = hex_c
-                        ctx.state.celltype_colors[n.lower()] = hex_c
-                    if hasattr(ctx, "color_svc"):
-                        ctx.color_svc.celltype_colors[n.lower()] = hex_c
-                    if hasattr(ctx, "multi_sample_svc"):
-                        ctx.multi_sample_svc.CELLTYPE_COLORS[n.lower()] = hex_c
+            if self.viewer:
+                for target_layer in self.viewer.layers:
+                    if get_layer_base_name(target_layer) == n:
+                        self._apply_seg_layer_color(target_layer, hex_c, cur_type)
+            self._persist_color_to_ctx(n, hex_c, cur_type)
+            if target_list is self.ref_ct_rows:
+                self.celltypeColorChanged.emit(n, hex_c)
 
         row.visibilityChanged.connect(on_ui_vis_change)
         row.colorChanged.connect(on_ui_col_change)
@@ -373,33 +2170,8 @@ class ViewerLegendWidget(QWidget):
         target_layout.addWidget(row)
         target_list.append(row)
 
-    # Public API
-    def add_channel_row(self, layer, name: str, initial_color: str) -> None:
-        """Add an imaging channel entry to the channels section."""
-        self._add_layer_row(
-            layer, name, initial_color, self.channel_group, self.channel_layout, self.channel_rows
-        )
-
-    def add_segmentation_row(
-        self,
-        layer,
-        name: str,
-        initial_color: str,
-        layer_type: str = "labels",
-    ) -> None:
-        """Add a single-cell segmentation mask or ROI entry to the segmentation section."""
-        self._add_layer_row(
-            layer,
-            name,
-            initial_color,
-            self.seg_group,
-            self.seg_layout,
-            self.seg_rows,
-            layer_type=layer_type,
-        )
-
     def add_disagreement_row(
-        self, layer, name: str, initial_color: str, layer_type: str = "image"
+        self, layer: Any, name: str, initial_color: str, layer_type: str = "image"
     ) -> None:
         """Add a disagreement heatmap, contour, or isolation entry to Disagreement & QC."""
         self._add_layer_row(
@@ -426,7 +2198,6 @@ class ViewerLegendWidget(QWidget):
             set(checked_methods) if checked_methods is not None else set(method_colors.keys())
         )
 
-        # Remove stale QC method rows not in method_colors
         existing_qc: Dict[str, ViewerLegendRow] = {}
         for row in list(self.disagreement_method_rows):
             if row.name not in method_colors:
@@ -447,9 +2218,7 @@ class ViewerLegendWidget(QWidget):
             if method_name in existing_qc:
                 row = existing_qc[method_name]
                 row.update_swatch_display(hex_color)
-                row.checkbox.blockSignals(True)
-                row.checkbox.setChecked(is_checked)
-                row.checkbox.blockSignals(False)
+                row.set_checked_silent(is_checked)
                 continue
 
             row = ViewerLegendRow(
@@ -472,7 +2241,9 @@ class ViewerLegendWidget(QWidget):
             self.disagreement_layout.addWidget(row)
             self.disagreement_method_rows.append(row)
 
-    def add_cn_row(self, layer, name: str, initial_color: str, layer_type: str = "image") -> None:
+    def add_cn_row(
+        self, layer: Any, name: str, initial_color: str, layer_type: str = "image"
+    ) -> None:
         """Add a cellular neighborhood cluster entry to the neighborhood section."""
         self._add_layer_row(
             layer,
@@ -484,24 +2255,8 @@ class ViewerLegendWidget(QWidget):
             layer_type=layer_type,
         )
 
-    # Aliases for Services
-    def add_grouped_channel_row(
-        self, layer, name: str, initial_color: str, group_name: str = "Channels"
-    ):
-        self.add_channel_row(layer, name, initial_color)
-
-    def add_ref_row(self, layer, name: str, initial_color: str, layer_type: str = "labels"):
-        self._add_layer_row(
-            layer,
-            name,
-            initial_color,
-            self.seg_group,
-            self.seg_layout,
-            self.seg_rows,
-            layer_type=layer_type,
-        )
-
-    def add_ref_ct_row(self, layer, name: str, initial_color: str):
+    def add_ref_ct_row(self, layer: Any, name: str, initial_color: str) -> None:
+        """Add or update a phenotype/cell-type row in the Phenotypes section."""
         if layer is None and self.viewer:
             for lyr in self.viewer.layers:
                 l_base = get_layer_base_name(lyr)
@@ -518,11 +2273,124 @@ class ViewerLegendWidget(QWidget):
             layer_type="image",
         )
 
-    def remove_row(self, layer_name: str):
+    def populate_celltypes(
+        self,
+        celltypes: Any,
+        layers: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Compatibility helper to populate phenotype/cell-type legend rows."""
+        for row in list(self.ref_ct_rows):
+            self._unbind_layer_visibility(row)
+        self.ref_ct_rows.clear()
+        _clear_layout(self.ref_ct_layout)
+
+        if not celltypes:
+            self.ref_ct_group.hide()
+            return
+
+        if isinstance(celltypes, dict):
+            items = list(celltypes.items())
+        else:
+            items = []
+            for idx, entry in enumerate(celltypes):
+                if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    items.append((str(entry[0]), str(entry[1])))
+                else:
+                    palette_c = DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
+                    items.append((str(entry), palette_c))
+
+        layer_map = layers or {}
+        for ct_name, ct_color in items:
+            self.add_ref_ct_row(layer_map.get(ct_name), ct_name, ct_color)
+
+    def set_active_celltypes(self, active_names: Sequence[str]) -> None:
+        """Compatibility helper to check only phenotype rows in *active_names*."""
+        active_set = set(active_names)
+        for row in self.ref_ct_rows:
+            row.checkbox.setChecked(row.name in active_set)
+
+    def update_row_color(self, name: str, hex_color: str) -> None:
+        """Update swatch and layer color for matching channel, phenotype, or seg rows."""
+        if name in self._channel_registry:
+            self._apply_channel_color(name, hex_color)
+            return
+        for row in self.ref_ct_rows:
+            if row.name == name:
+                row.update_swatch_display(hex_color)
+                if self.viewer:
+                    for lyr in self.viewer.layers:
+                        if get_layer_base_name(lyr) == name:
+                            self._apply_image_colormap(lyr, hex_color)
+                self._persist_color_to_ctx(name, hex_color, "image")
+                self.celltypeColorChanged.emit(name, hex_color)
+                return
+        for row in self.seg_rows:
+            if row.name == name:
+                self._on_seg_color_changed(name, hex_color, row._layer_type)
+                return
+        for row_list in (self.disagreement_rows, self.cn_rows):
+            for row in row_list:
+                if row.name == name:
+                    row.update_swatch_display(hex_color)
+                    return
+
+    def remove_row(self, layer_name: str) -> None:
         """Remove a specific row by its layer name."""
+        if layer_name in self._channel_registry:
+            entry = self._channel_registry.pop(layer_name)
+            for lyr in entry.get("layers", []):
+                for idx in range(len(self._bound_channel_layers) - 1, -1, -1):
+                    b_lyr, b_cb = self._bound_channel_layers[idx]
+                    if b_lyr is lyr:
+                        self._disconnect_layer_callback(b_lyr, b_cb)
+                        self._bound_channel_layers.pop(idx)
+            self._rebuild_channel_panel()
+
+        sample_sn, sample_disp = _resolve_seg_sample_info(None, layer_name)
+        global_seg_name = _resolve_seg_global_name(None, layer_name)
+        if sample_sn and sample_sn in self.sample_group_widgets:
+            sg = self.sample_group_widgets[sample_sn]
+            child_row = sg.child_rows.pop(sample_disp, None)
+            if child_row is not None:
+                sg.body_layout.removeWidget(child_row)
+                child_row.hide()
+                child_row.setParent(None)
+                child_row.deleteLater()
+            sg.child_layers.pop(sample_disp, None)
+            if global_seg_name in self._global_seg_layers:
+                self._global_seg_layers[global_seg_name] = [
+                    lyr
+                    for lyr in self._global_seg_layers[global_seg_name]
+                    if getattr(lyr, "name", "") != layer_name
+                ]
+            if not sg.child_rows:
+                self.sample_group_widgets.pop(sample_sn, None)
+                self.sample_accordion_layout.removeWidget(sg)
+                sg.hide()
+                sg.setParent(None)
+                sg.deleteLater()
+                self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
+                if not self.sample_group_widgets:
+                    self.sample_masks_section.hide()
+            else:
+                sg.refresh_master_state()
+
+        remove_tier1 = not sample_sn or not self._find_matching_global_layers(global_seg_name)
+        for row in list(self.seg_rows):
+            if row.name == layer_name or (row.name == global_seg_name and remove_tier1):
+                self._unbind_layer_visibility(row)
+                self.seg_rows.remove(row)
+                self.seg_layout.removeWidget(row)
+                row.hide()
+                row.setParent(None)
+                row.deleteLater()
+                self._global_seg_layers.pop(row.name, None)
+        if not remove_tier1:
+            self._refresh_tier1_seg_checkboxes(only_name=global_seg_name)
+        if not self.seg_rows and not self.sample_group_widgets:
+            self.seg_group.hide()
+
         for group, layout, row_list in [
-            (self.channel_group, self.channel_layout, self.channel_rows),
-            (self.seg_group, self.seg_layout, self.seg_rows),
             (self.disagreement_group, self.disagreement_layout, self.disagreement_rows),
             (self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows),
             (self.cn_group, self.cn_layout, self.cn_rows),
@@ -532,6 +2400,8 @@ class ViewerLegendWidget(QWidget):
                     self._unbind_layer_visibility(row)
                     row_list.remove(row)
                     layout.removeWidget(row)
+                    row.hide()
+                    row.setParent(None)
                     row.deleteLater()
             if group is self.disagreement_group:
                 for row in list(self.disagreement_method_rows):
@@ -539,6 +2409,8 @@ class ViewerLegendWidget(QWidget):
                         self._unbind_layer_visibility(row)
                         self.disagreement_method_rows.remove(row)
                         layout.removeWidget(row)
+                        row.hide()
+                        row.setParent(None)
                         row.deleteLater()
                 if not self.disagreement_rows and not self.disagreement_method_rows:
                     group.hide()
@@ -555,11 +2427,31 @@ class ViewerLegendWidget(QWidget):
             ):
                 ctx.multi_sample_svc._added_master_legends.discard(layer_name)
 
-    def clear(self):
-        """Remove all rows from all groups."""
+    def clear(self) -> None:
+        """Remove all dynamic rows/widgets while preserving user-defined channel_groups."""
+        for b_lyr, b_cb in self._bound_channel_layers:
+            self._disconnect_layer_callback(b_lyr, b_cb)
+        self._bound_channel_layers.clear()
+        self._channel_registry.clear()
+        self._clear_channel_ui()
+        self.channel_group.hide()
+
+        for b_lyr, b_cb in self._bound_seg_layers:
+            self._disconnect_layer_callback(b_lyr, b_cb)
+        self._bound_seg_layers.clear()
+        for row in self.seg_rows:
+            self._unbind_layer_visibility(row)
+        self.seg_rows.clear()
+        self._global_seg_layers.clear()
+        _clear_layout(self.seg_layout)
+        self.sample_group_widgets.clear()
+        _clear_layout(self.sample_accordion_layout)
+        self.txt_sample_search.clear()
+        self.lbl_samples_header.setText("Samples (0)")
+        self.sample_masks_section.hide()
+        self.seg_group.hide()
+
         for group, layout, row_list in [
-            (self.channel_group, self.channel_layout, self.channel_rows),
-            (self.seg_group, self.seg_layout, self.seg_rows),
             (self.disagreement_group, self.disagreement_layout, self.disagreement_rows),
             (self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows),
             (self.cn_group, self.cn_layout, self.cn_rows),
@@ -571,10 +2463,7 @@ class ViewerLegendWidget(QWidget):
                 for row in self.disagreement_method_rows:
                     self._unbind_layer_visibility(row)
                 self.disagreement_method_rows.clear()
-            while layout.count():
-                child = layout.takeAt(0)
-                if child.widget():
-                    child.widget().deleteLater()
+            _clear_layout(layout)
             group.hide()
 
         ctx = getattr(self, "ctx", None)

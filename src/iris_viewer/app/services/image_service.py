@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
+from typing import Dict, List, Optional
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -17,6 +18,7 @@ from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.color_service import ColorService
+from iris_viewer.engine.pipeline import _count_labels
 from iris_viewer.io.loaders import (
     discover_image_files,
     load_existing_mask,
@@ -25,6 +27,46 @@ from iris_viewer.io.loaders import (
 )
 from iris_viewer.widgets.config_dialogs import ViewerPanelConfigDialog
 from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
+
+
+def _discover_masks_safe(image_dir: Path, mask_root: Optional[Path] = None) -> tuple:
+    """Safely discover saved masks on disk via mask_store."""
+    try:
+        from iris_viewer.io.mask_store import (
+            discover_saved_masks_in_directory,
+            get_default_mask_root,
+        )
+    except ImportError:
+        return Path(image_dir) / "iris_masks", {}
+
+    resolved_root = mask_root if mask_root is not None else get_default_mask_root(image_dir)
+    discovered = discover_saved_masks_in_directory(image_dir, mask_root=resolved_root)
+    return resolved_root, discovered
+
+
+def _load_sample_masks_safe(
+    image_dir: Optional[Path],
+    sample_name: str,
+    mask_root: Optional[Path],
+    saved_entries: Optional[Dict[str, Path]] = None,
+) -> Dict[str, Dict[str, Optional[np.ndarray]]]:
+    """Load saved pipeline masks for *sample_name* via mask_store."""
+    try:
+        from iris_viewer.io.mask_store import (
+            load_saved_pipeline_mask,
+            load_saved_sample_masks,
+        )
+    except ImportError:
+        return {}
+
+    loaded = load_saved_sample_masks(image_dir, sample_name, mask_root=mask_root)
+    if saved_entries:
+        for p_name, p_path in saved_entries.items():
+            if p_name not in loaded and p_path is not None and Path(p_path).is_file():
+                res = load_saved_pipeline_mask(Path(p_path))
+                if res.get("nuclear") is not None or res.get("cytoplasm") is not None:
+                    loaded[p_name] = res
+    return loaded
 
 
 class ImageService:
@@ -95,11 +137,18 @@ class ImageService:
                 return
 
             ctx.state.markers = dialog.marker_panel
-            if hasattr(ctx, 'segmentation_panel'):
+        if ctx.state.markers:
+            if hasattr(ctx, "segmentation_panel") and hasattr(
+                ctx.segmentation_panel, "update_channel_dropdowns"
+            ):
                 ctx.segmentation_panel.update_channel_dropdowns(ctx.state.markers)
-            if hasattr(ctx, 'expression_widget'):
+            if hasattr(ctx, "expression_widget") and hasattr(
+                ctx.expression_widget, "set_data"
+            ):
                 ctx.expression_widget.set_data(markers=ctx.state.markers)
-            if hasattr(ctx, 'phenotyper_panel'):
+            if hasattr(ctx, "phenotyper_panel") and hasattr(
+                ctx.phenotyper_panel, "set_data"
+            ):
                 ctx.phenotyper_panel.set_data(markers=ctx.state.markers)
 
         ctx.control_widget.update_sample_list(sample_names)
@@ -107,6 +156,46 @@ class ImageService:
             ctx.comparison_widget.update_sample_list(sample_names)
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             ctx.segmentation_panel.sync_sample_scope(sample_names, active_samples=sample_names[:1])
+
+        mask_root, discovered_masks = _discover_masks_safe(ctx.state.image_dir)
+        if hasattr(ctx.state, "saved_masks_dir"):
+            ctx.state.saved_masks_dir = mask_root
+        if hasattr(ctx.state, "saved_mask_index"):
+            ctx.state.saved_mask_index.clear()
+            ctx.state.saved_mask_index.update(discovered_masks)
+        if discovered_masks:
+            n_pipe_entries = sum(len(v) for v in discovered_masks.values())
+            iris_log(
+                "IRIS-Viewer",
+                "ImageLoader",
+                f"Discovered saved masks for {len(discovered_masks)} sample(s) "
+                f"({n_pipe_entries} pipeline entry/entries) in {mask_root}.",
+            )
+
+        qc_samples = sorted(
+            set(discovered_masks.keys())
+            | set(getattr(ctx.state, "batch_results", {}).keys())
+        )
+        dp = getattr(ctx, "disagreement_panel", None)
+        if dp is not None and hasattr(dp, "update_available_samples"):
+            active_qc = (
+                sample_names[0]
+                if sample_names and sample_names[0] in qc_samples
+                else (qc_samples[0] if qc_samples else None)
+            )
+            dp.update_available_samples(qc_samples, active_sample=active_qc)
+
+        fp = getattr(ctx, "feature_panel", None)
+        if fp is not None and hasattr(fp, "update_mask_sources"):
+            saved_methods: List[str] = []
+            seen_m: set[str] = set()
+            for p_map in discovered_masks.values():
+                for p_name in p_map.keys():
+                    if p_name and p_name not in seen_m:
+                        seen_m.add(p_name)
+                        saved_methods.append(p_name)
+            if saved_methods:
+                fp.update_mask_sources(saved_methods)
 
         iris_log(
             "IRIS-Viewer",
@@ -244,6 +333,11 @@ class ImageService:
                 ctx.legend_widget.add_channel_row(layer, marker, init_color)
                 ctx.added_legend_entries.add(marker)
 
+        if getattr(ctx.state, "channel_groups", None) and hasattr(
+            ctx.legend_widget, "set_channel_groups"
+        ):
+            ctx.legend_widget.set_channel_groups(ctx.state.channel_groups, emit=False)
+
         # Auto-load companion mask if it exists alongside the image
         img_path = ctx.state.file_map[sample_name]
         mask_path = img_path.with_name(f"{sample_name}_mask.tiff")
@@ -263,7 +357,11 @@ class ImageService:
                     [hull_verts], shape_type="polygon", name=lname,
                     edge_width=2, edge_color="white", face_color="white",
                     opacity=0.5, scale=(scale_val, scale_val),
-                    metadata={"sample_name": sample_name, "layer_type": "tissue_boundary"},
+                    metadata={
+                        "sample_name": sample_name,
+                        "layer_type": "tissue_boundary",
+                        "base_name": "Tissue Boundaries",
+                    },
                 )
                 ctx.legend_widget.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
                 if sample_name not in ctx.state.sample_layers_map:
@@ -284,6 +382,9 @@ class ImageService:
                             ctx.state.areas_map[sample_name] = new_a
             except Exception as exc:
                 log_warn("IRIS-Viewer", "Boundary", f"Failed to load boundary for {sample_name}: {exc}")
+
+        # Lazy-load saved pipeline masks for this sample if indexed or on disk
+        self._load_saved_pipelines_for_sample(sample_name, img_path, mask_path, scale_val)
 
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             all_samples = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else [sample_name]
@@ -341,7 +442,12 @@ class ImageService:
             layer = ctx.viewer.add_labels(
                 data, name=name, opacity=opacity, visible=True,
                 scale=(scale_val, scale_val),
-                metadata={"sample_name": sample_name, "segmentation_name": name, "layer_type": "segmentation"},
+                metadata={
+                    "sample_name": sample_name,
+                    "layer_type": "segmentation",
+                    "base_name": name,
+                    "segmentation_name": name,
+                },
             )
             try:
                 layer.contour = 0
@@ -388,6 +494,137 @@ class ImageService:
             seg_status="Loaded from file",
             total_cells=f"{n_cells:,}",
         )
+
+    def _load_saved_pipelines_for_sample(
+        self,
+        sample_name: str,
+        img_path: Path,
+        mask_path: Path,
+        scale_val: float,
+    ) -> None:
+        """Lazy-load saved pipeline masks for *sample_name* into state and Napari."""
+        ctx = self.ctx
+        saved_idx = getattr(ctx.state, "saved_mask_index", {}) or {}
+        saved_root = getattr(ctx.state, "saved_masks_dir", None)
+        sample_dir = Path(saved_root) / sample_name if saved_root is not None else None
+        seg_mask_companion = img_path.with_name(f"{sample_name}_segmentation_mask.tiff")
+
+        has_saved = (
+            sample_name in saved_idx
+            or (sample_dir is not None and sample_dir.is_dir())
+            or seg_mask_companion.is_file()
+        )
+        if not has_saved:
+            return
+
+        image_dir = getattr(ctx.state, "image_dir", None) or img_path.parent
+        loaded = _load_sample_masks_safe(
+            image_dir,
+            sample_name,
+            saved_root,
+            saved_idx.get(sample_name),
+        )
+        if not loaded:
+            return
+
+        added_any = False
+        mask_resolved = mask_path.resolve() if mask_path.exists() else None
+        sample_entries = saved_idx.get(sample_name, {})
+
+        for p_name, p_masks in loaded.items():
+            if p_name in ctx.state.segmentation_results:
+                continue
+            if (
+                p_name == "Saved Mask"
+                and mask_resolved is not None
+                and "Loaded" in ctx.state.segmentation_results
+            ):
+                cand_path = sample_entries.get("Saved Mask")
+                if cand_path is not None and Path(cand_path).resolve() == mask_resolved:
+                    continue
+
+            nuc = p_masks.get("nuclear")
+            cyto = p_masks.get("cytoplasm")
+            if nuc is None and cyto is None:
+                continue
+
+            ctx.state.segmentation_results[p_name] = {"nuclear": nuc, "cytoplasm": cyto}
+            added_any = True
+
+            for arr, suffix, opac in (
+                (nuc, "Nuclear Mask", 0.8),
+                (cyto, "Cyto Mask", 0.5),
+            ):
+                if arr is None:
+                    continue
+                lname = f"{p_name} {suffix}"
+                meta = {
+                    "sample_name": sample_name,
+                    "layer_type": "segmentation",
+                    "base_name": lname,
+                    "segmentation_name": lname,
+                }
+                lyr = ctx.viewer.add_labels(
+                    arr,
+                    name=lname,
+                    opacity=opac,
+                    visible=False,
+                    scale=(scale_val, scale_val),
+                    metadata=meta,
+                )
+                try:
+                    lyr.contour = 0
+                except Exception:
+                    pass
+                ctx.state.sample_layers_map.setdefault(sample_name, []).append(lyr)
+                if hasattr(ctx, "legend_widget") and hasattr(
+                    ctx.legend_widget, "add_segmentation_row"
+                ):
+                    ctx.legend_widget.add_segmentation_row(lyr, lname, "#888888")
+                    if hasattr(ctx, "added_legend_entries") and isinstance(
+                        ctx.added_legend_entries, set
+                    ):
+                        ctx.added_legend_entries.add(lname)
+
+        if not added_any:
+            return
+
+        if callable(getattr(ctx, "sync_segmentation_sources", None)):
+            ctx.sync_segmentation_sources()
+        else:
+            methods = [
+                m
+                for m, r in ctx.state.segmentation_results.items()
+                if r.get("nuclear") is not None or r.get("cytoplasm") is not None
+            ]
+            if methods:
+                active = ctx.state.active_segmentation_method
+                if not active or active not in methods:
+                    active = methods[0]
+                if hasattr(ctx, "review_svc") and hasattr(
+                    ctx.review_svc, "set_active_mask_layers"
+                ):
+                    nuc, _cyto = ctx.review_svc.set_active_mask_layers(active)
+                else:
+                    nuc, _cyto = ctx.state.set_active_segmentation_method(active)
+                if nuc is not None:
+                    ctx.state.masks_map[sample_name] = nuc
+                sp = getattr(ctx, "segmentation_panel", None)
+                if sp is not None and hasattr(sp, "sync_available_results"):
+                    cell_counts = {
+                        m: _count_labels(
+                            ctx.state.segmentation_results[m].get("nuclear")
+                            if ctx.state.segmentation_results[m].get("nuclear") is not None
+                            else ctx.state.segmentation_results[m].get("cytoplasm")
+                        )
+                        for m in methods
+                    }
+                    try:
+                        sp.sync_available_results(
+                            methods, active_method=active, cell_counts=cell_counts
+                        )
+                    except TypeError:
+                        sp.sync_available_results(methods, active_method=active)
 
     # Channel Colours
 

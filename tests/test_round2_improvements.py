@@ -1015,7 +1015,7 @@ def test_round2_viewer_segmentation_and_feature_extraction_scopes(qapp, tmp_path
             timeout_s=45.0,
         )
         assert "SampleB" in ctrl.state.masks_map
-        assert "SampleC" in ctrl.state.masks_map
+        assert "SampleC" in ctrl.state.saved_mask_index
 
         ctrl.state.features_df = None
         fp.sample_scope_bar.set_checked_samples(["SampleB", "SampleC"])

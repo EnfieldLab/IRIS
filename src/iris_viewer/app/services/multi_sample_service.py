@@ -36,9 +36,10 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.annotation_service import AnnotationService
 from iris_viewer.app.services.color_service import ColorService
-from iris_viewer.core.layers import get_layer_base_name
+from iris_viewer.core.layers import get_layer_base_name, get_layer_sample_name, get_layer_type
 from iris_viewer.engine.geometry import ensure_spatial_coordinates
 from iris_viewer.io.data_adapter import IrisPhenotypeMapper
+from iris_viewer.io.loaders import load_existing_mask, load_multichannel_tiff
 
 try:
     from napari.layers import Image, Labels, Points, Shapes
@@ -115,6 +116,7 @@ class MultiSampleService:
         self._syncing_colormap   = False
         self._syncing_opacity    = False
         self._syncing_contrast   = False
+        self._suppress_global_vis_sync: bool = False
         self._annotation_svc = getattr(ctx, "annotation_svc", None) or AnnotationService(ctx)
         self._color_svc = getattr(ctx, "color_svc", None) or ColorService(ctx)
         # Colour maps — shared references with centralized ColorService
@@ -357,6 +359,14 @@ class MultiSampleService:
         markers_snap   = list(ctx.state.markers)
         ref_col = getattr(ctx.control_widget, "combo_ref", None)
         ref_col_text = ref_col.currentText() if ref_col else "cell_type"
+        saved_mask_index_snap = {
+            str(k): dict(v)
+            for k, v in (getattr(ctx.state, "saved_mask_index", {}) or {}).items()
+            if isinstance(v, dict)
+        }
+        image_dir_snap = getattr(ctx.state, "image_dir", None)
+        saved_masks_dir_snap = getattr(ctx.state, "saved_masks_dir", None)
+        active_method_snap = getattr(ctx.state, "active_segmentation_method", None)
 
         @thread_worker
         def _load_all():
@@ -372,34 +382,57 @@ class MultiSampleService:
                 if sub_df.empty and master_df_snap is not None and len(sample_names) == 1:
                     sub_df = master_df_snap.copy()
 
-                # Image
+                # Image (lazy Dask/Zarr + strided subsample for contrast limits)
                 img_data = []
                 raw = None
                 if img_path.exists():
-                    raw = tifffile.imread(str(img_path))
-                    if raw.ndim == 2:
-                        raw = raw[np.newaxis]
+                    raw, _n_ch = load_multichannel_tiff(img_path)
 
                     for i, m in enumerate(markers_snap):
                         if i >= raw.shape[0]:
                             break
                         chan = raw[i]
-                        lo = float(np.percentile(chan, 1))
-                        hi = float(np.percentile(chan, 99.9))
+                        step_h = max(1, int(chan.shape[0]) // 500)
+                        step_w = max(1, int(chan.shape[1]) // 500)
+                        small_chan = chan[::step_h, ::step_w]
+                        if hasattr(small_chan, "compute"):
+                            small_chan = small_chan.compute()
+                        lo = float(np.percentile(small_chan, 1))
+                        hi = float(np.percentile(small_chan, 99.9))
                         if lo >= hi:
                             hi = lo + 1.0
                         img_data.append((m, chan, [lo, hi]))
 
                 # Mask
                 mask_channels = []
+                saved_seg_dict: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
                 if mask_path.exists():
                     mask_raw = tifffile.imread(str(mask_path)).astype(np.uint32)
                     if mask_raw.ndim == 2:
                         mask_channels = [mask_raw]
                     else:
                         mask_channels = [mask_raw[i] for i in range(mask_raw.shape[0])]
+                else:
+                    mask_channels, saved_seg_dict = self._load_fallback_saved_masks(
+                        sample_name=sample_name,
+                        img_path=img_path,
+                        image_dir=image_dir_snap,
+                        saved_masks_dir=saved_masks_dir_snap,
+                        saved_mask_index=saved_mask_index_snap,
+                        active_method=active_method_snap,
+                    )
 
-                results.append((sample_name, img_data, mask_channels, sub_df, ref_col_text, raw))
+                results.append(
+                    (
+                        sample_name,
+                        img_data,
+                        mask_channels,
+                        sub_df,
+                        ref_col_text,
+                        raw,
+                        saved_seg_dict,
+                    )
+                )
             return results
 
         def _on_loaded(results):
@@ -433,6 +466,77 @@ class MultiSampleService:
                 ctx.active_workers.append(worker)
         worker.start()
 
+    def _load_fallback_saved_masks(
+        self,
+        *,
+        sample_name: str,
+        img_path: Path,
+        image_dir: Optional[Path],
+        saved_masks_dir: Optional[Path],
+        saved_mask_index: Dict[str, Dict[str, Path]],
+        active_method: Optional[str],
+    ) -> tuple[list, dict]:
+        """Resolve saved pipeline or companion masks when ``<sample>_mask.tiff`` is absent."""
+        base_dir = image_dir if image_dir is not None else img_path.parent
+        try:
+            from iris_viewer.io.mask_store import (
+                discover_saved_masks_in_directory,
+                get_default_mask_root,
+                load_saved_pipeline_mask,
+                load_saved_sample_masks,
+            )
+        except ImportError:
+            seg_mask_path = img_path.with_name(f"{sample_name}_segmentation_mask.tiff")
+            if seg_mask_path.exists():
+                arr = load_existing_mask(seg_mask_path)
+                if arr is not None:
+                    chans = [arr] if arr.ndim == 2 else [arr[i] for i in range(arr.shape[0])]
+                    return chans, {}
+            return [], {}
+
+        mask_root = (
+            Path(saved_masks_dir)
+            if saved_masks_dir is not None
+            else get_default_mask_root(base_dir)
+        )
+        sample_entries = dict(saved_mask_index.get(sample_name, {}))
+        if not sample_entries:
+            discovered = discover_saved_masks_in_directory(base_dir, mask_root=mask_root)
+            sample_entries = dict(discovered.get(sample_name, {}))
+
+        loaded_seg = load_saved_sample_masks(
+            base_dir,
+            sample_name,
+            mask_root=mask_root,
+        )
+        for p_name, p_path in sample_entries.items():
+            if p_name not in loaded_seg and p_path is not None and Path(p_path).is_file():
+                res = load_saved_pipeline_mask(Path(p_path))
+                if res.get("nuclear") is not None or res.get("cytoplasm") is not None:
+                    loaded_seg[p_name] = res
+
+        if not loaded_seg:
+            return [], {}
+
+        chosen_name: Optional[str] = None
+        for cand in ("Final Curated Mask", active_method):
+            if cand and cand in loaded_seg:
+                chosen_name = cand
+                break
+        if chosen_name is None:
+            chosen_name = next(iter(loaded_seg))
+
+        chosen = loaded_seg[chosen_name]
+        mask_channels: list = []
+        if chosen.get("nuclear") is not None:
+            mask_channels.append(chosen["nuclear"])
+            if chosen.get("cytoplasm") is not None:
+                mask_channels.append(chosen["cytoplasm"])
+        elif chosen.get("cytoplasm") is not None:
+            mask_channels.append(chosen["cytoplasm"])
+
+        return mask_channels, loaded_seg
+
     # On-load: build napari layers
 
     def _on_samples_loaded(
@@ -443,9 +547,25 @@ class MultiSampleService:
     ) -> None:
         ctx = self.ctx
 
-        for (sample_name, img_data, mask_channels, sub_df, ref_col_text, raw) in loaded_results:
+        for item in loaded_results:
+            if len(item) >= 7:
+                (
+                    sample_name,
+                    img_data,
+                    mask_channels,
+                    sub_df,
+                    ref_col_text,
+                    raw,
+                    saved_seg_dict,
+                ) = item[:7]
+            else:
+                sample_name, img_data, mask_channels, sub_df, ref_col_text, raw = item[:6]
+                saved_seg_dict = {}
+
             ctx.state.resolved_dfs[sample_name] = sub_df
             ctx.state.multi_sample_images[sample_name] = raw
+            if saved_seg_dict:
+                ctx.state.batch_results.setdefault(sample_name, {}).update(saved_seg_dict)
             sample_layers = []
             sample_h, sample_w = 2000, 2000
 
@@ -495,9 +615,17 @@ class MultiSampleService:
                         lname = f"Segmentation Ch{i}"
                         seg_opacity = 0.5
                     seg_lyr = ctx.viewer.add_labels(
-                        m_chan, name=lname, opacity=seg_opacity,
-                        visible=(i == 0), scale=(scale_val, scale_val),
-                        metadata={"sample_name": sample_name, "segmentation_name": lname, "layer_type": "segmentation"},
+                        m_chan,
+                        name=lname,
+                        opacity=seg_opacity,
+                        visible=(i == 0),
+                        scale=(scale_val, scale_val),
+                        metadata={
+                            "sample_name": sample_name,
+                            "segmentation_name": lname,
+                            "base_name": lname,
+                            "layer_type": "segmentation",
+                        },
                     )
                     try:
                         seg_lyr.contour = 0
@@ -516,6 +644,14 @@ class MultiSampleService:
                     if not has_seg_legend:
                         ctx.legend_widget.add_ref_row(seg_lyr, lname, "#888888")
                         self._added_master_legends.add(lname)
+                    elif hasattr(ctx.legend_widget, "register_sample_mask_layer"):
+                        ctx.legend_widget.register_sample_mask_layer(
+                            sample_name,
+                            seg_lyr,
+                            lname,
+                            "#888888",
+                            layer_type="labels",
+                        )
 
                 if ctx.state.current_mask is None:
                     ctx.state.cytoplasm_mask = (
@@ -527,9 +663,16 @@ class MultiSampleService:
             if not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
                 coords = sub_df[["Pos_Y", "Pos_X"]].values
                 pts = ctx.viewer.add_points(
-                    coords, name="Centroids", size=5,
-                    visible=True, scale=(scale_val, scale_val),
-                    metadata={"sample_name": sample_name, "layer_type": "centroids"},
+                    coords,
+                    name="Centroids",
+                    size=5,
+                    visible=True,
+                    scale=(scale_val, scale_val),
+                    metadata={
+                        "sample_name": sample_name,
+                        "base_name": "Centroids",
+                        "layer_type": "centroids",
+                    },
                 )
                 pts.face_color = "white"
                 sample_layers.append(pts)
@@ -543,6 +686,14 @@ class MultiSampleService:
                 if not has_centroid_legend:
                     ctx.legend_widget.add_ref_row(pts, "Centroids", "#FFFFFF", layer_type="points")
                     self._added_master_legends.add("Centroids")
+                elif hasattr(ctx.legend_widget, "register_sample_mask_layer"):
+                    ctx.legend_widget.register_sample_mask_layer(
+                        sample_name,
+                        pts,
+                        "Centroids",
+                        "#FFFFFF",
+                        layer_type="points",
+                    )
 
             # Cell type overlays
             if not sub_df.empty and mask_channels:
@@ -620,11 +771,16 @@ class MultiSampleService:
                 text={"string": "{name}", "color": "white",
                       "size": 12, "anchor": "upper_left"},
                 scale=(scale_val, scale_val),
-                metadata={"sample_name": sample_name, "layer_type": "bounds"},
+                metadata={
+                    "sample_name": sample_name,
+                    "layer_type": "bounds",
+                    "base_name": "Sample Bounds",
+                },
             )
             ctx.legend_widget.add_ref_row(
                 bbox_lyr, bbox_name, "yellow", layer_type="shapes"
             )
+            self._register_layer(bbox_lyr, "Sample Bounds")
             sample_layers.append(bbox_lyr)
             ctx.state.sample_layers_map[sample_name] = sample_layers
 
@@ -644,6 +800,11 @@ class MultiSampleService:
                 self._try_load_saved_boundary(
                     sample_name, boundary_path, mask_channels, scale_val, sample_layers
                 )
+
+        if getattr(ctx.state, "channel_groups", None) and hasattr(
+            ctx.legend_widget, "set_channel_groups"
+        ):
+            ctx.legend_widget.set_channel_groups(ctx.state.channel_groups, emit=False)
 
         # Align and finalise
         self._finalize_canvas(target_sample_names)
@@ -764,6 +925,9 @@ class MultiSampleService:
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             all_s = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else []
             ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=[])
+        sync_fn = getattr(ctx, "sync_welcome_overlay", None)
+        if callable(sync_fn):
+            sync_fn()
 
     # Finalise canvas
 
@@ -834,11 +998,16 @@ class MultiSampleService:
                 [hull_verts], shape_type="polygon", name=lname,
                 edge_width=2, edge_color="white", face_color="white",
                 opacity=0.5, scale=(scale_val, scale_val),
-                metadata={"sample_name": sample_name, "layer_type": "tissue_boundary"},
+                metadata={
+                    "sample_name": sample_name,
+                    "layer_type": "tissue_boundary",
+                    "base_name": "Tissue Boundaries",
+                },
             )
             if bounds_lyr is not None:
                 t_lyr.translate = bounds_lyr.translate
             ctx.legend_widget.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
+            self._register_layer(t_lyr, "Tissue Boundaries")
             if t_lyr not in sample_layers:
                 sample_layers.append(t_lyr)
 
@@ -861,7 +1030,166 @@ class MultiSampleService:
         except Exception as exc:
             log_warn("IRIS-Viewer", "Boundary", f"Failed to load boundary for {sample_name}: {exc}")
 
+    # Zoom to Sample
+
+    def zoom_to_sample(self, sample_name: str) -> bool:
+        """Center and zoom the Napari camera onto *sample_name*'s world bounding box."""
+        ctx = self.ctx
+        viewer = getattr(ctx, "viewer", None)
+        if viewer is None or not sample_name:
+            return False
+
+        scale_val = 1.0
+        cw = getattr(ctx, "control_widget", None)
+        if cw is not None and hasattr(cw, "spin_scale"):
+            try:
+                val = float(cw.spin_scale.value())
+                if val > 0:
+                    scale_val = val
+            except Exception:
+                pass
+
+        bounds_lyr = None
+        for lyr in getattr(viewer, "layers", []):
+            if getattr(lyr, "name", "") == f"Bounds - {sample_name}" or (
+                get_layer_type(lyr) == "bounds"
+                and get_layer_sample_name(lyr) == sample_name
+            ):
+                bounds_lyr = lyr
+                break
+
+        sample_layers = list(
+            getattr(ctx.state, "sample_layers_map", {}).get(sample_name, [])
+        )
+        if bounds_lyr is None:
+            for lyr in sample_layers:
+                if getattr(lyr, "name", "") == f"Bounds - {sample_name}" or (
+                    get_layer_type(lyr) == "bounds"
+                    and get_layer_sample_name(lyr) == sample_name
+                ):
+                    bounds_lyr = lyr
+                    break
+
+        y_min = x_min = y_max = x_max = None
+
+        if bounds_lyr is not None and getattr(bounds_lyr, "data", None):
+            try:
+                pts = np.asarray(bounds_lyr.data[0], dtype=float)
+                if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                    sc = tuple(getattr(bounds_lyr, "scale", (scale_val, scale_val)))
+                    tr = tuple(getattr(bounds_lyr, "translate", (0.0, 0.0)))
+                    sy = float(sc[-2]) if len(sc) >= 2 else scale_val
+                    sx = float(sc[-1]) if len(sc) >= 2 else scale_val
+                    ty = float(tr[-2]) if len(tr) >= 2 else 0.0
+                    tx = float(tr[-1]) if len(tr) >= 2 else 0.0
+                    y_min = float(np.min(pts[:, -2])) * sy + ty
+                    y_max = float(np.max(pts[:, -2])) * sy + ty
+                    x_min = float(np.min(pts[:, -1])) * sx + tx
+                    x_max = float(np.max(pts[:, -1])) * sx + tx
+            except Exception:
+                y_min = None
+
+        if y_min is None:
+            cand_layers = sample_layers or [
+                lyr
+                for lyr in getattr(viewer, "layers", [])
+                if get_layer_sample_name(lyr) == sample_name
+            ]
+            for lyr in cand_layers:
+                ext = getattr(getattr(lyr, "extent", None), "world", None)
+                if ext is not None:
+                    try:
+                        ext_arr = np.asarray(ext, dtype=float)
+                        if ext_arr.shape[0] == 2 and ext_arr.shape[1] >= 2:
+                            ly0, lx0 = float(ext_arr[0, -2]), float(ext_arr[0, -1])
+                            ly1, lx1 = float(ext_arr[1, -2]), float(ext_arr[1, -1])
+                            if ly1 > ly0 and lx1 > lx0:
+                                y_min = ly0 if y_min is None else min(y_min, ly0)
+                                x_min = lx0 if x_min is None else min(x_min, lx0)
+                                y_max = ly1 if y_max is None else max(y_max, ly1)
+                                x_max = lx1 if x_max is None else max(x_max, lx1)
+                                continue
+                    except Exception:
+                        pass
+                data = getattr(lyr, "data", None)
+                shape = getattr(data, "shape", None) if data is not None else None
+                if shape is not None and len(shape) >= 2:
+                    h, w = float(shape[-2]), float(shape[-1])
+                    sc = tuple(getattr(lyr, "scale", (scale_val, scale_val)))
+                    tr = tuple(getattr(lyr, "translate", (0.0, 0.0)))
+                    sy = float(sc[-2]) if len(sc) >= 2 else scale_val
+                    sx = float(sc[-1]) if len(sc) >= 2 else scale_val
+                    ty = float(tr[-2]) if len(tr) >= 2 else 0.0
+                    tx = float(tr[-1]) if len(tr) >= 2 else 0.0
+                    ly0, lx0 = ty, tx
+                    ly1, lx1 = ty + h * sy, tx + w * sx
+                    y_min = ly0 if y_min is None else min(y_min, ly0)
+                    x_min = lx0 if x_min is None else min(x_min, lx0)
+                    y_max = ly1 if y_max is None else max(y_max, ly1)
+                    x_max = lx1 if x_max is None else max(x_max, lx1)
+
+        if y_min is None or x_min is None or y_max is None or x_max is None:
+            return False
+
+        cy_w = (y_min + y_max) / 2.0
+        cx_w = (x_min + x_max) / 2.0
+        box_h = max(1.0, y_max - y_min)
+        box_w = max(1.0, x_max - x_min)
+
+        cam = getattr(viewer, "camera", None)
+        if cam is None:
+            return False
+
+        try:
+            old_center = getattr(cam, "center", None)
+            if old_center is not None and len(old_center) >= 3:
+                prefix = tuple(float(v) for v in old_center[:-2])
+                cam.center = prefix + (cy_w, cx_w)
+            else:
+                cam.center = (cy_w, cx_w)
+        except Exception:
+            return False
+
+        canvas_w = canvas_h = None
+        try:
+            qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+            canvas = getattr(qt_viewer, "canvas", None)
+            size = getattr(canvas, "size", None)
+            if size is not None and len(size) >= 2:
+                canvas_w, canvas_h = float(size[0]), float(size[1])
+            if (not canvas_w or not canvas_h) and canvas is not None:
+                native = getattr(canvas, "native", None)
+                if native is not None and native.width() > 0 and native.height() > 0:
+                    canvas_w = float(native.width())
+                    canvas_h = float(native.height())
+        except Exception:
+            pass
+
+        if canvas_w and canvas_h and canvas_w > 0 and canvas_h > 0:
+            zoom = 0.85 * min(canvas_h / box_h, canvas_w / box_w)
+        else:
+            zoom = 600.0 / max(box_h, box_w)
+
+        try:
+            cam.zoom = max(0.01, float(zoom))
+        except Exception:
+            pass
+
+        return True
+
     # Layer registration & sync
+
+    @staticmethod
+    def _matches_base_name(layer: Any, base_name: str) -> bool:
+        lb = get_layer_base_name(layer)
+        if lb == base_name:
+            return True
+        lname = getattr(layer, "name", "")
+        if base_name == "Sample Bounds":
+            return get_layer_type(layer) == "bounds" or lname.startswith("Bounds - ")
+        if base_name == "Tissue Boundaries":
+            return get_layer_type(layer) == "tissue_boundary" or lname.startswith("Boundary - ")
+        return False
 
     def _register_layer(self, layer, base_name: str) -> None:
         """Attach visibility / colormap / opacity / contrast sync callbacks."""
@@ -893,16 +1221,15 @@ class MultiSampleService:
 
         @layer.events.visible.connect
         def _vis(event):
-            if self._syncing_visibility:
+            if self._syncing_visibility or getattr(self, "_suppress_global_vis_sync", False):
                 return
             self._syncing_visibility = True
             try:
                 is_vis = layer.visible
                 settings.setdefault(base_name, {})["visible"] = is_vis
-                for l in ctx.viewer.layers:
-                    lb = get_layer_base_name(l)
-                    if lb == base_name and l.visible != is_vis:
-                        l.visible = is_vis
+                for lyr in ctx.viewer.layers:
+                    if self._matches_base_name(lyr, base_name) and lyr.visible != is_vis:
+                        lyr.visible = is_vis
                 self._sync_legend_checkbox(base_name, is_vis)
             finally:
                 self._syncing_visibility = False
@@ -928,10 +1255,13 @@ class MultiSampleService:
                             self.DEFAULT_COLORS[base_name.upper()] = hex_c
                     except Exception:
                         pass
-                    for l in ctx.viewer.layers:
-                        lb = get_layer_base_name(l)
-                        if lb == base_name and l is not layer and hasattr(l, "colormap"):
-                            l.colormap = cmap
+                    for lyr in ctx.viewer.layers:
+                        if (
+                            self._matches_base_name(lyr, base_name)
+                            and lyr is not layer
+                            and hasattr(lyr, "colormap")
+                        ):
+                            lyr.colormap = cmap
                 finally:
                     self._syncing_colormap = False
 
@@ -944,10 +1274,9 @@ class MultiSampleService:
                 try:
                     op = layer.opacity
                     settings.setdefault(base_name, {})["opacity"] = op
-                    for l in ctx.viewer.layers:
-                        lb = get_layer_base_name(l)
-                        if lb == base_name and l is not layer:
-                            l.opacity = op
+                    for lyr in ctx.viewer.layers:
+                        if self._matches_base_name(lyr, base_name) and lyr is not layer:
+                            lyr.opacity = op
                 finally:
                     self._syncing_opacity = False
 
@@ -960,10 +1289,13 @@ class MultiSampleService:
                 try:
                     clims = layer.contrast_limits
                     settings.setdefault(base_name, {})["contrast_limits"] = clims
-                    for l in ctx.viewer.layers:
-                        lb = get_layer_base_name(l)
-                        if lb == base_name and l is not layer and hasattr(l, "contrast_limits"):
-                            l.contrast_limits = clims
+                    for lyr in ctx.viewer.layers:
+                        if (
+                            self._matches_base_name(lyr, base_name)
+                            and lyr is not layer
+                            and hasattr(lyr, "contrast_limits")
+                        ):
+                            lyr.contrast_limits = clims
                 except Exception:
                     pass
                 finally:
@@ -972,6 +1304,7 @@ class MultiSampleService:
     def _sync_legend_checkbox(self, base_name: str, is_vis: bool) -> None:
         lw = self.ctx.legend_widget
         for r_list in [
+            getattr(lw, "seg_rows", []),
             getattr(lw, "ref_rows", []),
             getattr(lw, "ref_ct_rows", []),
             getattr(lw, "cn_rows", []),
