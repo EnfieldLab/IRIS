@@ -1833,13 +1833,46 @@ class ViewerLegendWidget(QWidget):
             if row.checkbox.checkState() != state:
                 row.set_check_state_silent(state)
 
+    @staticmethod
+    def _set_layer_selection_scope(layer: Any, scope: str) -> None:
+        """Record whether a mask layer was last toggled globally or per-sample."""
+        if layer is None:
+            return
+        meta = getattr(layer, "metadata", None)
+        if isinstance(meta, dict):
+            meta["selection_scope"] = scope
+        elif meta is None:
+            try:
+                layer.metadata = {"selection_scope": scope}
+            except Exception:
+                pass
+
+    def _refresh_canvas_legend_if_present(self) -> None:
+        """Refresh the attached on-canvas legend overlay when present."""
+        cw = getattr(getattr(self, "ctx", None), "control_widget", None)
+        if cw is None:
+            return
+        seen_ids: set[int] = set()
+        for attr in ("custom_legend", "canvas_legend", "legend_overlay"):
+            overlay = getattr(cw, attr, None)
+            if overlay is None or id(overlay) in seen_ids:
+                continue
+            seen_ids.add(id(overlay))
+            if hasattr(overlay, "refresh"):
+                overlay.refresh()
+            elif hasattr(overlay, "_update_legend"):
+                overlay._update_legend()
+
     def _on_tier1_seg_toggled(self, global_name: str, is_vis: bool) -> None:
         if self._syncing_seg_vis:
             return
         self._syncing_seg_vis = True
         try:
             vis = bool(is_vis)
-            for lyr in self._find_matching_global_layers(global_name):
+            matched = self._find_matching_global_layers(global_name)
+            for lyr in matched:
+                self._set_layer_selection_scope(lyr, "global")
+            for lyr in matched:
                 if hasattr(lyr, "visible"):
                     lyr.visible = vis
             for sg in self.sample_group_widgets.values():
@@ -1848,6 +1881,7 @@ class ViewerLegendWidget(QWidget):
                         child_row.set_checked_silent(vis)
                 sg.refresh_master_state()
             self._refresh_tier1_seg_checkboxes(only_name=global_name)
+            self._refresh_canvas_legend_if_present()
         finally:
             self._syncing_seg_vis = False
 
@@ -1863,25 +1897,39 @@ class ViewerLegendWidget(QWidget):
             if ms is not None:
                 ms._suppress_global_vis_sync = True
             vis = bool(is_vis)
-            for lyr in self._find_sample_layers_for_display(sample_name, display_name):
+            sample_layers = self._find_sample_layers_for_display(sample_name, display_name)
+            global_name = _resolve_seg_global_name(
+                sample_layers[0] if sample_layers else None,
+                display_name,
+            )
+            for lyr in self._find_matching_global_layers(global_name):
+                self._set_layer_selection_scope(lyr, "sample")
+            for lyr in sample_layers:
+                self._set_layer_selection_scope(lyr, "sample")
+            for lyr in sample_layers:
                 if hasattr(lyr, "visible"):
                     lyr.visible = vis
             sg = self.sample_group_widgets.get(sample_name)
             if sg is not None:
                 sg.refresh_master_state()
             self._refresh_tier1_seg_checkboxes()
+            self._refresh_canvas_legend_if_present()
         finally:
             if ms is not None:
                 ms._suppress_global_vis_sync = prev_suppress
             self._syncing_seg_vis = False
 
     def _set_samples_visibility_impl(
-        self, sample_names: Sequence[str], visible: bool
+        self,
+        sample_names: Sequence[str],
+        visible: bool,
+        *,
+        selection_scope: Optional[str] = None,
     ) -> None:
         if self._syncing_seg_vis:
             return
         targets = [sn for sn in sample_names if sn in self.sample_group_widgets]
-        if not targets:
+        if not targets and selection_scope != "global":
             return
         self._syncing_seg_vis = True
         ms = getattr(getattr(self, "ctx", None), "multi_sample_svc", None)
@@ -1891,17 +1939,24 @@ class ViewerLegendWidget(QWidget):
                 ms._suppress_global_vis_sync = True
             vis = bool(visible)
             target_set = set(targets)
+            layers_to_toggle: List[Any] = []
+            seen_ids: set[int] = set()
+
+            def _queue_layer(lyr: Any) -> None:
+                if lyr is None or id(lyr) in seen_ids:
+                    return
+                seen_ids.add(id(lyr))
+                layers_to_toggle.append(lyr)
+
             for sample_name in targets:
                 sg = self.sample_group_widgets[sample_name]
                 for disp_name, child_row in sg.child_rows.items():
                     for lyr in sg.child_layers.get(disp_name, []):
-                        if lyr is not None and hasattr(lyr, "visible"):
-                            lyr.visible = vis
-                    bound_lyr = getattr(child_row, "_bound_layer", None)
-                    if bound_lyr is not None and hasattr(bound_lyr, "visible"):
-                        bound_lyr.visible = vis
+                        _queue_layer(lyr)
+                    _queue_layer(getattr(child_row, "_bound_layer", None))
                     child_row.set_checked_silent(vis)
                 sg.refresh_master_state()
+
             # Also catch any sample-tagged mask/bounds/boundary layers in viewer
             if self.viewer is not None:
                 for lyr in getattr(self.viewer, "layers", []):
@@ -1909,20 +1964,40 @@ class ViewerLegendWidget(QWidget):
                     if l_type in ("channel", "phenotype"):
                         continue
                     l_sn, _ = _resolve_seg_sample_info(lyr, getattr(lyr, "name", ""))
-                    if l_sn in target_set and hasattr(lyr, "visible"):
-                        lyr.visible = vis
+                    if l_sn in target_set:
+                        _queue_layer(lyr)
+
+            if selection_scope == "global":
+                for lyr in self._iter_all_seg_layers():
+                    if get_layer_type(lyr) not in ("channel", "phenotype"):
+                        self._set_layer_selection_scope(lyr, "global")
+            elif selection_scope:
+                for lyr in layers_to_toggle:
+                    self._set_layer_selection_scope(lyr, selection_scope)
+
+            for lyr in layers_to_toggle:
+                if hasattr(lyr, "visible"):
+                    lyr.visible = vis
+
             self._refresh_tier1_seg_checkboxes()
+            self._refresh_canvas_legend_if_present()
         finally:
             if ms is not None:
                 ms._suppress_global_vis_sync = prev_suppress
             self._syncing_seg_vis = False
 
     def _on_sample_master_toggled(self, sample_name: str, is_vis: bool) -> None:
-        self._set_samples_visibility_impl([sample_name], is_vis)
+        self._set_samples_visibility_impl(
+            [sample_name], is_vis, selection_scope="sample"
+        )
 
     def set_all_samples_visibility(self, visible: bool) -> None:
         """Set visibility of all per-sample segmentation/reference layers and sync UI."""
-        self._set_samples_visibility_impl(list(self.sample_group_widgets.keys()), visible)
+        self._set_samples_visibility_impl(
+            list(self.sample_group_widgets.keys()),
+            visible,
+            selection_scope="global",
+        )
 
     def _on_seg_color_changed(
         self, global_name: str, hex_c: str, cur_type: str
@@ -1936,6 +2011,7 @@ class ViewerLegendWidget(QWidget):
             for disp_name, child_row in sg.child_rows.items():
                 if _resolve_seg_global_name(child_row._bound_layer, disp_name) == global_name:
                     child_row.update_swatch_display(hex_c)
+        self._refresh_canvas_legend_if_present()
 
     @staticmethod
     def _apply_seg_layer_color(target_layer: Any, hex_c: str, cur_type: str) -> None:
@@ -1954,10 +2030,11 @@ class ViewerLegendWidget(QWidget):
         self,
         layer: Any,
         global_name: str,
-        initial_color: str,
+        initial_color: Optional[str] = "#888888",
         layer_type: str = "labels",
     ) -> ViewerLegendRow:
         self.seg_group.show()
+        resolved_color = initial_color or "#888888"
         if layer is not None:
             tracked = self._global_seg_layers.setdefault(global_name, [])
             if all(lyr is not layer for lyr in tracked):
@@ -1971,6 +2048,8 @@ class ViewerLegendWidget(QWidget):
                     existing._bound_layer = layer
                 if initial_color:
                     existing.update_swatch_display(initial_color)
+                elif not existing.hex_color:
+                    existing.update_swatch_display(resolved_color)
                 if layer_type == "shapes":
                     self._wire_shapes_click(existing)
                 self._refresh_tier1_seg_checkboxes(only_name=global_name)
@@ -1981,7 +2060,7 @@ class ViewerLegendWidget(QWidget):
         )
         row = ViewerLegendRow(
             global_name,
-            initial_color,
+            resolved_color,
             initial_visible=initial_vis,
             tristate=True,
         )
@@ -2009,18 +2088,21 @@ class ViewerLegendWidget(QWidget):
         sample_name: str,
         layer: Any,
         display_name: str,
-        color: str,
+        color: Optional[str] = "#888888",
         layer_type: str = "labels",
     ) -> None:
         """Register a per-sample mask/bounds/boundary layer in Tier 2 (collapsed) and Tier 1."""
         clean_sample = str(sample_name or "").strip()
         if not clean_sample:
             return
+        resolved_color = color or "#888888"
         self.seg_group.show()
         self.sample_masks_section.show()
 
         global_name = _resolve_seg_global_name(layer, display_name)
-        self._upsert_tier1_seg_row(layer, global_name, color, layer_type=layer_type)
+        self._upsert_tier1_seg_row(
+            layer, global_name, resolved_color, layer_type=layer_type
+        )
 
         if clean_sample not in self.sample_group_widgets:
             sg = _SampleMaskGroupWidget(
@@ -2051,11 +2133,13 @@ class ViewerLegendWidget(QWidget):
                 child_row._bound_layer = layer
             if color:
                 child_row.update_swatch_display(color)
+            elif not child_row.hex_color:
+                child_row.update_swatch_display(resolved_color)
             if layer is not None and hasattr(layer, "visible"):
                 child_row.set_checked_silent(initial_vis)
         else:
             child_row = ViewerLegendRow(
-                display_name, color, initial_visible=initial_vis
+                display_name, resolved_color, initial_visible=initial_vis
             )
             child_row._layer_type = layer_type
             child_row._bound_layer = layer
@@ -2091,23 +2175,39 @@ class ViewerLegendWidget(QWidget):
         self,
         layer: Any,
         name: str,
-        initial_color: str,
+        initial_color: Optional[str] = "#888888",
         layer_type: str = "labels",
     ) -> None:
         """Add a single-cell segmentation mask or ROI entry to the segmentation section."""
+        resolved_color = initial_color or "#888888"
         global_name = _resolve_seg_global_name(layer, name)
-        self._upsert_tier1_seg_row(layer, global_name, initial_color, layer_type=layer_type)
+        self._upsert_tier1_seg_row(
+            layer, global_name, resolved_color, layer_type=layer_type
+        )
         sample_name, display_name = _resolve_seg_sample_info(layer, name)
         if sample_name:
             self.register_sample_mask_layer(
-                sample_name, layer, display_name, initial_color, layer_type=layer_type
+                sample_name,
+                layer,
+                display_name,
+                resolved_color,
+                layer_type=layer_type,
             )
 
     def add_ref_row(
-        self, layer: Any, name: str, initial_color: str, layer_type: str = "labels"
+        self,
+        layer: Any,
+        name: str,
+        initial_color: Optional[str] = "#888888",
+        layer_type: str = "labels",
     ) -> None:
         """Add a segmentation/reference/bounds/boundary row to the segmentation section."""
-        self.add_segmentation_row(layer, name, initial_color, layer_type=layer_type)
+        self.add_segmentation_row(
+            layer,
+            name,
+            initial_color or "#888888",
+            layer_type=layer_type,
+        )
 
     # ------------------------------------------------------------------
     # Generic Group Rows (Disagreement & QC, Phenotypes, Neighborhoods)

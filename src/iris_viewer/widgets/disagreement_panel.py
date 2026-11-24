@@ -7,7 +7,8 @@ flickering, and KPI metrics.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import math
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -38,7 +39,11 @@ from qtpy.QtWidgets import (
 )
 from skimage.measure import find_contours
 
-from iris_viewer.engine.curation import FINAL_CURATED_MASK_NAME, NO_CELL_CHOICE
+from iris_viewer.engine.curation import (
+    FINAL_CURATED_MASK_NAME,
+    MANUAL_CELL_CHOICE,
+    NO_CELL_CHOICE,
+)
 from iris_viewer.engine.disagreement import (
     FALLBACK_PATCH_CHANNEL_COLORS,
     METHOD_QC_COLORS,
@@ -360,19 +365,482 @@ def build_keep_button_stylesheet(
     )
 
 
+MANUAL_CONTOUR_COLOR = "#34C759"
+MANUAL_DECISION_PREFIX = MANUAL_CELL_CHOICE
+
+
 def _is_editable_input_focused() -> bool:
     """Return True only when an editable text or spin widget holds keyboard focus."""
     focus_w = QApplication.focusWidget()
     return isinstance(focus_w, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
 
 
-def _is_hotspot_shortcut_key(key: int, text: str = "") -> bool:
-    """Return True when *key* / *text* maps to [0..9] or [Space] hotspot shortcuts."""
+def _is_hotspot_shortcut_key(
+    key: int, text: str = "", *, draw_mode: bool = False
+) -> bool:
+    """Return True when *key* / *text* maps to hotspot curation or draw shortcuts."""
     if Qt.Key_0 <= key <= Qt.Key_9 or key == Qt.Key_Space:
+        return True
+    if key == Qt.Key_D or (len(text) == 1 and text.lower() == "d"):
         return True
     if len(text) == 1 and text in "0123456789":
         return True
+    if draw_mode and key in (
+        Qt.Key_Return,
+        Qt.Key_Enter,
+        Qt.Key_Backspace,
+        Qt.Key_Delete,
+        Qt.Key_Escape,
+    ):
+        return True
     return False
+
+
+def extract_saved_manual_polygons(curated: Any, rid: Optional[int]) -> List[np.ndarray]:
+    """Extract global (N, 2) manual polygon arrays saved for *rid* when decision is Manual."""
+    if curated is None or rid is None:
+        return []
+    decisions = getattr(curated, "region_decisions", None)
+    if isinstance(decisions, dict):
+        dec = decisions.get(rid)
+        if not (isinstance(dec, str) and dec.startswith(MANUAL_DECISION_PREFIX)):
+            return []
+    manual_map = getattr(curated, "manual_region_masks", None)
+    if not isinstance(manual_map, dict):
+        return []
+    entry = manual_map.get(rid)
+    if entry is None:
+        return []
+    raw_polys = (
+        entry.get("polygons_yx") or entry.get("polygons") or []
+        if isinstance(entry, dict)
+        else entry
+    )
+    if not isinstance(raw_polys, (list, tuple)):
+        return []
+    out: List[np.ndarray] = []
+    for p in raw_polys:
+        arr = np.asarray(p, dtype=float)
+        if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2:
+            out.append(arr[:, -2:])
+    return out
+
+
+class ManualPolygonDrawer:
+    """Interactive freehand lasso & click-by-click polygon controller for patch canvases."""
+
+    def __init__(
+        self,
+        canvas: Any,
+        on_state_changed: Callable[[], None],
+    ) -> None:
+        self.canvas = canvas
+        self.on_state_changed = on_state_changed
+        self.active: bool = False
+        self.hotspot_rid: Optional[int] = None
+        self.last_patch_bounds: Optional[Tuple[int, int, int, int]] = None
+        self.completed_polys: List[np.ndarray] = []
+        self.active_vertices: List[Tuple[float, float]] = []
+        self.overlay_axes: List[Any] = []
+        self.overlay_artists: List[Any] = []
+        self._saved_global_polys: List[np.ndarray] = []
+        self._is_dragging: bool = False
+        self._drag_moved: bool = False
+        self._press_px: Optional[Tuple[float, float]] = None
+        self._press_yx: Optional[Tuple[float, float]] = None
+        self._drag_ax: Any = None
+        self._pre_drag_vertex_count: int = 0
+        self._mpl_cids: List[int] = []
+
+    def bind_canvas_events(self) -> None:
+        """Connect Matplotlib press/motion/release events on the hosted canvas."""
+        if self.canvas is None or self._mpl_cids:
+            return
+        self._mpl_cids = [
+            self.canvas.mpl_connect("button_press_event", self.on_press),
+            self.canvas.mpl_connect("motion_notify_event", self.on_motion),
+            self.canvas.mpl_connect("button_release_event", self.on_release),
+        ]
+
+    def sync_hotspot(self, rid: Optional[int]) -> bool:
+        """Clear transient draw state if *rid* changed; return True when changed."""
+        if rid == self.hotspot_rid:
+            return False
+        self.hotspot_rid = rid
+        self.set_active(False, clear_on_disable=True, redraw=False)
+        return True
+
+    def clear_draft(self) -> None:
+        """Clear in-progress polygons, vertices, and drag flags."""
+        self.completed_polys.clear()
+        self.active_vertices.clear()
+        self._is_dragging = False
+        self._drag_moved = False
+        self._press_px = None
+        self._press_yx = None
+        self._drag_ax = None
+        self._pre_drag_vertex_count = 0
+
+    def set_active(
+        self,
+        enabled: bool,
+        *,
+        clear_on_disable: bool = True,
+        redraw: bool = True,
+    ) -> None:
+        """Enable or disable Draw Mode and update canvas cursor/overlays."""
+        self.active = bool(enabled)
+        self._is_dragging = False
+        self._drag_moved = False
+        self._press_px = None
+        self._press_yx = None
+        self._drag_ax = None
+        self._pre_drag_vertex_count = 0
+        if not self.active and clear_on_disable:
+            self.clear_draft()
+        if self.canvas is not None:
+            try:
+                if self.active:
+                    self.canvas.setCursor(Qt.CrossCursor)
+                else:
+                    self.canvas.unsetCursor()
+            except Exception:
+                pass
+        if redraw:
+            self.redraw_overlays(redraw_canvas=True)
+        self.on_state_changed()
+
+    def pending_polygon_count(self) -> int:
+        """Return count of completed polygons plus any closable (>=3) active polygon."""
+        return len(self.completed_polys) + (1 if len(self.active_vertices) >= 3 else 0)
+
+    def has_undoable_state(self) -> bool:
+        """Return True when at least one active vertex or completed polygon exists."""
+        return bool(self.active_vertices or self.completed_polys)
+
+    def close_active_polygon(self) -> bool:
+        """Close active vertex sequence into a completed polygon if it has >= 3 vertices."""
+        if len(self.active_vertices) < 3:
+            return False
+        poly = np.asarray(self.active_vertices, dtype=float)
+        self.completed_polys.append(poly)
+        self.active_vertices.clear()
+        return True
+
+    def undo(self) -> bool:
+        """Undo the last placed vertex, or last completed polygon if none active."""
+        if self.active_vertices:
+            self.active_vertices.pop()
+        elif self.completed_polys:
+            self.completed_polys.pop()
+        else:
+            return False
+        self.redraw_overlays(redraw_canvas=True)
+        self.on_state_changed()
+        return True
+
+    def collect_global_polygons(self) -> List[np.ndarray]:
+        """Close active polygon if valid and convert completed patch polys to global (y, x)."""
+        self.close_active_polygon()
+        if not self.completed_polys or self.last_patch_bounds is None:
+            return []
+        pr0, pc0, _pr1, _pc1 = self.last_patch_bounds
+        out: List[np.ndarray] = []
+        for poly in self.completed_polys:
+            arr = np.asarray(poly, dtype=float)
+            if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2:
+                out.append(
+                    np.column_stack([arr[:, 0] + float(pr0), arr[:, 1] + float(pc0)])
+                )
+        return out
+
+    def _extract_patch_yx(
+        self,
+        event: Any,
+        *,
+        target_ax: Any = None,
+        require_in_axes: bool = False,
+    ) -> Optional[Tuple[float, float]]:
+        if self.last_patch_bounds is None or event is None:
+            return None
+        pr0, pc0, pr1, pc1 = self.last_patch_bounds
+        patch_h = max(1, pr1 - pr0)
+        patch_w = max(1, pc1 - pc0)
+
+        if require_in_axes:
+            if event.inaxes is None or event.inaxes not in self.overlay_axes:
+                return None
+
+        if target_ax is not None and event.inaxes is not target_ax:
+            if event.x is not None and event.y is not None:
+                try:
+                    x_val, y_val = target_ax.transData.inverted().transform(
+                        (float(event.x), float(event.y))
+                    )
+                except Exception:
+                    return None
+            elif event.inaxes is None and event.xdata is not None and event.ydata is not None:
+                x_val, y_val = float(event.xdata), float(event.ydata)
+            else:
+                return None
+        else:
+            if event.xdata is None or event.ydata is None:
+                return None
+            x_val, y_val = float(event.xdata), float(event.ydata)
+
+        if not (math.isfinite(x_val) and math.isfinite(y_val)):
+            return None
+
+        y_clamped = float(np.clip(y_val, 0.0, max(0.0, float(patch_h) - 0.51)))
+        x_clamped = float(np.clip(x_val, 0.0, max(0.0, float(patch_w) - 0.51)))
+        return (y_clamped, x_clamped)
+
+    def on_press(self, event: Any) -> None:
+        if not self.active or self.last_patch_bounds is None or event is None:
+            return
+        btn = getattr(event, "button", None)
+        if btn == 3:
+            if self.close_active_polygon():
+                self.redraw_overlays(redraw_canvas=True)
+                self.on_state_changed()
+            return
+        if btn != 1:
+            return
+
+        pt = self._extract_patch_yx(event, require_in_axes=True)
+        if pt is None:
+            return
+
+        if getattr(event, "dblclick", False):
+            self._is_dragging = False
+            self._drag_moved = False
+            self._drag_ax = None
+            if self.close_active_polygon():
+                self.redraw_overlays(redraw_canvas=True)
+                self.on_state_changed()
+            return
+
+        self._drag_ax = event.inaxes
+        self._is_dragging = True
+        self._drag_moved = False
+        self._pre_drag_vertex_count = len(self.active_vertices)
+        self._press_px = (
+            (float(event.x), float(event.y))
+            if event.x is not None and event.y is not None
+            else None
+        )
+        self._press_yx = pt
+        self.active_vertices.append(pt)
+        self.redraw_overlays(redraw_canvas=True)
+        self.on_state_changed()
+
+    def on_motion(self, event: Any) -> None:
+        if not self.active or not self._is_dragging or self.last_patch_bounds is None:
+            return
+        pt = self._extract_patch_yx(event, target_ax=self._drag_ax)
+        if pt is None:
+            return
+
+        if not self._drag_moved and self._press_yx is not None:
+            moved = False
+            if self._press_px is not None and event.x is not None and event.y is not None:
+                px_dist = math.hypot(
+                    float(event.x) - self._press_px[0],
+                    float(event.y) - self._press_px[1],
+                )
+                if px_dist > 0.0:
+                    moved = px_dist >= 5.0
+                else:
+                    moved = math.hypot(pt[0] - self._press_yx[0], pt[1] - self._press_yx[1]) >= 1.5
+            else:
+                moved = math.hypot(pt[0] - self._press_yx[0], pt[1] - self._press_yx[1]) >= 1.5
+            if moved:
+                self._drag_moved = True
+
+        if self._drag_moved:
+            if (
+                not self.active_vertices
+                or math.hypot(
+                    pt[0] - self.active_vertices[-1][0],
+                    pt[1] - self.active_vertices[-1][1],
+                )
+                >= 0.5
+            ):
+                self.active_vertices.append(pt)
+                self.redraw_overlays(redraw_canvas=True, use_idle=True)
+
+    def on_release(self, event: Any) -> None:
+        if not self.active or not self._is_dragging:
+            return
+        if self._drag_moved:
+            pt = self._extract_patch_yx(event, target_ax=self._drag_ax)
+            if pt is not None and (
+                not self.active_vertices
+                or math.hypot(
+                    pt[0] - self.active_vertices[-1][0],
+                    pt[1] - self.active_vertices[-1][1],
+                )
+                >= 0.5
+            ):
+                self.active_vertices.append(pt)
+            if len(self.active_vertices) >= 3:
+                self.close_active_polygon()
+            elif self._pre_drag_vertex_count == 0:
+                self.active_vertices.clear()
+
+        self._is_dragging = False
+        self._drag_moved = False
+        self._press_px = None
+        self._press_yx = None
+        self._drag_ax = None
+        self._pre_drag_vertex_count = 0
+        self.redraw_overlays(redraw_canvas=True)
+        self.on_state_changed()
+
+    def _clear_artists(self) -> None:
+        for artist in self.overlay_artists:
+            try:
+                artist.remove()
+            except Exception:
+                pass
+        self.overlay_artists.clear()
+
+    def redraw_overlays(
+        self,
+        axes: Optional[Sequence[Any]] = None,
+        saved_global_polys: Optional[Sequence[np.ndarray]] = None,
+        *,
+        redraw_canvas: bool = True,
+        use_idle: bool = False,
+    ) -> None:
+        """Render saved manual contours and live draft green contours on all patch axes."""
+        if axes is not None:
+            self.overlay_axes = list(axes)
+        if saved_global_polys is not None:
+            self._saved_global_polys = list(saved_global_polys)
+
+        self._clear_artists()
+        if not self.overlay_axes:
+            return
+
+        patch_saved: List[np.ndarray] = []
+        if self.last_patch_bounds is not None and self._saved_global_polys:
+            pr0, pc0, _pr1, _pc1 = self.last_patch_bounds
+            for gpoly in self._saved_global_polys:
+                arr = np.asarray(gpoly, dtype=float)
+                if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2:
+                    patch_saved.append(
+                        np.column_stack([arr[:, 0] - float(pr0), arr[:, 1] - float(pc0)])
+                    )
+
+        for ax in self.overlay_axes:
+            for spoly in patch_saved:
+                py = np.append(spoly[:, 0], spoly[0, 0])
+                px = np.append(spoly[:, 1], spoly[0, 1])
+                self.overlay_artists.extend(
+                    ax.plot(
+                        px,
+                        py,
+                        color=MANUAL_CONTOUR_COLOR,
+                        linewidth=2.0,
+                        linestyle="-",
+                        alpha=0.95,
+                        zorder=6,
+                    )
+                )
+                self.overlay_artists.extend(
+                    ax.fill(
+                        px,
+                        py,
+                        facecolor=MANUAL_CONTOUR_COLOR,
+                        alpha=0.18,
+                        edgecolor="none",
+                        zorder=5,
+                    )
+                )
+
+            for cpoly in self.completed_polys:
+                arr = np.asarray(cpoly, dtype=float)
+                if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2:
+                    py = np.append(arr[:, 0], arr[0, 0])
+                    px = np.append(arr[:, 1], arr[0, 1])
+                    self.overlay_artists.extend(
+                        ax.plot(
+                            px,
+                            py,
+                            color=MANUAL_CONTOUR_COLOR,
+                            linewidth=2.2,
+                            linestyle="-",
+                            alpha=0.98,
+                            zorder=8,
+                        )
+                    )
+                    self.overlay_artists.extend(
+                        ax.fill(
+                            px,
+                            py,
+                            facecolor=MANUAL_CONTOUR_COLOR,
+                            alpha=0.24,
+                            edgecolor="none",
+                            zorder=7,
+                        )
+                    )
+
+            if self.active_vertices:
+                pts = np.asarray(self.active_vertices, dtype=float)
+                if pts.shape[0] >= 2:
+                    self.overlay_artists.extend(
+                        ax.plot(
+                            pts[:, 1],
+                            pts[:, 0],
+                            color=MANUAL_CONTOUR_COLOR,
+                            linewidth=1.8,
+                            linestyle="--" if pts.shape[0] < 8 else "-",
+                            alpha=0.95,
+                            zorder=9,
+                        )
+                    )
+                    if pts.shape[0] <= 30:
+                        self.overlay_artists.extend(
+                            ax.plot(
+                                pts[:, 1],
+                                pts[:, 0],
+                                color=MANUAL_CONTOUR_COLOR,
+                                linestyle="None",
+                                marker="o",
+                                markersize=4.0,
+                                zorder=10,
+                            )
+                        )
+                    if pts.shape[0] >= 3:
+                        self.overlay_artists.extend(
+                            ax.fill(
+                                pts[:, 1],
+                                pts[:, 0],
+                                facecolor=MANUAL_CONTOUR_COLOR,
+                                alpha=0.14,
+                                edgecolor="none",
+                                zorder=7,
+                            )
+                        )
+                else:
+                    self.overlay_artists.extend(
+                        ax.plot(
+                            pts[:, 1],
+                            pts[:, 0],
+                            color=MANUAL_CONTOUR_COLOR,
+                            linestyle="None",
+                            marker="o",
+                            markersize=5.0,
+                            zorder=10,
+                        )
+                    )
+
+        if redraw_canvas and self.canvas is not None:
+            if use_idle and hasattr(self.canvas, "draw_idle"):
+                self.canvas.draw_idle()
+            else:
+                self.canvas.draw()
 
 
 def dispatch_hotspot_key(
@@ -412,6 +880,35 @@ def dispatch_hotspot_key(
         return False
 
     return False
+
+
+def rescale_length_spinbox(
+    spin: QDoubleSpinBox,
+    prev_eff: float,
+    new_eff: float,
+    calibrated: bool,
+    *,
+    base_min_px: float = 1.0,
+    base_max_px: float = 100.0,
+) -> None:
+    """Rescale a length spinbox between px and µm while preserving pixel-space bounds."""
+    ratio = new_eff / prev_eff if prev_eff > 0.0 else 1.0
+    cur_val = float(spin.value())
+    new_val = (cur_val * ratio) if abs(ratio - 1.0) > 1e-12 else cur_val
+    if not calibrated:
+        new_val = float(round(new_val))
+    min_val = round(base_min_px * new_eff, 2) if calibrated else float(base_min_px)
+    max_val = round(base_max_px * new_eff, 2) if calibrated else float(base_max_px)
+
+    spin.blockSignals(True)
+    try:
+        spin.setRange(min_val, max_val)
+        spin.setDecimals(2 if calibrated else 0)
+        spin.setSingleStep(0.5 if calibrated else 1.0)
+        spin.setSuffix(" µm" if calibrated else " px")
+        spin.setValue(max(min_val, min(max_val, new_val)))
+    finally:
+        spin.blockSignals(False)
 
 
 def build_marker_pill_widget(
@@ -485,6 +982,7 @@ class DisagreementPanelWidget(QWidget):
     hotspotKeepRequested = Signal(str, bool)
     resetCurationRequested = Signal()
     skipHotspotRequested = Signal()
+    hotspotManualPolygonsRequested = Signal(object, int, bool)
     curationStateChanged = Signal()
 
     CATEGORY_FILTERS = [
@@ -504,6 +1002,8 @@ class DisagreementPanelWidget(QWidget):
         super().__init__(parent)
         self.setStyleSheet(SHARED_DARK_THEME)
         self.ctx: Any = None
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
         self._methods: List[str] = []
         self._known_methods: List[str] = []
         self._qc_samples: List[str] = []
@@ -802,6 +1302,11 @@ class DisagreementPanelWidget(QWidget):
         self.canvas_mini_hotspot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.canvas_mini_hotspot.setMinimumHeight(185)
         self.canvas_mini_hotspot.setMaximumHeight(215)
+        self._manual_drawer = ManualPolygonDrawer(
+            self.canvas_mini_hotspot,
+            self._sync_manual_draw_toolbar_state,
+        )
+        self._manual_drawer.bind_canvas_events()
         gl.addWidget(self.canvas_mini_hotspot)
 
         # Compact Interactive Hotspot Method-Selection Bar
@@ -842,7 +1347,7 @@ class DisagreementPanelWidget(QWidget):
         self.btn_skip_hotspot.setMinimumHeight(24)
         self.btn_skip_hotspot.setFocusPolicy(Qt.NoFocus)
         self.btn_skip_hotspot.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_skip_hotspot.clicked.connect(lambda: self.skipHotspotRequested.emit())
+        self.btn_skip_hotspot.clicked.connect(self._on_skip_hotspot_clicked)
         hb_ctrl.addWidget(self.btn_skip_hotspot)
         hb_lyt.addLayout(hb_ctrl)
 
@@ -851,13 +1356,96 @@ class DisagreementPanelWidget(QWidget):
         self.hotspot_keep_grid.setSpacing(5)
         hb_lyt.addLayout(self.hotspot_keep_grid)
 
+        hb_bottom_row = QHBoxLayout()
+        hb_bottom_row.setSpacing(5)
         self.btn_keep_no_cell = QPushButton("[0] No Cell / Artifact")
         self.btn_keep_no_cell.setMinimumHeight(26)
         self.btn_keep_no_cell.setFocusPolicy(Qt.NoFocus)
         self.btn_keep_no_cell.clicked.connect(
             lambda _checked=False: self._on_hotspot_keep_method_clicked(NO_CELL_CHOICE)
         )
-        hb_lyt.addWidget(self.btn_keep_no_cell)
+        hb_bottom_row.addWidget(self.btn_keep_no_cell, 1)
+
+        self.btn_draw_manual_cell = QPushButton("[D] Draw Cell(s)")
+        self.btn_draw_manual_cell.setCheckable(True)
+        self.btn_draw_manual_cell.setMinimumHeight(26)
+        self.btn_draw_manual_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_draw_manual_cell.setToolTip(
+            "Draw manual cell contour(s) directly on the hotspot preview [D]"
+        )
+        self.btn_draw_manual_cell.toggled.connect(self._on_draw_manual_toggled)
+        hb_bottom_row.addWidget(self.btn_draw_manual_cell, 1)
+        hb_lyt.addLayout(hb_bottom_row)
+
+        self.manual_draw_toolbar = QFrame()
+        self.manual_draw_toolbar.setStyleSheet(
+            "QFrame { background-color: #16221c; border: 1px solid #2E6F4E; "
+            "border-radius: 5px; }"
+        )
+        md_lyt = QVBoxLayout(self.manual_draw_toolbar)
+        md_lyt.setContentsMargins(6, 5, 6, 5)
+        md_lyt.setSpacing(4)
+
+        md_top = QHBoxLayout()
+        md_top.setSpacing(6)
+        self.lbl_manual_draw_hint = QLabel("Drag lasso or click vertices")
+        self.lbl_manual_draw_hint.setStyleSheet(
+            "color: #B8E6C8; font-size: 10px; border: none; background-color: transparent;"
+        )
+        md_top.addWidget(self.lbl_manual_draw_hint, 1)
+
+        lbl_rad = QLabel("Cyto:")
+        lbl_rad.setStyleSheet(
+            "color: #D8E0E8; font-size: 10px; border: none; background-color: transparent;"
+        )
+        md_top.addWidget(lbl_rad)
+
+        self.spin_manual_cyto_radius = QDoubleSpinBox()
+        self.spin_manual_cyto_radius.setDecimals(0)
+        self.spin_manual_cyto_radius.setRange(1.0, 100.0)
+        self.spin_manual_cyto_radius.setSingleStep(1.0)
+        self.spin_manual_cyto_radius.setValue(5.0)
+        self.spin_manual_cyto_radius.setSuffix(" px")
+        self.spin_manual_cyto_radius.setFocusPolicy(Qt.ClickFocus)
+        self.spin_manual_cyto_radius.setToolTip(
+            "Cytoplasm dilation radius around drawn nuclear contour(s)"
+        )
+        self.spin_manual_cyto_radius.editingFinished.connect(
+            self.spin_manual_cyto_radius.clearFocus
+        )
+        md_top.addWidget(self.spin_manual_cyto_radius)
+        md_lyt.addLayout(md_top)
+
+        md_btns = QHBoxLayout()
+        md_btns.setSpacing(5)
+        self.btn_commit_manual_cells = QPushButton("Apply [Enter]")
+        self.btn_commit_manual_cells.setMinimumHeight(24)
+        self.btn_commit_manual_cells.setFocusPolicy(Qt.NoFocus)
+        self.btn_commit_manual_cells.setStyleSheet(
+            build_keep_button_stylesheet(MANUAL_CONTOUR_COLOR, active=True)
+        )
+        self.btn_commit_manual_cells.clicked.connect(self._on_commit_manual_cells_clicked)
+        md_btns.addWidget(self.btn_commit_manual_cells, 1)
+
+        self.btn_undo_manual_cell = QPushButton("Undo")
+        self.btn_undo_manual_cell.setMinimumHeight(24)
+        self.btn_undo_manual_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_undo_manual_cell.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_undo_manual_cell.setToolTip("Undo last vertex or polygon [Backspace]")
+        self.btn_undo_manual_cell.clicked.connect(self._on_undo_manual_clicked)
+        md_btns.addWidget(self.btn_undo_manual_cell)
+
+        self.btn_cancel_manual_draw = QPushButton("Cancel")
+        self.btn_cancel_manual_draw.setMinimumHeight(24)
+        self.btn_cancel_manual_draw.setFocusPolicy(Qt.NoFocus)
+        self.btn_cancel_manual_draw.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_cancel_manual_draw.setToolTip("Cancel manual draw mode [Esc]")
+        self.btn_cancel_manual_draw.clicked.connect(self._on_cancel_manual_draw_clicked)
+        md_btns.addWidget(self.btn_cancel_manual_draw)
+        md_lyt.addLayout(md_btns)
+
+        self.manual_draw_toolbar.setVisible(False)
+        hb_lyt.addWidget(self.manual_draw_toolbar)
 
         gl.addWidget(self.hotspot_curation_bar)
 
@@ -1196,7 +1784,103 @@ class DisagreementPanelWidget(QWidget):
         if method:
             self.applyCurationRoiRequested.emit(method)
 
+    @property
+    def _last_patch_bounds(self) -> Optional[Tuple[int, int, int, int]]:
+        return self._manual_drawer.last_patch_bounds
+
+    @_last_patch_bounds.setter
+    def _last_patch_bounds(self, value: Optional[Tuple[int, int, int, int]]) -> None:
+        self._manual_drawer.last_patch_bounds = value
+
+    @property
+    def _manual_completed_polys(self) -> List[np.ndarray]:
+        return self._manual_drawer.completed_polys
+
+    @_manual_completed_polys.setter
+    def _manual_completed_polys(self, value: List[np.ndarray]) -> None:
+        self._manual_drawer.completed_polys = list(value)
+
+    @property
+    def _manual_active_vertices(self) -> List[Tuple[float, float]]:
+        return self._manual_drawer.active_vertices
+
+    @_manual_active_vertices.setter
+    def _manual_active_vertices(self, value: List[Tuple[float, float]]) -> None:
+        self._manual_drawer.active_vertices = list(value)
+
+    def _set_manual_draw_mode(self, enabled: bool, *, clear: bool = True) -> None:
+        can_enable = bool(enabled) and (self._last_review_item is not None)
+        self.btn_draw_manual_cell.blockSignals(True)
+        self.btn_draw_manual_cell.setChecked(can_enable)
+        self.btn_draw_manual_cell.blockSignals(False)
+        self.manual_draw_toolbar.setVisible(can_enable)
+        self._manual_drawer.set_active(can_enable, clear_on_disable=clear, redraw=True)
+        self._refresh_hotspot_curation_bar()
+
+    def _sync_manual_draw_toolbar_state(self) -> None:
+        if not hasattr(self, "btn_commit_manual_cells"):
+            return
+        n_polys = self._manual_drawer.pending_polygon_count()
+        self.btn_commit_manual_cells.setText(
+            f"Apply ({n_polys}) [Enter]" if n_polys > 0 else "Apply [Enter]"
+        )
+        self.btn_commit_manual_cells.setEnabled(n_polys > 0)
+        self.btn_undo_manual_cell.setEnabled(self._manual_drawer.has_undoable_state())
+
+    def _on_draw_manual_toggled(self, checked: bool) -> None:
+        self._set_manual_draw_mode(bool(checked), clear=True)
+
+    def _on_undo_manual_clicked(self) -> None:
+        self._manual_drawer.undo()
+
+    def _on_cancel_manual_draw_clicked(self) -> None:
+        self._set_manual_draw_mode(False, clear=True)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Switch manual cyto dilation radius between px and µm units."""
+        safe_scale = (
+            float(scale_factor) if (scale_factor and float(scale_factor) > 0.0) else 1.0
+        )
+        prev_eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        new_cal = bool(calibrated)
+        new_eff = safe_scale if new_cal else 1.0
+        self._scale_factor = safe_scale
+        self._scale_calibrated = new_cal
+        rescale_length_spinbox(
+            self.spin_manual_cyto_radius,
+            prev_eff,
+            new_eff,
+            new_cal,
+            base_min_px=1.0,
+            base_max_px=100.0,
+        )
+
+    def _on_commit_manual_cells_clicked(self) -> None:
+        global_polys = self._manual_drawer.collect_global_polygons()
+        if not global_polys:
+            return
+        eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        radius = max(1, int(round(float(self.spin_manual_cyto_radius.value()) / eff)))
+        auto_adv = bool(self.chk_auto_advance.isChecked())
+        self._set_manual_draw_mode(False, clear=True)
+        self.hotspotManualPolygonsRequested.emit(global_polys, radius, auto_adv)
+
+    def _on_skip_hotspot_clicked(self) -> None:
+        if self._manual_drawer.active:
+            self._set_manual_draw_mode(False, clear=True)
+        self.skipHotspotRequested.emit()
+
     def _on_hotspot_keep_method_clicked(self, choice: str) -> None:
+        if self._manual_drawer.active:
+            self._set_manual_draw_mode(False, clear=True)
         self.hotspotKeepRequested.emit(choice, bool(self.chk_auto_advance.isChecked()))
 
     def _refresh_override_method_combo(self) -> None:
@@ -1276,6 +1960,22 @@ class DisagreementPanelWidget(QWidget):
             build_keep_button_stylesheet("#CC4444", active=is_no_cell, is_no_cell=True)
         )
         self.btn_keep_no_cell.setEnabled(item is not None)
+
+        is_manual = isinstance(decision, str) and decision.startswith(MANUAL_DECISION_PREFIX)
+        self.btn_draw_manual_cell.setText(
+            "[D] Draw Cell(s)" + (" [Picked]" if is_manual else "")
+        )
+        self.btn_draw_manual_cell.blockSignals(True)
+        self.btn_draw_manual_cell.setChecked(self._manual_drawer.active and item is not None)
+        self.btn_draw_manual_cell.blockSignals(False)
+        self.btn_draw_manual_cell.setStyleSheet(
+            build_keep_button_stylesheet(
+                MANUAL_CONTOUR_COLOR, active=(is_manual or self._manual_drawer.active)
+            )
+        )
+        self.btn_draw_manual_cell.setEnabled(item is not None)
+        self.manual_draw_toolbar.setVisible(self._manual_drawer.active and item is not None)
+        self._sync_manual_draw_toolbar_state()
 
         cur_x, tot_y = compute_curation_progress(self.ctx, curated)
         self.lbl_curation_progress.setText(f"Curated: {cur_x} / {tot_y}")
@@ -1673,6 +2373,13 @@ class DisagreementPanelWidget(QWidget):
 
     def _render_mini_hotspot_preview(self, item: Any) -> None:
         """Render embedded Hotspot Patch Inspector preview inside the dock widget."""
+        rid = extract_item_region_id(item)
+        if self._manual_drawer.sync_hotspot(rid):
+            self.btn_draw_manual_cell.blockSignals(True)
+            self.btn_draw_manual_cell.setChecked(False)
+            self.btn_draw_manual_cell.blockSignals(False)
+            self.manual_draw_toolbar.setVisible(False)
+
         self.fig_mini_hotspot.clear()
         ax = self.fig_mini_hotspot.add_subplot(111)
         ax.set_facecolor("#14161d")
@@ -1690,6 +2397,10 @@ class DisagreementPanelWidget(QWidget):
         self._update_mini_marker_pills(shown_markers)
 
         if item is None or not seg_results:
+            self._manual_drawer.last_patch_bounds = None
+            self._manual_drawer.redraw_overlays(
+                axes=[], saved_global_polys=[], redraw_canvas=False
+            )
             ax.text(
                 0.5,
                 0.5,
@@ -1735,6 +2446,10 @@ class DisagreementPanelWidget(QWidget):
             masks = {}
 
         if not masks:
+            self._manual_drawer.last_patch_bounds = None
+            self._manual_drawer.redraw_overlays(
+                axes=[], saved_global_polys=[], redraw_canvas=False
+            )
             ax.text(
                 0.5,
                 0.5,
@@ -1759,6 +2474,7 @@ class DisagreementPanelWidget(QWidget):
         pc1 = min(w, c1 + pad)
         if pr1 <= pr0 or pc1 <= pc0:
             pr0, pc0, pr1, pc1 = 0, 0, h, w
+        self._manual_drawer.last_patch_bounds = (pr0, pc0, pr1, pc1)
 
         raw_img = resolve_state_active_image(state)
         rgb_bg = compose_multichannel_patch_rgb(
@@ -1767,7 +2483,7 @@ class DisagreementPanelWidget(QWidget):
             channel_indices=active_idxs,
             channel_colors=ch_colors,
             contrast_limits=ch_limits,
-            local_autocontrast=True,
+            local_autocontrast=False,
         )
         if rgb_bg is not None:
             ax.imshow(rgb_bg, origin="upper", interpolation="nearest")
@@ -1795,6 +2511,12 @@ class DisagreementPanelWidget(QWidget):
                         alpha=0.95 if is_target else 0.40,
                     )
 
+        curated = resolve_curated_state_from_ctx(self.ctx)
+        saved_polys = extract_saved_manual_polygons(curated, extract_item_region_id(item))
+        self._manual_drawer.redraw_overlays(
+            axes=[ax], saved_global_polys=saved_polys, redraw_canvas=False
+        )
+
         m_names_only = [mn for mn, _ in shown_markers]
         m_tag = ", ".join(m_names_only[:3]) + ("..." if len(m_names_only) > 3 else "")
         title_txt = f"Hotspot #{rid} ({cat})"
@@ -1816,6 +2538,9 @@ class DisagreementPanelWidget(QWidget):
             self.scroll_area,
             self.content_widget,
             self.canvas_mini_hotspot,
+            self.manual_draw_toolbar,
+            self.btn_draw_manual_cell,
+            self.spin_manual_cyto_radius,
         ):
             target.installEventFilter(self)
 
@@ -1833,7 +2558,24 @@ class DisagreementPanelWidget(QWidget):
             self.destroyed.connect(_remove_app_filter)
 
     def trigger_hotspot_key(self, key: int, text: str = "") -> bool:
-        """Trigger Keep [1..9], No Cell [0], or Skip [Space] for the active hotspot."""
+        """Trigger Keep [1..9], No Cell [0], Skip [Space], or Manual Draw shortcuts."""
+        if key == Qt.Key_D or (len(text) == 1 and text.lower() == "d"):
+            if self.btn_draw_manual_cell.isEnabled():
+                self.btn_draw_manual_cell.toggle()
+                return True
+            return False
+
+        if self._manual_drawer.active:
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._on_commit_manual_cells_clicked()
+                return True
+            if key in (Qt.Key_Backspace, Qt.Key_Delete):
+                self._on_undo_manual_clicked()
+                return True
+            if key == Qt.Key_Escape:
+                self._on_cancel_manual_draw_clicked()
+                return True
+
         return dispatch_hotspot_key(
             self._ordered_keep_methods,
             self.hotspot_keep_buttons,
@@ -1844,6 +2586,19 @@ class DisagreementPanelWidget(QWidget):
         )
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
+        spin_cyto = getattr(self, "spin_manual_cyto_radius", None)
+        if (
+            spin_cyto is not None
+            and watched is spin_cyto
+            and event is not None
+            and event.type() == QEvent.KeyPress
+            and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+        ):
+            spin_cyto.interpretText()
+            spin_cyto.clearFocus()
+            event.accept()
+            return True
+
         if event is not None and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
             if (
                 self.isVisible()
@@ -1869,7 +2624,11 @@ class DisagreementPanelWidget(QWidget):
                     same_window and (focus_in_panel or self.underMouse())
                 ):
                     if event.type() == QEvent.ShortcutOverride:
-                        if _is_hotspot_shortcut_key(event.key(), event.text()):
+                        if _is_hotspot_shortcut_key(
+                            event.key(),
+                            event.text(),
+                            draw_mode=self._manual_drawer.active,
+                        ):
                             event.accept()
                             return True
                     elif self.trigger_hotspot_key(event.key(), event.text()):

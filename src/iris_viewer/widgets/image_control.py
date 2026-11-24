@@ -5,6 +5,7 @@ canvas overlays, multi-format export, and system diagnostics.
 """
 from __future__ import annotations
 
+import math
 import os
 from typing import List, Optional
 
@@ -43,6 +44,7 @@ class ImageControlWidget(QWidget):
     loadDirectoryTriggered = Signal(str)
     sampleSelected = Signal(str)
     scaleFactorChanged = Signal(float)
+    scaleCalibrationChanged = Signal(float, bool)
     scaleChanged = Signal(float)
     batchProcessTriggered = Signal()
     exportMaskTriggered = Signal([str], [])
@@ -65,6 +67,7 @@ class ImageControlWidget(QWidget):
         self.viewer = viewer
         self.custom_scale_bar = None
         self.canvas_legend = None
+        self._scale_calibrated: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
 
         self.scroll_area = QScrollArea()
@@ -235,9 +238,23 @@ class ImageControlWidget(QWidget):
         self.spin_scale.setValue(1.0)
         self.spin_scale.setDecimals(4)
         self.spin_scale.setSingleStep(0.1)
-        self.spin_scale.valueChanged.connect(self.scaleFactorChanged.emit)
+        self.spin_scale.valueChanged.connect(self._on_scale_changed)
         row_scale.addWidget(self.spin_scale)
+
+        self.btn_reset_scale_px = QPushButton("Reset to px")
+        self.btn_reset_scale_px.setToolTip(
+            "Reset spatial calibration to uncalibrated pixel units (px)"
+        )
+        self.btn_reset_scale_px.setEnabled(False)
+        self.btn_reset_scale_px.clicked.connect(self.reset_scale_to_px)
+        row_scale.addWidget(self.btn_reset_scale_px)
         layout.addLayout(row_scale)
+
+        self.lbl_scale_unit_mode = QLabel("Unit: px")
+        self.lbl_scale_unit_mode.setStyleSheet(
+            "color: #888; font-size: 11px; font-style: italic;"
+        )
+        layout.addWidget(self.lbl_scale_unit_mode)
 
         # Camera Lock
         self.chk_lock_camera = QCheckBox("Lock Camera View")
@@ -533,14 +550,19 @@ class ImageControlWidget(QWidget):
             pass
 
         if not hasattr(self, 'custom_scale_bar') or self.custom_scale_bar is None:
-            self.custom_scale_bar = CanvasScaleBarOverlay(self.viewer)
+            self.custom_scale_bar = CanvasScaleBarOverlay(
+                self.viewer,
+                calibrated=self._scale_calibrated,
+            )
             self.custom_scale_bar.set_position(self.combo_sb_pos.currentText())
             self.custom_scale_bar.set_font_size(self.spin_sb_size.value())
             self.custom_scale_bar.set_thickness(self.spin_sb_thick.value())
             self.custom_scale_bar.set_opacity(self.spin_sb_opacity.value())
-            self.custom_scale_bar.set_physical_scale(self.spin_scale.value())
+            self.custom_scale_bar.set_physical_scale(
+                self.spin_scale.value(),
+                calibrated=self._scale_calibrated,
+            )
             self.custom_scale_bar.setVisible(self.chk_show_scalebar.isChecked())
-            self.spin_scale.valueChanged.connect(self.custom_scale_bar.set_physical_scale)
             self.combo_sb_pos.currentTextChanged.connect(self.custom_scale_bar.set_position)
             self.spin_sb_size.valueChanged.connect(self.custom_scale_bar.set_font_size)
             self.spin_sb_thick.valueChanged.connect(self.custom_scale_bar.set_thickness)
@@ -819,6 +841,68 @@ class ImageControlWidget(QWidget):
             self.loadExistingMaskTriggered.emit(fname)
 
     # Public API
+    def is_scale_calibrated(self) -> bool:
+        """Return whether physical micrometer scale calibration is currently active."""
+        return bool(self._scale_calibrated)
+
+    def _update_scale_unit_indicators(self) -> None:
+        if self._scale_calibrated:
+            self.lbl_scale_unit_mode.setText("Unit: µm")
+            self.lbl_scale_unit_mode.setStyleSheet(
+                "color: #4CC9F0; font-size: 11px; font-weight: bold;"
+            )
+        else:
+            self.lbl_scale_unit_mode.setText("Unit: px")
+            self.lbl_scale_unit_mode.setStyleSheet(
+                "color: #888; font-size: 11px; font-style: italic;"
+            )
+        self.btn_reset_scale_px.setEnabled(self._scale_calibrated)
+
+    def _on_scale_changed(self, val: float) -> None:
+        """Handle manual scale spinbox edits by activating calibrated µm mode."""
+        scale_val = float(val)
+        self._scale_calibrated = True
+        self._update_scale_unit_indicators()
+        if getattr(self, "custom_scale_bar", None) is not None:
+            self.custom_scale_bar.set_physical_scale(scale_val, calibrated=True)
+        self.scaleFactorChanged.emit(scale_val)
+        self.scaleCalibrationChanged.emit(scale_val, True)
+
+    def set_scale_calibration(
+        self,
+        scale_factor: float,
+        calibrated: bool,
+        *,
+        emit: bool = False,
+    ) -> None:
+        """Programmatically set scale factor and calibration mode."""
+        try:
+            val = float(scale_factor)
+        except (TypeError, ValueError):
+            val = 1.0
+        if not math.isfinite(val) or val <= 0.0:
+            val = 1.0
+
+        self._scale_calibrated = bool(calibrated)
+        self.spin_scale.blockSignals(True)
+        self.spin_scale.setValue(val)
+        self.spin_scale.blockSignals(False)
+
+        resolved_val = float(self.spin_scale.value())
+        self._update_scale_unit_indicators()
+        if getattr(self, "custom_scale_bar", None) is not None:
+            self.custom_scale_bar.set_physical_scale(
+                resolved_val,
+                calibrated=self._scale_calibrated,
+            )
+        if emit:
+            self.scaleFactorChanged.emit(resolved_val)
+            self.scaleCalibrationChanged.emit(resolved_val, self._scale_calibrated)
+
+    def reset_scale_to_px(self) -> None:
+        """Reset spatial calibration back to uncalibrated pixel units (px)."""
+        self.set_scale_calibration(1.0, False, emit=True)
+
     def update_sample_list(self, sample_names: List[str]):
         """Populate the sample selector dropdown."""
         self.combo_sample.blockSignals(True)

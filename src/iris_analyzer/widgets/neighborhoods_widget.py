@@ -1166,6 +1166,7 @@ class CellularNeighborhoodsWidget(QWidget):
         self.markers: List[str] = []
         self.celltype_col: str = COL_CELL_TYPE
         self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
         self.group_map: Dict[str, str] = {}
         self.phenotype_colors: Dict[str, str] = {}
         self.niche_metadata: Dict[int, Dict[str, str]] = {}
@@ -1175,6 +1176,12 @@ class CellularNeighborhoodsWidget(QWidget):
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(state, "scale_factor", 1.0),
+                bool(getattr(state, "scale_calibrated", False)),
+            )
         self._sync_parameter_visibility()
 
     def _build_ui(self) -> None:
@@ -1215,7 +1222,7 @@ class CellularNeighborhoodsWidget(QWidget):
         mw_form.setSpacing(6)
 
         self.combo_mw_mode = QComboBox()
-        self.combo_mw_mode.addItems(["k-NN", "Radius (\u00b5m)"])
+        self.combo_mw_mode.addItems(["k-NN", "Radius (px)"])
         self.combo_mw_mode.currentTextChanged.connect(self._sync_parameter_visibility)
         mw_form.addRow("Window Mode:", self.combo_mw_mode)
 
@@ -1225,11 +1232,12 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_mw_k.setValue(10)
         mw_form.addRow(self.lbl_mw_k, self.spin_mw_k)
 
-        self.lbl_mw_radius = QLabel("Radius (\u00b5m):")
+        self.lbl_mw_radius = QLabel("Radius (px):")
         self.spin_mw_radius = QDoubleSpinBox()
-        self.spin_mw_radius.setRange(1.0, 2000.0)
+        self.spin_mw_radius.setRange(0.1, 20000.0)
         self.spin_mw_radius.setValue(50.0)
         self.spin_mw_radius.setDecimals(1)
+        self.spin_mw_radius.setSuffix(" px")
         mw_form.addRow(self.lbl_mw_radius, self.spin_mw_radius)
 
         self.combo_mw_cluster = QComboBox()
@@ -1285,15 +1293,16 @@ class CellularNeighborhoodsWidget(QWidget):
         lda_form.addRow("Difference Penalty:", self.spin_lda_penalty)
 
         self.combo_lda_window = QComboBox()
-        self.combo_lda_window.addItems(["Radius (\u00b5m)", "k-NN"])
+        self.combo_lda_window.addItems(["Radius (px)", "k-NN"])
         self.combo_lda_window.currentTextChanged.connect(self._sync_parameter_visibility)
         lda_form.addRow("Feature Window:", self.combo_lda_window)
 
-        self.lbl_lda_radius = QLabel("Radius (\u00b5m):")
+        self.lbl_lda_radius = QLabel("Radius (px):")
         self.spin_lda_radius = QDoubleSpinBox()
-        self.spin_lda_radius.setRange(1.0, 2000.0)
+        self.spin_lda_radius.setRange(0.1, 20000.0)
         self.spin_lda_radius.setValue(50.0)
         self.spin_lda_radius.setDecimals(1)
+        self.spin_lda_radius.setSuffix(" px")
         lda_form.addRow(self.lbl_lda_radius, self.spin_lda_radius)
 
         self.lbl_lda_k = QLabel("Neighbors (k):")
@@ -1431,22 +1440,93 @@ class CellularNeighborhoodsWidget(QWidget):
         self.lbl_overlay_topic.setVisible(is_prob_mode)
         self.combo_overlay_topic.setVisible(is_prob_mode)
 
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale (µm/px) and rescale neighborhood window radii between px and µm."""
+        sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+        is_cal = bool(calibrated and sf > 0)
+        prev_eff = self.scale_factor if self.scale_calibrated else 1.0
+        new_eff = sf if is_cal else 1.0
+        ratio = new_eff / prev_eff
+
+        unit = "\u00b5m" if is_cal else "px"
+        decimals = 2 if is_cal else 1
+
+        for spin in (self.spin_mw_radius, self.spin_lda_radius):
+            spin.blockSignals(True)
+            try:
+                val = float(spin.value())
+                spin.setDecimals(decimals)
+                spin.setSuffix(f" {unit}")
+                if val > 0.0:
+                    new_val = val * ratio
+                    if not is_cal:
+                        new_val = round(new_val, 1)
+                    spin.setValue(new_val)
+            finally:
+                spin.blockSignals(False)
+
+        self.lbl_mw_radius.setText(f"Radius ({unit}):")
+        self.lbl_lda_radius.setText(f"Radius ({unit}):")
+
+        mw_idx = self.combo_mw_mode.currentIndex()
+        self.combo_mw_mode.blockSignals(True)
+        try:
+            self.combo_mw_mode.setItemText(1, f"Radius ({unit})")
+            self.combo_mw_mode.setCurrentIndex(mw_idx)
+        finally:
+            self.combo_mw_mode.blockSignals(False)
+
+        lda_idx = self.combo_lda_window.currentIndex()
+        self.combo_lda_window.blockSignals(True)
+        try:
+            self.combo_lda_window.setItemText(0, f"Radius ({unit})")
+            self.combo_lda_window.setCurrentIndex(lda_idx)
+        finally:
+            self.combo_lda_window.blockSignals(False)
+
+        self.scale_factor = sf
+        self.scale_calibrated = is_cal
+
     def set_data(
         self,
         df: Optional[pd.DataFrame],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
-        scale_factor: float = 1.0,
+        scale_factor: Optional[float] = None,
         ctx: Any = None,
+        scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Bind active single-cell DataFrame, markers, scale factor, and viewer context."""
         self.df = df
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = _resolve_celltype_col_safe(df, celltype_col)
-        self.scale_factor = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
         if ctx is not None:
             self.ctx = ctx
+
+        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
+        if scale_factor is None:
+            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
+                sf = float(ctx_state.scale_factor)
+            else:
+                sf = float(self.scale_factor)
+        else:
+            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+
+        if scale_calibrated is not None:
+            is_cal = bool(scale_calibrated)
+        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
+                is_cal = True
+            else:
+                is_cal = bool(ctx_state.scale_calibrated)
+        elif sf != 1.0:
+            is_cal = True
+        else:
+            is_cal = bool(self.scale_calibrated)
+
+        self.set_scale_calibration(sf, is_cal)
 
         if not self.group_map:
             inferred = _infer_group_map(self.df)
@@ -1501,7 +1581,7 @@ class CellularNeighborhoodsWidget(QWidget):
         """Capture UI parameters and return a zero-arg callable executing analysis."""
         df_snap = self.df.copy()
         ct_col = self.celltype_col
-        scale = float(self.scale_factor)
+        scale = float(self.scale_factor) if self.scale_calibrated else 1.0
         canonical_method = _normalize_method_name(
             method if method is not None else self.combo_method.currentText()
         )
@@ -1577,11 +1657,12 @@ class CellularNeighborhoodsWidget(QWidget):
             if s_col and s_col in self.df.columns
             else 1
         )
+        unit_log = "um" if self.scale_calibrated else "px"
         if canonical_method == METHOD_SPATIAL_LDA:
             win_desc = (
                 f"k={int(self.spin_lda_k.value())}"
                 if self.combo_lda_window.currentText() == "k-NN"
-                else f"r={float(self.spin_lda_radius.value()):.1f}um"
+                else f"r={float(self.spin_lda_radius.value()):.1f}{unit_log}"
             )
             iris_log(
                 "IRIS-Analyzer",
@@ -1592,7 +1673,7 @@ class CellularNeighborhoodsWidget(QWidget):
             )
         else:
             win_desc = (
-                f"r={float(self.spin_mw_radius.value()):.1f}um"
+                f"r={float(self.spin_mw_radius.value()):.1f}{unit_log}"
                 if "Radius" in self.combo_mw_mode.currentText()
                 else f"k={int(self.spin_mw_k.value())}"
             )
@@ -1974,6 +2055,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     sname = str(getattr(state, "current_sample_name", None) or "Sample_0")
                     masks_map = {sname: nuc_mask}
 
+        eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
         created_layers: List[Any] = []
         if masks_map and hasattr(viewer, "add_image"):
             from napari.utils.colormaps import Colormap
@@ -2018,7 +2100,7 @@ class CellularNeighborhoodsWidget(QWidget):
                             blending="translucent",
                             colormap=Colormap(colors),
                             contrast_limits=[0, 1],
-                            scale=(self.scale_factor, self.scale_factor),
+                            scale=(eff_scale, eff_scale),
                             metadata={
                                 "iris_neighborhood_overlay": True,
                                 "overlay_mode": mode,
@@ -2060,7 +2142,7 @@ class CellularNeighborhoodsWidget(QWidget):
                         blending="translucent",
                         colormap=cmap_name,
                         contrast_limits=[0.0, 1.0],
-                        scale=(self.scale_factor, self.scale_factor),
+                        scale=(eff_scale, eff_scale),
                         metadata={
                             "iris_neighborhood_overlay": True,
                             "overlay_mode": mode,
@@ -2088,7 +2170,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     face_color=face_colors,
                     size=8.0,
                     name="CN Overlay - Discrete",
-                    scale=(self.scale_factor, self.scale_factor),
+                    scale=(eff_scale, eff_scale),
                     metadata={"iris_neighborhood_overlay": True, "overlay_mode": mode},
                 )
                 created_layers.append(lyr)
@@ -2118,7 +2200,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     face_color=rgba,
                     size=8.0,
                     name=layer_title,
-                    scale=(self.scale_factor, self.scale_factor),
+                    scale=(eff_scale, eff_scale),
                     metadata={"iris_neighborhood_overlay": True, "overlay_mode": mode},
                 )
                 created_layers.append(lyr)

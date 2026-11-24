@@ -49,7 +49,28 @@ def _count_labels(mask: Optional[np.ndarray]) -> int:
     return int((np.unique(mask) > 0).sum())
 
 
-def _extract_channel_2d(image: np.ndarray, ch_idx: int) -> np.ndarray:
+def _normalize_exclusion_mask(
+    exclusion_mask: Optional[np.ndarray],
+    expected_hw: Tuple[int, int],
+) -> Optional[np.ndarray]:
+    """Validate and convert *exclusion_mask* into a 2D boolean mask (or None if empty)."""
+    if exclusion_mask is None:
+        return None
+    excl = np.asarray(exclusion_mask) > 0
+    if excl.ndim != 2 or excl.shape != expected_hw:
+        raise ValueError(
+            f"exclusion_mask shape {excl.shape} does not match image shape {expected_hw}."
+        )
+    if not np.any(excl):
+        return None
+    return excl
+
+
+def _extract_channel_2d(
+    image: np.ndarray,
+    ch_idx: int,
+    exclusion_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Materialize a single 2D channel plane from a NumPy or lazy Dask/Zarr array."""
     if image.ndim == 2:
         plane = image
@@ -58,17 +79,25 @@ def _extract_channel_2d(image: np.ndarray, ch_idx: int) -> np.ndarray:
         plane = image[idx, :, :]
     if hasattr(plane, "compute"):
         plane = plane.compute()
-    return np.asarray(plane)
+    arr = np.asarray(plane)
+    if exclusion_mask is not None:
+        arr = np.array(arr, copy=True)
+        arr[exclusion_mask] = 0
+    return arr
 
 
-def _extract_max_membrane_2d(image: np.ndarray, mem_cs: list) -> Optional[np.ndarray]:
+def _extract_max_membrane_2d(
+    image: np.ndarray,
+    mem_cs: list,
+    exclusion_mask: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
     """Materialize and max-project selected membrane channels into a 2D array."""
     if not mem_cs or image.ndim < 3:
         return None
     valid_indices = [int(c) for c in mem_cs if 0 <= int(c) < int(image.shape[0])]
     if not valid_indices:
         return None
-    planes = [_extract_channel_2d(image, c) for c in valid_indices]
+    planes = [_extract_channel_2d(image, c, exclusion_mask=exclusion_mask) for c in valid_indices]
     if len(planes) == 1:
         return planes[0]
     return np.max(np.stack(planes, axis=0), axis=0)
@@ -95,6 +124,7 @@ def _merge_label_masks(
 def _prepare_nuclear_inputs(
     image: np.ndarray,
     params: dict,
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, dict]:
     """Materialize only the selected nuclear channel into a (1, H, W) array."""
     kw = params.copy()
@@ -102,7 +132,7 @@ def _prepare_nuclear_inputs(
     nuc_c = int(kw.get("nuclear_channel", 0))
     kw.pop("membrane_channels", None)
     kw["membrane_channel"] = None
-    nuc_plane = _extract_channel_2d(image, nuc_c)
+    nuc_plane = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
     kw["nuclear_channel"] = 0
     return nuc_plane[np.newaxis, ...], kw
 
@@ -110,6 +140,7 @@ def _prepare_nuclear_inputs(
 def _prepare_independent_inputs(
     image: np.ndarray,
     params: dict,
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, dict]:
     """Build input image and kwargs for an Independent segmentation step."""
     kw = params.copy()
@@ -117,8 +148,8 @@ def _prepare_independent_inputs(
     nuc_c = int(kw.get("nuclear_channel", 0))
     mem_cs = kw.pop("membrane_channels", None)
     if mem_cs and image.ndim >= 3:
-        mem_img = _extract_max_membrane_2d(image, mem_cs)
-        nuc_img = _extract_channel_2d(image, nuc_c)
+        mem_img = _extract_max_membrane_2d(image, mem_cs, exclusion_mask=exclusion_mask)
+        nuc_img = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
         if mem_img is not None:
             seg_img = np.stack([nuc_img, mem_img], axis=0)
             kw["nuclear_channel"] = 0
@@ -128,15 +159,23 @@ def _prepare_independent_inputs(
             kw["nuclear_channel"] = 0
             kw.setdefault("membrane_channel", None)
         else:
-            seg_img = image
+            if exclusion_mask is not None:
+                seg_img = np.array(image, copy=True)
+                seg_img[..., exclusion_mask] = 0
+            else:
+                seg_img = image
             kw.setdefault("membrane_channel", None)
     elif hasattr(image, "compute"):
-        nuc_img = _extract_channel_2d(image, nuc_c)
+        nuc_img = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
         seg_img = nuc_img[np.newaxis, ...]
         kw["nuclear_channel"] = 0
         kw.setdefault("membrane_channel", None)
     else:
-        seg_img = image
+        if exclusion_mask is not None:
+            seg_img = np.array(image, copy=True)
+            seg_img[..., exclusion_mask] = 0
+        else:
+            seg_img = image
         kw.setdefault("membrane_channel", None)
     return seg_img, kw
 
@@ -144,12 +183,13 @@ def _prepare_independent_inputs(
 def _prepare_sequential_cytoplasm_inputs(
     image: np.ndarray,
     params: dict,
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, dict]:
     """Build 2-channel [nuclear, max-projected membrane] image for sequential cytoplasm."""
     nuc_c = int(params.get("nuclear_channel", 0))
     mem_cs = params.get("membrane_channels", [])
-    nuc_plane = _extract_channel_2d(image, nuc_c)
-    mem_img = _extract_max_membrane_2d(image, mem_cs)
+    nuc_plane = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
+    mem_img = _extract_max_membrane_2d(image, mem_cs, exclusion_mask=exclusion_mask)
     has_valid_mem = mem_img is not None
     if mem_img is None:
         mem_img = np.zeros_like(nuc_plane)
@@ -294,11 +334,13 @@ def iter_execute_sequence(
     device: str,
     gpu_lock: Optional[threading.Lock] = None,
     log_prefix: str = "[Pipeline]",
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Iterator[tuple]:
     """Execute one segmentation sequence step-by-step, yielding progress tuples."""
     global_nuc: Optional[np.ndarray] = None
     global_cyto: Optional[np.ndarray] = None
     n_steps = len(sequence.steps)
+    excl = _normalize_exclusion_mask(exclusion_mask, (int(image.shape[-2]), int(image.shape[-1])))
 
     def _call_segment(backend, seg_img: np.ndarray, kw: dict) -> dict:
         if gpu_lock is not None:
@@ -339,7 +381,9 @@ def iter_execute_sequence(
                     f"{tag}[{group_name}] Step {step_idx + 1}/{n_steps}: "
                     f"'Independent' ({step.method_name}, Nuc:{nuc_orig}, Mem:{mem_cs})...",
                 )
-                seg_img, kw = _prepare_independent_inputs(image, step.params)
+                seg_img, kw = _prepare_independent_inputs(
+                    image, step.params, exclusion_mask=excl
+                )
                 res = _call_segment(backend, seg_img, kw)
 
                 res_step = dict(res)
@@ -396,7 +440,9 @@ def iter_execute_sequence(
                     f"{tag}[{group_name}] Step {step_idx + 1}/{n_steps}: "
                     f"'Nuclear (Base)' ({step.method_name}, Nuc:{nuc_orig})...",
                 )
-                seg_img, kw = _prepare_nuclear_inputs(image, step.params)
+                seg_img, kw = _prepare_nuclear_inputs(
+                    image, step.params, exclusion_mask=excl
+                )
                 res = _call_segment(backend, seg_img, kw)
 
                 global_nuc = _merge_label_masks(global_nuc, res.get("nuclear"))
@@ -444,7 +490,9 @@ def iter_execute_sequence(
                     f"Nuc:{nuc_c}, Mem:{mem_cs})...",
                 )
 
-                synth_img, kw = _prepare_sequential_cytoplasm_inputs(image, step.params)
+                synth_img, kw = _prepare_sequential_cytoplasm_inputs(
+                    image, step.params, exclusion_mask=excl
+                )
                 res = _call_segment(backend, synth_img, kw)
 
                 new_cyto = res.get("cytoplasm")
@@ -488,7 +536,7 @@ def iter_execute_sequence(
                     f"'{step.rule}' (radius={radius}px, mode={dilation_mode})...",
                 )
                 mem_img = (
-                    _extract_max_membrane_2d(image, mem_cs)
+                    _extract_max_membrane_2d(image, mem_cs, exclusion_mask=excl)
                     if dilation_mode == "watershed" and mem_cs
                     else None
                 )
@@ -549,12 +597,12 @@ def iter_execute_sequence(
                 else last_params.get("fallback_membrane_channels")
             )
             if fb_mem_cs:
-                mem_img = _extract_max_membrane_2d(image, fb_mem_cs)
+                mem_img = _extract_max_membrane_2d(image, fb_mem_cs, exclusion_mask=excl)
             else:
                 for st in reversed(sequence.steps):
                     mem_cs = st.params.get("membrane_channels")
                     if mem_cs:
-                        mem_img = _extract_max_membrane_2d(image, mem_cs)
+                        mem_img = _extract_max_membrane_2d(image, mem_cs, exclusion_mask=excl)
                         break
         iris_log(
             "IRIS-Viewer",
@@ -569,6 +617,11 @@ def iter_execute_sequence(
             mode=fb_mode,
             membrane_image=mem_img,
         )
+
+    if excl is not None and (global_nuc is not None or global_cyto is not None):
+        from iris_viewer.engine.artifact_qc import filter_masks_by_exclusion
+
+        global_nuc, global_cyto = filter_masks_by_exclusion(global_nuc, global_cyto, excl)
 
     iris_log(
         "IRIS-Viewer",
@@ -616,6 +669,7 @@ class PipelineService:
         on_all_complete: Callable[[], None],
         on_error: Callable[[str, int, str, str], None],
         on_step_start: Optional[Callable[[str, int, str], None]] = None,
+        exclusion_mask: Optional[np.ndarray] = None,
     ) -> None:
         """Execute segmentation pipeline groups asynchronously on a worker thread.
 
@@ -627,6 +681,7 @@ class PipelineService:
             on_all_complete: Callback invoked when all sequences conclude.
             on_error: Error handler callback receiving step error details.
             on_step_start: Optional callback invoked before each step starts.
+            exclusion_mask: Optional 2D boolean/integer mask of regions to exclude.
         """
         from napari.qt import thread_worker
 
@@ -644,6 +699,7 @@ class PipelineService:
                     device=device,
                     gpu_lock=self._gpu_lock,
                     log_prefix="[Pipeline]",
+                    exclusion_mask=exclusion_mask,
                 )
 
         self.sequence_worker = _run_sequence()
@@ -700,6 +756,7 @@ class PipelineService:
         roi_bbox: Tuple[int, int, int, int],
         on_complete: Callable[[str, Tuple[int, int, int, int], dict], None],
         on_error: Callable[[str, str], None],
+        exclusion_mask: Optional[np.ndarray] = None,
     ) -> None:
         """Run a single pipeline sequence asynchronously on a cropped ROI bounding box."""
         from napari.qt import thread_worker
@@ -718,6 +775,7 @@ class PipelineService:
                 device=device,
                 gpu_lock=self._gpu_lock,
                 errors_out=step_errors,
+                exclusion_mask=exclusion_mask,
             )
             if (
                 step_errors
@@ -757,17 +815,22 @@ def crop_roi_and_segment_sync(
     device: str,
     gpu_lock: Optional[threading.Lock] = None,
     errors_out: Optional[List[str]] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Optional[np.ndarray]]:
     """Clamp ``roi_bbox`` (y0, x0, y1, x1), crop ``image``, and segment synchronously."""
     if image.ndim < 2:
         raise ValueError(f"Expected 2D or 3D image, got shape {image.shape}.")
 
-    y0, x0, y1, x1 = _clamp_roi_bbox(roi_bbox, image.shape[-2:])
+    full_hw = (int(image.shape[-2]), int(image.shape[-1]))
+    excl_full = _normalize_exclusion_mask(exclusion_mask, full_hw)
+
+    y0, x0, y1, x1 = _clamp_roi_bbox(roi_bbox, full_hw)
     if y1 <= y0 or x1 <= x0:
         return {"nuclear": None, "cytoplasm": None}
 
     t0 = time.perf_counter()
     cropped = image[y0:y1, x0:x1] if image.ndim == 2 else image[..., y0:y1, x0:x1]
+    cropped_excl = excl_full[y0:y1, x0:x1] if excl_full is not None else None
     iris_log(
         "IRIS-Viewer",
         "ROI Preview",
@@ -783,6 +846,7 @@ def crop_roi_and_segment_sync(
         gpu_lock=gpu_lock,
         log_prefix="[Pipeline]",
         errors_out=errors_out,
+        exclusion_mask=cropped_excl,
     )
     iris_log(
         "IRIS-Viewer",
@@ -806,6 +870,7 @@ def execute_group_sync(
     gpu_lock: Optional[threading.Lock] = None,
     log_prefix: str = "[Batch]",
     errors_out: Optional[List[str]] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Optional[np.ndarray]]:
     """Execute a segmentation sequence synchronously for batch or ROI processing.
 
@@ -821,6 +886,7 @@ def execute_group_sync(
         gpu_lock: Optional threading.Lock to synchronize GPU access across workers.
         log_prefix: Prefix tag forwarded to step logs.
         errors_out: Optional list populated with formatted step error strings.
+        exclusion_mask: Optional 2D boolean/integer mask of regions to exclude.
 
     Returns:
         Dict with keys 'nuclear' and 'cytoplasm', each containing an ndarray or None.
@@ -834,6 +900,7 @@ def execute_group_sync(
         device=device,
         gpu_lock=gpu_lock,
         log_prefix=log_prefix,
+        exclusion_mask=exclusion_mask,
     ):
         if event[0] == "error" and errors_out is not None:
             errors_out.append(f"{event[3]} (step {event[2] + 1}): {event[4]}")

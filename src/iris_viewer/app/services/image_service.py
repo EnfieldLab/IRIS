@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -371,20 +371,30 @@ class ImageService:
                 if ctx.state.current_mask is not None:
                     m_shape = ctx.state.current_mask.shape
                     from iris_viewer.engine.geometry import recompute_area_from_vertices
-                    area_val, _ = recompute_area_from_vertices(hull_verts, m_shape, scale_val)
+
+                    is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+                    area_val, _ = recompute_area_from_vertices(
+                        hull_verts, m_shape, scale_val, calibrated=is_cal
+                    )
                     ctx.state.areas_map[sample_name] = area_val
 
                     @t_lyr.events.data.connect
                     def _on_single_polygon_change(event):
                         if len(t_lyr.data) > 0:
                             s_val = ctx.control_widget.spin_scale.value()
-                            new_a, _ = recompute_area_from_vertices(t_lyr.data[0], m_shape, s_val)
+                            cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
+                            new_a, _ = recompute_area_from_vertices(
+                                t_lyr.data[0], m_shape, s_val, calibrated=cal_now
+                            )
                             ctx.state.areas_map[sample_name] = new_a
             except Exception as exc:
                 log_warn("IRIS-Viewer", "Boundary", f"Failed to load boundary for {sample_name}: {exc}")
 
         # Lazy-load saved pipeline masks for this sample if indexed or on disk
         self._load_saved_pipelines_for_sample(sample_name, img_path, mask_path, scale_val)
+
+        # Auto-load saved Artifact QC annotations, annotated region masks, and exclusion masks
+        self._load_saved_artifact_qc_for_sample(sample_name, img_path, scale_val)
 
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             all_samples = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else [sample_name]
@@ -507,17 +517,19 @@ class ImageService:
         saved_idx = getattr(ctx.state, "saved_mask_index", {}) or {}
         saved_root = getattr(ctx.state, "saved_masks_dir", None)
         sample_dir = Path(saved_root) / sample_name if saved_root is not None else None
+        image_dir = getattr(ctx.state, "image_dir", None) or img_path.parent
+        default_sample_dir = Path(image_dir) / "iris_masks" / sample_name
         seg_mask_companion = img_path.with_name(f"{sample_name}_segmentation_mask.tiff")
 
         has_saved = (
             sample_name in saved_idx
             or (sample_dir is not None and sample_dir.is_dir())
+            or default_sample_dir.is_dir()
             or seg_mask_companion.is_file()
         )
         if not has_saved:
             return
 
-        image_dir = getattr(ctx.state, "image_dir", None) or img_path.parent
         loaded = _load_sample_masks_safe(
             image_dir,
             sample_name,
@@ -531,20 +543,44 @@ class ImageService:
         mask_resolved = mask_path.resolve() if mask_path.exists() else None
         sample_entries = saved_idx.get(sample_name, {})
 
+        def _is_duplicate_saved_mask(nuc_arr: Optional[np.ndarray]) -> bool:
+            if "Loaded" in ctx.state.segmentation_results:
+                cand_path = sample_entries.get("Saved Mask")
+                if (
+                    mask_resolved is not None
+                    and cand_path is not None
+                    and Path(cand_path).resolve() == mask_resolved
+                ):
+                    return True
+                loaded_nuc = ctx.state.segmentation_results["Loaded"].get("nuclear")
+                if (
+                    nuc_arr is not None
+                    and loaded_nuc is not None
+                    and np.array_equal(loaded_nuc, nuc_arr)
+                ):
+                    return True
+            if nuc_arr is not None:
+                for other_name, other_entry in loaded.items():
+                    if other_name == "Saved Mask":
+                        continue
+                    other_nuc = other_entry.get("nuclear")
+                    if other_nuc is not None and np.array_equal(other_nuc, nuc_arr):
+                        return True
+                for other_name, other_entry in ctx.state.segmentation_results.items():
+                    if other_name in ("Saved Mask", "Loaded"):
+                        continue
+                    other_nuc = other_entry.get("nuclear")
+                    if other_nuc is not None and np.array_equal(other_nuc, nuc_arr):
+                        return True
+            return False
+
         for p_name, p_masks in loaded.items():
             if p_name in ctx.state.segmentation_results:
                 continue
-            if (
-                p_name == "Saved Mask"
-                and mask_resolved is not None
-                and "Loaded" in ctx.state.segmentation_results
-            ):
-                cand_path = sample_entries.get("Saved Mask")
-                if cand_path is not None and Path(cand_path).resolve() == mask_resolved:
-                    continue
-
             nuc = p_masks.get("nuclear")
             cyto = p_masks.get("cytoplasm")
+            if p_name == "Saved Mask" and _is_duplicate_saved_mask(nuc):
+                continue
             if nuc is None and cyto is None:
                 continue
 
@@ -625,6 +661,256 @@ class ImageService:
                         )
                     except TypeError:
                         sp.sync_available_results(methods, active_method=active)
+
+    def _load_saved_artifact_qc_for_sample(
+        self,
+        sample_name: str,
+        img_path: Path,
+        scale_val: float,
+    ) -> None:
+        """Auto-load saved region annotations, annotated regions mask, and exclusion mask."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if state is None:
+            return
+
+        try:
+            from iris_viewer.engine.artifact_qc import (
+                CUSTOM_COMPARTMENT_PALETTE,
+                RegionClassSpec,
+                coerce_region_classes,
+                normalize_qc_class_name,
+            )
+            from iris_viewer.io.mask_store import (
+                get_default_mask_root,
+                load_annotated_regions_mask_for_sample,
+                load_exclusion_mask_for_sample,
+                load_region_annotations_for_sample,
+            )
+        except ImportError:
+            return
+
+        image_dir = getattr(state, "image_dir", None) or img_path.parent
+        mask_root = getattr(state, "saved_masks_dir", None)
+        fallback_dir = img_path.parent if (mask_root is None and Path(image_dir) != img_path.parent) else None
+
+        loaded_classes: List[Dict[str, Any]] = []
+        ann_map = getattr(state, "artifact_annotations", None)
+        loaded_anns: List[Dict[str, Any]] = []
+        if isinstance(ann_map, dict) and not ann_map.get(sample_name):
+            try:
+                loaded_anns, ann_cls = load_region_annotations_for_sample(
+                    image_dir, sample_name, mask_root=mask_root
+                )
+                if not loaded_anns and not ann_cls and fallback_dir is not None:
+                    loaded_anns, ann_cls = load_region_annotations_for_sample(
+                        fallback_dir,
+                        sample_name,
+                        mask_root=get_default_mask_root(fallback_dir),
+                    )
+                if ann_cls:
+                    loaded_classes.extend(ann_cls)
+            except Exception:
+                loaded_anns = []
+
+        ann_masks = getattr(state, "annotated_region_masks", None)
+        ann_mask = ann_masks.get(sample_name) if isinstance(ann_masks, dict) else None
+        if ann_mask is None:
+            try:
+                loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
+                    image_dir, sample_name, mask_root=mask_root
+                )
+                if loaded_ann_mask is None and fallback_dir is not None:
+                    loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
+                        fallback_dir,
+                        sample_name,
+                        mask_root=get_default_mask_root(fallback_dir),
+                    )
+                if mask_cls:
+                    loaded_classes.extend(mask_cls)
+                if loaded_ann_mask is not None and isinstance(ann_masks, dict):
+                    ann_mask = loaded_ann_mask
+                    ann_masks[sample_name] = loaded_ann_mask
+            except Exception:
+                pass
+
+        excl_masks = getattr(state, "exclusion_masks", None)
+        excl_mask = excl_masks.get(sample_name) if isinstance(excl_masks, dict) else None
+        cls_maps = getattr(state, "artifact_class_maps", None)
+        cls_map = cls_maps.get(sample_name) if isinstance(cls_maps, dict) else None
+        if excl_mask is None:
+            try:
+                loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
+                    image_dir, sample_name, mask_root=mask_root
+                )
+                if loaded_excl is None and fallback_dir is not None:
+                    loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
+                        fallback_dir,
+                        sample_name,
+                        mask_root=get_default_mask_root(fallback_dir),
+                    )
+                if loaded_excl is not None and isinstance(excl_masks, dict):
+                    excl_mask = loaded_excl
+                    excl_masks[sample_name] = loaded_excl
+                    if loaded_cls is not None and isinstance(cls_maps, dict):
+                        cls_map = loaded_cls
+                        cls_maps[sample_name] = loaded_cls
+            except Exception:
+                pass
+
+        if loaded_classes or loaded_anns:
+            base_specs = coerce_region_classes(getattr(state, "region_classes", None))
+            by_name: Dict[str, Dict[str, Any]] = {s.name: s.to_dict() for s in base_specs}
+            for spec in coerce_region_classes(loaded_classes):
+                norm_name = normalize_qc_class_name(spec.name, base_specs)
+                if not norm_name or spec.builtin or norm_name in by_name:
+                    continue
+                used_ids = {int(v["class_id"]) for v in by_name.values()}
+                cid = int(spec.class_id)
+                if cid < 4 or cid in used_ids:
+                    cid = max(used_ids, default=3) + 1
+                by_name[norm_name] = RegionClassSpec(
+                    class_id=cid,
+                    name=norm_name,
+                    color=spec.color,
+                    is_excluded=bool(spec.is_excluded),
+                    builtin=False,
+                ).to_dict()
+            cur_specs = coerce_region_classes(list(by_name.values()))
+            for entry in loaded_anns:
+                raw_cls = (
+                    entry.get("qc_class") or entry.get("class_name")
+                    if isinstance(entry, dict)
+                    else getattr(entry, "class_name", "")
+                )
+                norm_cls = normalize_qc_class_name(str(raw_cls or ""), cur_specs)
+                if norm_cls and norm_cls not in by_name:
+                    used_ids = {int(v["class_id"]) for v in by_name.values()}
+                    cid = max(used_ids, default=3) + 1
+                    pal_idx = max(0, cid - 4) % len(CUSTOM_COMPARTMENT_PALETTE)
+                    by_name[norm_cls] = {
+                        "class_id": cid,
+                        "name": norm_cls,
+                        "color": CUSTOM_COMPARTMENT_PALETTE[pal_idx],
+                        "is_excluded": False,
+                        "builtin": False,
+                    }
+                    cur_specs = coerce_region_classes(list(by_name.values()))
+            merged = coerce_region_classes(list(by_name.values()))
+            if hasattr(state, "region_classes"):
+                state.region_classes = [s.to_dict() for s in merged]
+            ap = getattr(ctx, "artifact_qc_panel", None)
+            if ap is None:
+                sp = getattr(ctx, "segmentation_panel", None)
+                ap = getattr(sp, "artifact_qc_panel", None) if sp is not None else None
+            if ap is not None and hasattr(ap, "set_region_classes"):
+                ap.set_region_classes(state.region_classes, emit=False)
+
+        if loaded_anns and isinstance(ann_map, dict):
+            specs_now = coerce_region_classes(getattr(state, "region_classes", None))
+            normalized_anns: List[Dict[str, Any]] = []
+            for entry in loaded_anns:
+                if not isinstance(entry, dict):
+                    continue
+                raw_cls = str(entry.get("qc_class") or entry.get("class_name") or "")
+                norm_cls = normalize_qc_class_name(raw_cls, specs_now)
+                if not norm_cls:
+                    continue
+                poly = entry.get("polygon_yx")
+                if poly is None:
+                    continue
+                normalized_anns.append(
+                    {
+                        "sample_name": str(entry.get("sample_name") or sample_name),
+                        "qc_class": norm_cls,
+                        "class_name": norm_cls,
+                        "polygon_yx": np.asarray(poly, dtype=np.float64),
+                    }
+                )
+            if normalized_anns:
+                ann_map[sample_name] = normalized_anns
+
+        if getattr(ctx, "_has_controller_artifact_qc_sync", False):
+            return
+
+        # Standalone ImageService fallback (without ViewerController wrapper)
+        viewer = getattr(ctx, "viewer", None)
+        if viewer is None:
+            return
+        try:
+            from napari.utils.colormaps import DirectLabelColormap
+
+            from iris_viewer.app.services.multi_sample_service import (
+                _build_annotated_regions_colormap,
+                _build_artifact_exclusion_colormap,
+            )
+        except Exception:
+            DirectLabelColormap = None
+            _build_annotated_regions_colormap = None
+            _build_artifact_exclusion_colormap = None
+
+        region_classes_now = getattr(state, "region_classes", None)
+        lw = getattr(ctx, "legend_widget", None)
+        entries = getattr(ctx, "added_legend_entries", None)
+
+        if ann_mask is not None and np.any(np.asarray(ann_mask) > 0):
+            ann_disp = np.asarray(ann_mask, dtype=np.uint8)
+            ann_kwargs: Dict[str, Any] = {
+                "name": "Annotated Regions Mask",
+                "opacity": 0.45,
+                "visible": False,
+                "scale": (scale_val, scale_val),
+                "metadata": {
+                    "sample_name": sample_name,
+                    "layer_type": "annotated_regions",
+                    "base_name": "Annotated Regions Mask",
+                    "selection_scope": "global",
+                },
+            }
+            if _build_annotated_regions_colormap is not None:
+                cmap = _build_annotated_regions_colormap(region_classes_now)
+                if DirectLabelColormap is not None:
+                    ann_kwargs["colormap"] = cmap
+                else:
+                    ann_kwargs["color"] = cmap
+            ann_lyr = viewer.add_labels(ann_disp, **ann_kwargs)
+            state.sample_layers_map.setdefault(sample_name, []).append(ann_lyr)
+            if lw is not None and hasattr(lw, "add_segmentation_row"):
+                lw.add_segmentation_row(ann_lyr, "Annotated Regions Mask", "#888888")
+                if isinstance(entries, set):
+                    entries.add("Annotated Regions Mask")
+
+        if excl_mask is not None:
+            if cls_map is not None:
+                disp = np.asarray(cls_map, dtype=np.uint8).copy()
+                disp = np.where((disp == 0) & (np.asarray(excl_mask) > 0), np.uint8(2), disp)
+            else:
+                disp = np.where(np.asarray(excl_mask) > 0, np.uint8(2), np.uint8(0)).astype(np.uint8)
+            if np.any(disp > 0):
+                excl_kwargs: Dict[str, Any] = {
+                    "name": "Artifact Exclusion Mask",
+                    "opacity": 0.45,
+                    "visible": True,
+                    "scale": (scale_val, scale_val),
+                    "metadata": {
+                        "sample_name": sample_name,
+                        "layer_type": "artifact_exclusion",
+                        "base_name": "Artifact Exclusion Mask",
+                        "selection_scope": "global",
+                    },
+                }
+                if _build_artifact_exclusion_colormap is not None:
+                    ecmap = _build_artifact_exclusion_colormap(region_classes_now)
+                    if DirectLabelColormap is not None:
+                        excl_kwargs["colormap"] = ecmap
+                    else:
+                        excl_kwargs["color"] = ecmap
+                excl_lyr = viewer.add_labels(disp, **excl_kwargs)
+                state.sample_layers_map.setdefault(sample_name, []).append(excl_lyr)
+                if lw is not None and hasattr(lw, "add_segmentation_row"):
+                    lw.add_segmentation_row(excl_lyr, "Artifact Exclusion Mask", "#888888")
+                    if isinstance(entries, set):
+                        entries.add("Artifact Exclusion Mask")
 
     # Channel Colours
 

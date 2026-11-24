@@ -12,16 +12,18 @@ import numpy as np
 import pandas as pd
 from skimage.measure import regionprops_table
 
+from iris_viewer.engine.artifact_qc import QC_ID_TO_CLASS
+
 MORPHOLOGY_FEATURES: Dict[str, str] = {
-    "area": "Area (px)",
+    "area": "Area (px²)",
     "perimeter": "Perimeter (px)",
     "eccentricity": "Eccentricity",
     "solidity": "Solidity",
-    "major_axis_length": "Major Axis Length",
-    "minor_axis_length": "Minor Axis Length",
+    "major_axis_length": "Major Axis Length (px)",
+    "minor_axis_length": "Minor Axis Length (px)",
     "orientation": "Orientation (rad)",
     "extent": "Extent",
-    "equivalent_diameter_area": "Equivalent Diameter",
+    "equivalent_diameter_area": "Equivalent Diameter (px)",
 }
 
 INTENSITY_FEATURES: List[str] = ["mean", "median", "min", "max", "sum"]
@@ -112,6 +114,59 @@ def _compute_compartment_intensities(
     return out
 
 
+def _assign_annotated_regions(
+    df: pd.DataFrame,
+    base_mask: np.ndarray,
+    annotated_region_mask: np.ndarray,
+    region_id_to_name: Optional[Dict[int, str]],
+) -> None:
+    """Assign ``df['Annotated_Region']`` via positive-ID majority vote with centroid fallback."""
+    reg_arr = np.asarray(annotated_region_mask)
+    base_arr = np.asarray(base_mask)
+    if reg_arr.ndim != 2 or reg_arr.shape != base_arr.shape or len(df) == 0:
+        return
+
+    h, w = base_arr.shape
+    obj_ids = df["ObjectNumber"].to_numpy(dtype=np.int64)
+    max_obj = int(np.max(obj_ids)) if obj_ids.size > 0 else 0
+
+    pos = (base_arr > 0) & (reg_arr > 0)
+    if np.any(pos):
+        cell_nz = base_arr[pos].astype(np.int64, copy=False)
+        reg_nz = reg_arr[pos].astype(np.int64, copy=False)
+        max_lbl = max(max_obj, int(cell_nz.max()))
+        best_count = np.zeros(max_lbl + 1, dtype=np.int64)
+        best_rid = np.zeros(max_lbl + 1, dtype=np.int64)
+        for rid in np.unique(reg_nz):
+            rid_int = int(rid)
+            if rid_int <= 0:
+                continue
+            counts = np.bincount(cell_nz[reg_nz == rid_int], minlength=max_lbl + 1)
+            better = counts > best_count
+            best_count = np.where(better, counts, best_count)
+            best_rid = np.where(better, rid_int, best_rid)
+    else:
+        best_rid = np.zeros(max_obj + 1, dtype=np.int64)
+
+    id_lookup = QC_ID_TO_CLASS if region_id_to_name is None else region_id_to_name
+    pos_y = df["Pos_Y"].to_numpy(dtype=np.float64)
+    pos_x = df["Pos_X"].to_numpy(dtype=np.float64)
+
+    region_names: List[str] = []
+    for cid, py, px in zip(obj_ids, pos_y, pos_x):
+        assigned_rid = int(best_rid[cid]) if 0 <= int(cid) < len(best_rid) else 0
+        if assigned_rid <= 0:
+            ry = min(h - 1, max(0, int(round(float(py)))))
+            rx = min(w - 1, max(0, int(round(float(px)))))
+            assigned_rid = int(reg_arr[ry, rx])
+        if assigned_rid <= 0:
+            region_names.append("Unannotated")
+        else:
+            region_names.append(str(id_lookup.get(assigned_rid, f"Region_{assigned_rid}")))
+
+    df["Annotated_Region"] = region_names
+
+
 def extract_cell_features(
     mask: np.ndarray,
     raw_image: Optional[np.ndarray],
@@ -121,6 +176,9 @@ def extract_cell_features(
     selected_intensity: Optional[List[str]] = None,
     cytoplasm_mask: Optional[np.ndarray] = None,
     compartments: Optional[List[str]] = None,
+    calibrated: Optional[bool] = None,
+    annotated_region_mask: Optional[np.ndarray] = None,
+    region_id_to_name: Optional[Dict[int, str]] = None,
 ) -> pd.DataFrame:
     """Extract single-cell morphology and multi-channel intensity statistics.
 
@@ -134,13 +192,27 @@ def extract_cell_features(
         cytoplasm_mask: Optional (H, W) integer label mask of whole cells.
         compartments: Optional list from {"whole_cell", "nuclear", "cytoplasm",
             "membrane", "nc_ratio"} requesting compartment-resolved features.
+        calibrated: Optional explicit calibration mode; when None, inferred from
+            ``scale_factor != 1.0``.
+        annotated_region_mask: Optional (H, W) integer region label mask matching
+            ``base_mask.shape`` for assigning ``Annotated_Region`` per cell.
+        region_id_to_name: Optional mapping of positive region IDs to class names.
 
     Returns:
         DataFrame containing one row per cell with spatial coordinates (Pos_X, Pos_Y),
         object IDs (ObjectNumber), and requested feature columns.
     """
+    raw_scale = float(scale_factor)
+    is_cal = (raw_scale != 1.0) if calibrated is None else bool(calibrated)
+    eff_scale = raw_scale if (is_cal and raw_scale > 0.0) else 1.0
+    length_unit = "µm" if is_cal else "px"
+    area_unit = "µm²" if is_cal else "px²"
+
     if mask is None or np.max(mask) == 0:
-        return pd.DataFrame()
+        empty_df = pd.DataFrame()
+        empty_df.attrs["length_unit"] = length_unit
+        empty_df.attrs["area_unit"] = area_unit
+        return empty_df
 
     morph_keys = (
         list(MORPHOLOGY_FEATURES.keys())
@@ -187,17 +259,17 @@ def extract_cell_features(
     )
 
     # Scale calibrated linear and areal metrics
-    if scale_factor != 1.0:
+    if eff_scale != 1.0:
         if "area" in df.columns:
-            df["area"] *= scale_factor ** 2
+            df["area"] *= eff_scale ** 2
         if "perimeter" in df.columns:
-            df["perimeter"] *= scale_factor
+            df["perimeter"] *= eff_scale
         if "major_axis_length" in df.columns:
-            df["major_axis_length"] *= scale_factor
+            df["major_axis_length"] *= eff_scale
         if "minor_axis_length" in df.columns:
-            df["minor_axis_length"] *= scale_factor
+            df["minor_axis_length"] *= eff_scale
         if "equivalent_diameter_area" in df.columns:
-            df["equivalent_diameter_area"] *= scale_factor
+            df["equivalent_diameter_area"] *= eff_scale
 
     object_ids = df["ObjectNumber"]
 
@@ -208,7 +280,7 @@ def extract_cell_features(
             object_ids.map(
                 lambda cid: float(nuc_counts[int(cid)]) if int(cid) < len(nuc_counts) else 0.0
             ).to_numpy(dtype=np.float64)
-            * (scale_factor ** 2)
+            * (eff_scale ** 2)
         )
         if has_cyto:
             cyto_ring_mask = np.where((cytoplasm_mask > 0) & (mask == 0), cytoplasm_mask, 0)
@@ -217,7 +289,7 @@ def extract_cell_features(
                 object_ids.map(
                     lambda cid: float(cyto_counts[int(cid)]) if int(cid) < len(cyto_counts) else 0.0
                 ).to_numpy(dtype=np.float64)
-                * (scale_factor ** 2)
+                * (eff_scale ** 2)
             )
         else:
             cyto_ring_mask = np.zeros_like(mask)
@@ -296,4 +368,9 @@ def extract_cell_features(
 
                     df[f"{mname}_nc_ratio"] = nuc_vals / (cyto_vals + 1e-6)
 
+    if annotated_region_mask is not None:
+        _assign_annotated_regions(df, base_mask, annotated_region_mask, region_id_to_name)
+
+    df.attrs["length_unit"] = length_unit
+    df.attrs["area_unit"] = area_unit
     return df

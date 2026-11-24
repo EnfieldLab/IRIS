@@ -15,6 +15,7 @@ import types
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 from napari.qt import thread_worker
 from qtpy.QtWidgets import QMessageBox
@@ -64,6 +65,35 @@ def _get_default_mask_root_safe(image_dir: Path) -> Path:
         return get_default_mask_root(image_dir)
     except ImportError:
         return Path(image_dir) / "iris_masks"
+
+
+def _load_exclusion_mask_safe(
+    image_dir: Optional[Path],
+    sample_name: str,
+    mask_root: Optional[Path] = None,
+):
+    try:
+        from iris_viewer.io.mask_store import load_exclusion_mask_for_sample
+
+        return load_exclusion_mask_for_sample(image_dir, sample_name, mask_root=mask_root)
+    except ImportError:
+        return None, None
+
+
+def _save_exclusion_mask_safe(
+    mask_root: Path,
+    sample_name: str,
+    exclusion_mask,
+    class_map=None,
+) -> Optional[Path]:
+    try:
+        from iris_viewer.io.mask_store import save_exclusion_mask_for_sample
+
+        return save_exclusion_mask_for_sample(
+            mask_root, sample_name, exclusion_mask, class_map=class_map
+        )
+    except ImportError:
+        return None
 
 
 def _detect_device() -> str:
@@ -184,15 +214,69 @@ class BatchService:
             else None
         )
 
+        apply_artifact_exclusion: bool = bool(
+            getattr(ctx.state, "apply_artifact_exclusion", True)
+        )
+        excl_map = getattr(ctx.state, "exclusion_masks", None)
+        snap_excl = excl_map.get(sample_name) if isinstance(excl_map, dict) else None
+        snapshot_exclusion_mask = np.asarray(snap_excl) if snap_excl is not None else None
+        artifact_classifier = getattr(ctx.state, "artifact_classifier", None)
+        image_dir = getattr(ctx.state, "image_dir", None)
+        saved_masks_dir = getattr(ctx.state, "saved_masks_dir", None)
+        ap = getattr(ctx, "artifact_qc_panel", None)
+        if ap is None and getattr(ctx, "segmentation_panel", None) is not None:
+            ap = getattr(ctx.segmentation_panel, "artifact_qc_panel", None)
+        pred_cfg = (
+            ap.get_prediction_config()
+            if ap is not None and hasattr(ap, "get_prediction_config")
+            else {}
+        )
+        prob_threshold = float(pred_cfg.get("prob_threshold", 0.55))
+        min_area_px = int(pred_cfg.get("min_area_px", 250))
+
         gpu_lock = self._gpu_lock
 
         @thread_worker
         def _process_sample():
             raw_image = None
+            excl_mask = None
             batch_seg: Dict[str, Dict[str, Optional[object]]] = {}
             saved_paths: Dict[str, str] = {}
             try:
                 raw_image, _ = load_multichannel_tiff(img_path)
+
+                if apply_artifact_exclusion:
+                    if snapshot_exclusion_mask is not None:
+                        excl_mask = snapshot_exclusion_mask
+                    else:
+                        loaded_excl, _loaded_cls = _load_exclusion_mask_safe(
+                            image_dir or img_path.parent,
+                            sample_name,
+                            mask_root=saved_masks_dir,
+                        )
+                        if loaded_excl is not None:
+                            excl_mask = loaded_excl
+                        elif artifact_classifier is not None:
+                            from iris_viewer.engine.artifact_qc import predict_artifact_regions
+
+                            pred_res = predict_artifact_regions(
+                                raw_image,
+                                artifact_classifier,
+                                prob_threshold=prob_threshold,
+                                min_area_px=min_area_px,
+                            )
+                            excl_mask = pred_res.exclusion_mask
+                            mask_root = (
+                                Path(saved_masks_dir)
+                                if saved_masks_dir is not None
+                                else _get_default_mask_root_safe(image_dir or img_path.parent)
+                            )
+                            _save_exclusion_mask_safe(
+                                mask_root,
+                                sample_name,
+                                pred_res.exclusion_mask,
+                                pred_res.class_map,
+                            )
 
                 for grp_name, sequence in group_sequences.items():
                     result = execute_group_sync(
@@ -202,6 +286,7 @@ class BatchService:
                         backends=backends,
                         device=device,
                         gpu_lock=gpu_lock,
+                        exclusion_mask=excl_mask,
                     )
                     nuc_g = result.get("nuclear")
                     cyto_g = result.get("cytoplasm")

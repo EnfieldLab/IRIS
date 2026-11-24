@@ -1297,6 +1297,7 @@ class PairwiseInteractionsWidget(QWidget):
         self.markers: List[str] = []
         self.celltype_col: str = COL_CELL_TYPE
         self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
         self.ctx: Any = ctx
         self.group_map: Dict[str, str] = {}
         self.last_result: Optional[InteractionResult] = None
@@ -1306,6 +1307,12 @@ class PairwiseInteractionsWidget(QWidget):
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(state, "scale_factor", 1.0),
+                bool(getattr(state, "scale_calibrated", False)),
+            )
         self._sync_parameter_visibility()
         self._render_empty_preview()
 
@@ -1338,13 +1345,13 @@ class PairwiseInteractionsWidget(QWidget):
         form.addRow(self.lbl_exact_ring, self.chk_exact_ring)
 
         self.spin_max_edge = QDoubleSpinBox()
-        self.spin_max_edge.setRange(0.0, 10000.0)
+        self.spin_max_edge.setRange(0.0, 100000.0)
         self.spin_max_edge.setDecimals(1)
         self.spin_max_edge.setSingleStep(10.0)
         self.spin_max_edge.setSpecialValueText("Off (None)")
         self.spin_max_edge.setValue(0.0)
-        self.spin_max_edge.setSuffix(" \u00b5m")
-        self.lbl_max_edge = QLabel("Max Edge (\u00b5m):")
+        self.spin_max_edge.setSuffix(" px")
+        self.lbl_max_edge = QLabel("Max Edge (px):")
         form.addRow(self.lbl_max_edge, self.spin_max_edge)
 
         self.spin_k = QSpinBox()
@@ -1354,12 +1361,12 @@ class PairwiseInteractionsWidget(QWidget):
         form.addRow(self.lbl_k, self.spin_k)
 
         self.spin_radius = QDoubleSpinBox()
-        self.spin_radius.setRange(1.0, 10000.0)
+        self.spin_radius.setRange(0.1, 100000.0)
         self.spin_radius.setDecimals(1)
         self.spin_radius.setSingleStep(5.0)
         self.spin_radius.setValue(50.0)
-        self.spin_radius.setSuffix(" \u00b5m")
-        self.lbl_radius = QLabel("Radius (\u00b5m):")
+        self.spin_radius.setSuffix(" px")
+        self.lbl_radius = QLabel("Radius (px):")
         form.addRow(self.lbl_radius, self.spin_radius)
 
         self.spin_permutations = QSpinBox()
@@ -1470,22 +1477,76 @@ class PairwiseInteractionsWidget(QWidget):
         """Set explicit sample -> biological group mapping for cohort comparisons."""
         self.group_map = dict(group_map or {})
 
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale (µm/px) and rescale spatial graph distances between px and µm."""
+        sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+        is_cal = bool(calibrated and sf > 0)
+        prev_eff = self.scale_factor if self.scale_calibrated else 1.0
+        new_eff = sf if is_cal else 1.0
+        ratio = new_eff / prev_eff
+
+        unit = "\u00b5m" if is_cal else "px"
+        decimals = 2 if is_cal else 1
+
+        for spin in (self.spin_radius, self.spin_max_edge):
+            spin.blockSignals(True)
+            try:
+                val = float(spin.value())
+                spin.setDecimals(decimals)
+                spin.setSuffix(f" {unit}")
+                if val > 0.0:
+                    new_val = val * ratio
+                    if not is_cal:
+                        new_val = round(new_val, 1)
+                    spin.setValue(new_val)
+            finally:
+                spin.blockSignals(False)
+
+        self.lbl_max_edge.setText(f"Max Edge ({unit}):")
+        self.lbl_radius.setText(f"Radius ({unit}):")
+        self.scale_factor = sf
+        self.scale_calibrated = is_cal
+
     def set_data(
         self,
         df: Optional[pd.DataFrame],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
-        scale_factor: float = 1.0,
+        scale_factor: Optional[float] = None,
         ctx: Any = None,
+        scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Set active single-cell DataFrame, phenotype column, scale factor, and context."""
         self.df = df
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = _resolve_cell_type_col_safe(df, celltype_col)
-        self.scale_factor = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
         if ctx is not None:
             self.ctx = ctx
+
+        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
+        if scale_factor is None:
+            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
+                sf = float(ctx_state.scale_factor)
+            else:
+                sf = float(self.scale_factor)
+        else:
+            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+
+        if scale_calibrated is not None:
+            is_cal = bool(scale_calibrated)
+        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
+                is_cal = True
+            else:
+                is_cal = bool(ctx_state.scale_calibrated)
+        elif sf != 1.0:
+            is_cal = True
+        else:
+            is_cal = bool(self.scale_calibrated)
+
+        self.set_scale_calibration(sf, is_cal)
 
         if not self.group_map:
             inferred = _infer_group_map(self.df)
@@ -1529,7 +1590,7 @@ class PairwiseInteractionsWidget(QWidget):
             "k": int(self.spin_k.value()),
             "radius_um": float(self.spin_radius.value()),
             "max_edge_um": max_edge_um,
-            "microns_per_pixel": float(self.scale_factor),
+            "microns_per_pixel": float(self.scale_factor) if self.scale_calibrated else 1.0,
         }
 
     def run_analysis(self) -> Optional[InteractionResult]:
@@ -1723,10 +1784,11 @@ class PairwiseInteractionsWidget(QWidget):
             if len(segments) > 0:
                 layer_name = f"Interaction Edges: {src_type} <-> {tgt_type}"
                 render_segs = self._apply_canvas_sample_translations(segments, graph_res, src_mask)
+                eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
                 scale_tuple = (
                     (1.0, 1.0)
                     if render_segs is not segments
-                    else (self.scale_factor, self.scale_factor)
+                    else (eff_scale, eff_scale)
                 )
                 viewer.add_shapes(
                     render_segs,
@@ -1798,7 +1860,8 @@ class PairwiseInteractionsWidget(QWidget):
             if len(sub_segs) == 0:
                 continue
             ty, tx = translations.get(s_name, (0.0, 0.0))
-            scaled = sub_segs * float(self.scale_factor)
+            eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
+            scaled = sub_segs * eff_scale
             scaled[:, :, 0] += ty
             scaled[:, :, 1] += tx
             out_chunks.append(scaled)

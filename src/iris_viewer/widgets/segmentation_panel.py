@@ -20,6 +20,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from iris_viewer.widgets.artifact_qc_panel import ArtifactQCPanelWidget
 from iris_viewer.widgets.disagreement_panel import DisagreementPanelWidget
 from iris_viewer.widgets.feature_panel import FeaturePanelWidget
 from iris_viewer.widgets.segmentation_pipeline_builder import (
@@ -81,11 +82,13 @@ class SegmentationPanelWidget(QWidget):
 
         nav_row = QHBoxLayout()
         nav_row.setSpacing(6)
+        self.btn_nav_artifact_qc = QPushButton("Artifact QC")
         self.btn_nav_pipelines = QPushButton("Pipelines")
         self.btn_nav_disagreement = QPushButton("Disagreements")
         self.btn_nav_features = QPushButton("Features")
 
         self.nav_buttons = [
+            self.btn_nav_artifact_qc,
             self.btn_nav_pipelines,
             self.btn_nav_disagreement,
             self.btn_nav_features,
@@ -109,7 +112,12 @@ class SegmentationPanelWidget(QWidget):
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        # 0: Pipeline Builder
+        # 0: Artifact QC Panel
+        self.artifact_qc_panel = ArtifactQCPanelWidget(self)
+        self.artifact_qc_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.stack.addWidget(self.artifact_qc_panel)
+
+        # 1: Pipeline Builder
         self.pipeline_builder = PipelineBuilderWidget(self)
         self.pipeline_builder.runSequence.connect(self.runSequence.emit)
         self.pipeline_builder.cancelSequence.connect(self.cancelSequence.emit)
@@ -120,18 +128,18 @@ class SegmentationPanelWidget(QWidget):
         self.pipeline_builder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.addWidget(self.pipeline_builder)
 
-        # 1: Disagreement Panel
+        # 2: Disagreement Panel
         self.disagreement_panel = DisagreementPanelWidget(self)
         self.disagreement_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.addWidget(self.disagreement_panel)
 
-        # 2: Feature Panel
+        # 3: Feature Panel
         self.feature_panel = FeaturePanelWidget(self)
         self.feature_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.addWidget(self.feature_panel)
 
         main_layout.addWidget(self.stack, 1)
-        self._update_nav_styles(0)
+        self._switch_sub_panel(1)
 
     @property
     def lbl_disagreement_status(self) -> QLabel:
@@ -200,12 +208,27 @@ class SegmentationPanelWidget(QWidget):
         all_samples: Sequence[str],
         active_samples: Optional[Sequence[str]] = None,
     ) -> None:
-        """Synchronize sample scope lists across Pipeline Builder and Feature Panel."""
+        """Synchronize sample scope lists across Artifact QC, Pipeline, and Feature panels."""
+        self.artifact_qc_panel.set_samples(all_samples, active_samples)
         self.pipeline_builder.set_samples(all_samples, active_samples)
         self.feature_panel.set_samples(all_samples, active_samples)
 
     def update_channel_dropdowns(self, markers: list) -> None:
+        self.artifact_qc_panel.update_channel_dropdowns(markers)
         self.pipeline_builder.update_channel_dropdowns(markers)
+
+    def set_channel_providers(self, groups_provider, active_provider) -> None:
+        """Forward dynamic channel-group and active-channel providers to selectors."""
+        self.artifact_qc_panel.set_channel_providers(groups_provider, active_provider)
+        self.pipeline_builder.set_channel_providers(groups_provider, active_provider)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Broadcast spatial calibration state across segmentation sub-panels."""
+        self.artifact_qc_panel.set_scale_calibration(scale_factor, calibrated)
+        self.pipeline_builder.set_scale_calibration(scale_factor, calibrated)
+        self.disagreement_panel.set_scale_calibration(scale_factor, calibrated)
+        if self.popup_dialog is not None:
+            self.popup_dialog.set_scale_calibration(scale_factor, calibrated)
 
     def update_available_methods(self, methods: list) -> None:
         self.pipeline_builder.update_available_methods(methods)
@@ -253,6 +276,7 @@ class SegmentationPanelWidget(QWidget):
 IrisSegmentationWidget = SegmentationPanelWidget
 
 __all__ = [
+    "ArtifactQCPanelWidget",
     "DisagreementPanelWidget",
     "MultiSelectButton",
     "StepWidget",

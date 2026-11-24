@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,7 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error
 from iris_viewer.engine.geometry import (
     compute_tissue_boundary_mask,
+    compute_viable_tissue_area,
     recompute_area_from_vertices,
 )
 
@@ -26,6 +27,45 @@ class BoundaryService:
 
     def __init__(self, ctx: Any) -> None:
         self.ctx = ctx
+
+    def _is_scale_calibrated(self) -> bool:
+        """Resolve whether physical µm/px scale calibration is active."""
+        ctx = getattr(self, "ctx", None)
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        if state is not None and isinstance(getattr(state, "scale_calibrated", None), bool):
+            return bool(state.scale_calibrated)
+        cw = getattr(ctx, "control_widget", None) if ctx is not None else None
+        if cw is not None and hasattr(cw, "is_scale_calibrated") and callable(
+            cw.is_scale_calibrated
+        ):
+            try:
+                res = cw.is_scale_calibrated()
+                if isinstance(res, bool):
+                    return res
+            except Exception:
+                pass
+        return False
+
+    def _resolve_scale_val(self) -> float:
+        """Resolve active scale factor from control widget or state."""
+        ctx = getattr(self, "ctx", None)
+        cw = getattr(ctx, "control_widget", None) if ctx is not None else None
+        if cw is not None and hasattr(cw, "spin_scale"):
+            try:
+                val = float(cw.spin_scale.value())
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        if state is not None and hasattr(state, "scale_factor"):
+            try:
+                val = float(state.scale_factor)
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+        return 1.0
 
     def auto_segment_boundary(self) -> None:
         """Computes convex-hull tissue boundaries across all active samples."""
@@ -44,7 +84,8 @@ class BoundaryService:
                 )
                 return
 
-        scale_val = ctx.control_widget.spin_scale.value()
+        scale_val = self._resolve_scale_val()
+        is_cal = self._is_scale_calibrated()
         samples = list(ctx.state.sample_layers_map.keys())
         if not samples and ctx.state.current_sample_name:
             samples = [ctx.state.current_sample_name]
@@ -77,9 +118,14 @@ class BoundaryService:
             try:
                 m_shape = (mask.shape[-2], mask.shape[-1]) if mask.ndim >= 2 else mask.shape
                 hull_vertices, _, area_val, area_text = compute_tissue_boundary_mask(
-                    sub_df, m_shape, scale_val
+                    sub_df, m_shape, scale_val, calibrated=is_cal
                 )
-                ctx.state.areas_map[sample_name] = area_val
+                excl_mask = self._resolve_exclusion_mask(sample_name)
+                if excl_mask is not None:
+                    area_val, area_text, _excl_area = compute_viable_tissue_area(
+                        hull_vertices, m_shape, excl_mask, scale_val, calibrated=is_cal
+                    )
+                ctx.state.areas_map[sample_name] = float(area_val)
 
                 layer_name = f"Boundary - {sample_name}"
                 bounds_layer = next(
@@ -158,17 +204,161 @@ class BoundaryService:
                 "Unable to generate boundary. Verify cell coordinates and mask availability.",
             )
 
+    def _resolve_exclusion_mask(self, sample_name: str) -> Optional[np.ndarray]:
+        """Resolve per-sample artifact exclusion mask when exclusion is enabled."""
+        ctx = self.ctx
+        if not bool(getattr(ctx.state, "apply_artifact_exclusion", True)):
+            return None
+        excl_masks = getattr(ctx.state, "exclusion_masks", None)
+        if isinstance(excl_masks, dict) and sample_name in excl_masks:
+            arr = excl_masks[sample_name]
+            if arr is not None:
+                return arr
+
+        image_dir = getattr(ctx.state, "image_dir", None)
+        if image_dir is None and getattr(ctx.state, "file_map", None):
+            fp = ctx.state.file_map.get(sample_name)
+            if fp is not None:
+                image_dir = Path(fp).parent
+        mask_root = getattr(ctx.state, "saved_masks_dir", None)
+        if image_dir is not None or mask_root is not None:
+            try:
+                from iris_viewer.io.mask_store import load_exclusion_mask_for_sample
+
+                excl_arr, _cls_arr = load_exclusion_mask_for_sample(
+                    image_dir, sample_name, mask_root=mask_root
+                )
+                if excl_arr is not None:
+                    return excl_arr
+            except Exception:
+                pass
+        return None
+
+    def _resolve_sample_shape(self, sample_name: str) -> Optional[tuple]:
+        """Infer 2D (H, W) shape for *sample_name* from masks or loaded images."""
+        ctx = self.ctx
+        candidates = [
+            getattr(ctx.state, "masks_map", {}).get(sample_name),
+            (
+                getattr(ctx.state, "current_mask", None)
+                if sample_name == getattr(ctx.state, "current_sample_name", None)
+                else None
+            ),
+            getattr(ctx.state, "exclusion_masks", {}).get(sample_name),
+            getattr(ctx.state, "multi_sample_images", {}).get(sample_name),
+            (
+                getattr(ctx.state, "raw_image", None)
+                if sample_name == getattr(ctx.state, "current_sample_name", None)
+                else None
+            ),
+        ]
+        for arr in candidates:
+            if arr is not None and hasattr(arr, "shape") and len(arr.shape) >= 2:
+                return (int(arr.shape[-2]), int(arr.shape[-1]))
+        return None
+
+    def _compute_sample_area(
+        self,
+        sample_name: str,
+        vertices: np.ndarray,
+        mask_shape: tuple,
+        scale_val: float,
+    ) -> float:
+        """Compute tissue area (viable area when exclusion mask is active)."""
+        verts = np.asarray(vertices, dtype=float)
+        is_cal = self._is_scale_calibrated()
+        excl_mask = self._resolve_exclusion_mask(sample_name)
+        if excl_mask is not None:
+            area_val, _area_text, _excl_area = compute_viable_tissue_area(
+                verts, mask_shape, excl_mask, scale_val, calibrated=is_cal
+            )
+            return float(area_val)
+        area_val, _ = recompute_area_from_vertices(
+            verts, mask_shape, scale_val, calibrated=is_cal
+        )
+        return float(area_val)
+
+    def recompute_sample_viable_areas(
+        self, sample_names: Optional[Sequence[str]] = None
+    ) -> Dict[str, float]:
+        """Refresh ``state.areas_map`` for samples with existing boundary polygons."""
+        ctx = self.ctx
+        if sample_names is not None:
+            targets = [str(s) for s in sample_names if str(s).strip()]
+        else:
+            seen: set[str] = set()
+            targets = []
+            for src in (
+                list(getattr(ctx.state, "areas_map", {}).keys()),
+                list(getattr(ctx.state, "sample_layers_map", {}).keys()),
+            ):
+                for s in src:
+                    if s and s not in seen:
+                        seen.add(s)
+                        targets.append(s)
+            viewer = getattr(ctx, "viewer", None)
+            if viewer is not None:
+                for lyr in getattr(viewer, "layers", []):
+                    lname = str(getattr(lyr, "name", "") or "").strip()
+                    if lname.startswith("Boundary - "):
+                        s = lname[len("Boundary - "):].strip()
+                        if s and s not in seen:
+                            seen.add(s)
+                            targets.append(s)
+
+        scale_val = self._resolve_scale_val()
+        updated: Dict[str, float] = {}
+        for sample_name in targets:
+            sl_layers = getattr(ctx.state, "sample_layers_map", {}).get(sample_name, [])
+            boundary_layer = next(
+                (lyr for lyr in sl_layers if getattr(lyr, "name", "") == f"Boundary - {sample_name}"),
+                None,
+            )
+            if boundary_layer is None and getattr(ctx, "viewer", None) is not None:
+                boundary_layer = next(
+                    (
+                        lyr
+                        for lyr in ctx.viewer.layers
+                        if getattr(lyr, "name", "") == f"Boundary - {sample_name}"
+                    ),
+                    None,
+                )
+            if boundary_layer is None or not getattr(boundary_layer, "data", None):
+                continue
+
+            m_shape = self._resolve_sample_shape(sample_name)
+            if m_shape is None:
+                continue
+
+            new_area = self._compute_sample_area(
+                sample_name,
+                np.asarray(boundary_layer.data[0], dtype=float),
+                m_shape,
+                scale_val,
+            )
+            ctx.state.areas_map[sample_name] = new_area
+            updated[sample_name] = new_area
+
+        if updated:
+            iris_log(
+                "IRIS-Viewer",
+                "Boundary",
+                f"Recomputed viable tissue area for {len(updated)} sample(s).",
+            )
+        return updated
+
     def _bind_boundary_change_event(self, t_layer, sample_name: str, mask_shape: tuple) -> None:
         """Connects a callback to update areas_map when the polygon is edited in napari."""
-        ctx = self.ctx
 
         @t_layer.events.data.connect
         def _on_polygon_data_change(event):
             if len(t_layer.data) > 0:
                 vertices = t_layer.data[0]
-                scale_val = ctx.control_widget.spin_scale.value()
-                new_area, _ = recompute_area_from_vertices(vertices, mask_shape, scale_val)
-                ctx.state.areas_map[sample_name] = new_area
+                scale_val = self._resolve_scale_val()
+                ctx = self.ctx
+                ctx.state.areas_map[sample_name] = self._compute_sample_area(
+                    sample_name, vertices, mask_shape, scale_val
+                )
 
     def save_sample_boundaries(self) -> None:
         """Serializes tissue boundary polygon vertices to {sample_name}_boundary.json."""

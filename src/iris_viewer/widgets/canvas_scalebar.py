@@ -6,7 +6,8 @@ from qtpy.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 class CanvasScaleBarOverlay(QWidget):
     """A QuPath-style thick scale bar overlay for the Napari canvas."""
-    def __init__(self, viewer: napari.Viewer):
+
+    def __init__(self, viewer: napari.Viewer, *, calibrated: bool = True):
         qt_viewer = getattr(viewer.window, '_qt_viewer', None)
         canvas_native = getattr(qt_viewer.canvas, 'native', None) if qt_viewer and hasattr(qt_viewer, 'canvas') else None
         super().__init__(canvas_native)
@@ -21,8 +22,12 @@ class CanvasScaleBarOverlay(QWidget):
         self.layout.setAlignment(Qt.AlignBottom | Qt.AlignLeft)
         self.setLayout(self.layout)
 
-        # Text label (e.g. "100 µm")
-        self.lbl_text = QLabel("100 µm")
+        self._scale_val = 1.0
+        self._calibrated: bool = bool(calibrated)
+        self._unit = "µm" if self._calibrated else "px"
+
+        # Text label (e.g. "100 µm" or "100 px")
+        self.lbl_text = QLabel(f"100 {self._unit}")
         self.lbl_text.setAlignment(Qt.AlignCenter)
         self.layout.addWidget(self.lbl_text)
 
@@ -31,9 +36,6 @@ class CanvasScaleBarOverlay(QWidget):
         self.lbl_bar.setStyleSheet("background-color: white; border: 1px solid black;")
         self.layout.addWidget(self.lbl_bar)
 
-        self._scale_val = 1.0
-        self._calibrated: bool = True
-        self._unit = "µm" if self._calibrated else "px"
         self._position = "bottom_left"
         self._font_size = 26
         self._thickness = 10
@@ -139,16 +141,25 @@ class CanvasScaleBarOverlay(QWidget):
         # Determine target length in pixels (e.g., around 150 pixels on screen)
         target_px = 150
 
-        # Calculate physical distance that matches target_px
-        # In Napari, camera zoom maps directly from screen pixels to world units.
-        physical_target = target_px / zoom
+        # In Napari, camera zoom maps screen pixels to world units.
+        # When calibrated, world units are already µm; when uncalibrated,
+        # 1 image pixel maps to `world_per_px` world units.
+        import math
+
+        if self._calibrated:
+            target_units = target_px / zoom
+            unit_to_world = 1.0
+        else:
+            world_per_px = self._scale_val if self._scale_val > 0 else 1.0
+            target_units = (target_px / zoom) / world_per_px
+            unit_to_world = world_per_px
+
+        if target_units <= 0:
+            return
 
         # Find the nearest "nice" number (1, 2, 5, 10, 20, 50, 100...)
-        import math
-        if physical_target <= 0: return
-
-        magnitude = 10 ** math.floor(math.log10(physical_target))
-        residual = physical_target / magnitude
+        magnitude = 10 ** math.floor(math.log10(target_units))
+        residual = target_units / magnitude
 
         if residual < 2:
             nice_val = 1 * magnitude
@@ -159,8 +170,8 @@ class CanvasScaleBarOverlay(QWidget):
         else:
             nice_val = 10 * magnitude
 
-        # Calculate actual pixels for the nice value
-        actual_px = nice_val * zoom
+        # Calculate actual screen pixels for the nice value
+        actual_px = nice_val * unit_to_world * zoom
 
         self.lbl_bar.setFixedWidth(int(actual_px))
 
@@ -170,7 +181,8 @@ class CanvasScaleBarOverlay(QWidget):
         else:
             val_str = f"{nice_val:.2g}"
 
-        self.lbl_text.setText(f"{val_str} {self._unit}")
+        label_unit = self._unit if self._calibrated else "px"
+        self.lbl_text.setText(f"{val_str} {label_unit}")
 
         self.adjustSize()
         self._reposition()

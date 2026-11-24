@@ -19,30 +19,65 @@ import tifffile
 
 # Discovery
 
+_IMAGE_SUFFIXES = ("_image.ome.tiff", "_image.ome.tif", "_image.tiff", "_image.tif")
+_MASK_SUFFIXES = (
+    "_mask.tiff",
+    "_mask.tif",
+    "_segmentation_mask.tiff",
+    "_segmentation_mask.tif",
+)
+_EXCLUDED_FILENAMES = {
+    "exclusion_mask.tiff",
+    "exclusion_mask.tif",
+    "annotated_regions_mask.tiff",
+    "annotated_regions_mask.tif",
+}
+_OME_TIFF_SUFFIXES = (".ome.tiff", ".ome.tif")
+
+
+def _strip_image_suffix(filename: str) -> str:
+    """Extract sample stem from ``*_image.*``, ``*.ome.tiff``, or ``*.tiff``."""
+    lower = filename.lower()
+    for suffix in _IMAGE_SUFFIXES + _OME_TIFF_SUFFIXES:
+        if lower.endswith(suffix):
+            return filename[: -len(suffix)]
+    return Path(filename).stem
+
+
 def discover_image_files(directory: Path) -> Dict[str, Path]:
     """
     Discover all multiplexed image TIFFs in a directory.
 
     Naming priority:
-      1. ``*_image.tiff``  (IRIS convention)
-      2. Any other ``.tiff`` / ``.tif`` file
+      1. ``*_image.tiff`` / ``*_image.ome.tiff`` (IRIS convention)
+      2. Any other ``.ome.tiff`` / ``.tiff`` / ``.tif`` file (excluding mask TIFFs)
 
     Returns
     -------
-    dict mapping ``sample_name → file_path``.
+    dict mapping ``sample_name -> file_path``.
     """
     file_map: Dict[str, Path] = {}
     if not directory.is_dir():
         return file_map
 
     for f in sorted(directory.iterdir()):
-        if f.is_file() and f.name.endswith('_image.tiff'):
-            file_map[f.name.replace('_image.tiff', '')] = f
+        if not f.is_file() or f.name.startswith("."):
+            continue
+        lower = f.name.lower()
+        if any(lower.endswith(sfx) for sfx in _IMAGE_SUFFIXES):
+            file_map[_strip_image_suffix(f.name)] = f
 
     if not file_map:
         for f in sorted(directory.iterdir()):
-            if f.is_file() and f.suffix.lower() in ('.tiff', '.tif'):
-                file_map[f.stem] = f
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            lower = f.name.lower()
+            if lower in _EXCLUDED_FILENAMES or any(
+                lower.endswith(sfx) for sfx in _MASK_SUFFIXES
+            ):
+                continue
+            if f.suffix.lower() in (".tiff", ".tif"):
+                file_map[_strip_image_suffix(f.name)] = f
 
     return file_map
 

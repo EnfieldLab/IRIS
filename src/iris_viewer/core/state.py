@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from iris_viewer.engine.artifact_qc import coerce_region_classes, default_region_classes
+
 
 class ViewerAppState:
     """Complete runtime state for IRIS-Viewer."""
@@ -86,6 +88,42 @@ class ViewerAppState:
         self.saved_mask_index: Dict[str, Dict[str, Path]] = {}
         self.saved_masks_dir: Optional[Path] = None
 
+        # Artifact QC & Region Exclusion
+        self.exclusion_masks: Dict[str, np.ndarray] = {}
+        self.annotated_region_masks: Dict[str, np.ndarray] = {}
+        self.artifact_class_maps: Dict[str, np.ndarray] = {}
+        self.artifact_annotations: Dict[str, List[Dict[str, Any]]] = {}
+        self.region_classes: List[Dict[str, Any]] = [
+            c.to_dict() for c in default_region_classes()
+        ]
+        self.artifact_classifier: Any = None
+        self.apply_artifact_exclusion: bool = True
+
+        # Spatial Scale Calibration
+        self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
+
+    # Spatial Scale Calibration
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical pixel calibration factor (um/px) and unit mode."""
+        try:
+            val = float(scale_factor)
+        except (TypeError, ValueError):
+            val = 1.0
+        if not np.isfinite(val) or val <= 0.0:
+            val = 1.0
+        self.scale_factor = val
+        self.scale_calibrated = bool(calibrated)
+
+    def length_unit(self) -> str:
+        """Return active linear spatial unit ('µm' if calibrated, else 'px')."""
+        return "µm" if self.scale_calibrated else "px"
+
+    def area_unit(self) -> str:
+        """Return active areal spatial unit ('µm²' if calibrated, else 'px²')."""
+        return "µm²" if self.scale_calibrated else "px²"
+
     # Active Mask Selection
 
     def get_active_masks(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
@@ -143,6 +181,7 @@ class ViewerAppState:
         self.resolved_dfs.clear()
         self.areas_map.clear()
         self.current_mapped_df = None
+        self.annotated_region_masks.clear()
 
     def reset_all(self) -> None:
         """Full state reset — clears everything including directory and markers."""
@@ -171,6 +210,12 @@ class ViewerAppState:
                 for group, members in self.channel_groups.items()
             },
             "pipeline_configs": copy.deepcopy(self.pipeline_configs),
+            "region_classes": [
+                c.to_dict() for c in coerce_region_classes(self.region_classes)
+            ],
+            "apply_artifact_exclusion": bool(self.apply_artifact_exclusion),
+            "scale_factor": float(self.scale_factor),
+            "scale_calibrated": bool(self.scale_calibrated),
         }
 
     @classmethod
@@ -200,6 +245,18 @@ class ViewerAppState:
                 for cfg in raw_pipeline_configs
                 if isinstance(cfg, dict)
             ]
+        raw_region_classes = data.get("region_classes")
+        if isinstance(raw_region_classes, list) and raw_region_classes:
+            state.region_classes = [
+                c.to_dict() for c in coerce_region_classes(raw_region_classes)
+            ]
+        else:
+            state.region_classes = [c.to_dict() for c in default_region_classes()]
+        state.apply_artifact_exclusion = bool(data.get("apply_artifact_exclusion", True))
+        state.set_scale_calibration(
+            data.get("scale_factor", 1.0),
+            bool(data.get("scale_calibrated", False)),
+        )
         return state
 
     def save_session(self, path: Path, disagreement_threshold: float = 0.65) -> None:

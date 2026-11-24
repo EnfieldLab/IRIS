@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from qtpy.QtCore import QTimer, Signal
 from qtpy.QtWidgets import (
@@ -24,6 +24,7 @@ from qtpy.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,11 +33,13 @@ from qtpy.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from iris_common.widgets.sample_scope import (
@@ -90,51 +93,422 @@ def _resolve_channel_names(
     return resolved
 
 
+def _rescale_unit_spinbox(
+    spin: QDoubleSpinBox,
+    prev_eff: float,
+    new_eff: float,
+    calibrated: bool,
+    *,
+    base_min_px: float,
+    base_max_px: float,
+    is_area: bool = False,
+) -> None:
+    """Rescale a length or area QDoubleSpinBox between px and µm units."""
+    scale_ratio = (new_eff / prev_eff) if prev_eff > 0.0 else 1.0
+    factor = (scale_ratio ** 2) if is_area else scale_ratio
+    eff_bounds = (new_eff ** 2) if is_area else new_eff
+
+    cur_val = float(spin.value())
+    if cur_val > 0.0 and abs(factor - 1.0) > 1e-12:
+        new_val = cur_val * factor
+    else:
+        new_val = cur_val
+    if not calibrated:
+        new_val = float(round(new_val))
+
+    min_val = (
+        round(base_min_px * eff_bounds, 2) if calibrated else float(base_min_px)
+    )
+    max_val = (
+        max(float(base_max_px), round(base_max_px * eff_bounds, 2))
+        if calibrated
+        else float(base_max_px)
+    )
+    if base_min_px > 0.0 and min_val <= 0.0:
+        min_val = 0.01
+
+    step = (1.0 if is_area else 0.5) if calibrated else 1.0
+    spin.blockSignals(True)
+    try:
+        spin.setRange(min_val, max_val)
+        spin.setDecimals(2 if calibrated else 0)
+        spin.setSingleStep(step)
+        spin.setValue(max(min_val, min(max_val, new_val)))
+    finally:
+        spin.blockSignals(False)
+
+
+class _StayOpenCheckBox(QCheckBox):
+    """QCheckBox whose full horizontal row area toggles cleanly inside menus."""
+
+    def hitButton(self, pos) -> bool:
+        return self.rect().contains(pos)
+
+
+class _StayOpenChecklistMenu(QMenu):
+    """QMenu hosting a stay-open QWidgetAction while exposing synced item actions."""
+
+    def __init__(self, owner: "MultiSelectButton") -> None:
+        super().__init__(owner)
+        self._owner = owner
+
+    def actions(self) -> List[QAction]:
+        return list(self._owner._compat_actions)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event is not None and self.rect().contains(event.pos()):
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class MultiSelectButton(QPushButton):
-    """Pushbutton with checkable dropdown menu for multi-channel selection."""
+    """Pushbutton with compact stay-open searchable checklist popup."""
 
     selectionChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setText("None")
-        self.setStyleSheet("text-align: left; padding: 4px;")
-        self.menu = QMenu(self)
-        self.setMenu(self.menu)
-        self.menu.aboutToHide.connect(self._update_text)
-        self.menu.triggered.connect(self._on_action_triggered)
+        self.setToolTip("No channels selected")
+        self.setStyleSheet("QPushButton { text-align: left; padding: 4px 8px; }")
 
-    def _on_action_triggered(self, _action=None) -> None:
+        self._channel_groups_provider: Optional[Callable[[], Dict[str, List[str]]]] = None
+        self._active_items_provider: Optional[Callable[[], Sequence[str]]] = None
+        self._items: List[str] = []
+        self._checkboxes: List[QCheckBox] = []
+        self._checkbox_by_name: Dict[str, QCheckBox] = {}
+        self._compat_actions: List[QAction] = []
+        self._group_pill_buttons: List[tuple[QPushButton, List[str]]] = []
+        self._suppress_signal: bool = False
+
+        self.menu = _StayOpenChecklistMenu(self)
+        self.setMenu(self.menu)
+        self.menu.aboutToShow.connect(self._on_menu_about_to_show)
+        self.menu.aboutToHide.connect(self._update_text)
+
+        self._build_popup_widget()
+
+    def _build_popup_widget(self) -> None:
+        self._popup_widget = QWidget()
+        self._popup_widget.setObjectName("MultiSelectPopup")
+        self._popup_widget.setMinimumWidth(240)
+        self._popup_widget.setMaximumWidth(340)
+        self._popup_widget.setStyleSheet(
+            "QWidget#MultiSelectPopup { background-color: #1e222b; border: 1px solid #3c4352; } "
+            "QLineEdit { background-color: #14161d; color: #F0F2F5; border: 1px solid #3c4352; "
+            "border-radius: 4px; padding: 3px 6px; font-size: 11px; } "
+            "QScrollArea { background-color: transparent; border: none; }"
+        )
+
+        root = QVBoxLayout(self._popup_widget)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search channels...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._apply_search_filter)
+        root.addWidget(self.search_edit)
+
+        quick_row = QHBoxLayout()
+        quick_row.setContentsMargins(0, 0, 0, 0)
+        quick_row.setSpacing(4)
+        quick_btn_style = (
+            "QPushButton { background-color: #2b313e; color: #E0E4EC; "
+            "border: 1px solid #3c4352; border-radius: 3px; padding: 3px 8px; "
+            "font-size: 11px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #384152; color: #FFFFFF; }"
+        )
+        self.btn_select_all = QPushButton("All")
+        self.btn_select_all.setStyleSheet(quick_btn_style)
+        self.btn_select_all.clicked.connect(lambda: self._set_all_checked(True))
+
+        self.btn_select_none = QPushButton("None")
+        self.btn_select_none.setStyleSheet(quick_btn_style)
+        self.btn_select_none.clicked.connect(lambda: self._set_all_checked(False))
+
+        self.btn_select_active = QPushButton("Active")
+        self.btn_select_active.setStyleSheet(quick_btn_style)
+        self.btn_select_active.clicked.connect(self._select_active_items)
+        self.btn_select_active.setVisible(False)
+
+        quick_row.addWidget(self.btn_select_all)
+        quick_row.addWidget(self.btn_select_none)
+        quick_row.addWidget(self.btn_select_active)
+        quick_row.addStretch(1)
+        root.addLayout(quick_row)
+
+        self._groups_widget = QWidget()
+        self._groups_widget.setStyleSheet("background-color: transparent;")
+        self._groups_layout = QGridLayout(self._groups_widget)
+        self._groups_layout.setContentsMargins(0, 0, 0, 0)
+        self._groups_layout.setSpacing(4)
+        self._groups_widget.setVisible(False)
+        root.addWidget(self._groups_widget)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setMaximumHeight(220)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+
+        self._items_container = QWidget()
+        self._items_container.setStyleSheet("background-color: transparent;")
+        self._items_layout = QVBoxLayout(self._items_container)
+        self._items_layout.setContentsMargins(2, 2, 2, 2)
+        self._items_layout.setSpacing(2)
+        self._items_layout.addStretch(1)
+        self.scroll_area.setWidget(self._items_container)
+        root.addWidget(self.scroll_area)
+
+        self._widget_action = QWidgetAction(self.menu)
+        self._widget_action.setDefaultWidget(self._popup_widget)
+        QMenu.addAction(self.menu, self._widget_action)
+
+    def set_channel_groups_provider(
+        self, provider: Optional[Callable[[], Dict[str, List[str]]]]
+    ) -> None:
+        self._channel_groups_provider = provider
+        self._refresh_group_pills()
+
+    def set_active_items_provider(
+        self, provider: Optional[Callable[[], Sequence[str]]]
+    ) -> None:
+        self._active_items_provider = provider
+        self.btn_select_active.setVisible(provider is not None)
+
+    def _on_menu_about_to_show(self) -> None:
+        self.btn_select_active.setVisible(self._active_items_provider is not None)
+        self._refresh_group_pills()
+        self._apply_search_filter(self.search_edit.text())
+
+    def _apply_search_filter(self, text: str) -> None:
+        query = str(text or "").strip().lower()
+        for cb in self._checkboxes:
+            cb.setVisible((not query) or (query in cb.text().lower()))
+
+    def _pill_style(self, active: bool) -> str:
+        if active:
+            return (
+                "QPushButton { background-color: #2f557a; color: #FFFFFF; "
+                "border: 1px solid #5B9BD5; border-radius: 9px; padding: 2px 8px; "
+                "font-size: 10px; font-weight: bold; } "
+                "QPushButton:hover { background-color: #3a6894; }"
+            )
+        return (
+            "QPushButton { background-color: #262b36; color: #CBD2DF; "
+            "border: 1px solid #3c4352; border-radius: 9px; padding: 2px 8px; "
+            "font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #323947; color: #FFFFFF; }"
+        )
+
+    def _update_group_pill_styles(self) -> None:
+        for btn, members in self._group_pill_buttons:
+            valid = [self._checkbox_by_name[m] for m in members if m in self._checkbox_by_name]
+            all_checked = bool(valid) and all(cb.isChecked() for cb in valid)
+            btn.setStyleSheet(self._pill_style(all_checked))
+
+    def _refresh_group_pills(self) -> None:
+        while self._groups_layout.count():
+            child = self._groups_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._group_pill_buttons.clear()
+
+        if self._channel_groups_provider is None:
+            self._groups_widget.setVisible(False)
+            return
+
+        try:
+            raw_groups = self._channel_groups_provider() or {}
+        except Exception:
+            raw_groups = {}
+        if not isinstance(raw_groups, dict):
+            self._groups_widget.setVisible(False)
+            return
+
+        col_idx = 0
+        row_idx = 0
+        max_cols = 2
+        for g_name, raw_members in raw_groups.items():
+            if not isinstance(raw_members, (list, tuple, set)):
+                continue
+            members = [str(m) for m in raw_members if str(m) in self._checkbox_by_name]
+            if not members:
+                continue
+            pill = QPushButton(str(g_name))
+            pill.setMinimumWidth(0)
+            pill.setToolTip(", ".join(members))
+            pill.clicked.connect(
+                lambda _chk=False, ms=list(members): self._on_group_pill_clicked(ms)
+            )
+            self._groups_layout.addWidget(pill, row_idx, col_idx)
+            self._group_pill_buttons.append((pill, members))
+            col_idx += 1
+            if col_idx >= max_cols:
+                col_idx = 0
+                row_idx += 1
+
+        self._groups_widget.setVisible(bool(self._group_pill_buttons))
+        self._update_group_pill_styles()
+
+    def _on_group_pill_clicked(self, members: List[str]) -> None:
+        targets = [self._checkbox_by_name[m] for m in members if m in self._checkbox_by_name]
+        if not targets:
+            return
+        target_checked = not all(cb.isChecked() for cb in targets)
+        changed = False
+        self._suppress_signal = True
+        try:
+            for cb in targets:
+                if cb.isChecked() != target_checked:
+                    cb.setChecked(target_checked)
+                    changed = True
+        finally:
+            self._suppress_signal = False
+        self._sync_compat_actions()
+        self._update_group_pill_styles()
         self._update_text()
-        self.selectionChanged.emit()
+        if changed and not self.signalsBlocked():
+            self.selectionChanged.emit()
+
+    def _set_all_checked(self, checked: bool) -> None:
+        changed = False
+        self._suppress_signal = True
+        try:
+            for cb in self._checkboxes:
+                if cb.isChecked() != checked:
+                    cb.setChecked(checked)
+                    changed = True
+        finally:
+            self._suppress_signal = False
+        self._sync_compat_actions()
+        self._update_group_pill_styles()
+        self._update_text()
+        if changed and not self.signalsBlocked():
+            self.selectionChanged.emit()
+
+    def _select_active_items(self) -> None:
+        if self._active_items_provider is None:
+            return
+        try:
+            active_items = {str(x) for x in (self._active_items_provider() or [])}
+        except Exception:
+            active_items = set()
+        changed = False
+        self._suppress_signal = True
+        try:
+            for cb in self._checkboxes:
+                target = cb.text() in active_items
+                if cb.isChecked() != target:
+                    cb.setChecked(target)
+                    changed = True
+        finally:
+            self._suppress_signal = False
+        self._sync_compat_actions()
+        self._update_group_pill_styles()
+        self._update_text()
+        if changed and not self.signalsBlocked():
+            self.selectionChanged.emit()
+
+    def _sync_compat_actions(self) -> None:
+        for cb, act in zip(self._checkboxes, self._compat_actions):
+            act.blockSignals(True)
+            act.setChecked(cb.isChecked())
+            act.blockSignals(False)
+
+    def _on_checkbox_toggled(self, idx: int, checked: bool) -> None:
+        if 0 <= idx < len(self._compat_actions):
+            act = self._compat_actions[idx]
+            act.blockSignals(True)
+            act.setChecked(bool(checked))
+            act.blockSignals(False)
+        if self._suppress_signal:
+            return
+        self._update_group_pill_styles()
+        self._update_text()
+        if not self.signalsBlocked():
+            self.selectionChanged.emit()
+
+    def _on_compat_action_triggered(self, idx: int, checked: bool) -> None:
+        if 0 <= idx < len(self._checkboxes):
+            self._checkboxes[idx].setChecked(bool(checked))
 
     def addItems(self, items: List[str]) -> None:
-        self.menu.clear()
-        for text in items:
-            action = QAction(text, self.menu)
-            action.setCheckable(True)
-            self.menu.addAction(action)
+        self.clear()
+        for idx, raw_text in enumerate(items):
+            text = str(raw_text)
+            self._items.append(text)
+            cb = _StayOpenCheckBox(text)
+            cb.setStyleSheet("color: #E6E9F0; font-size: 11px; padding: 2px;")
+            cb.toggled.connect(
+                lambda chk, i=idx: self._on_checkbox_toggled(i, chk)
+            )
+            self._items_layout.insertWidget(self._items_layout.count() - 1, cb)
+            self._checkboxes.append(cb)
+            if text not in self._checkbox_by_name:
+                self._checkbox_by_name[text] = cb
+
+            act = QAction(text, self.menu)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda chk, i=idx: self._on_compat_action_triggered(i, chk)
+            )
+            self._compat_actions.append(act)
+
+        self._refresh_group_pills()
+        self._apply_search_filter(self.search_edit.text())
+        self._update_text()
 
     def clear(self) -> None:
-        self.menu.clear()
-        self.setText("None")
+        for cb in self._checkboxes:
+            self._items_layout.removeWidget(cb)
+            cb.setParent(None)
+            cb.deleteLater()
+        for act in self._compat_actions:
+            act.setParent(None)
+            act.deleteLater()
+        self._items.clear()
+        self._checkboxes.clear()
+        self._checkbox_by_name.clear()
+        self._compat_actions.clear()
+        self._refresh_group_pills()
+        self._update_text()
 
     def get_checked_items(self) -> List[str]:
-        return [act.text() for act in self.menu.actions() if act.isChecked()]
+        return [cb.text() for cb in self._checkboxes if cb.isChecked()]
 
     def set_checked_items(self, items: List[str]) -> None:
-        self.menu.blockSignals(True)
-        for act in self.menu.actions():
-            act.setChecked(act.text() in items)
-        self.menu.blockSignals(False)
+        item_set = {str(x) for x in items}
+        self._suppress_signal = True
+        try:
+            for cb in self._checkboxes:
+                cb.setChecked(cb.text() in item_set)
+        finally:
+            self._suppress_signal = False
+        self._sync_compat_actions()
+        self._update_group_pill_styles()
         self._update_text()
 
     def _update_text(self) -> None:
+        total = len(self._checkboxes)
         checked = self.get_checked_items()
         if not checked:
             self.setText("None")
+            self.setToolTip("No channels selected")
+            return
+        joined = ", ".join(checked)
+        self.setToolTip(joined)
+        if len(checked) == total and total > 2:
+            self.setText(f"All Channels ({total})")
+        elif len(checked) <= 2 and len(joined) <= 24:
+            self.setText(joined)
         else:
-            self.setText(", ".join(checked))
+            self.setText(f"{len(checked)} / {total} Channels")
 
 
 class StepWidget(QFrame):
@@ -158,6 +532,10 @@ class StepWidget(QFrame):
         )
         self.available_methods = list(available_methods)
         self.markers = list(markers)
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
+        self._groups_provider = None
+        self._active_provider = None
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(4, 4, 4, 4)
@@ -195,9 +573,11 @@ class StepWidget(QFrame):
 
         # Dilation Radius & Mode (Only for Cytoplasm (Dilate Remaining))
         self.lbl_dilate = QLabel("Radius (px):")
-        self.spin_dilate = QSpinBox()
-        self.spin_dilate.setRange(1, 200)
-        self.spin_dilate.setValue(5)
+        self.spin_dilate = QDoubleSpinBox()
+        self.spin_dilate.setDecimals(0)
+        self.spin_dilate.setRange(1.0, 200.0)
+        self.spin_dilate.setSingleStep(1.0)
+        self.spin_dilate.setValue(5.0)
         self.lbl_dilate_mode = QLabel("Mode:")
         self.combo_dilate_mode = QComboBox()
         self.combo_dilate_mode.addItems(["distance", "watershed"])
@@ -242,10 +622,13 @@ class StepWidget(QFrame):
         row_area = QHBoxLayout(self.row_min_area_widget)
         row_area.setContentsMargins(0, 0, 0, 0)
         row_area.setSpacing(6)
-        row_area.addWidget(QLabel("Min Area (px):"))
-        self.spin_min_cell_area = QSpinBox()
-        self.spin_min_cell_area.setRange(0, 100000)
-        self.spin_min_cell_area.setValue(15)
+        self.lbl_min_cell_area = QLabel("Min Area (px²):")
+        row_area.addWidget(self.lbl_min_cell_area)
+        self.spin_min_cell_area = QDoubleSpinBox()
+        self.spin_min_cell_area.setDecimals(0)
+        self.spin_min_cell_area.setRange(0.0, 100000.0)
+        self.spin_min_cell_area.setSingleStep(1.0)
+        self.spin_min_cell_area.setValue(15.0)
         row_area.addWidget(self.spin_min_cell_area)
         row_area.addStretch()
         main_layout.addWidget(self.row_min_area_widget)
@@ -297,9 +680,12 @@ class StepWidget(QFrame):
         shared_form.setSpacing(4)
 
         row_area_sigma = QHBoxLayout()
-        self.spin_max_cell_area = QSpinBox()
-        self.spin_max_cell_area.setRange(0, 1000000)
-        self.spin_max_cell_area.setValue(0)
+        self.lbl_max_cell_area = QLabel("Max Area (px²):")
+        self.spin_max_cell_area = QDoubleSpinBox()
+        self.spin_max_cell_area.setDecimals(0)
+        self.spin_max_cell_area.setRange(0.0, 1000000.0)
+        self.spin_max_cell_area.setSingleStep(1.0)
+        self.spin_max_cell_area.setValue(0.0)
         self.spin_max_cell_area.setSpecialValueText("Unlimited")
         self.spin_gaussian_sigma = QDoubleSpinBox()
         self.spin_gaussian_sigma.setRange(0.0, 10.0)
@@ -309,7 +695,7 @@ class StepWidget(QFrame):
         row_area_sigma.addWidget(self.spin_max_cell_area, 1)
         row_area_sigma.addWidget(QLabel("Sigma:"))
         row_area_sigma.addWidget(self.spin_gaussian_sigma)
-        shared_form.addRow("Max Area (px):", row_area_sigma)
+        shared_form.addRow(self.lbl_max_cell_area, row_area_sigma)
 
         row_norm = QHBoxLayout()
         self.spin_norm_pmin = QDoubleSpinBox()
@@ -328,15 +714,18 @@ class StepWidget(QFrame):
         shared_form.addRow("Norm Min %:", row_norm)
 
         row_expand = QHBoxLayout()
-        self.spin_expand_radius = QSpinBox()
-        self.spin_expand_radius.setRange(0, 200)
-        self.spin_expand_radius.setValue(0)
+        self.lbl_expand_radius = QLabel("Expand (px):")
+        self.spin_expand_radius = QDoubleSpinBox()
+        self.spin_expand_radius.setDecimals(0)
+        self.spin_expand_radius.setRange(0.0, 200.0)
+        self.spin_expand_radius.setSingleStep(1.0)
+        self.spin_expand_radius.setValue(0.0)
         self.combo_expansion_mode = QComboBox()
         self.combo_expansion_mode.addItems(["distance", "watershed"])
         row_expand.addWidget(self.spin_expand_radius)
         row_expand.addWidget(QLabel("Mode:"))
         row_expand.addWidget(self.combo_expansion_mode, 1)
-        shared_form.addRow("Expand (px):", row_expand)
+        shared_form.addRow(self.lbl_expand_radius, row_expand)
 
         self.txt_extra_kwargs = QLineEdit()
         self.txt_extra_kwargs.setPlaceholderText('{"key": value} optional native kwargs')
@@ -385,11 +774,15 @@ class StepWidget(QFrame):
         self.combo_cp_model.setToolTip(
             "Select built-in Cellpose model or enter custom weights path"
         )
-        self.spin_cp_diam = QSpinBox()
-        self.spin_cp_diam.setRange(0, 500)
+        self.lbl_cp_diam = QLabel("Diam (px):")
+        self.spin_cp_diam = QDoubleSpinBox()
+        self.spin_cp_diam.setDecimals(0)
+        self.spin_cp_diam.setRange(0.0, 500.0)
+        self.spin_cp_diam.setSingleStep(1.0)
+        self.spin_cp_diam.setValue(0.0)
         self.spin_cp_diam.setSpecialValueText("Auto")
         row_top.addWidget(self.combo_cp_model, 1)
-        row_top.addWidget(QLabel("Diam (px):"))
+        row_top.addWidget(self.lbl_cp_diam)
         row_top.addWidget(self.spin_cp_diam)
         form.addRow("Model:", row_top)
 
@@ -933,10 +1326,74 @@ class StepWidget(QFrame):
             color = "#DD4444"
         self.lbl_status.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: bold;")
 
+    def set_channel_providers(self, groups_provider, active_provider) -> None:
+        """Store and forward channel-group and active-channel providers."""
+        self._groups_provider = groups_provider
+        self._active_provider = active_provider
+        self.combo_mem.set_channel_groups_provider(groups_provider)
+        self.combo_mem.set_active_items_provider(active_provider)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Rescale length/area step controls between px and µm units."""
+        safe_scale = (
+            float(scale_factor) if (scale_factor and float(scale_factor) > 0.0) else 1.0
+        )
+        prev_eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        new_cal = bool(calibrated)
+        new_eff = safe_scale if new_cal else 1.0
+        self._scale_factor = safe_scale
+        self._scale_calibrated = new_cal
+
+        self.lbl_cp_diam.setText("Diam (µm):" if new_cal else "Diam (px):")
+        self.lbl_dilate.setText("Radius (µm):" if new_cal else "Radius (px):")
+        self.lbl_expand_radius.setText("Expand (µm):" if new_cal else "Expand (px):")
+        self.lbl_min_cell_area.setText(
+            "Min Area (µm²):" if new_cal else "Min Area (px²):"
+        )
+        self.lbl_max_cell_area.setText(
+            "Max Area (µm²):" if new_cal else "Max Area (px²):"
+        )
+
+        for spin, bmin, bmax, is_area in (
+            (self.spin_cp_diam, 0.0, 500.0, False),
+            (self.spin_dilate, 1.0, 200.0, False),
+            (self.spin_expand_radius, 0.0, 200.0, False),
+            (self.spin_min_cell_area, 0.0, 100000.0, True),
+            (self.spin_max_cell_area, 0.0, 1000000.0, True),
+        ):
+            _rescale_unit_spinbox(
+                spin,
+                prev_eff,
+                new_eff,
+                new_cal,
+                base_min_px=bmin,
+                base_max_px=bmax,
+                is_area=is_area,
+            )
+
+        if new_cal and scale_factor > 0.0:
+            self.spin_is_pixel_size.blockSignals(True)
+            try:
+                self.spin_is_pixel_size.setValue(float(scale_factor))
+            finally:
+                self.spin_is_pixel_size.blockSignals(False)
+
+    def _effective_scale(self) -> float:
+        return (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+
     def get_step_config(self, markers_list: List[str]) -> SegmentationStep:
         step_type = self.combo_type.currentText()
         method = self.combo_method.currentText()
         rule = "Independent" if step_type == "Independent (Whole-Cell / Dual)" else step_type
+        eff = self._effective_scale()
 
         nuc = self.combo_nuc.currentText()
         nuc_idx = markers_list.index(nuc) if nuc in markers_list else 0
@@ -948,7 +1405,9 @@ class StepWidget(QFrame):
             params: Dict[str, object] = {
                 "nuclear_channel": nuc_idx,
                 "membrane_channels": mem_indices,
-                "dilation_radius": int(self.spin_dilate.value()),
+                "dilation_radius": max(
+                    1, int(round(float(self.spin_dilate.value()) / eff))
+                ),
                 "dilation_mode": self.combo_dilate_mode.currentText(),
             }
             return SegmentationStep(method_name=method, params=params, rule=rule)
@@ -960,15 +1419,22 @@ class StepWidget(QFrame):
             "gaussian_sigma": float(self.spin_gaussian_sigma.value()),
             "norm_pmin": float(self.spin_norm_pmin.value()),
             "norm_pmax": float(self.spin_norm_pmax.value()),
-            "min_cell_area": int(self.spin_min_cell_area.value()),
-            "max_cell_area": int(self.spin_max_cell_area.value()),
-            "expand_radius": int(self.spin_expand_radius.value()),
+            "min_cell_area": max(
+                0, int(round(float(self.spin_min_cell_area.value()) / (eff ** 2)))
+            ),
+            "max_cell_area": max(
+                0, int(round(float(self.spin_max_cell_area.value()) / (eff ** 2)))
+            ),
+            "expand_radius": max(
+                0, int(round(float(self.spin_expand_radius.value()) / eff))
+            ),
             "expansion_mode": self.combo_expansion_mode.currentText(),
             "extra_kwargs": self._parse_extra_kwargs(),
         }
 
         if method == "Cellpose":
-            diam = self.spin_cp_diam.value()
+            diam_ui = float(self.spin_cp_diam.value())
+            diam = int(round(diam_ui / eff)) if diam_ui > 0.0 else 0
             niter_val = self.spin_cp_niter.value()
             bsize_val = self.spin_cp_bsize.value()
             params["model_type"] = self.combo_cp_model.currentText().strip()
@@ -1113,14 +1579,24 @@ class StepWidget(QFrame):
             self.blockSignals(prev_blocked)
 
     def _apply_shared_params(self, params: Dict[str, Any]) -> None:
+        eff = self._effective_scale()
         if "dilation_radius" in params and params["dilation_radius"] is not None:
-            self.spin_dilate.setValue(max(1, int(params["dilation_radius"])))
+            px_val = max(1, int(round(float(params["dilation_radius"]))))
+            self.spin_dilate.setValue(
+                px_val * eff if self._scale_calibrated else float(px_val)
+            )
         if "dilation_mode" in params and params["dilation_mode"] is not None:
             _set_combo_value(self.combo_dilate_mode, str(params["dilation_mode"]))
         if "min_cell_area" in params and params["min_cell_area"] is not None:
-            self.spin_min_cell_area.setValue(int(params["min_cell_area"]))
+            px_val = max(0, int(round(float(params["min_cell_area"]))))
+            self.spin_min_cell_area.setValue(
+                px_val * (eff ** 2) if self._scale_calibrated else float(px_val)
+            )
         if "max_cell_area" in params and params["max_cell_area"] is not None:
-            self.spin_max_cell_area.setValue(int(params["max_cell_area"]))
+            px_val = max(0, int(round(float(params["max_cell_area"]))))
+            self.spin_max_cell_area.setValue(
+                px_val * (eff ** 2) if self._scale_calibrated else float(px_val)
+            )
         if "gaussian_sigma" in params and params["gaussian_sigma"] is not None:
             self.spin_gaussian_sigma.setValue(float(params["gaussian_sigma"]))
         if "norm_pmin" in params and params["norm_pmin"] is not None:
@@ -1128,7 +1604,10 @@ class StepWidget(QFrame):
         if "norm_pmax" in params and params["norm_pmax"] is not None:
             self.spin_norm_pmax.setValue(float(params["norm_pmax"]))
         if "expand_radius" in params and params["expand_radius"] is not None:
-            self.spin_expand_radius.setValue(int(params["expand_radius"]))
+            px_val = max(0, int(round(float(params["expand_radius"]))))
+            self.spin_expand_radius.setValue(
+                px_val * eff if self._scale_calibrated else float(px_val)
+            )
         if "expansion_mode" in params and params["expansion_mode"] is not None:
             _set_combo_value(self.combo_expansion_mode, str(params["expansion_mode"]))
         if "extra_kwargs" in params:
@@ -1141,11 +1620,15 @@ class StepWidget(QFrame):
                 self.txt_extra_kwargs.setText("")
 
     def _apply_method_params(self, method: str, params: Dict[str, Any]) -> None:
+        eff = self._effective_scale()
         if method == "Cellpose":
             if "model_type" in params and params["model_type"] is not None:
                 _set_combo_value(self.combo_cp_model, str(params["model_type"]))
             if "diameter" in params:
-                self.spin_cp_diam.setValue(int(params["diameter"] or 0))
+                px_val = max(0, int(round(float(params["diameter"] or 0))))
+                self.spin_cp_diam.setValue(
+                    px_val * eff if (self._scale_calibrated and px_val > 0) else float(px_val)
+                )
             if "flow_threshold" in params and params["flow_threshold"] is not None:
                 self.spin_cp_flow.setValue(float(params["flow_threshold"]))
             if "cellprob_threshold" in params and params["cellprob_threshold"] is not None:
@@ -1258,6 +1741,10 @@ class PipelineGroupWidget(QWidget):
         super().__init__(parent)
         self.available_methods = list(available_methods)
         self.markers = list(markers)
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
+        self._groups_provider = None
+        self._active_provider = None
         self.step_widgets: List[StepWidget] = []
 
         self.scroll_area = QScrollArea()
@@ -1315,10 +1802,13 @@ class PipelineGroupWidget(QWidget):
 
         comp_opts = QHBoxLayout()
         comp_opts.setSpacing(6)
-        comp_opts.addWidget(QLabel("Radius (px):"))
-        self.spin_fallback_dilate = QSpinBox()
-        self.spin_fallback_dilate.setRange(1, 200)
-        self.spin_fallback_dilate.setValue(5)
+        self.lbl_fallback_dilate = QLabel("Radius (px):")
+        comp_opts.addWidget(self.lbl_fallback_dilate)
+        self.spin_fallback_dilate = QDoubleSpinBox()
+        self.spin_fallback_dilate.setDecimals(0)
+        self.spin_fallback_dilate.setRange(1.0, 200.0)
+        self.spin_fallback_dilate.setSingleStep(1.0)
+        self.spin_fallback_dilate.setValue(5.0)
         comp_opts.addWidget(self.spin_fallback_dilate)
         comp_opts.addWidget(QLabel("Mode:"))
         self.combo_fallback_mode = QComboBox()
@@ -1377,10 +1867,60 @@ class PipelineGroupWidget(QWidget):
             step.combo_type.setCurrentText("Nuclear (Base)")
         else:
             step.combo_type.setCurrentText("Cytoplasm (Sequential)")
+        if self._groups_provider is not None or self._active_provider is not None:
+            step.set_channel_providers(self._groups_provider, self._active_provider)
+        if self._scale_calibrated or self._scale_factor != 1.0:
+            step.set_scale_calibration(self._scale_factor, self._scale_calibrated)
 
         self.step_widgets.append(step)
         self.steps_layout.addWidget(step)
         return step
+
+    def set_channel_providers(self, groups_provider, active_provider) -> None:
+        """Store and propagate channel providers to fallback selector and steps."""
+        self._groups_provider = groups_provider
+        self._active_provider = active_provider
+        self.combo_fallback_mem.set_channel_groups_provider(groups_provider)
+        self.combo_fallback_mem.set_active_items_provider(active_provider)
+        for sw in self.step_widgets:
+            sw.set_channel_providers(groups_provider, active_provider)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update fallback dilation radius units and propagate to all steps."""
+        safe_scale = (
+            float(scale_factor) if (scale_factor and float(scale_factor) > 0.0) else 1.0
+        )
+        prev_eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        new_cal = bool(calibrated)
+        new_eff = safe_scale if new_cal else 1.0
+        self._scale_factor = safe_scale
+        self._scale_calibrated = new_cal
+
+        self.lbl_fallback_dilate.setText(
+            "Radius (µm):" if new_cal else "Radius (px):"
+        )
+        _rescale_unit_spinbox(
+            self.spin_fallback_dilate,
+            prev_eff,
+            new_eff,
+            new_cal,
+            base_min_px=1.0,
+            base_max_px=200.0,
+            is_area=False,
+        )
+        for sw in self.step_widgets:
+            sw.set_scale_calibration(safe_scale, new_cal)
+
+    def _effective_scale(self) -> float:
+        return (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
 
     def _remove_step(self, step_widget: StepWidget) -> None:
         if step_widget in self.step_widgets:
@@ -1418,8 +1958,11 @@ class PipelineGroupWidget(QWidget):
         return [self.markers.index(m) for m in checked if m in self.markers]
 
     def get_steps(self) -> List[SegmentationStep]:
+        eff = self._effective_scale()
         auto_complete = bool(self.chk_auto_complete_cyto.isChecked())
-        fallback_radius = int(self.spin_fallback_dilate.value())
+        fallback_radius = max(
+            1, int(round(float(self.spin_fallback_dilate.value()) / eff))
+        )
         fallback_mode = self.combo_fallback_mode.currentText()
         fallback_mem_channels = self._get_fallback_membrane_indices()
         steps: List[SegmentationStep] = []
@@ -1433,9 +1976,12 @@ class PipelineGroupWidget(QWidget):
         return steps
 
     def get_sequence(self) -> SegmentationSequence:
+        eff = self._effective_scale()
         steps = self.get_steps()
         auto_complete = bool(self.chk_auto_complete_cyto.isChecked())
-        fallback_radius = int(self.spin_fallback_dilate.value())
+        fallback_radius = max(
+            1, int(round(float(self.spin_fallback_dilate.value()) / eff))
+        )
         fallback_mode = self.combo_fallback_mode.currentText()
         fallback_mem_channels = self._get_fallback_membrane_indices()
         try:
@@ -1456,10 +2002,14 @@ class PipelineGroupWidget(QWidget):
 
     def to_config_dict(self) -> Dict[str, Any]:
         """Serialize this pipeline group and all steps to a JSON-compatible dict."""
+        eff = self._effective_scale()
+        fallback_radius = max(
+            1, int(round(float(self.spin_fallback_dilate.value()) / eff))
+        )
         return {
             "name": self.txt_name.text().strip() or "Pipeline",
             "auto_complete_cytoplasm": bool(self.chk_auto_complete_cyto.isChecked()),
-            "fallback_dilation_radius": int(self.spin_fallback_dilate.value()),
+            "fallback_dilation_radius": fallback_radius,
             "fallback_dilation_mode": self.combo_fallback_mode.currentText(),
             "fallback_membrane_names": list(self.combo_fallback_mem.get_checked_items()),
             "fallback_membrane_indices": self._get_fallback_membrane_indices(),
@@ -1470,6 +2020,7 @@ class PipelineGroupWidget(QWidget):
         """Restore this pipeline group and its steps from a config dict."""
         if not isinstance(cfg, dict):
             return
+        eff = self._effective_scale()
         prev_blocked = self.blockSignals(True)
         try:
             if cfg.get("name") is not None:
@@ -1477,7 +2028,10 @@ class PipelineGroupWidget(QWidget):
             if "auto_complete_cytoplasm" in cfg:
                 self.chk_auto_complete_cyto.setChecked(bool(cfg["auto_complete_cytoplasm"]))
             if "fallback_dilation_radius" in cfg and cfg["fallback_dilation_radius"] is not None:
-                self.spin_fallback_dilate.setValue(int(cfg["fallback_dilation_radius"]))
+                px_val = max(1, int(round(float(cfg["fallback_dilation_radius"]))))
+                self.spin_fallback_dilate.setValue(
+                    px_val * eff if self._scale_calibrated else float(px_val)
+                )
             if "fallback_dilation_mode" in cfg and cfg["fallback_dilation_mode"] is not None:
                 _set_combo_value(self.combo_fallback_mode, str(cfg["fallback_dilation_mode"]))
 
@@ -1518,6 +2072,10 @@ class PipelineBuilderWidget(QWidget):
         self.available_methods = ["Cellpose", "StarDist", "InstanSeg", "CellSAM"]
         self.markers: List[str] = []
         self.groups = {}
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
+        self._groups_provider = None
+        self._active_provider = None
         self._save_masks_user_overridden: bool = False
         self._syncing_save_masks_chk: bool = False
 
@@ -1666,6 +2224,14 @@ class PipelineBuilderWidget(QWidget):
         group_widget = PipelineGroupWidget(self.available_methods, self.markers)
         group_widget.txt_name.setText(name)
         group_widget.groupParamsChanged.connect(self._on_any_param_changed)
+        if self._groups_provider is not None or self._active_provider is not None:
+            group_widget.set_channel_providers(
+                self._groups_provider, self._active_provider
+            )
+        if self._scale_calibrated or self._scale_factor != 1.0:
+            group_widget.set_scale_calibration(
+                self._scale_factor, self._scale_calibrated
+            )
 
         def _on_name_changed(text: str) -> None:
             for i in range(self.tab_widget.count()):
@@ -1676,6 +2242,26 @@ class PipelineBuilderWidget(QWidget):
         group_widget.txt_name.textChanged.connect(_on_name_changed)
         self.tab_widget.addTab(group_widget, name)
         return group_widget
+
+    def set_channel_providers(self, groups_provider, active_provider) -> None:
+        """Store and propagate channel providers across all pipeline tabs."""
+        self._groups_provider = groups_provider
+        self._active_provider = active_provider
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if widget is not None and hasattr(widget, "set_channel_providers"):
+                widget.set_channel_providers(groups_provider, active_provider)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Store and propagate spatial calibration across all pipeline tabs."""
+        self._scale_factor = (
+            float(scale_factor) if (scale_factor and float(scale_factor) > 0.0) else 1.0
+        )
+        self._scale_calibrated = bool(calibrated)
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if widget is not None and hasattr(widget, "set_scale_calibration"):
+                widget.set_scale_calibration(self._scale_factor, self._scale_calibrated)
 
     def _add_group(self) -> None:
         idx = self.tab_widget.count() + 1

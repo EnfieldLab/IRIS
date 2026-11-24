@@ -88,9 +88,17 @@ class PhenotyperPanelWidget(QWidget):
         self._astir_yaml_panel: Any = None
         self._astir_marker_config: Optional[Dict[str, Any]] = None
         self._syncing_scope: bool = False
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
 
         self._build_ui()
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(state, "scale_factor", 1.0),
+                bool(getattr(state, "scale_calibrated", False)),
+            )
 
     @property
     def ctx(self):
@@ -103,6 +111,12 @@ class PhenotyperPanelWidget(QWidget):
             self.manual_gating.ctx = val
         if val is not None:
             self.sync_sample_scope()
+            state = getattr(val, "state", None)
+            if state is not None and hasattr(state, "scale_calibrated"):
+                self.set_scale_calibration(
+                    getattr(state, "scale_factor", 1.0),
+                    bool(getattr(state, "scale_calibrated", False)),
+                )
 
     def _build_ui(self):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -554,10 +568,10 @@ class PhenotyperPanelWidget(QWidget):
         row_g1 = QHBoxLayout()
         row_g1.addWidget(QLabel("Distance Threshold:"))
         self.spin_stellar_dist = QDoubleSpinBox()
-        self.spin_stellar_dist.setRange(1.0, 1000.0)
+        self.spin_stellar_dist.setRange(0.1, 10000.0)
         self.spin_stellar_dist.setValue(50.0)
         self.spin_stellar_dist.setDecimals(1)
-        self.spin_stellar_dist.setSuffix(" µm")
+        self.spin_stellar_dist.setSuffix(" px")
         row_g1.addWidget(self.spin_stellar_dist)
 
         row_g1.addWidget(QLabel("Epochs:"))
@@ -2685,7 +2699,12 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
             return
 
-        dist_thres = self.spin_stellar_dist.value()
+        ui_dist = float(self.spin_stellar_dist.value())
+        dist_thres = (
+            (ui_dist / self._scale_factor)
+            if (self._scale_calibrated and self._scale_factor > 0)
+            else ui_dist
+        )
         epochs = self.spin_stellar_epochs.value()
         lr = self.spin_stellar_lr.value()
         num_seed_class = self.spin_stellar_seed_classes.value()
@@ -4100,6 +4119,38 @@ class PhenotyperPanelWidget(QWidget):
                     QPushButton:hover { background-color: #2D3748; color: #FFF; }
                     """
                 )
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale (µm/px) and rescale STELLAR spatial distance threshold."""
+        sf = (
+            float(scale_factor)
+            if (
+                scale_factor is not None
+                and float(scale_factor) > 0.0
+                and np.isfinite(float(scale_factor))
+            )
+            else 1.0
+        )
+        is_cal = bool(calibrated and sf > 0.0)
+        prev_eff = self._scale_factor if self._scale_calibrated else 1.0
+        new_eff = sf if is_cal else 1.0
+
+        if hasattr(self, "spin_stellar_dist"):
+            self.spin_stellar_dist.blockSignals(True)
+            try:
+                val = float(self.spin_stellar_dist.value())
+                px_val = val / prev_eff
+                new_val = px_val * new_eff
+                if not is_cal:
+                    new_val = round(new_val, 1)
+                self.spin_stellar_dist.setDecimals(2 if is_cal else 1)
+                self.spin_stellar_dist.setSuffix(" \u00b5m" if is_cal else " px")
+                self.spin_stellar_dist.setValue(new_val)
+            finally:
+                self.spin_stellar_dist.blockSignals(False)
+
+        self._scale_factor = sf
+        self._scale_calibrated = is_cal
 
     def set_data(self, df: Optional[pd.DataFrame] = None, markers: Optional[List[str]] = None):
         if hasattr(self, "manual_gating"):

@@ -19,8 +19,10 @@ from iris_viewer.engine.curation import (
     FINAL_CURATED_MASK_NAME,
     NO_CELL_CHOICE,
     CuratedMaskState,
+    _normalize_polygons,
     auto_adjudicate_consensus_mask,
     initialize_curated_mask,
+    splice_manual_polygons_into_region,
     splice_method_into_regions,
 )
 from iris_viewer.engine.disagreement import (
@@ -1204,7 +1206,7 @@ class ReviewService:
                 opacity=0.8,
                 scale_val=scale_val,
                 translate=sample_translate,
-                legend_color="#34C759",
+                legend_color="#888888",
             )
             cyto_layer_name = f"{FINAL_CURATED_MASK_NAME} Cyto Mask"
             if curated.cytoplasm is not None:
@@ -1214,7 +1216,7 @@ class ReviewService:
                     opacity=0.5,
                     scale_val=scale_val,
                     translate=sample_translate,
-                    legend_color="#4CC9F0",
+                    legend_color="#888888",
                 )
             elif cyto_layer_name in viewer.layers:
                 viewer.layers[cyto_layer_name].visible = False
@@ -1455,20 +1457,13 @@ class ReviewService:
             return None
         return clean
 
-    def curate_hotspot_and_advance(
-        self,
-        source_method: str,
-        item: Optional[Any] = None,
-        auto_advance: bool = True,
-    ) -> Optional[CuratedMaskState]:
-        """Keep *source_method* (or NO_CELL_CHOICE) for one hotspot and optionally advance."""
+    def _resolve_target_hotspot_item(
+        self, item: Optional[Any] = None
+    ) -> Tuple[Optional[Any], List[Any]]:
+        """Resolve the target hotspot item and current flagged list, syncing issue index."""
         state = getattr(self.ctx, "state", None)
-        resolved_source = self._validate_curation_source(state, source_method)
-        if resolved_source is None or state is None:
-            return None
-
         flagged = list(getattr(self.ctx, "flagged_cells", []) or [])
-        if not flagged:
+        if not flagged and state is not None:
             report = getattr(state, "disagreement_report", None)
             rep_items = list(getattr(report, "items", []) or []) if report is not None else []
             if rep_items:
@@ -1477,13 +1472,15 @@ class ReviewService:
 
         target_item = item
         if target_item is None:
-            if not flagged:
-                return None
-            idx = int(getattr(self.ctx, "current_issue_idx", -1))
-            if idx < 0 or idx >= len(flagged):
-                idx = 0
-                self.ctx.current_issue_idx = 0
-            target_item = flagged[idx]
+            if flagged:
+                idx = int(getattr(self.ctx, "current_issue_idx", -1))
+                if idx < 0 or idx >= len(flagged):
+                    idx = 0
+                    self.ctx.current_issue_idx = 0
+                target_item = flagged[idx]
+            else:
+                dp = getattr(self.ctx, "disagreement_panel", None)
+                target_item = getattr(dp, "_last_review_item", None) if dp is not None else None
         elif flagged:
             target_rid = (
                 target_item.get("region_id")
@@ -1501,6 +1498,41 @@ class ReviewService:
                         self.ctx.current_issue_idx = i
                         break
 
+        return target_item, flagged
+
+    def _refresh_hotspot_views_after_curation(self, target_item: Any) -> None:
+        """Refresh docked and Studio hotspot views when staying on *target_item*."""
+        dp = getattr(self.ctx, "disagreement_panel", None)
+        if dp is not None and hasattr(dp, "show_region_review"):
+            if getattr(dp, "ctx", None) is None:
+                dp.ctx = self.ctx
+            dp.show_region_review(target_item)
+        sp = getattr(self.ctx, "segmentation_panel", None)
+        if sp is not None and getattr(sp, "popup_dialog", None) is not None:
+            dlg = sp.popup_dialog
+            if hasattr(dlg, "_update_region_card"):
+                dlg._update_region_card(target_item)
+            if hasattr(dlg, "_draw_hotspot_patch"):
+                dlg._draw_hotspot_patch(target_item)
+            if hasattr(dlg, "_refresh_hotspot_curation_bar"):
+                dlg._refresh_hotspot_curation_bar()
+
+    def curate_hotspot_and_advance(
+        self,
+        source_method: str,
+        item: Optional[Any] = None,
+        auto_advance: bool = True,
+    ) -> Optional[CuratedMaskState]:
+        """Keep *source_method* (or NO_CELL_CHOICE) for one hotspot and optionally advance."""
+        state = getattr(self.ctx, "state", None)
+        resolved_source = self._validate_curation_source(state, source_method)
+        if resolved_source is None or state is None:
+            return None
+
+        target_item, flagged = self._resolve_target_hotspot_item(item)
+        if target_item is None:
+            return None
+
         curated = self._get_or_init_curated_state()
         if curated is None:
             return None
@@ -1516,20 +1548,49 @@ class ReviewService:
         if auto_advance and len(flagged) > 1:
             self.next_issue()
         else:
-            dp = getattr(self.ctx, "disagreement_panel", None)
-            if dp is not None and hasattr(dp, "show_region_review"):
-                if getattr(dp, "ctx", None) is None:
-                    dp.ctx = self.ctx
-                dp.show_region_review(target_item)
-            sp = getattr(self.ctx, "segmentation_panel", None)
-            if sp is not None and getattr(sp, "popup_dialog", None) is not None:
-                dlg = sp.popup_dialog
-                if hasattr(dlg, "_update_region_card"):
-                    dlg._update_region_card(target_item)
-                if hasattr(dlg, "_draw_hotspot_patch"):
-                    dlg._draw_hotspot_patch(target_item)
-                if hasattr(dlg, "_refresh_hotspot_curation_bar"):
-                    dlg._refresh_hotspot_curation_bar()
+            self._refresh_hotspot_views_after_curation(target_item)
+
+        return registered
+
+    def curate_hotspot_with_manual_polygons(
+        self,
+        polygons_yx: Any,
+        item: Optional[Any] = None,
+        dilation_radius: int = 5,
+        dilation_mode: str = "distance",
+        auto_advance: bool = True,
+    ) -> Optional[CuratedMaskState]:
+        """Splice manual cell polygon(s) into one hotspot and optionally advance."""
+        state = getattr(self.ctx, "state", None)
+        if state is None or not getattr(state, "segmentation_results", None):
+            return None
+
+        norm_polys = _normalize_polygons(polygons_yx)
+        if not norm_polys:
+            return None
+
+        target_item, flagged = self._resolve_target_hotspot_item(item)
+        if target_item is None:
+            return None
+
+        curated = self._get_or_init_curated_state()
+        if curated is None:
+            return None
+
+        updated = splice_manual_polygons_into_region(
+            curated,
+            state.segmentation_results,
+            norm_polys,
+            item=target_item,
+            dilation_radius=max(1, int(dilation_radius)),
+            dilation_mode=str(dilation_mode or "distance"),
+        )
+        registered = self.register_final_curated_mask(updated, refresh_dialog_table=False)
+
+        if auto_advance and len(flagged) > 1:
+            self.next_issue()
+        else:
+            self._refresh_hotspot_views_after_curation(target_item)
 
         return registered
 

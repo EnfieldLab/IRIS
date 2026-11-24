@@ -52,9 +52,16 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.markers: List[str] = []
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
         self.group_map: Dict[str, str] = {}
 
         self._build_ui()
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(state, "scale_factor", 1.0),
+                bool(getattr(state, "scale_calibrated", False)),
+            )
         self.sync_sample_scope(emit=False)
         self._update_summary_header()
 
@@ -130,7 +137,7 @@ class IrisAnalyzerPanelWidget(QWidget):
         hb.addWidget(self.sample_scope_bar)
 
         self.lbl_summary = QLabel(
-            "Scope: All (0/0 samples) | No cells loaded | Scale: 1 \u00b5m/px | Cohorts: Ungrouped"
+            "Scope: All (0/0 samples) | No cells loaded | Scale: Uncalibrated (px) | Cohorts: Ungrouped"
         )
         self.lbl_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_summary.setWordWrap(True)
@@ -278,13 +285,23 @@ class IrisAnalyzerPanelWidget(QWidget):
         for child in self._child_widgets():
             if hasattr(child, "set_sample_scope"):
                 child.set_sample_scope(mode, resolved, self._all_samples)
-            child.set_data(
-                self._scoped_df,
-                markers=self.markers if markers_updated else None,
-                celltype_col=self.celltype_col,
-                scale_factor=self.scale_factor,
-                ctx=self._ctx,
-            )
+            if hasattr(child, "set_scale_calibration"):
+                child.set_data(
+                    self._scoped_df,
+                    markers=self.markers if markers_updated else None,
+                    celltype_col=self.celltype_col,
+                    scale_factor=self.scale_factor,
+                    ctx=self._ctx,
+                    scale_calibrated=self.scale_calibrated,
+                )
+            else:
+                child.set_data(
+                    self._scoped_df,
+                    markers=self.markers if markers_updated else None,
+                    celltype_col=self.celltype_col,
+                    scale_factor=self.scale_factor,
+                    ctx=self._ctx,
+                )
 
         self._update_summary_header()
 
@@ -298,13 +315,31 @@ class IrisAnalyzerPanelWidget(QWidget):
                 flush=True,
             )
 
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale calibration (µm/px) across the panel and spatial sub-tabs."""
+        sf = float(scale_factor) if (scale_factor is not None and float(scale_factor) > 0) else 1.0
+        is_cal = bool(calibrated and sf > 0)
+        self.scale_factor = sf
+        self.scale_calibrated = is_cal
+
+        for child in (
+            getattr(self, "density_widget", None),
+            getattr(self, "interactions_widget", None),
+            getattr(self, "neighborhoods_widget", None),
+        ):
+            if child is not None and hasattr(child, "set_scale_calibration"):
+                child.set_scale_calibration(sf, is_cal)
+
+        self._update_summary_header()
+
     def set_data(
         self,
         df: Optional[pd.DataFrame],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
-        scale_factor: float = 1.0,
+        scale_factor: Optional[float] = None,
         ctx: Any = None,
+        scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Propagate dataset, markers, phenotype column, scale, and context to all 4 sub-panels."""
         if ctx is not None:
@@ -321,7 +356,30 @@ class IrisAnalyzerPanelWidget(QWidget):
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
-        self.scale_factor = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
+
+        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
+        if scale_factor is None:
+            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
+                sf = float(ctx_state.scale_factor)
+            else:
+                sf = float(self.scale_factor)
+        else:
+            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+
+        if scale_calibrated is not None:
+            is_cal = bool(scale_calibrated)
+        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
+                is_cal = True
+            else:
+                is_cal = bool(ctx_state.scale_calibrated)
+        elif sf != 1.0:
+            is_cal = True
+        else:
+            is_cal = bool(self.scale_calibrated)
+
+        self.set_scale_calibration(sf, is_cal)
 
         self.sync_sample_scope(emit=False)
         is_scoped = self.sample_scope_bar.get_scope_mode() != SCOPE_ALL
@@ -390,9 +448,14 @@ class IrisAnalyzerPanelWidget(QWidget):
         else:
             cohort_txt = "Ungrouped"
 
+        scale_txt = (
+            f"{self.scale_factor:.4f} \u00b5m/px"
+            if self.scale_calibrated
+            else "Uncalibrated (px)"
+        )
         self.lbl_summary.setText(
             f"{scope_txt} | Type: {self.celltype_col} | "
-            f"Scale: {self.scale_factor:.4g} \u00b5m/px | Cohorts: {cohort_txt}"
+            f"Scale: {scale_txt} | Cohorts: {cohort_txt}"
         )
 
     def closeEvent(self, event: Any) -> None:

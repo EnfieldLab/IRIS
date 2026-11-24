@@ -91,6 +91,9 @@ def test_canvas_scalebar_screenshot_overlay_integration(test_viewer, qapp):
     # Ensure hook is installed
     assert getattr(test_viewer.window._qt_viewer, "_iris_screenshot_hooked", False) is True
 
+    # Disable legend in export to isolate the scale bar export toggle cleanly
+    widget.chk_legend_in_export.setChecked(False)
+
     # Take screenshot with scale bar enabled
     widget.chk_scalebar_in_export.setChecked(True)
     shot_with_sb = test_viewer.screenshot(canvas_only=True)
@@ -106,6 +109,16 @@ def test_canvas_scalebar_screenshot_overlay_integration(test_viewer, qapp):
         (shot_without_sb[:, :, 0] > 240) & (shot_without_sb[:, :, 1] > 240) & (shot_without_sb[:, :, 2] > 240)
     )
     assert white_pixels_disabled == 0, "Scale bar should not appear when chk_scalebar_in_export is False"
+
+    # Toggle legend inclusion on -> Active Legend renders offscreen as well
+    widget.chk_legend_in_export.setChecked(True)
+    shot_with_legend = test_viewer.screenshot(canvas_only=True)
+    white_pixels_legend = np.sum(
+        (shot_with_legend[:, :, 0] > 240)
+        & (shot_with_legend[:, :, 1] > 240)
+        & (shot_with_legend[:, :, 2] > 240)
+    )
+    assert white_pixels_legend > 0, "On-canvas legend should composite when chk_legend_in_export is True"
 
 
 def test_image_control_widget_clipboard_copy_with_scalebar(test_viewer, qapp):

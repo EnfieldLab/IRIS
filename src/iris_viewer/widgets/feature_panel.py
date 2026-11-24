@@ -6,7 +6,7 @@ and exporting results.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from qtpy.QtCore import Signal
@@ -41,6 +41,14 @@ COMPARTMENT_OPTIONS: Dict[str, str] = {
     "nc_ratio": "N:C Ratio",
 }
 
+_MORPHOLOGY_UNIT_LABELS: Dict[str, Tuple[str, str]] = {
+    "area": ("Area (px²)", "Area (µm²)"),
+    "perimeter": ("Perimeter (px)", "Perimeter (µm)"),
+    "major_axis_length": ("Major Axis Length (px)", "Major Axis Length (µm)"),
+    "minor_axis_length": ("Minor Axis Length (px)", "Minor Axis Length (µm)"),
+    "equivalent_diameter_area": ("Equivalent Diameter (px)", "Equivalent Diameter (µm)"),
+}
+
 
 class FeaturePanelWidget(QWidget):
     """Dock widget for cell feature extraction configuration and data preview."""
@@ -55,6 +63,8 @@ class FeaturePanelWidget(QWidget):
         super().__init__(parent)
         self.setStyleSheet(SHARED_DARK_THEME)
         self.cached_df = None
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
@@ -128,6 +138,10 @@ class FeaturePanelWidget(QWidget):
     def _build_morphology_group(self) -> None:
         group, gl = create_section_card("Morphological Features")
 
+        self.lbl_scale_units = QLabel("Spatial Units: px / px² (uncalibrated)")
+        self.lbl_scale_units.setStyleSheet(SECTION_SUBTITLE_STYLE)
+        gl.addWidget(self.lbl_scale_units)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         btn_sel_all = QPushButton("All")
@@ -145,7 +159,12 @@ class FeaturePanelWidget(QWidget):
 
         self.morph_checkboxes = {}
         for key, display_name in MORPHOLOGY_FEATURES.items():
-            chk = QCheckBox(display_name)
+            if key in _MORPHOLOGY_UNIT_LABELS:
+                uncal_lbl, cal_lbl = _MORPHOLOGY_UNIT_LABELS[key]
+                label = cal_lbl if self._scale_calibrated else uncal_lbl
+            else:
+                label = display_name
+            chk = QCheckBox(label)
             chk.setChecked(True)
             chk.setProperty("feature_key", key)
             self.morph_checkboxes[key] = chk
@@ -237,6 +256,34 @@ class FeaturePanelWidget(QWidget):
         morph = [k for k, chk in self.morph_checkboxes.items() if chk.isChecked()]
         intensity = [k for k, chk in self.intensity_checkboxes.items() if chk.isChecked()]
         self.extractTriggered.emit(morph, intensity)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update morphology checkbox unit labels and the spatial unit status indicator."""
+        try:
+            val = float(scale_factor)
+        except (TypeError, ValueError):
+            val = 1.0
+        if val <= 0.0:
+            val = 1.0
+        self._scale_factor = val
+        self._scale_calibrated = bool(calibrated)
+
+        for key, (uncal_lbl, cal_lbl) in _MORPHOLOGY_UNIT_LABELS.items():
+            chk = self.morph_checkboxes.get(key)
+            if chk is not None:
+                chk.setText(cal_lbl if self._scale_calibrated else uncal_lbl)
+
+        if self._scale_calibrated:
+            self.lbl_scale_units.setText(
+                f"Spatial Units: µm / µm² ({self._scale_factor:.4g} µm/px)"
+            )
+            self.lbl_scale_units.setStyleSheet(
+                "color: #4CC9F0; font-size: 11px; font-weight: bold; "
+                "background-color: transparent;"
+            )
+        else:
+            self.lbl_scale_units.setText("Spatial Units: px / px² (uncalibrated)")
+            self.lbl_scale_units.setStyleSheet(SECTION_SUBTITLE_STYLE)
 
     def set_samples(
         self,

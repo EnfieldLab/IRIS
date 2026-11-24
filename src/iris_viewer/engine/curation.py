@@ -27,6 +27,7 @@ from iris_viewer.engine.disagreement import (
 
 FINAL_CURATED_MASK_NAME = "Final Curated Mask"
 NO_CELL_CHOICE = "No Cell"
+MANUAL_CELL_CHOICE = "Manual"
 
 
 @dataclass
@@ -43,6 +44,7 @@ class CuratedMaskState:
     region_decisions: Dict[int, str] = field(default_factory=dict)
     roi_splices_count: int = 0
     cell_region_ids: Dict[int, int] = field(default_factory=dict)
+    manual_region_masks: Dict[int, Dict[str, Any]] = field(default_factory=dict)
 
 
 def _sanitize_uint32_mask(mask: np.ndarray) -> np.ndarray:
@@ -257,6 +259,206 @@ def _centroid_in_roi(cy: float, cx: float, roi_mask: np.ndarray) -> bool:
     return bool(roi_mask[ry, rx])
 
 
+def _rasterize_single_polygon_bool(poly_yx: np.ndarray, shape_hw: Tuple[int, int]) -> np.ndarray:
+    """Rasterize one (N, 2) polygon onto a boolean mask with thin-polygon fallback."""
+    from skimage.draw import polygon_perimeter
+
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    mask = np.zeros((h, w), dtype=bool)
+    if h <= 0 or w <= 0 or poly_yx.ndim != 2 or poly_yx.shape[0] < 3 or poly_yx.shape[1] < 2:
+        return mask
+
+    r_coords = poly_yx[:, -2]
+    c_coords = poly_yx[:, -1]
+    rr, cc = draw_polygon(r_coords, c_coords, shape=(h, w))
+    if rr.size > 0:
+        mask[rr, cc] = True
+    if rr.size < max(4, poly_yx.shape[0]):
+        pr, pc = polygon_perimeter(
+            np.round(r_coords).astype(int),
+            np.round(c_coords).astype(int),
+            shape=(h, w),
+            clip=True,
+        )
+        if pr.size > 0:
+            mask[pr, pc] = True
+        else:
+            cy = int(np.round(float(np.mean(r_coords))))
+            cx = int(np.round(float(np.mean(c_coords))))
+            if 0 <= cy < h and 0 <= cx < w:
+                mask[cy, cx] = True
+    return mask
+
+
+def _collect_item_roi_context(
+    segmentation_results: Dict[str, Dict[str, Optional[np.ndarray]]],
+    items: Sequence[Any],
+    base_method: str,
+    decision_label: Optional[str],
+    h: int,
+    w: int,
+) -> Tuple[np.ndarray, set[int], set[int], set[int], List[Tuple[Optional[int], np.ndarray]]]:
+    """Build combined ROI mask, base/source ID sets, and per-item masks for hotspot items."""
+    roi_mask = np.zeros((h, w), dtype=bool)
+    disputed_base_ids: set[int] = set()
+    item_src_ids: set[int] = set()
+    target_rids: set[int] = set()
+    item_entries: List[Tuple[Optional[int], np.ndarray]] = []
+
+    method_cache: Dict[
+        str,
+        Tuple[np.ndarray, Optional[np.ndarray], Dict[int, Tuple[float, float]], np.ndarray],
+    ] = {}
+    for m_name, m_entry in segmentation_results.items():
+        if m_name == FINAL_CURATED_MASK_NAME or not isinstance(m_entry, dict):
+            continue
+        m_nuc_raw = m_entry.get("nuclear")
+        m_cyto_raw = m_entry.get("cytoplasm")
+        m_main_raw = m_nuc_raw if m_nuc_raw is not None else m_cyto_raw
+        if m_main_raw is None or np.asarray(m_main_raw).shape[:2] != (h, w):
+            continue
+        m_main = _sanitize_uint32_mask(m_main_raw)
+        m_cyto = (
+            _sanitize_uint32_mask(m_cyto_raw)
+            if m_cyto_raw is not None and np.asarray(m_cyto_raw).shape[:2] == (h, w)
+            else None
+        )
+        method_cache[m_name] = (
+            m_main,
+            m_cyto,
+            _compute_centroids(m_main),
+            np.bincount(m_main.ravel()),
+        )
+
+    for item in items:
+        rid = _extract_region_id(item)
+        if rid is not None:
+            target_rids.add(rid)
+        (r0, c0, r1, c1), m_ids = _extract_item_fields(item)
+        item_mask = np.zeros((h, w), dtype=bool)
+        cr0 = max(0, min(r0, h))
+        cc0 = max(0, min(c0, w))
+        cr1 = max(0, min(r1, h))
+        cc1 = max(0, min(c1, w))
+        if cr1 > cr0 and cc1 > cc0:
+            item_mask[cr0:cr1, cc0:cc1] = True
+
+        for m_name, cids in m_ids.items():
+            if not cids:
+                continue
+            if m_name == base_method:
+                disputed_base_ids.update(int(c) for c in cids)
+            if decision_label is not None and m_name == decision_label:
+                item_src_ids.update(int(c) for c in cids)
+            if m_name in method_cache:
+                m_main, m_cyto, _, _ = method_cache[m_name]
+                hit_mask = np.isin(m_main, cids)
+                if not np.any(hit_mask) and m_cyto is not None:
+                    hit_mask = np.isin(m_cyto, cids)
+                item_mask |= hit_mask
+
+        # Union competing cell masks across ALL methods (even unchecked/unlisted ones)
+        nz_y, nz_x = np.nonzero(item_mask)
+        if nz_y.size > 0:
+            competing_unions = np.zeros((h, w), dtype=bool)
+            for m_name, (m_main, _m_cyto, m_centroids, m_areas) in method_cache.items():
+                if m_name in m_ids and m_ids[m_name]:
+                    continue
+                overlap_vals = m_main[nz_y, nz_x]
+                pos_vals = overlap_vals[overlap_vals > 0]
+                if pos_vals.size == 0:
+                    continue
+                counts = np.bincount(pos_vals)
+                comp_ids: List[int] = []
+                for cid in np.flatnonzero(counts > 0):
+                    cid_int = int(cid)
+                    cy, cx = m_centroids.get(cid_int, (-1.0, -1.0))
+                    area = float(m_areas[cid_int]) if cid_int < m_areas.size else 0.0
+                    if _centroid_in_roi(cy, cx, item_mask) or (
+                        area > 0.0 and float(counts[cid_int]) >= 0.25 * area
+                    ):
+                        comp_ids.append(cid_int)
+                if comp_ids:
+                    competing_unions |= np.isin(m_main, comp_ids)
+            item_mask |= competing_unions
+
+        roi_mask |= item_mask
+        if rid is not None:
+            item_entries.append((rid, item_mask))
+
+    return roi_mask, disputed_base_ids, item_src_ids, target_rids, item_entries
+
+
+def _retain_non_replaced_cells(
+    curated: CuratedMaskState,
+    segmentation_results: Dict[str, Dict[str, Optional[np.ndarray]]],
+    cur_nuc: np.ndarray,
+    cur_cyto: Optional[np.ndarray],
+    cur_centroids: Dict[int, Tuple[float, float]],
+    roi_mask: np.ndarray,
+    disputed_base_ids: set[int],
+    target_rids: set[int],
+    *,
+    remove_cells: bool = True,
+) -> Tuple[
+    np.ndarray,
+    Optional[np.ndarray],
+    np.ndarray,
+    Dict[int, str],
+    Dict[int, int],
+]:
+    """Identify and retain curated cells outside the replaced hotspot/ROI."""
+    h, w = cur_nuc.shape[:2]
+    prev_cell_regions = dict(getattr(curated, "cell_region_ids", {}) or {})
+    remove_cur_ids: set[int] = set()
+
+    if remove_cells:
+        base_entry = segmentation_results.get(curated.base_method, {})
+        base_nuc_raw = base_entry.get("nuclear") if isinstance(base_entry, dict) else None
+        base_unshifted = (
+            curated.curated_regions_count == 0
+            and base_nuc_raw is not None
+            and np.asarray(base_nuc_raw).shape == (h, w)
+            and int(np.max(cur_nuc)) == int(np.max(base_nuc_raw))
+        )
+        for cid, (cy, cx) in cur_centroids.items():
+            if _centroid_in_roi(cy, cx, roi_mask):
+                remove_cur_ids.add(cid)
+            elif base_unshifted and cid in disputed_base_ids:
+                remove_cur_ids.add(cid)
+            elif target_rids and prev_cell_regions.get(cid) in target_rids:
+                remove_cur_ids.add(cid)
+
+    keep_cur_ids = sorted(cid for cid in cur_centroids if cid not in remove_cur_ids)
+    max_cur_id = int(cur_nuc.max()) if cur_nuc.size > 0 else 0
+    if keep_cur_ids and max_cur_id > 0:
+        keep_lut = np.zeros(max_cur_id + 1, dtype=bool)
+        keep_lut[keep_cur_ids] = True
+        retained_nuc = np.where(keep_lut[cur_nuc], cur_nuc, 0).astype(np.uint32)
+        if cur_cyto is not None:
+            retained_cyto: Optional[np.ndarray] = np.where(
+                keep_lut[cur_cyto], cur_cyto, 0
+            ).astype(np.uint32)
+        else:
+            retained_cyto = None
+    else:
+        retained_nuc = np.zeros((h, w), dtype=np.uint32)
+        retained_cyto = np.zeros((h, w), dtype=np.uint32) if cur_cyto is not None else None
+
+    fg_retained = retained_nuc > 0
+    if retained_cyto is not None:
+        fg_retained = fg_retained | (retained_cyto > 0)
+    new_source_map = np.where(fg_retained, curated.source_map, 0).astype(np.uint16)
+
+    temp_method_map: Dict[int, str] = {
+        cid: curated.cell_source_methods.get(cid, curated.base_method) for cid in keep_cur_ids
+    }
+    temp_region_map: Dict[int, int] = {
+        cid: prev_cell_regions[cid] for cid in keep_cur_ids if cid in prev_cell_regions
+    }
+    return retained_nuc, retained_cyto, new_source_map, temp_method_map, temp_region_map
+
+
 def splice_method_into_regions(
     curated: CuratedMaskState,
     segmentation_results: Dict[str, Dict[str, Optional[np.ndarray]]],
@@ -298,94 +500,27 @@ def splice_method_into_regions(
                     f"{(h, w)}."
                 )
 
-    roi_mask = np.zeros((h, w), dtype=bool)
-    disputed_base_ids: set[int] = set()
-    item_src_ids: set[int] = set()
-    target_rids: set[int] = set()
-    item_entries: List[Tuple[Optional[int], np.ndarray]] = []
-
     if items is not None:
-        # Precompute sanitized masks, centroids, and pixel areas across all methods once
-        method_cache: Dict[
-            str,
-            Tuple[np.ndarray, Optional[np.ndarray], Dict[int, Tuple[float, float]], np.ndarray],
-        ] = {}
-        for m_name, m_entry in segmentation_results.items():
-            if m_name == FINAL_CURATED_MASK_NAME or not isinstance(m_entry, dict):
-                continue
-            m_nuc_raw = m_entry.get("nuclear")
-            m_cyto_raw = m_entry.get("cytoplasm")
-            m_main_raw = m_nuc_raw if m_nuc_raw is not None else m_cyto_raw
-            if m_main_raw is None or np.asarray(m_main_raw).shape[:2] != (h, w):
-                continue
-            m_main = _sanitize_uint32_mask(m_main_raw)
-            m_cyto = (
-                _sanitize_uint32_mask(m_cyto_raw)
-                if m_cyto_raw is not None and np.asarray(m_cyto_raw).shape[:2] == (h, w)
-                else None
-            )
-            method_cache[m_name] = (
-                m_main,
-                m_cyto,
-                _compute_centroids(m_main),
-                np.bincount(m_main.ravel()),
-            )
-
-        for item in items:
-            rid = _extract_region_id(item)
-            if rid is not None:
-                target_rids.add(rid)
-            (r0, c0, r1, c1), m_ids = _extract_item_fields(item)
-            item_mask = np.zeros((h, w), dtype=bool)
-            cr0 = max(0, min(r0, h))
-            cc0 = max(0, min(c0, w))
-            cr1 = max(0, min(r1, h))
-            cc1 = max(0, min(c1, w))
-            if cr1 > cr0 and cc1 > cc0:
-                item_mask[cr0:cr1, cc0:cc1] = True
-
-            for m_name, cids in m_ids.items():
-                if not cids:
-                    continue
-                if m_name == curated.base_method:
-                    disputed_base_ids.update(int(c) for c in cids)
-                if not is_no_cell and m_name == decision_label:
-                    item_src_ids.update(int(c) for c in cids)
-                if m_name in method_cache:
-                    m_main, m_cyto, _, _ = method_cache[m_name]
-                    hit_mask = np.isin(m_main, cids)
-                    if not np.any(hit_mask) and m_cyto is not None:
-                        hit_mask = np.isin(m_cyto, cids)
-                    item_mask |= hit_mask
-
-            # Union competing cell masks across ALL methods (even unchecked/unlisted ones)
-            nz_y, nz_x = np.nonzero(item_mask)
-            if nz_y.size > 0:
-                competing_unions = np.zeros((h, w), dtype=bool)
-                for m_name, (m_main, _m_cyto, m_centroids, m_areas) in method_cache.items():
-                    if m_name in m_ids and m_ids[m_name]:
-                        continue
-                    overlap_vals = m_main[nz_y, nz_x]
-                    pos_vals = overlap_vals[overlap_vals > 0]
-                    if pos_vals.size == 0:
-                        continue
-                    counts = np.bincount(pos_vals)
-                    comp_ids: List[int] = []
-                    for cid in np.flatnonzero(counts > 0):
-                        cid_int = int(cid)
-                        cy, cx = m_centroids.get(cid_int, (-1.0, -1.0))
-                        area = float(m_areas[cid_int]) if cid_int < m_areas.size else 0.0
-                        if _centroid_in_roi(cy, cx, item_mask) or (
-                            area > 0.0 and float(counts[cid_int]) >= 0.25 * area
-                        ):
-                            comp_ids.append(cid_int)
-                    if comp_ids:
-                        competing_unions |= np.isin(m_main, comp_ids)
-                item_mask |= competing_unions
-
-            roi_mask |= item_mask
-            if rid is not None:
-                item_entries.append((rid, item_mask))
+        (
+            roi_mask,
+            disputed_base_ids,
+            item_src_ids,
+            target_rids,
+            item_entries,
+        ) = _collect_item_roi_context(
+            segmentation_results,
+            items,
+            curated.base_method,
+            None if is_no_cell else decision_label,
+            h,
+            w,
+        )
+    else:
+        roi_mask = np.zeros((h, w), dtype=bool)
+        disputed_base_ids = set()
+        item_src_ids = set()
+        target_rids = set()
+        item_entries = []
 
     has_bbox_or_poly_splice = False
     if bboxes is not None:
@@ -417,24 +552,23 @@ def splice_method_into_regions(
     cur_centroids = _compute_centroids(cur_nuc)
     src_centroids = _compute_centroids(src_nuc) if src_nuc is not None else {}
 
-    # Identify curated cells to remove
-    remove_cur_ids: set[int] = set()
-    base_entry = segmentation_results.get(curated.base_method, {})
-    base_nuc_raw = base_entry.get("nuclear") if isinstance(base_entry, dict) else None
-    base_unshifted = (
-        curated.curated_regions_count == 0
-        and base_nuc_raw is not None
-        and np.asarray(base_nuc_raw).shape == (h, w)
-        and int(np.max(cur_nuc)) == int(np.max(base_nuc_raw))
+    (
+        retained_nuc,
+        retained_cyto,
+        new_source_map,
+        temp_method_map,
+        temp_region_map,
+    ) = _retain_non_replaced_cells(
+        curated,
+        segmentation_results,
+        cur_nuc,
+        cur_cyto,
+        cur_centroids,
+        roi_mask,
+        disputed_base_ids,
+        target_rids,
+        remove_cells=True,
     )
-    prev_cell_regions = dict(getattr(curated, "cell_region_ids", {}) or {})
-    for cid, (cy, cx) in cur_centroids.items():
-        if _centroid_in_roi(cy, cx, roi_mask):
-            remove_cur_ids.add(cid)
-        elif base_unshifted and cid in disputed_base_ids:
-            remove_cur_ids.add(cid)
-        elif target_rids and prev_cell_regions.get(cid) in target_rids:
-            remove_cur_ids.add(cid)
 
     # Identify source cells to insert
     insert_src_ids: List[int] = []
@@ -444,34 +578,6 @@ def splice_method_into_regions(
             for sid, (cy, cx) in src_centroids.items()
             if _centroid_in_roi(cy, cx, roi_mask) or sid in item_src_ids
         )
-
-    keep_cur_ids = sorted(cid for cid in cur_centroids if cid not in remove_cur_ids)
-    max_cur_id = int(cur_nuc.max()) if cur_nuc.size > 0 else 0
-    if keep_cur_ids and max_cur_id > 0:
-        keep_lut = np.zeros(max_cur_id + 1, dtype=bool)
-        keep_lut[keep_cur_ids] = True
-        retained_nuc = np.where(keep_lut[cur_nuc], cur_nuc, 0).astype(np.uint32)
-        if cur_cyto is not None:
-            retained_cyto: Optional[np.ndarray] = np.where(
-                keep_lut[cur_cyto], cur_cyto, 0
-            ).astype(np.uint32)
-        else:
-            retained_cyto = None
-    else:
-        retained_nuc = np.zeros((h, w), dtype=np.uint32)
-        retained_cyto = np.zeros((h, w), dtype=np.uint32) if cur_cyto is not None else None
-
-    fg_retained = retained_nuc > 0
-    if retained_cyto is not None:
-        fg_retained = fg_retained | (retained_cyto > 0)
-    new_source_map = np.where(fg_retained, curated.source_map, 0).astype(np.uint16)
-
-    temp_method_map: Dict[int, str] = {
-        cid: curated.cell_source_methods.get(cid, curated.base_method) for cid in keep_cur_ids
-    }
-    temp_region_map: Dict[int, int] = {
-        cid: prev_cell_regions[cid] for cid in keep_cur_ids if cid in prev_cell_regions
-    }
 
     merged_nuc = retained_nuc.copy()
     merged_cyto = retained_cyto.copy() if retained_cyto is not None else None
@@ -530,11 +636,16 @@ def splice_method_into_regions(
     }
 
     new_region_decisions = dict(getattr(curated, "region_decisions", {}) or {})
+    new_manual_region_masks = {
+        int(k): dict(v)
+        for k, v in (getattr(curated, "manual_region_masks", {}) or {}).items()
+    }
     if items is not None:
         for item in items:
             rid = _extract_region_id(item)
             if rid is not None:
                 new_region_decisions[rid] = decision_label
+                new_manual_region_masks.pop(rid, None)
 
     new_roi_splices = int(getattr(curated, "roi_splices_count", 0))
     if has_bbox_or_poly_splice or (items is not None and len(items) > 0 and not target_rids):
@@ -551,6 +662,213 @@ def splice_method_into_regions(
         region_decisions=new_region_decisions,
         roi_splices_count=new_roi_splices,
         cell_region_ids=new_cell_region_ids,
+        manual_region_masks=new_manual_region_masks,
+    )
+
+
+def splice_manual_polygons_into_region(
+    curated: CuratedMaskState,
+    segmentation_results: Dict[str, Dict[str, Optional[np.ndarray]]],
+    polygons_yx: Any,
+    *,
+    item: Optional[Any] = None,
+    patch_bbox: Optional[Tuple[int, int, int, int]] = None,
+    dilation_radius: int = 5,
+    dilation_mode: str = "distance",
+    membrane_image: Optional[np.ndarray] = None,
+    replace_hotspot_cells: bool = True,
+) -> CuratedMaskState:
+    """Rasterize 1..K user-drawn nuclear polygons, pair cytoplasm locally, and splice in."""
+    polys = [p[:, -2:] for p in _normalize_polygons(polygons_yx)]
+    if not polys:
+        raise ValueError("At least one valid polygon (>= 3 vertices) is required.")
+
+    h, w = curated.nuclear.shape[:2]
+    cur_nuc = _sanitize_uint32_mask(curated.nuclear)
+    cur_cyto = _sanitize_uint32_mask(curated.cytoplasm) if curated.cytoplasm is not None else None
+    cur_centroids = _compute_centroids(cur_nuc)
+
+    rid = _extract_region_id(item) if item is not None else None
+    if item is not None and replace_hotspot_cells:
+        (
+            roi_mask,
+            disputed_base_ids,
+            _,
+            target_rids,
+            _,
+        ) = _collect_item_roi_context(
+            segmentation_results,
+            [item],
+            curated.base_method,
+            None,
+            h,
+            w,
+        )
+    else:
+        roi_mask = np.zeros((h, w), dtype=bool)
+        disputed_base_ids = set()
+        target_rids = {rid} if (rid is not None and replace_hotspot_cells) else set()
+
+    min_ys = [float(np.min(p[:, 0])) for p in polys]
+    max_ys = [float(np.max(p[:, 0])) for p in polys]
+    min_xs = [float(np.min(p[:, 1])) for p in polys]
+    max_xs = [float(np.max(p[:, 1])) for p in polys]
+
+    if patch_bbox is not None:
+        pr0, pc0, pr1, pc1 = (int(v) for v in patch_bbox)
+        min_ys.append(float(pr0))
+        max_ys.append(float(pr1))
+        min_xs.append(float(pc0))
+        max_xs.append(float(pc1))
+
+    if item is not None:
+        (ir0, ic0, ir1, ic1), _ = _extract_item_fields(item)
+        min_ys.append(float(ir0))
+        max_ys.append(float(ir1))
+        min_xs.append(float(ic0))
+        max_xs.append(float(ic1))
+
+    radius_px = max(0, int(dilation_radius))
+    margin = max(8, radius_px + 4)
+    wr0 = max(0, int(np.floor(min(min_ys))) - margin)
+    wc0 = max(0, int(np.floor(min(min_xs))) - margin)
+    wr1 = min(h, int(np.ceil(max(max_ys))) + margin + 1)
+    wc1 = min(w, int(np.ceil(max(max_xs))) + margin + 1)
+    if wr1 <= wr0 or wc1 <= wc0:
+        wr0, wc0, wr1, wc1 = 0, 0, h, w
+
+    lh = wr1 - wr0
+    lw = wc1 - wc0
+
+    local_poly_masks: List[np.ndarray] = []
+    local_poly_union = np.zeros((lh, lw), dtype=bool)
+    for poly in polys:
+        local_poly = np.column_stack([poly[:, 0] - wr0, poly[:, 1] - wc0])
+        p_mask = _rasterize_single_polygon_bool(local_poly, (lh, lw))
+        local_poly_masks.append(p_mask)
+        local_poly_union |= p_mask
+
+    if replace_hotspot_cells:
+        roi_mask[wr0:wr1, wc0:wc1] |= local_poly_union
+
+    (
+        retained_nuc,
+        retained_cyto,
+        new_source_map,
+        temp_method_map,
+        temp_region_map,
+    ) = _retain_non_replaced_cells(
+        curated,
+        segmentation_results,
+        cur_nuc,
+        cur_cyto,
+        cur_centroids,
+        roi_mask,
+        disputed_base_ids,
+        target_rids,
+        remove_cells=bool(replace_hotspot_cells),
+    )
+
+    method_legend = list(curated.method_legend)
+    if MANUAL_CELL_CHOICE not in method_legend:
+        method_legend.append(MANUAL_CELL_CHOICE)
+    src_code = int(method_legend.index(MANUAL_CELL_CHOICE) + 1)
+
+    offset = int(retained_nuc.max()) if retained_nuc.size > 0 else 0
+    local_retained_nuc = retained_nuc[wr0:wr1, wc0:wc1]
+    local_manual_nuc = np.zeros((lh, lw), dtype=np.uint32)
+
+    for k, p_mask in enumerate(local_poly_masks):
+        place = p_mask & (local_retained_nuc == 0)
+        if np.any(place):
+            local_manual_nuc[place] = np.uint32(offset + 1 + k)
+
+    placed_ids = [int(v) for v in np.unique(local_manual_nuc) if v > 0]
+    n_inserted = len(placed_ids)
+    for tid in placed_ids:
+        temp_method_map[tid] = MANUAL_CELL_CHOICE
+        if rid is not None:
+            temp_region_map[tid] = rid
+
+    merged_nuc = retained_nuc.copy()
+    merged_cyto = retained_cyto.copy() if retained_cyto is not None else None
+
+    if n_inserted > 0:
+        local_merged_nuc = merged_nuc[wr0:wr1, wc0:wc1]
+        manual_fg = local_manual_nuc > 0
+        local_merged_nuc[manual_fg] = local_manual_nuc[manual_fg]
+        new_source_map[wr0:wr1, wc0:wc1][manual_fg] = src_code
+
+        if merged_cyto is not None:
+            from iris_viewer.engine.pipeline import _dilate_remaining_cytoplasm
+
+            local_cyto = merged_cyto[wr0:wr1, wc0:wc1].copy()
+            local_cyto[manual_fg] = 0
+            mem_local = (
+                np.asarray(membrane_image)[wr0:wr1, wc0:wc1]
+                if membrane_image is not None and np.asarray(membrane_image).shape[:2] == (h, w)
+                else None
+            )
+            _, local_cyto = _dilate_remaining_cytoplasm(
+                local_merged_nuc,
+                local_cyto,
+                radius_px,
+                mode=str(dilation_mode),
+                membrane_image=mem_local,
+            )
+            merged_cyto[wr0:wr1, wc0:wc1] = local_cyto
+            manual_cyto_fg = np.isin(local_cyto, placed_ids)
+            new_source_map[wr0:wr1, wc0:wc1][manual_cyto_fg] = src_code
+
+    final_nuc, final_cyto, old_to_new = _relabel_paired_with_map(merged_nuc, merged_cyto)
+
+    fg_final = final_nuc > 0
+    if final_cyto is not None:
+        fg_final = fg_final | (final_cyto > 0)
+    new_source_map = np.where(fg_final, new_source_map, 0).astype(np.uint16)
+
+    new_cell_source_methods: Dict[int, str] = {
+        new_id: temp_method_map.get(old_id, curated.base_method)
+        for old_id, new_id in old_to_new.items()
+    }
+    new_cell_region_ids: Dict[int, int] = {
+        new_id: temp_region_map[old_id]
+        for old_id, new_id in old_to_new.items()
+        if old_id in temp_region_map
+    }
+
+    new_region_decisions = dict(getattr(curated, "region_decisions", {}) or {})
+    new_manual_region_masks = {
+        int(k): dict(v)
+        for k, v in (getattr(curated, "manual_region_masks", {}) or {}).items()
+    }
+    new_roi_splices = int(getattr(curated, "roi_splices_count", 0))
+
+    if rid is not None:
+        new_region_decisions[rid] = f"{MANUAL_CELL_CHOICE} ({n_inserted})"
+        new_manual_region_masks[rid] = {
+            "polygons_yx": [np.asarray(p, dtype=np.float64).tolist() for p in polys],
+            "dilation_radius": radius_px,
+            "dilation_mode": str(dilation_mode),
+            "patch_bbox": tuple(int(v) for v in patch_bbox) if patch_bbox is not None else None,
+            "replace_hotspot_cells": bool(replace_hotspot_cells),
+            "cell_count": n_inserted,
+        }
+    else:
+        new_roi_splices += 1
+
+    return CuratedMaskState(
+        nuclear=final_nuc,
+        cytoplasm=final_cyto,
+        base_method=curated.base_method,
+        method_legend=method_legend,
+        source_map=new_source_map,
+        curated_regions_count=len(new_region_decisions) + new_roi_splices,
+        cell_source_methods=new_cell_source_methods,
+        region_decisions=new_region_decisions,
+        roi_splices_count=new_roi_splices,
+        cell_region_ids=new_cell_region_ids,
+        manual_region_masks=new_manual_region_masks,
     )
 
 
@@ -584,6 +902,12 @@ def auto_adjudicate_consensus_mask(
             if dec_str and not dec_str.startswith("Consensus:"):
                 manual_decisions[int(rid)] = dec_str
 
+    manual_poly_specs: Dict[int, Dict[str, Any]] = {}
+    if existing_curated is not None and getattr(existing_curated, "manual_region_masks", None):
+        for rid, spec in existing_curated.manual_region_masks.items():
+            if isinstance(spec, dict) and spec.get("polygons_yx"):
+                manual_poly_specs[int(rid)] = dict(spec)
+
     item_by_rid: Dict[int, Any] = {}
     for item in items:
         rid = _extract_region_id(item)
@@ -603,7 +927,7 @@ def auto_adjudicate_consensus_mask(
 
         for item in items:
             rid = _extract_region_id(item)
-            if rid is not None and rid in manual_decisions:
+            if rid is not None and (rid in manual_decisions or rid in manual_poly_specs):
                 continue
 
             (r0, c0, r1, c1), m_ids = _extract_item_fields(item)
@@ -660,6 +984,8 @@ def auto_adjudicate_consensus_mask(
                     curated.region_decisions[rid] = f"Consensus: {best_method}"
 
     for rid, dec in manual_decisions.items():
+        if rid in manual_poly_specs:
+            continue
         item = item_by_rid.get(rid)
         if item is None:
             continue
@@ -676,15 +1002,35 @@ def auto_adjudicate_consensus_mask(
             items=[item],
         )
 
+    for rid, spec in manual_poly_specs.items():
+        item = item_by_rid.get(rid)
+        curated = splice_manual_polygons_into_region(
+            curated,
+            segmentation_results,
+            spec["polygons_yx"],
+            item=item,
+            patch_bbox=spec.get("patch_bbox"),
+            dilation_radius=int(spec.get("dilation_radius", 5)),
+            dilation_mode=str(spec.get("dilation_mode", "distance")),
+            replace_hotspot_cells=bool(spec.get("replace_hotspot_cells", True)),
+        )
+        if item is None:
+            curated.manual_region_masks[rid] = dict(spec)
+            curated.region_decisions[rid] = (
+                f"{MANUAL_CELL_CHOICE} ({spec.get('cell_count', len(spec['polygons_yx']))})"
+            )
+
     return curated
 
 
 __all__ = [
     "FINAL_CURATED_MASK_NAME",
     "NO_CELL_CHOICE",
+    "MANUAL_CELL_CHOICE",
     "CuratedMaskState",
     "_ensure_paired_masks",
     "initialize_curated_mask",
     "splice_method_into_regions",
+    "splice_manual_polygons_into_region",
     "auto_adjudicate_consensus_mask",
 ]

@@ -607,23 +607,32 @@ def test_round8_active_marker_row_side_by_side_and_live_legend_sync(qapp):
                 ("PanCK", "#ffcc00"),
             ]
 
-            # Side-by-Side Per Method mode keeps marker row AND adds fig_hotspot marker legend
+            # Side-by-Side Per Method keeps header bar + marker pills without duplicate figure suptitle/legend
             studio.combo_hotspot_view.setCurrentText("Side-by-Side Per Method")
             qapp.processEvents()
             assert len(studio.fig_hotspot.axes) == 3
-            assert studio.fig_hotspot._suptitle is not None
-            assert studio.fig_hotspot._suptitle.get_text().startswith("Hotspot #")
+            assert studio.fig_hotspot._suptitle is None
+            assert len(studio.fig_hotspot.legends) == 0
+            assert studio.lbl_hotspot_title.text().startswith("Hotspot #")
+            assert studio.hotspot_header_bar.isAncestorOf(studio.lbl_hotspot_title)
+            assert studio.hotspot_header_bar.isAncestorOf(studio.hotspot_marker_row)
+            sbs_titles = [ax.get_title() for ax in studio.fig_hotspot.axes]
+            assert [t.split(" (")[0] for t in sbs_titles] == ["ModelA", "ModelB", "ModelC"]
+            method_colors = dp.get_method_colors()
+            for ax, m_name in zip(studio.fig_hotspot.axes, ["ModelA", "ModelB", "ModelC"]):
+                assert QColor(ax.title.get_color()).name().lower() == QColor(
+                    method_colors[m_name]
+                ).name().lower()
             assert _pill_marker_colors(studio._hotspot_marker_pill_widgets) == [
                 ("DAPI", "#4488ff"),
                 ("PanCK", "#ffcc00"),
             ]
-            assert len(studio.fig_hotspot.legends) == 1
-            leg_texts = [t.get_text() for t in studio.fig_hotspot.legends[0].get_texts()]
-            assert leg_texts == ["DAPI", "PanCK"]
 
             # Legend channelColorChanged immediately updates both dock and Studio inspectors
             ctrl.legend_widget._apply_channel_color("PanCK", "#00FF88")
             qapp.processEvents()
+            assert studio.fig_hotspot._suptitle is None
+            assert len(studio.fig_hotspot.legends) == 0
             assert _pill_marker_colors(studio._hotspot_marker_pill_widgets) == [
                 ("DAPI", "#4488ff"),
                 ("PanCK", "#00ff88"),
@@ -632,8 +641,6 @@ def test_round8_active_marker_row_side_by_side_and_live_legend_sync(qapp):
                 ("DAPI", "#4488ff"),
                 ("PanCK", "#00ff88"),
             ]
-            leg_handles = studio.fig_hotspot.legends[0].legend_handles
-            assert QColor(leg_handles[1].get_color()).name().lower() == "#00ff88"
 
             # Legend / layer visibility toggle syncs live after 40 ms debounce timer
             ki67_row = next(r for r in ctrl.legend_widget.channel_rows if r.name == "Ki67")
@@ -648,9 +655,8 @@ def test_round8_active_marker_row_side_by_side_and_live_legend_sync(qapp):
                 ("PanCK", "#00ff88"),
                 ("Ki67", "#ff3366"),
             ]
-            assert [
-                t.get_text() for t in studio.fig_hotspot.legends[0].get_texts()
-            ] == ["DAPI", "PanCK", "Ki67"]
+            assert studio.fig_hotspot._suptitle is None
+            assert len(studio.fig_hotspot.legends) == 0
 
             panck_row = next(r for r in ctrl.legend_widget.channel_rows if r.name == "PanCK")
             panck_row.checkbox.setChecked(False)

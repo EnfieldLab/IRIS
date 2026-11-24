@@ -988,7 +988,7 @@ def compose_multichannel_patch_rgb(
     channel_indices: Optional[Sequence[int]] = None,
     channel_colors: Optional[Dict[int, str]] = None,
     contrast_limits: Optional[Dict[int, Tuple[float, float]]] = None,
-    local_autocontrast: bool = True,
+    local_autocontrast: bool = False,
 ) -> Optional[np.ndarray]:
     """Slice a lazy or dense multi-channel image crop and blend selected markers to RGB."""
     if image is None:
@@ -1005,18 +1005,37 @@ def compose_multichannel_patch_rgb(
     if ndim is None or shape is None or ndim < 2:
         return None
 
+    def _valid_global_limits(ch_idx: int) -> Optional[Tuple[float, float]]:
+        if not contrast_limits or ch_idx not in contrast_limits:
+            return None
+        pair = contrast_limits[ch_idx]
+        if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+            return None
+        g_lo, g_hi = float(pair[0]), float(pair[1])
+        if np.isfinite(g_lo) and np.isfinite(g_hi) and g_hi > g_lo:
+            return g_lo, g_hi
+        return None
+
     def _normalize_plane(arr_in: np.ndarray, ch_idx: int) -> np.ndarray:
         arr = np.asarray(arr_in, dtype=np.float32)
         if arr.size == 0:
             return np.zeros((patch_h, patch_w), dtype=np.float32)
-        if not local_autocontrast and contrast_limits and ch_idx in contrast_limits:
-            lo_raw, hi_raw = contrast_limits[ch_idx]
-            lo, hi = float(lo_raw), float(hi_raw)
+
+        global_pair = _valid_global_limits(ch_idx)
+        if not local_autocontrast and global_pair is not None:
+            lo, hi = global_pair
         else:
-            lo = float(np.percentile(arr, 1.0))
-            hi = float(np.percentile(arr, 99.5))
-            if hi <= lo:
-                hi = float(np.max(arr))
+            patch_lo = float(np.percentile(arr, 1.0))
+            patch_hi = float(np.percentile(arr, 99.5))
+            if patch_hi <= patch_lo:
+                patch_hi = float(np.max(arr))
+            if local_autocontrast and global_pair is not None:
+                g_lo, g_hi = global_pair
+                lo = max(patch_lo, g_lo)
+                hi = max(patch_hi, g_lo + 0.25 * (g_hi - g_lo))
+            else:
+                lo, hi = patch_lo, patch_hi
+
         if hi > lo:
             return np.clip((arr - lo) / (hi - lo), 0.0, 1.0)
         return np.zeros_like(arr, dtype=np.float32)

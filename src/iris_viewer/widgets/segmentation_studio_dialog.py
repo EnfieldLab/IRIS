@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter
 from qtpy.QtCore import QEvent, Qt, QTimer
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
@@ -60,6 +60,9 @@ from iris_viewer.engine.disagreement import (
     compose_multichannel_patch_rgb,
 )
 from iris_viewer.widgets.disagreement_panel import (
+    MANUAL_CONTOUR_COLOR,
+    MANUAL_DECISION_PREFIX,
+    ManualPolygonDrawer,
     _is_editable_input_focused,
     _is_hotspot_shortcut_key,
     build_keep_button_stylesheet,
@@ -68,6 +71,8 @@ from iris_viewer.widgets.disagreement_panel import (
     count_item_cells_for_method,
     dispatch_hotspot_key,
     extract_item_region_id,
+    extract_saved_manual_polygons,
+    rescale_length_spinbox,
     resolve_curated_state_from_ctx,
     resolve_patch_channels_from_ctx,
     resolve_state_active_image,
@@ -105,6 +110,8 @@ class SegmentationStudioDialog(QDialog):
         self.disagreement_panel = disagreement_panel
         self.feature_panel = feature_panel
         self.publication_dialog = None
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
         self._displayed_items: List[Any] = []
         self._current_hotspot_item: Any = None
         self._local_method_colors: Dict[str, str] = {}
@@ -471,9 +478,10 @@ class SegmentationStudioDialog(QDialog):
         hs_ctrl_row.addWidget(self.spin_hotspot_lw)
 
         self.chk_hotspot_autocontrast = QCheckBox("Local Contrast")
-        self.chk_hotspot_autocontrast.setChecked(True)
+        self.chk_hotspot_autocontrast.setChecked(False)
         self.chk_hotspot_autocontrast.setToolTip(
-            "Normalize each marker to 1-99.5% patch intensity so dim markers remain clear"
+            "Use Napari global contrast limits when OFF; normalize each marker to "
+            "1-99.5% patch intensity with a noise-floor guard when ON."
         )
         self.chk_hotspot_autocontrast.toggled.connect(self._on_hotspot_controls_changed)
         hs_ctrl_row.addWidget(self.chk_hotspot_autocontrast)
@@ -510,6 +518,11 @@ class SegmentationStudioDialog(QDialog):
         self.fig_hotspot.patch.set_facecolor("#14161d")
         self.canvas_hotspot = FigureCanvas(self.fig_hotspot)
         self.canvas_hotspot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._manual_drawer = ManualPolygonDrawer(
+            self.canvas_hotspot,
+            self._sync_manual_draw_toolbar_state,
+        )
+        self._manual_drawer.bind_canvas_events()
         th_lyt.addWidget(self.canvas_hotspot, 1)
 
         # Interactive Bottom Method-Selection Bar for Hotspot Patch Inspector
@@ -548,6 +561,7 @@ class SegmentationStudioDialog(QDialog):
         self.btn_skip_hotspot = QPushButton("Skip ->")
         self.btn_skip_hotspot.setMinimumHeight(26)
         self.btn_skip_hotspot.setFocusPolicy(Qt.NoFocus)
+        self.btn_skip_hotspot.setAutoDefault(False)
         self.btn_skip_hotspot.setStyleSheet(BUTTON_SECONDARY)
         self.btn_skip_hotspot.setToolTip("Advance to the next hotspot without editing [Space]")
         self.btn_skip_hotspot.clicked.connect(self._on_skip_hotspot_clicked)
@@ -564,6 +578,7 @@ class SegmentationStudioDialog(QDialog):
         self.btn_keep_no_cell = QPushButton("[0] No Cell / Artifact")
         self.btn_keep_no_cell.setMinimumHeight(28)
         self.btn_keep_no_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_keep_no_cell.setAutoDefault(False)
         self.btn_keep_no_cell.setToolTip(
             "Remove false-positive / artifact cells in this hotspot [0]"
         )
@@ -571,8 +586,86 @@ class SegmentationStudioDialog(QDialog):
             lambda _checked=False: self._on_hotspot_keep_method_clicked(NO_CELL_CHOICE)
         )
         hb_btns_row.addWidget(self.btn_keep_no_cell)
+
+        self.btn_draw_manual_cell = QPushButton("[D] Draw Cell(s)")
+        self.btn_draw_manual_cell.setCheckable(True)
+        self.btn_draw_manual_cell.setMinimumHeight(28)
+        self.btn_draw_manual_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_draw_manual_cell.setAutoDefault(False)
+        self.btn_draw_manual_cell.setToolTip(
+            "Draw manual cell contour(s) directly on the hotspot patch [D]"
+        )
+        self.btn_draw_manual_cell.toggled.connect(self._on_draw_manual_toggled)
+        hb_btns_row.addWidget(self.btn_draw_manual_cell)
         hb_btns_row.addStretch(1)
         hb_lyt.addLayout(hb_btns_row)
+
+        self.manual_draw_toolbar = QFrame()
+        self.manual_draw_toolbar.setStyleSheet(
+            "QFrame { background-color: #16221c; border: 1px solid #2E6F4E; "
+            "border-radius: 5px; }"
+        )
+        md_lyt = QHBoxLayout(self.manual_draw_toolbar)
+        md_lyt.setContentsMargins(8, 5, 8, 5)
+        md_lyt.setSpacing(8)
+
+        self.lbl_manual_draw_hint = QLabel(
+            "Drag freehand lasso or click vertices (double-click / right-click closes cell)"
+        )
+        self.lbl_manual_draw_hint.setStyleSheet(
+            "color: #B8E6C8; font-size: 11px; border: none; background-color: transparent;"
+        )
+        md_lyt.addWidget(self.lbl_manual_draw_hint, 1)
+
+        lbl_cyto_rad = QLabel("Cyto Radius:")
+        lbl_cyto_rad.setStyleSheet(
+            "color: #D8E0E8; font-size: 11px; border: none; background-color: transparent;"
+        )
+        md_lyt.addWidget(lbl_cyto_rad)
+
+        self.spin_manual_cyto_radius = QDoubleSpinBox()
+        self.spin_manual_cyto_radius.setDecimals(0)
+        self.spin_manual_cyto_radius.setRange(1.0, 100.0)
+        self.spin_manual_cyto_radius.setSingleStep(1.0)
+        self.spin_manual_cyto_radius.setValue(5.0)
+        self.spin_manual_cyto_radius.setSuffix(" px")
+        self.spin_manual_cyto_radius.setFocusPolicy(Qt.ClickFocus)
+        self.spin_manual_cyto_radius.setToolTip(
+            "Cytoplasm dilation radius around drawn nuclear contour(s)"
+        )
+        self.spin_manual_cyto_radius.editingFinished.connect(
+            self.spin_manual_cyto_radius.clearFocus
+        )
+        md_lyt.addWidget(self.spin_manual_cyto_radius)
+
+        self.btn_commit_manual_cells = QPushButton("Apply Manual (0) [Enter]")
+        self.btn_commit_manual_cells.setMinimumHeight(26)
+        self.btn_commit_manual_cells.setFocusPolicy(Qt.NoFocus)
+        self.btn_commit_manual_cells.setAutoDefault(False)
+        self.btn_commit_manual_cells.setStyleSheet(
+            build_keep_button_stylesheet(MANUAL_CONTOUR_COLOR, active=True)
+        )
+        self.btn_commit_manual_cells.clicked.connect(self._on_commit_manual_cells_clicked)
+        md_lyt.addWidget(self.btn_commit_manual_cells)
+
+        self.btn_undo_manual_cell = QPushButton("Undo [Backspace]")
+        self.btn_undo_manual_cell.setMinimumHeight(26)
+        self.btn_undo_manual_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_undo_manual_cell.setAutoDefault(False)
+        self.btn_undo_manual_cell.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_undo_manual_cell.clicked.connect(self._on_undo_manual_clicked)
+        md_lyt.addWidget(self.btn_undo_manual_cell)
+
+        self.btn_cancel_manual_draw = QPushButton("Cancel [Esc]")
+        self.btn_cancel_manual_draw.setMinimumHeight(26)
+        self.btn_cancel_manual_draw.setFocusPolicy(Qt.NoFocus)
+        self.btn_cancel_manual_draw.setAutoDefault(False)
+        self.btn_cancel_manual_draw.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_cancel_manual_draw.clicked.connect(self._on_cancel_manual_draw_clicked)
+        md_lyt.addWidget(self.btn_cancel_manual_draw)
+
+        self.manual_draw_toolbar.setVisible(False)
+        hb_lyt.addWidget(self.manual_draw_toolbar)
 
         th_lyt.addWidget(self.hotspot_curation_bar)
         self.right_tabs.addTab(tab_hotspot, "Hotspot Patch Inspector")
@@ -592,7 +685,7 @@ class SegmentationStudioDialog(QDialog):
         self.table_model_summary = QTableWidget(0, 4)
         self.table_model_summary.setAlternatingRowColors(True)
         self.table_model_summary.setHorizontalHeaderLabels(
-            ["Method", "Cell Count", "Median Area (px)", "Mean Peer IoU"]
+            ["Method", "Cell Count", "Median Area (px²)", "Mean Peer IoU"]
         )
         self.table_model_summary.verticalHeader().setVisible(False)
         self.table_model_summary.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -1193,7 +1286,139 @@ class SegmentationStudioDialog(QDialog):
         self._refresh_hotspot_curation_bar()
         self._sync_final_mask_status()
 
+    @property
+    def _last_patch_bounds(self) -> Optional[Tuple[int, int, int, int]]:
+        return self._manual_drawer.last_patch_bounds
+
+    @_last_patch_bounds.setter
+    def _last_patch_bounds(self, value: Optional[Tuple[int, int, int, int]]) -> None:
+        self._manual_drawer.last_patch_bounds = value
+
+    @property
+    def _manual_completed_polys(self) -> List[np.ndarray]:
+        return self._manual_drawer.completed_polys
+
+    @_manual_completed_polys.setter
+    def _manual_completed_polys(self, value: List[np.ndarray]) -> None:
+        self._manual_drawer.completed_polys = list(value)
+
+    @property
+    def _manual_active_vertices(self) -> List[Tuple[float, float]]:
+        return self._manual_drawer.active_vertices
+
+    @_manual_active_vertices.setter
+    def _manual_active_vertices(self, value: List[Tuple[float, float]]) -> None:
+        self._manual_drawer.active_vertices = list(value)
+
+    def _set_manual_draw_mode(self, enabled: bool, *, clear: bool = True) -> None:
+        can_enable = bool(enabled) and (self._active_hotspot_item() is not None)
+        if can_enable and self.right_tabs.currentIndex() != 1:
+            self.right_tabs.setCurrentIndex(1)
+        self.btn_draw_manual_cell.blockSignals(True)
+        self.btn_draw_manual_cell.setChecked(can_enable)
+        self.btn_draw_manual_cell.blockSignals(False)
+        self.manual_draw_toolbar.setVisible(can_enable)
+        self._manual_drawer.set_active(can_enable, clear_on_disable=clear, redraw=True)
+        self._refresh_hotspot_curation_bar()
+
+    def _sync_manual_draw_toolbar_state(self) -> None:
+        if not hasattr(self, "btn_commit_manual_cells"):
+            return
+        n_polys = self._manual_drawer.pending_polygon_count()
+        self.btn_commit_manual_cells.setText(f"Apply Manual ({n_polys}) [Enter]")
+        self.btn_commit_manual_cells.setEnabled(n_polys > 0)
+        self.btn_undo_manual_cell.setEnabled(self._manual_drawer.has_undoable_state())
+
+    def _on_draw_manual_toggled(self, checked: bool) -> None:
+        self._set_manual_draw_mode(bool(checked), clear=True)
+
+    def _on_undo_manual_clicked(self) -> None:
+        self._manual_drawer.undo()
+
+    def _on_cancel_manual_draw_clicked(self) -> None:
+        self._set_manual_draw_mode(False, clear=True)
+
+    def _sync_scale_from_ctx(self) -> None:
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            scale_val = float(getattr(state, "scale_factor", 1.0) or 1.0)
+            calibrated = bool(getattr(state, "scale_calibrated", False))
+            self.set_scale_calibration(scale_val, calibrated, redraw=False)
+        elif self.disagreement_panel is not None and hasattr(
+            self.disagreement_panel, "_scale_calibrated"
+        ):
+            scale_val = float(getattr(self.disagreement_panel, "_scale_factor", 1.0) or 1.0)
+            calibrated = bool(getattr(self.disagreement_panel, "_scale_calibrated", False))
+            self.set_scale_calibration(scale_val, calibrated, redraw=False)
+
+    def set_scale_calibration(
+        self, scale_factor: float, calibrated: bool, *, redraw: bool = True
+    ) -> None:
+        """Update spatial unit scaling across spinbox, summary table, and hotspot axes."""
+        safe_scale = (
+            float(scale_factor) if (scale_factor and float(scale_factor) > 0.0) else 1.0
+        )
+        prev_eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        new_cal = bool(calibrated)
+        new_eff = safe_scale if new_cal else 1.0
+        changed = abs(new_eff - prev_eff) > 1e-12 or new_cal != self._scale_calibrated
+
+        self._scale_factor = safe_scale
+        self._scale_calibrated = new_cal
+        rescale_length_spinbox(
+            self.spin_manual_cyto_radius,
+            prev_eff,
+            new_eff,
+            new_cal,
+            base_min_px=1.0,
+            base_max_px=100.0,
+        )
+        area_hdr = "Median Area (µm²)" if new_cal else "Median Area (px²)"
+        self.table_model_summary.setHorizontalHeaderLabels(
+            ["Method", "Cell Count", area_hdr, "Mean Peer IoU"]
+        )
+        if redraw and changed:
+            self._draw_pairwise_matrices_and_summary()
+            self._draw_hotspot_patch(self._active_hotspot_item())
+
+    def _on_commit_manual_cells_clicked(self) -> None:
+        global_polys = self._manual_drawer.collect_global_polygons()
+        if not global_polys:
+            return
+        target_item = self._active_hotspot_item()
+        eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        radius = max(1, int(round(float(self.spin_manual_cyto_radius.value()) / eff)))
+        auto_adv = bool(self.chk_auto_advance.isChecked())
+        self._set_manual_draw_mode(False, clear=True)
+        review_svc = getattr(self.ctx, "review_svc", None) if self.ctx is not None else None
+        if review_svc is not None and hasattr(review_svc, "curate_hotspot_with_manual_polygons"):
+            review_svc.curate_hotspot_with_manual_polygons(
+                global_polys,
+                item=target_item,
+                dilation_radius=radius,
+                auto_advance=auto_adv,
+            )
+        elif self.disagreement_panel is not None and hasattr(
+            self.disagreement_panel, "hotspotManualPolygonsRequested"
+        ):
+            self.disagreement_panel.hotspotManualPolygonsRequested.emit(
+                global_polys, radius, auto_adv
+            )
+        self._update_table_picked_column()
+        self._refresh_hotspot_curation_bar()
+        self._sync_final_mask_status()
+
     def _on_skip_hotspot_clicked(self) -> None:
+        if self._manual_drawer.active:
+            self._set_manual_draw_mode(False, clear=True)
         review_svc = getattr(self.ctx, "review_svc", None) if self.ctx is not None else None
         if review_svc is not None and hasattr(review_svc, "next_issue"):
             review_svc.next_issue()
@@ -1203,6 +1428,8 @@ class SegmentationStudioDialog(QDialog):
             self.disagreement_panel.skipHotspotRequested.emit()
 
     def _on_hotspot_keep_method_clicked(self, choice: str) -> None:
+        if self._manual_drawer.active:
+            self._set_manual_draw_mode(False, clear=True)
         target_item = self._active_hotspot_item()
         auto_adv = bool(self.chk_auto_advance.isChecked())
         review_svc = getattr(self.ctx, "review_svc", None) if self.ctx is not None else None
@@ -1273,6 +1500,22 @@ class SegmentationStudioDialog(QDialog):
             build_keep_button_stylesheet("#CC4444", active=is_no_cell, is_no_cell=True)
         )
         self.btn_keep_no_cell.setEnabled(item is not None)
+
+        is_manual = isinstance(decision, str) and decision.startswith(MANUAL_DECISION_PREFIX)
+        self.btn_draw_manual_cell.setText(
+            "[D] Draw Cell(s)" + (" [Picked]" if is_manual else "")
+        )
+        self.btn_draw_manual_cell.blockSignals(True)
+        self.btn_draw_manual_cell.setChecked(self._manual_drawer.active and item is not None)
+        self.btn_draw_manual_cell.blockSignals(False)
+        self.btn_draw_manual_cell.setStyleSheet(
+            build_keep_button_stylesheet(
+                MANUAL_CONTOUR_COLOR, active=(is_manual or self._manual_drawer.active)
+            )
+        )
+        self.btn_draw_manual_cell.setEnabled(item is not None)
+        self.manual_draw_toolbar.setVisible(self._manual_drawer.active and item is not None)
+        self._sync_manual_draw_toolbar_state()
 
         cur_x, tot_y = compute_curation_progress(
             self.ctx, curated, fallback_items=self._displayed_items
@@ -1447,6 +1690,7 @@ class SegmentationStudioDialog(QDialog):
 
     def refresh_data(self) -> None:
         """Refresh KPI badges, method color key, disputed table, plots, and feature preview."""
+        self._sync_scale_from_ctx()
         if (
             self.disagreement_panel is not None
             and not self._syncing_threshold
@@ -1592,8 +1836,10 @@ class SegmentationStudioDialog(QDialog):
             cell.setForeground(QColor("#FF6B6B"))
         elif picked_val.startswith("Consensus:"):
             cell.setForeground(QColor("#44AAFF"))
+        elif picked_val.startswith(MANUAL_DECISION_PREFIX):
+            cell.setForeground(QColor(MANUAL_CONTOUR_COLOR))
         else:
-            cell.setForeground(QColor("#34C759"))
+            cell.setForeground(QColor(MANUAL_CONTOUR_COLOR))
         return cell
 
     def _update_table_picked_column(self) -> None:
@@ -1690,6 +1936,13 @@ class SegmentationStudioDialog(QDialog):
 
     def _draw_hotspot_patch(self, item: Any) -> None:
         """Render zoomed crop around *item* with selected markers and method contours."""
+        rid_sync = extract_item_region_id(item)
+        if self._manual_drawer.sync_hotspot(rid_sync):
+            self.btn_draw_manual_cell.blockSignals(True)
+            self.btn_draw_manual_cell.setChecked(False)
+            self.btn_draw_manual_cell.blockSignals(False)
+            self.manual_draw_toolbar.setVisible(False)
+
         self.fig_hotspot.clear()
 
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
@@ -1704,6 +1957,10 @@ class SegmentationStudioDialog(QDialog):
         self._update_hotspot_marker_pills(shown_markers)
 
         if item is None or not seg_results:
+            self._manual_drawer.last_patch_bounds = None
+            self._manual_drawer.redraw_overlays(
+                axes=[], saved_global_polys=[], redraw_canvas=False
+            )
             self.lbl_hotspot_title.setText("Hotspot: None selected")
             ax = self.fig_hotspot.add_subplot(111)
             ax.set_facecolor("#14161d")
@@ -1764,6 +2021,10 @@ class SegmentationStudioDialog(QDialog):
             masks = {}
 
         if not masks:
+            self._manual_drawer.last_patch_bounds = None
+            self._manual_drawer.redraw_overlays(
+                axes=[], saved_global_polys=[], redraw_canvas=False
+            )
             ax = self.fig_hotspot.add_subplot(111)
             ax.set_facecolor("#14161d")
             ax.text(
@@ -1789,6 +2050,7 @@ class SegmentationStudioDialog(QDialog):
         pc1 = min(w, c1 + pad)
         if pr1 <= pr0 or pc1 <= pc0:
             pr0, pc0, pr1, pc1 = 0, 0, h, w
+        self._manual_drawer.last_patch_bounds = (pr0, pc0, pr1, pc1)
 
         raw_img = resolve_state_active_image(state)
         rgb_patch = compose_multichannel_patch_rgb(
@@ -1802,6 +2064,9 @@ class SegmentationStudioDialog(QDialog):
         if rgb_patch is None:
             rgb_patch = np.zeros((pr1 - pr0, pc1 - pc0, 3), dtype=np.float32)
 
+        curated = resolve_curated_state_from_ctx(self.ctx)
+        saved_polys = extract_saved_manual_polygons(curated, rid_sync)
+
         method_colors = self._get_method_colors()
         base_lw = float(self.spin_hotspot_lw.value())
         view_mode = self.combo_hotspot_view.currentText()
@@ -1810,6 +2075,7 @@ class SegmentationStudioDialog(QDialog):
             n_m = len(masks)
             ncols = n_m if n_m <= 3 else int(np.ceil(n_m / 2))
             nrows = 1 if n_m <= 3 else 2
+            axes_list: List[Any] = []
             for idx, (m_name, mask) in enumerate(masks.items()):
                 ax = self.fig_hotspot.add_subplot(nrows, ncols, idx + 1)
                 ax.set_facecolor("#14161d")
@@ -1828,31 +2094,11 @@ class SegmentationStudioDialog(QDialog):
                     fontsize=9.5,
                     fontweight="bold",
                 )
-            self.fig_hotspot.suptitle(
-                f"Hotspot #{rid} ({cat}) | IoU={best_iou:.2f}, Dice={dice:.2f}, "
-                f"Overlap={ov * 100.0:.0f}%",
-                color="#FFFFFF",
-                fontsize=10,
-                fontweight="bold",
+                axes_list.append(ax)
+            self._manual_drawer.redraw_overlays(
+                axes=axes_list, saved_global_polys=saved_polys, redraw_canvas=False
             )
-            if shown_markers:
-                marker_handles = [
-                    Line2D([], [], color=mc, linewidth=4.0, label=mn)
-                    for mn, mc in shown_markers
-                ]
-                self.fig_hotspot.legend(
-                    handles=marker_handles,
-                    loc="upper center",
-                    bbox_to_anchor=(0.5, 0.94),
-                    ncol=min(6, max(1, len(shown_markers))),
-                    facecolor="#1f232b",
-                    edgecolor="#3c4352",
-                    labelcolor="#FFFFFF",
-                    fontsize=8,
-                )
-                self.fig_hotspot.tight_layout(rect=[0.0, 0.0, 1.0, 0.86])
-            else:
-                self.fig_hotspot.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+            self.fig_hotspot.tight_layout()
             self.canvas_hotspot.draw()
             return
 
@@ -1874,13 +2120,25 @@ class SegmentationStudioDialog(QDialog):
             )
             method_handles.append(h_line)
 
+        self._manual_drawer.redraw_overlays(
+            axes=[ax], saved_global_polys=saved_polys, redraw_canvas=False
+        )
+
         ax.set_xlim(-0.5, (pc1 - pc0) - 0.5)
         ax.set_ylim((pr1 - pr0) - 0.5, -0.5)
         ax.tick_params(colors="#CCCCCC", labelsize=8)
         for spine in ax.spines.values():
             spine.set_color("#4A5162")
-        ax.set_xlabel("Patch X (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
-        ax.set_ylabel("Patch Y (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
+        if self._scale_calibrated and self._scale_factor > 0.0:
+            scale_um = float(self._scale_factor)
+            fmt = FuncFormatter(lambda val, _pos, s=scale_um: f"{round(val * s, 2):g}")
+            ax.xaxis.set_major_formatter(fmt)
+            ax.yaxis.set_major_formatter(fmt)
+            ax.set_xlabel("Patch X (µm)", color="#E0E0E0", fontsize=9, fontweight="bold")
+            ax.set_ylabel("Patch Y (µm)", color="#E0E0E0", fontsize=9, fontweight="bold")
+        else:
+            ax.set_xlabel("Patch X (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
+            ax.set_ylabel("Patch Y (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
         ax.set_title(
             f"Hotspot #{rid} ({cat}) | IoU={best_iou:.2f}, Dice={dice:.2f}, "
             f"Overlap={ov * 100.0:.0f}% | y={pr0}:{pr1}, x={pc0}:{pc1}",
@@ -2111,14 +2369,24 @@ class SegmentationStudioDialog(QDialog):
         self.fig_matrix.tight_layout()
         self.canvas_matrix.draw()
 
+        eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        area_hdr = "Median Area (µm²)" if self._scale_calibrated else "Median Area (px²)"
+        self.table_model_summary.setHorizontalHeaderLabels(
+            ["Method", "Cell Count", area_hdr, "Mean Peer IoU"]
+        )
         if summary_df is not None and not summary_df.empty:
             self.table_model_summary.setRowCount(len(summary_df))
             for r_idx in range(len(summary_df)):
                 row = summary_df.iloc[r_idx]
+                median_area_ui = float(row.get("Median_Area_px", 0.0)) * (eff ** 2)
                 vals = [
                     str(row.get("Method", "")),
                     str(int(row.get("Cell_Count", 0))),
-                    f"{float(row.get('Median_Area_px', 0.0)):.1f}",
+                    f"{median_area_ui:.1f}",
                     f"{float(row.get('Mean_Peer_IoU', 0.0)):.3f}",
                 ]
                 for c_idx, txt in enumerate(vals):
@@ -2289,11 +2557,33 @@ class SegmentationStudioDialog(QDialog):
             self.combo_category_filter,
             self.combo_compare,
             self.combo_ref_method,
+            self.manual_draw_toolbar,
+            self.btn_draw_manual_cell,
+            self.spin_manual_cyto_radius,
         ):
             target.installEventFilter(self)
 
+        self._sync_manual_draw_toolbar_state()
+
     def trigger_hotspot_key(self, key: int, text: str = "") -> bool:
-        """Trigger Keep [1..9], No Cell [0], or Skip [Space] for the active hotspot."""
+        """Trigger Keep [1..9], No Cell [0], Skip [Space], or Manual Draw shortcuts."""
+        if key == Qt.Key_D or (len(text) == 1 and text.lower() == "d"):
+            if self.btn_draw_manual_cell.isEnabled():
+                self.btn_draw_manual_cell.toggle()
+                return True
+            return False
+
+        if self._manual_drawer.active:
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._on_commit_manual_cells_clicked()
+                return True
+            if key in (Qt.Key_Backspace, Qt.Key_Delete):
+                self._on_undo_manual_clicked()
+                return True
+            if key == Qt.Key_Escape:
+                self._on_cancel_manual_draw_clicked()
+                return True
+
         return dispatch_hotspot_key(
             self._ordered_keep_methods,
             self.hotspot_keep_buttons,
@@ -2304,6 +2594,19 @@ class SegmentationStudioDialog(QDialog):
         )
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
+        spin_cyto = getattr(self, "spin_manual_cyto_radius", None)
+        if (
+            spin_cyto is not None
+            and watched is spin_cyto
+            and event is not None
+            and event.type() == QEvent.KeyPress
+            and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+        ):
+            spin_cyto.interpretText()
+            spin_cyto.clearFocus()
+            event.accept()
+            return True
+
         if event is not None and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
             if (
                 self.isVisible()
@@ -2315,7 +2618,11 @@ class SegmentationStudioDialog(QDialog):
                 and not _is_editable_input_focused()
             ):
                 if event.type() == QEvent.ShortcutOverride:
-                    if _is_hotspot_shortcut_key(event.key(), event.text()):
+                    if _is_hotspot_shortcut_key(
+                        event.key(),
+                        event.text(),
+                        draw_mode=self._manual_drawer.active,
+                    ):
                         event.accept()
                         return True
                 elif self.trigger_hotspot_key(event.key(), event.text()):

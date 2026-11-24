@@ -49,6 +49,20 @@ _UNIT_SPECS: Dict[str, Tuple[str, float]] = {
     "µm²": ("cells/µm²", 1.0 / 1e6),
     "cells/um2": ("cells/µm²", 1.0 / 1e6),
     "cells/µm²": ("cells/µm²", 1.0 / 1e6),
+    "1e6_px2": ("cells/10^6 px²", 1.0),
+    "10^6 px2": ("cells/10^6 px²", 1.0),
+    "10^6 px²": ("cells/10^6 px²", 1.0),
+    "cells/10^6 px2": ("cells/10^6 px²", 1.0),
+    "cells/10^6 px²": ("cells/10^6 px²", 1.0),
+    "1e4_px2": ("cells/10^4 px²", 1e4 / 1e6),
+    "10^4 px2": ("cells/10^4 px²", 1e4 / 1e6),
+    "10^4 px²": ("cells/10^4 px²", 1e4 / 1e6),
+    "cells/10^4 px2": ("cells/10^4 px²", 1e4 / 1e6),
+    "cells/10^4 px²": ("cells/10^4 px²", 1e4 / 1e6),
+    "px2": ("cells/px²", 1.0 / 1e6),
+    "px²": ("cells/px²", 1.0 / 1e6),
+    "cells/px2": ("cells/px²", 1.0 / 1e6),
+    "cells/px²": ("cells/px²", 1.0 / 1e6),
 }
 
 _STATS_COLUMNS: List[str] = [
@@ -436,21 +450,23 @@ def _resolve_density_unit(unit: str) -> Tuple[str, float]:
     if key not in _UNIT_SPECS:
         raise ValueError(
             f"Unsupported density unit {unit!r}. Expected one of "
-            "('mm2', '10^4 um2', 'um2')."
+            "('mm2', '10^4 um2', 'um2', '1e6_px2', '1e4_px2', 'px2')."
         )
     return _UNIT_SPECS[key]
 
 
 def _density_from_area(count: int, area_um2: float, unit_key: str) -> float:
-    """Convert raw count and physical area (µm²) into calibrated cell density."""
+    """Convert raw count and physical area (µm², or px² when scale=1.0) into cell density."""
     if area_um2 <= 0.0:
         return 0.0
-    label, _ = _resolve_density_unit(unit_key)
-    if label == "cells/mm²":
+    label, factor = _resolve_density_unit(unit_key)
+    if label in ("cells/mm²", "cells/10^6 px²"):
         return float(count) / (area_um2 / 1_000_000.0)
-    if label == "cells/10^4 µm²":
+    if label in ("cells/10^4 µm²", "cells/10^4 px²"):
         return float(count) / (area_um2 / 10_000.0)
-    return float(count) / area_um2
+    if label in ("cells/µm²", "cells/px²"):
+        return float(count) / area_um2
+    return (float(count) / (area_um2 / 1_000_000.0)) * factor
 
 
 def _resolve_sample_and_type_columns(

@@ -164,11 +164,19 @@ STAT_TEST_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("One-way ANOVA", "anova_oneway"),
 )
 
-DENSITY_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
+CALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("cells/mm²", "mm2"),
-    ("cells/10^4 µm²", "10^4 um2"),
+    ("cells/10^4 µm²", "1e4_um2"),
     ("cells/µm²", "um2"),
 )
+
+UNCALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
+    ("cells/10^6 px²", "1e6_px2"),
+    ("cells/10^4 px²", "1e4_px2"),
+    ("cells/px²", "px2"),
+)
+
+DENSITY_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = CALIBRATED_UNIT_CHOICES
 
 
 def stat_test_code_from_label(label: str) -> str:
@@ -205,10 +213,16 @@ def extract_viewer_roi_polygons(
     return incl_polys, excl_polys
 
 
-def density_unit_code_from_label(label: str) -> str:
+def density_unit_code_from_label(label: str, calibrated: Optional[bool] = None) -> str:
     """Translate UI density unit display label into engine unit identifier."""
-    mapping = dict(DENSITY_UNIT_CHOICES)
-    return mapping.get(label, "mm2")
+    mapping = {
+        **dict(CALIBRATED_UNIT_CHOICES),
+        **dict(UNCALIBRATED_UNIT_CHOICES),
+        **dict(DENSITY_UNIT_CHOICES),
+    }
+    if label in mapping:
+        return mapping[label]
+    return "1e6_px2" if calibrated is False else "mm2"
 
 
 def populate_table_widget(
@@ -1022,6 +1036,7 @@ class CellDensityWidget(QWidget):
         self.markers: List[str] = []
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
         self.ctx: Any = None
         self.rois: List[ROISpec] = []
         self.group_map: Dict[str, str] = {}
@@ -1128,7 +1143,8 @@ class CellDensityWidget(QWidget):
         form.addRow("Cohorts:", group_row)
 
         self.combo_unit = QComboBox()
-        self.combo_unit.addItems([label for label, _ in DENSITY_UNIT_CHOICES])
+        for label, code in UNCALIBRATED_UNIT_CHOICES:
+            self.combo_unit.addItem(label, code)
         form.addRow("Density Unit:", self.combo_unit)
 
         self.combo_stat_test = QComboBox()
@@ -1207,13 +1223,37 @@ class CellDensityWidget(QWidget):
         active = self._active_scope_samples()
         return filter_rois_for_samples(rois, active)
 
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale (µm/px) and toggle density units between px² and µm²/mm²."""
+        sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+        is_cal = bool(calibrated and sf > 0)
+        self.scale_factor = sf
+        self.scale_calibrated = is_cal
+
+        target_choices = CALIBRATED_UNIT_CHOICES if is_cal else UNCALIBRATED_UNIT_CHOICES
+        cur_labels = [self.combo_unit.itemText(i) for i in range(self.combo_unit.count())]
+        desired_labels = [label for label, _ in target_choices]
+        if cur_labels != desired_labels:
+            prev_idx = max(0, min(self.combo_unit.currentIndex(), len(target_choices) - 1))
+            self.combo_unit.blockSignals(True)
+            try:
+                self.combo_unit.clear()
+                for label, code in target_choices:
+                    self.combo_unit.addItem(label, code)
+                self.combo_unit.setCurrentIndex(prev_idx)
+            finally:
+                self.combo_unit.blockSignals(False)
+
+        self._update_roi_status_label()
+
     def set_data(
         self,
         df: Optional[pd.DataFrame],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
-        scale_factor: float = 1.0,
+        scale_factor: Optional[float] = None,
         ctx: Any = None,
+        scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Bind single-cell table, calibration scale (µm/px), and optional viewer context."""
         if ctx is not None:
@@ -1226,10 +1266,33 @@ class CellDensityWidget(QWidget):
                 else getattr(state, "master_df", None)
             )
         self.df = ensure_canonical_dataframe(df) if df is not None and not df.empty else df
-        self.markers = list(markers or [])
+        if markers is not None:
+            self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
-        self.scale_factor = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
-        self._update_roi_status_label()
+
+        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
+        if scale_factor is None:
+            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
+                sf = float(ctx_state.scale_factor)
+            else:
+                sf = float(self.scale_factor)
+        else:
+            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
+
+        if scale_calibrated is not None:
+            is_cal = bool(scale_calibrated)
+        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
+                is_cal = True
+            else:
+                is_cal = bool(ctx_state.scale_calibrated)
+        elif sf != 1.0:
+            is_cal = True
+        else:
+            is_cal = bool(self.scale_calibrated)
+
+        self.set_scale_calibration(sf, is_cal)
         self._render_preview()
 
     def set_rois(self, rois: Sequence[ROISpec]) -> None:
@@ -1261,20 +1324,29 @@ class CellDensityWidget(QWidget):
             return
         scoped_rois = self._filter_rois_for_scope(self.rois)
         rois_for_area = scoped_rois if scoped_rois else self.rois
+        total_px = 0.0
         total_um2 = 0.0
         for roi in rois_for_area:
             _, px_area = build_shapely_region(roi.inclusion_polygons, roi.exclusion_polygons)
+            total_px += px_area
             sc = roi.microns_per_pixel if roi.microns_per_pixel != 1.0 else self.scale_factor
             total_um2 += px_area * (sc ** 2)
+        area_txt = (
+            f"total area {total_um2 / 1e6:.4f} mm²"
+            if self.scale_calibrated
+            else f"total area {total_px:,.0f} px²"
+        )
         if len(scoped_rois) != len(self.rois):
             self.lbl_roi_status.setText(
-                f"Active ROIs: {len(scoped_rois)}/{len(self.rois)} region(s) in scope, "
-                f"total area {total_um2 / 1e6:.4f} mm²"
+                f"Active ROIs: {len(scoped_rois)}/{len(self.rois)} region(s) in scope, {area_txt}"
             )
         else:
             self.lbl_roi_status.setText(
-                f"Active ROIs: {len(self.rois)} region(s), total area {total_um2 / 1e6:.4f} mm²"
+                f"Active ROIs: {len(self.rois)} region(s), {area_txt}"
             )
+
+    def _effective_scale(self) -> float:
+        return float(self.scale_factor) if self.scale_calibrated else 1.0
 
     def _get_or_create_shapes_layer(
         self,
@@ -1291,6 +1363,7 @@ class CellDensityWidget(QWidget):
                 layer = lyr
                 break
         if layer is None:
+            eff = self._effective_scale()
             layer = viewer.add_shapes(
                 [],
                 shape_type="polygon",
@@ -1298,7 +1371,7 @@ class CellDensityWidget(QWidget):
                 edge_color=edge_color,
                 face_color=face_color,
                 edge_width=2,
-                scale=(self.scale_factor, self.scale_factor),
+                scale=(eff, eff),
             )
         self._bind_layer_events(layer)
         return layer
@@ -1355,7 +1428,7 @@ class CellDensityWidget(QWidget):
                     sample=target_sample,
                     inclusion_polygons=incl_polys,
                     exclusion_polygons=excl_polys,
-                    microns_per_pixel=self.scale_factor,
+                    microns_per_pixel=self._effective_scale(),
                 )
             ]
         )
@@ -1443,7 +1516,7 @@ class CellDensityWidget(QWidget):
                             sample=str(sample_name),
                             inclusion_polygons=[hull],
                             exclusion_polygons=[],
-                            microns_per_pixel=self.scale_factor,
+                            microns_per_pixel=self._effective_scale(),
                         )
                     )
         else:
@@ -1455,7 +1528,7 @@ class CellDensityWidget(QWidget):
                         sample=None,
                         inclusion_polygons=[hull],
                         exclusion_polygons=[],
-                        microns_per_pixel=self.scale_factor,
+                        microns_per_pixel=self._effective_scale(),
                     )
                 )
         self.set_rois(new_rois)
@@ -1520,7 +1593,7 @@ class CellDensityWidget(QWidget):
                         sample=sample_name,
                         inclusion_polygons=incl,
                         exclusion_polygons=excl,
-                        microns_per_pixel=self.scale_factor,
+                        microns_per_pixel=self._effective_scale(),
                     )
                 )
         self.set_rois(new_rois)
@@ -1560,7 +1633,7 @@ class CellDensityWidget(QWidget):
                     "sample": payload.get("sample_name"),
                     "inclusion_polygons": [payload["vertices"]],
                     "exclusion_polygons": payload.get("exclusion_polygons", []),
-                    "microns_per_pixel": payload.get("scale", self.scale_factor),
+                    "microns_per_pixel": payload.get("scale", self._effective_scale()),
                 }
             ]
         else:
@@ -1579,7 +1652,7 @@ class CellDensityWidget(QWidget):
                     exclusion_polygons=[
                         np.asarray(p, dtype=float) for p in item.get("exclusion_polygons", [])
                     ],
-                    microns_per_pixel=float(item.get("microns_per_pixel", self.scale_factor)),
+                    microns_per_pixel=float(item.get("microns_per_pixel", self._effective_scale())),
                 )
             )
         self.set_rois(loaded)
@@ -1611,7 +1684,15 @@ class CellDensityWidget(QWidget):
             self._render_preview()
             return None
 
-        unit_code = density_unit_code_from_label(self.combo_unit.currentText())
+        choices = CALIBRATED_UNIT_CHOICES if self.scale_calibrated else UNCALIBRATED_UNIT_CHOICES
+        idx = self.combo_unit.currentIndex()
+        if 0 <= idx < len(choices) and self.combo_unit.currentText() == choices[idx][0]:
+            unit_code = choices[idx][1]
+        else:
+            unit_code = density_unit_code_from_label(
+                self.combo_unit.currentText(),
+                calibrated=self.scale_calibrated,
+            )
         test_code = stat_test_code_from_label(self.combo_stat_test.currentText())
         effective_rois = self._filter_rois_for_scope(self.rois)
 
@@ -1626,11 +1707,28 @@ class CellDensityWidget(QWidget):
                 raw = state.raw_image
                 image_shapes = {str(s_name): (raw.shape[-2], raw.shape[-1])}
 
+        eff_scale = self._effective_scale()
+        rois_arg = None
+        if effective_rois:
+            if self.scale_calibrated:
+                rois_arg = effective_rois
+            else:
+                rois_arg = [
+                    ROISpec(
+                        name=r.name,
+                        sample=r.sample,
+                        inclusion_polygons=r.inclusion_polygons,
+                        exclusion_polygons=r.exclusion_polygons,
+                        microns_per_pixel=1.0,
+                    )
+                    for r in effective_rois
+                ]
+
         self.last_result = compute_cell_density(
             self.df,
             cell_type_col=self.celltype_col,
-            scale_factor=self.scale_factor,
-            rois=effective_rois if effective_rois else None,
+            scale_factor=eff_scale,
+            rois=rois_arg,
             image_shapes=image_shapes,
             group_map=self.group_map if self.group_map else None,
             unit=unit_code,
@@ -1755,6 +1853,8 @@ class CellDensityWidget(QWidget):
 
 __all__ = [
     "STAT_TEST_CHOICES",
+    "CALIBRATED_UNIT_CHOICES",
+    "UNCALIBRATED_UNIT_CHOICES",
     "DENSITY_UNIT_CHOICES",
     "normalize_sample_key",
     "resolve_scoped_samples",
