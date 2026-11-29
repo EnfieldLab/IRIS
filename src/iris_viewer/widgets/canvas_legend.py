@@ -31,6 +31,7 @@ def _resolve_mask_group_info(layer):
     is_skipped = (
         "Bounds" in raw_name
         or raw_name.startswith("Boundary -")
+        or raw_name.startswith("Patch Grid - ")
         or layer_type
         in (
             "artifact_annotations",
@@ -39,6 +40,9 @@ def _resolve_mask_group_info(layer):
             "roi_preview",
             "review_bbox",
             "disagreement_isolation",
+            "patch_grid_frame",
+            "patch_grid_contour",
+            "patch_split_channel",
         )
         or base_name
         in (

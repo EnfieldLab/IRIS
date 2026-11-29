@@ -18,6 +18,7 @@ from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
 from iris_viewer.engine.phenotyping.maps_backend import MAPSBackend
 from iris_viewer.widgets.marker_expression.dialog import MarkerExpressionDialog
 from iris_viewer.widgets.phenotyping.diagnostics_dialog import PhenotyperDiagnosticDialog
+from iris_viewer.widgets.phenotyping.ensemble_studio_dialog import HITLEnsembleStudioDialog
 from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget
 
 
@@ -108,8 +109,8 @@ def _make_ctx(df: pd.DataFrame, markers: list[str], img: np.ndarray, mask: np.nd
     return AppContext(state=state, control_widget=cw)
 
 
-def test_phenotyper_panel_seven_tabs_and_header_popout(qapp):
-    """Verify 2-row 7-tab navigation bar and header Pop-up Window diagnostics launch."""
+def test_phenotyper_panel_eight_tabs_and_header_popout(qapp):
+    """Verify 4x2 8-tab navigation bar and context-aware header Pop-up Window routing."""
     df, markers, img, mask = _make_synthetic_cohort()
     ctx = _make_ctx(df, markers, img, mask)
     panel = PhenotyperPanelWidget(ctx=ctx)
@@ -118,16 +119,17 @@ def test_phenotyper_panel_seven_tabs_and_header_popout(qapp):
     assert [b.text() for b in panel.nav_buttons] == [
         "Manual Gating",
         "Clustering",
+        "HITL Ensemble",
         "ASTIR",
-        "MAPS",
     ]
     assert [b.text() for b in panel.dl_nav_buttons] == [
+        "MAPS",
         "STELLAR",
         "CellSighter",
         "Nimbus",
     ]
-    assert len(panel.all_nav_buttons) == 7
-    assert panel.stack.count() == 7
+    assert len(panel.all_nav_buttons) == 8
+    assert panel.stack.count() == 8
     assert panel.btn_diagnostics_popout.text() == "⤢ Pop-up Window"
 
     for idx, btn in enumerate(panel.all_nav_buttons):
@@ -136,12 +138,25 @@ def test_phenotyper_panel_seven_tabs_and_header_popout(qapp):
         assert panel.stack.currentIndex() == idx
         assert btn.isChecked() is True
 
+    # Tabs other than HITL Ensemble route Pop-up Window to PhenotyperDiagnosticDialog
+    panel.all_nav_buttons[0].click()
+    qapp.processEvents()
     panel.btn_diagnostics_popout.click()
     qapp.processEvents()
     assert panel.diagnostics_dialog is not None
     assert isinstance(panel.diagnostics_dialog, PhenotyperDiagnosticDialog)
     assert bool(panel.diagnostics_dialog.windowFlags() & Qt.Window)
 
+    # Tab 2 (HITL Ensemble) routes Pop-up Window to HITLEnsembleStudioDialog
+    panel.all_nav_buttons[2].click()
+    qapp.processEvents()
+    panel.btn_diagnostics_popout.click()
+    qapp.processEvents()
+    assert panel.ensemble_studio_dialog is not None
+    assert isinstance(panel.ensemble_studio_dialog, HITLEnsembleStudioDialog)
+    assert bool(panel.ensemble_studio_dialog.windowFlags() & Qt.Window)
+
+    panel.ensemble_studio_dialog.close()
     panel.diagnostics_dialog.close()
     panel.close()
     qapp.processEvents()

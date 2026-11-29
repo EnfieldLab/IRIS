@@ -177,6 +177,25 @@ SCIENTIFIC_PALETTES: Dict[str, List[str]] = {
     "tab10": _discrete_cmap_hex("tab10"),
 }
 
+HEATMAP_COLORMAPS: Tuple[str, ...] = (
+    "Auto",
+    "viridis",
+    "magma",
+    "inferno",
+    "plasma",
+    "cividis",
+    "YlGnBu",
+    "YlOrRd",
+    "Blues",
+    "Greens",
+    "Reds",
+    "PuBuGn",
+    "RdBu_r",
+    "coolwarm",
+    "bwr",
+    "Spectral_r",
+)
+
 THEME_PRESETS: Dict[str, Dict[str, Any]] = {
     "IRIS Dark": {
         "figure_facecolor": "#14161d",
@@ -280,6 +299,7 @@ class PlotStyleConfig:
     custom_labels: Dict[str, str] = field(default_factory=dict)
     custom_colors: Dict[str, str] = field(default_factory=dict)
     palette_name: str = "Okabe-Ito"
+    cmap_name: str = "Auto"
     despine_top: bool = True
     despine_right: bool = True
     spine_linewidth: float = 1.0
@@ -299,6 +319,8 @@ class PlotStyleConfig:
             self.theme = _LEGACY_THEME_ALIASES[self.theme]  # type: ignore[assignment]
         if self.palette_name in _LEGACY_PALETTE_ALIASES:
             self.palette_name = _LEGACY_PALETTE_ALIASES[self.palette_name]
+        if not self.cmap_name:
+            self.cmap_name = "Auto"
 
     @property
     def size_inches(self) -> Tuple[float, float]:
@@ -503,6 +525,189 @@ def _apply_custom_colors_to_axis(
             coll.set_facecolor(custom_colors[label])
 
 
+def _update_heatmap_text_contrast(
+    txt: matplotlib.text.Text,
+    value: float,
+    cmap: Any,
+    norm: Any,
+) -> None:
+    """Set annotation text color to dark or light for readable contrast against cell fill."""
+    if cmap is None or norm is None:
+        return
+    if not hasattr(txt, "_iris_orig_heatmap_color"):
+        setattr(txt, "_iris_orig_heatmap_color", txt.get_color())
+    r, g, b, _ = cmap(norm(value))
+    lum = 0.2126 * float(r) + 0.7152 * float(g) + 0.0722 * float(b)
+    txt.set_color("#111111" if lum > 0.55 else "#FFFFFF")
+
+
+def _restore_original_heatmap_artist(axis: matplotlib.axes.Axes, artist: Any) -> None:
+    """Restore pre-override colormap and cell text colors when returning to Auto."""
+    if hasattr(artist, "_iris_orig_cmap"):
+        artist.set_cmap(getattr(artist, "_iris_orig_cmap"))
+        artist.changed()
+        cbar = getattr(artist, "colorbar", None)
+        if cbar is not None:
+            cbar.update_normal(artist)
+    for txt in getattr(axis, "texts", []):
+        if hasattr(txt, "_iris_orig_heatmap_color"):
+            txt.set_color(getattr(txt, "_iris_orig_heatmap_color"))
+
+
+def _apply_axes_image_cmap(
+    axis: matplotlib.axes.Axes,
+    im: Any,
+    cmap_obj: Any,
+) -> None:
+    """Apply *cmap_obj* to a 2D scalar AxesImage and refresh colorbar and cell contrast."""
+    raw_arr = im.get_array()
+    if raw_arr is None:
+        return
+    arr = np.asarray(raw_arr)
+    if arr.ndim == 3 and arr.shape[-1] in (3, 4):
+        return
+    if arr.ndim != 2:
+        return
+
+    if not hasattr(im, "_iris_orig_cmap"):
+        setattr(im, "_iris_orig_cmap", im.get_cmap())
+    im.set_cmap(cmap_obj)
+    im.changed()
+    cbar = getattr(im, "colorbar", None)
+    if cbar is not None:
+        cbar.update_normal(im)
+
+    n_rows, n_cols = arr.shape
+    if n_rows <= 0 or n_cols <= 0:
+        return
+    mask_arr = np.ma.getmaskarray(raw_arr) if np.ma.isMaskedArray(raw_arr) else None
+
+    if im.norm is not None and (im.norm.vmin is None or im.norm.vmax is None):
+        im.norm.autoscale_None(raw_arr)
+
+    extent = im.get_extent()
+    x0, x1, y0, y1 = (float(v) for v in extent)
+    dx = (x1 - x0) / float(n_cols)
+    y_start, y_end = (y1, y0) if getattr(im, "origin", "upper") == "upper" else (y0, y1)
+    dy = (y_end - y_start) / float(n_rows)
+    use_extent = abs(dx) > 1e-12 and abs(dy) > 1e-12
+
+    for txt in getattr(axis, "texts", []):
+        if getattr(txt, "_iris_bracket_text", False):
+            continue
+        if txt.get_transform() != axis.transData:
+            continue
+        tx, ty = txt.get_position()
+        tx_f, ty_f = float(tx), float(ty)
+        c_coord = (tx_f - x0) / dx - 0.5 if use_extent else tx_f
+        r_coord = (ty_f - y_start) / dy - 0.5 if use_extent else ty_f
+        col_idx = int(round(c_coord))
+        row_idx = int(round(r_coord))
+        if (
+            abs(c_coord - col_idx) > 0.6
+            or abs(r_coord - row_idx) > 0.6
+            or not (0 <= row_idx < n_rows and 0 <= col_idx < n_cols)
+        ):
+            continue
+        if mask_arr is not None and bool(mask_arr[row_idx, col_idx]):
+            continue
+        try:
+            val = float(arr[row_idx, col_idx])
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(val):
+            _update_heatmap_text_contrast(txt, val, im.cmap, im.norm)
+
+
+def _apply_quadmesh_cmap(
+    axis: matplotlib.axes.Axes,
+    coll: Any,
+    cmap_obj: Any,
+) -> None:
+    """Apply *cmap_obj* to a scalar QuadMesh and refresh colorbar and cell contrast."""
+    raw_arr = coll.get_array()
+    if raw_arr is None:
+        return
+    arr = np.asarray(raw_arr)
+    if arr.ndim == 3 and arr.shape[-1] in (3, 4):
+        return
+
+    if not hasattr(coll, "_iris_orig_cmap"):
+        setattr(coll, "_iris_orig_cmap", coll.get_cmap())
+    coll.set_cmap(cmap_obj)
+    coll.changed()
+    cbar = getattr(coll, "colorbar", None)
+    if cbar is not None:
+        cbar.update_normal(coll)
+
+    coords = getattr(coll, "_coordinates", None)
+    if (
+        coords is not None
+        and getattr(coords, "ndim", 0) >= 2
+        and coords.shape[0] >= 2
+        and coords.shape[1] >= 2
+    ):
+        n_rows = int(coords.shape[0]) - 1
+        n_cols = int(coords.shape[1]) - 1
+    elif arr.ndim == 2:
+        n_rows, n_cols = int(arr.shape[0]), int(arr.shape[1])
+    else:
+        return
+    if n_rows <= 0 or n_cols <= 0:
+        return
+
+    try:
+        if np.ma.isMaskedArray(raw_arr):
+            flat = np.ma.filled(np.ma.asarray(raw_arr, dtype=float), np.nan).ravel()
+        else:
+            flat = np.asarray(raw_arr, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return
+    if flat.size < n_rows * n_cols:
+        return
+
+    if coll.norm is not None and (coll.norm.vmin is None or coll.norm.vmax is None):
+        finite_vals = flat[np.isfinite(flat)]
+        if finite_vals.size > 0:
+            coll.norm.autoscale_None(finite_vals)
+
+    for txt in getattr(axis, "texts", []):
+        if getattr(txt, "_iris_bracket_text", False):
+            continue
+        if txt.get_transform() != axis.transData:
+            continue
+        tx, ty = txt.get_position()
+        col_idx = int(np.floor(float(tx)))
+        row_idx = int(np.floor(float(ty)))
+        if not (0 <= row_idx < n_rows and 0 <= col_idx < n_cols):
+            continue
+        val = float(flat[row_idx * n_cols + col_idx])
+        if np.isfinite(val):
+            _update_heatmap_text_contrast(txt, val, coll.cmap, coll.norm)
+
+
+def _apply_heatmap_colormap(axis: matplotlib.axes.Axes, config: PlotStyleConfig) -> None:
+    """Apply configured heatmap colormap (or restore original on Auto) for *axis*."""
+    cmap_name = str(getattr(config, "cmap_name", "Auto") or "Auto")
+    if cmap_name == "Auto":
+        for im in getattr(axis, "images", []):
+            _restore_original_heatmap_artist(axis, im)
+        for coll in getattr(axis, "collections", []):
+            if coll.__class__.__name__ == "QuadMesh":
+                _restore_original_heatmap_artist(axis, coll)
+        return
+
+    if cmap_name not in plt.colormaps():
+        return
+
+    cmap_obj = plt.get_cmap(cmap_name)
+    for im in getattr(axis, "images", []):
+        _apply_axes_image_cmap(axis, im, cmap_obj)
+    for coll in getattr(axis, "collections", []):
+        if coll.__class__.__name__ == "QuadMesh" and coll.get_array() is not None:
+            _apply_quadmesh_cmap(axis, coll, cmap_obj)
+
+
 def _apply_axis_style(
     axis: matplotlib.axes.Axes,
     config: PlotStyleConfig,
@@ -623,6 +828,7 @@ def _apply_axis_style(
             txt.set_color(preset["bracket_color"])
             txt.set_fontsize(float(config.stat_size))
 
+    _apply_heatmap_colormap(axis, config)
     _apply_custom_colors_to_axis(axis, config.custom_colors, orig_xtick_labels)
 
     leg = axis.get_legend()
@@ -1365,6 +1571,11 @@ class PublicationStyleSidebar(QWidget):
         self.combo_palette.currentTextChanged.connect(self._on_palette_changed)
         form.addRow("Palette:", self.combo_palette)
 
+        self.combo_cmap = QComboBox()
+        self.combo_cmap.addItems(list(HEATMAP_COLORMAPS))
+        self.combo_cmap.currentTextChanged.connect(self._on_control_changed)
+        form.addRow("Heatmap Colormap:", self.combo_cmap)
+
         card_layout.addLayout(form)
         self._form_container.addWidget(group)
 
@@ -1650,6 +1861,7 @@ class PublicationStyleSidebar(QWidget):
             custom_labels=custom_labels,
             custom_colors=dict(self._config.custom_colors),
             palette_name=self.combo_palette.currentText(),
+            cmap_name=self.combo_cmap.currentText(),
             despine_top=self.chk_despine_top.isChecked(),
             despine_right=self.chk_despine_right.isChecked(),
             spine_linewidth=float(self.spin_spine_width.value()),
@@ -1677,6 +1889,13 @@ class PublicationStyleSidebar(QWidget):
         try:
             self.combo_theme.setCurrentText(cfg.theme)
             self.combo_palette.setCurrentText(cfg.palette_name)
+            was_cmap_blocked = self.combo_cmap.blockSignals(True)
+            try:
+                cmap_val = str(getattr(cfg, "cmap_name", "Auto") or "Auto")
+                cmap_idx = self.combo_cmap.findText(cmap_val)
+                self.combo_cmap.setCurrentIndex(cmap_idx if cmap_idx >= 0 else 0)
+            finally:
+                self.combo_cmap.blockSignals(was_cmap_blocked)
             self.combo_font.setCurrentText(cfg.font_family)
             self.spin_title_size.setValue(float(cfg.title_size))
             self.spin_label_size.setValue(float(cfg.label_size))
@@ -1996,6 +2215,18 @@ class PublicationPlotStudioDialog(QDialog):
         self.config = new_config.copy()
         self.render_plot()
 
+    @staticmethod
+    def _apply_axis_style(
+        axis: matplotlib.axes.Axes,
+        config: PlotStyleConfig,
+        preset: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Apply figure studio styling (including heatmap colormaps) to a single Axes."""
+        if preset is None:
+            canonical_theme = _LEGACY_THEME_ALIASES.get(config.theme, config.theme)
+            preset = THEME_PRESETS.get(canonical_theme, THEME_PRESETS["IRIS Dark"])
+        _apply_axis_style(axis, config, preset)
+
     def render_plot(self) -> None:
         """Render or re-style the Matplotlib figure and update the Qt canvas."""
         if self.plot_fn is not None:
@@ -2017,11 +2248,15 @@ class PublicationPlotStudioDialog(QDialog):
                 pass
 
         self.canvas.draw_idle()
-        self.lbl_status.setText(
-            f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm | "
-            f"{self.config.dpi} DPI | Theme: {self.config.theme} | "
-            f"Palette: {self.config.palette_name}"
-        )
+        status_parts = [
+            f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm",
+            f"{self.config.dpi} DPI",
+            f"Theme: {self.config.theme}",
+            f"Palette: {self.config.palette_name}",
+        ]
+        if getattr(self.config, "cmap_name", "Auto") != "Auto":
+            status_parts.append(f"Cmap: {self.config.cmap_name}")
+        self.lbl_status.setText(" | ".join(status_parts))
 
     @staticmethod
     def _detect_categories_from_axes(axis: matplotlib.axes.Axes) -> List[str]:
@@ -2151,6 +2386,7 @@ __all__ = [
     "FigureStyleSidebar",
     "GRID_LINESTYLES",
     "GRID_MODES",
+    "HEATMAP_COLORMAPS",
     "P_DISPLAY_MODES",
     "PlotStyleConfig",
     "PublicationPlotStudioDialog",

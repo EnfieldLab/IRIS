@@ -219,15 +219,23 @@ class TestUnsupervisedClusteringAndMarkerExpression:
         from iris_viewer.widgets.phenotyping_panel import PhenotyperPanelWidget
         panel = PhenotyperPanelWidget(ctx=None)
 
-        # Order must be: Manual Gating, Clustering, ASTIR, MAPS
-        expected_labels = ["Manual Gating", "Clustering", "ASTIR", "MAPS"]
+        # Row 0: Manual Gating, Clustering, HITL Ensemble, ASTIR
+        # Row 1: MAPS, STELLAR, CellSighter, Nimbus
+        expected_labels = ["Manual Gating", "Clustering", "HITL Ensemble", "ASTIR"]
         actual_labels = [btn.text() for btn in panel.nav_buttons]
         assert actual_labels == expected_labels
+        assert [btn.text() for btn in panel.dl_nav_buttons] == [
+            "MAPS",
+            "STELLAR",
+            "CellSighter",
+            "Nimbus",
+        ]
 
         assert panel.stack.widget(0) == panel.manual_gating
         assert panel.stack.widget(1) == panel.cluster_widget
-        assert panel.stack.widget(2) == panel.astir_widget
-        assert panel.stack.widget(3) == panel.maps_widget
+        assert panel.stack.widget(2) == panel.hitl_ensemble_widget
+        assert panel.stack.widget(3) == panel.astir_widget
+        assert panel.stack.widget(4) == panel.maps_widget
         panel.close()
 
     def test_phenotyper_panel_interactive_phenotype_assignment_studio(self, qapp):

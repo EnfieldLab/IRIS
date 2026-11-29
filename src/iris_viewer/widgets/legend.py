@@ -1303,6 +1303,7 @@ class ViewerLegendWidget(QWidget):
         row.customContextMenuRequested.connect(
             lambda pos, r=row: self._show_channel_context_menu(r, pos)
         )
+        row.layerClicked.connect(self.layerSelected.emit)
         row.layerDoubleClicked.connect(self.layerSelected.emit)
         row.visibilityChanged.connect(
             lambda m, is_vis: self._set_channel_visibility(m, is_vis)

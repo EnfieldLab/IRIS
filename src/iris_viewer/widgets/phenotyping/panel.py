@@ -10,10 +10,12 @@ Main dockable phenotyping panel widget orchestrating:
   - STELLAR (spatial graph label transfer & novel population discovery)
   - CellSighter (ResNet50 multi-channel image crop ensemble)
   - Nimbus (zero-shot Residual U-Net marker positivity inference)
+  - HITL Ensemble (4-stage self-calibrating ensemble with active-learning triage)
 """
 
 import re
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -50,6 +52,9 @@ from iris_common.widgets.sample_scope import (
     _normalize_sample_name,
 )
 from iris_viewer.widgets.phenotyping.diagnostics_dialog import PhenotyperDiagnosticDialog
+from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
+    combine_whole_cell_mask,
+)
 from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 from iris_viewer.widgets.phenotyping.sample_impact_dialog import _ScopeComboBox
 from iris_viewer.widgets.phenotyping.thresholding import (
@@ -59,6 +64,9 @@ from iris_viewer.widgets.phenotyping.thresholding import (
 )
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
+    BUTTON_DANGER,
+    BUTTON_PRIMARY,
+    BUTTON_SECONDARY,
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SECTION_TITLE_STYLE,
@@ -77,6 +85,16 @@ _FALLBACK_NIMBUS_CHECKPOINT = Path(
 _UNLABELED_SENTINELS = {"", "unassigned", "unknown", "unresolved", "nan", "none"}
 
 
+class _ClassOrInstanceMethod:
+    """Bind *instance* (or ``None`` on class access) as the first argument."""
+
+    def __init__(self, func: Any) -> None:
+        self.func = func
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        return partial(self.func, instance)
+
+
 class PhenotyperPanelWidget(QWidget):
     """Main dockable container for the Phenotyper tab."""
 
@@ -84,6 +102,10 @@ class PhenotyperPanelWidget(QWidget):
         super().__init__(parent)
         self._ctx = ctx
         self.diagnostics_dialog: Optional[PhenotyperDiagnosticDialog] = None
+        self.ensemble_studio_dialog: Optional[Any] = None
+        self._connected_review_studio_id: Optional[int] = None
+        self._syncing_dock_review: bool = False
+        self._applying_hitl_predictions: bool = False
         self._astir_yaml_path: Optional[str] = None
         self._astir_yaml_panel: Any = None
         self._astir_marker_config: Optional[Dict[str, Any]] = None
@@ -109,6 +131,8 @@ class PhenotyperPanelWidget(QWidget):
         self._ctx = val
         if hasattr(self, "manual_gating"):
             self.manual_gating.ctx = val
+        if getattr(self, "ensemble_studio_dialog", None) is not None:
+            self.ensemble_studio_dialog.ctx = val
         if val is not None:
             self.sync_sample_scope()
             state = getattr(val, "state", None)
@@ -148,19 +172,19 @@ class PhenotyperPanelWidget(QWidget):
         hdr_row.addWidget(self.btn_diagnostics_popout)
         cb.addLayout(hdr_row)
 
-        # Compact 2-row navigation bar across all 7 tabs
+        # Compact 2-row navigation bar across all 8 tabs
         nav_row1 = QHBoxLayout()
         nav_row1.setSpacing(4)
         self.btn_nav_gating = QPushButton("Manual Gating")
         self.btn_nav_cluster = QPushButton("Clustering")
+        self.btn_nav_hitl_ensemble = QPushButton("HITL Ensemble")
         self.btn_nav_astir = QPushButton("ASTIR")
-        self.btn_nav_maps = QPushButton("MAPS")
 
         self.nav_buttons = [
             self.btn_nav_gating,
             self.btn_nav_cluster,
+            self.btn_nav_hitl_ensemble,
             self.btn_nav_astir,
-            self.btn_nav_maps,
         ]
         for i, btn in enumerate(self.nav_buttons):
             btn.setCheckable(True)
@@ -171,11 +195,13 @@ class PhenotyperPanelWidget(QWidget):
 
         nav_row2 = QHBoxLayout()
         nav_row2.setSpacing(4)
+        self.btn_nav_maps = QPushButton("MAPS")
         self.btn_nav_stellar = QPushButton("STELLAR")
         self.btn_nav_cellsighter = QPushButton("CellSighter")
         self.btn_nav_nimbus = QPushButton("Nimbus")
 
         self.dl_nav_buttons = [
+            self.btn_nav_maps,
             self.btn_nav_stellar,
             self.btn_nav_cellsighter,
             self.btn_nav_nimbus,
@@ -220,23 +246,27 @@ class PhenotyperPanelWidget(QWidget):
         self.cluster_widget = self._build_clustering_panel()
         self.stack.addWidget(self.cluster_widget)
 
-        # ASTIR Subpanel (Index 2)
+        # HITL Ensemble Subpanel (Index 2)
+        self.hitl_ensemble_widget = self._build_hitl_ensemble_panel()
+        self.stack.addWidget(self.hitl_ensemble_widget)
+
+        # ASTIR Subpanel (Index 3)
         self.astir_widget = self._build_astir_panel()
         self.stack.addWidget(self.astir_widget)
 
-        # MAPS Subpanel (Index 3)
+        # MAPS Subpanel (Index 4)
         self.maps_widget = self._build_maps_panel()
         self.stack.addWidget(self.maps_widget)
 
-        # STELLAR Subpanel (Index 4)
+        # STELLAR Subpanel (Index 5)
         self.stellar_widget = self._build_stellar_panel()
         self.stack.addWidget(self.stellar_widget)
 
-        # CellSighter Subpanel (Index 5)
+        # CellSighter Subpanel (Index 6)
         self.cellsighter_widget = self._build_cellsighter_panel()
         self.stack.addWidget(self.cellsighter_widget)
 
-        # Nimbus Subpanel (Index 6)
+        # Nimbus Subpanel (Index 7)
         self.nimbus_widget = self._build_nimbus_panel()
         self.stack.addWidget(self.nimbus_widget)
 
@@ -374,7 +404,6 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
-
     def _build_maps_panel(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -511,7 +540,6 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
-
     def _build_stellar_panel(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -652,7 +680,6 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
-
     def _build_cellsighter_panel(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -777,7 +804,6 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
-
     def _build_nimbus_panel(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -897,6 +923,979 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
+
+    def _build_hitl_ensemble_panel(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        content = QWidget()
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        # Card 1: Studio & Prior Setup
+        box_prior, bl_prior = create_section_card(
+            "HITL Ensemble Phenotyping",
+            "Self-calibrating active-learning phenotyping and IRIS canvas review.",
+            margins=(10, 6, 10, 10),
+            spacing=6,
+        )
+
+        self.lbl_hitl_prior_status = QLabel(
+            "Prior: Auto-populate from Manual Gating or load a prior file."
+        )
+        self.lbl_hitl_prior_status.setWordWrap(True)
+        self.lbl_hitl_prior_status.setStyleSheet("color: #90CAF9; font-size: 11px;")
+        bl_prior.addWidget(self.lbl_hitl_prior_status)
+
+        row_prior_btns = QHBoxLayout()
+        row_prior_btns.setSpacing(6)
+        self.btn_hitl_load_prior = QPushButton("Load Prior")
+        self.btn_hitl_load_prior.setMinimumHeight(28)
+        self.btn_hitl_load_prior.clicked.connect(self._browse_and_load_hitl_prior)
+        row_prior_btns.addWidget(self.btn_hitl_load_prior)
+
+        self.btn_hitl_seed_gating = QPushButton("Populate from Gating")
+        self.btn_hitl_seed_gating.setMinimumHeight(28)
+        self.btn_hitl_seed_gating.clicked.connect(self._seed_hitl_prior_from_gating)
+        row_prior_btns.addWidget(self.btn_hitl_seed_gating)
+        bl_prior.addLayout(row_prior_btns)
+
+        row_hitl_col = QHBoxLayout()
+        row_hitl_col.addWidget(QLabel("Output Column:"))
+        self.txt_hitl_col = QLineEdit("HITL_Ensemble_CellType")
+        row_hitl_col.addWidget(self.txt_hitl_col, 1)
+        bl_prior.addLayout(row_hitl_col)
+
+        self.chk_hitl_morph = QCheckBox("Include Morphology (Area/Shape)")
+        self.chk_hitl_morph.setChecked(True)
+        bl_prior.addWidget(self.chk_hitl_morph)
+
+        self.chk_hitl_eb = QCheckBox("Empirical-Bayes Core Alignment")
+        self.chk_hitl_eb.setChecked(True)
+        bl_prior.addWidget(self.chk_hitl_eb)
+
+        self.btn_open_hitl_studio = QPushButton("Open Phenotyping Studio")
+        self.btn_open_hitl_studio.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_open_hitl_studio.setMinimumHeight(28)
+        self.btn_open_hitl_studio.clicked.connect(
+            lambda _checked=False: self.open_ensemble_studio_dialog()
+        )
+        bl_prior.addWidget(self.btn_open_hitl_studio)
+
+        layout.addWidget(box_prior)
+
+        # Card 2: Quick Stage 1-3 Pipeline
+        box_exec, bl_exec = create_section_card(
+            "Quick Pipeline (Stages 1-3)",
+            margins=(10, 6, 10, 10),
+            spacing=6,
+        )
+
+        row_mode = QHBoxLayout()
+        row_mode.addWidget(QLabel("Mode:"))
+        self.combo_hitl_mode = QComboBox()
+        self.combo_hitl_mode.addItems([
+            "Fast Calibrated Preset",
+            "Optuna Bayesian HPO",
+            "Load Saved Model Bundle",
+        ])
+        self.combo_hitl_mode.currentIndexChanged.connect(self._on_hitl_mode_changed)
+        row_mode.addWidget(self.combo_hitl_mode, 1)
+        bl_exec.addLayout(row_mode)
+
+        row_bundle = QHBoxLayout()
+        row_bundle.addWidget(QLabel("Bundle:"))
+        self.edit_hitl_bundle = QLineEdit()
+        self.edit_hitl_bundle.setPlaceholderText("Saved HITL ensemble model directory")
+        row_bundle.addWidget(self.edit_hitl_bundle, 1)
+        self.btn_hitl_browse_bundle = QPushButton("Browse")
+        self.btn_hitl_browse_bundle.setMinimumHeight(28)
+        self.btn_hitl_browse_bundle.clicked.connect(self._browse_hitl_bundle)
+        row_bundle.addWidget(self.btn_hitl_browse_bundle)
+        bl_exec.addLayout(row_bundle)
+
+        self.btn_run_hitl = QPushButton("Run Pipeline")
+        self.btn_run_hitl.setStyleSheet(BUTTON_CTA)
+        self.btn_run_hitl.setMinimumHeight(28)
+        self.btn_run_hitl.clicked.connect(self._run_hitl_quick_pipeline)
+        bl_exec.addWidget(self.btn_run_hitl)
+
+        self.lbl_hitl_status = QLabel("Status: Idle. Populate prior or open Studio.")
+        self.lbl_hitl_status.setWordWrap(True)
+        style_section_header(self.lbl_hitl_status, subtitle=True)
+        bl_exec.addWidget(self.lbl_hitl_status)
+
+        layout.addWidget(box_exec)
+
+        # Card 3: IRIS Canvas Patch Review (synced two-way with Studio)
+        box_queue, bl_queue = create_section_card(
+            "IRIS Canvas Patch Review",
+            margins=(10, 6, 10, 10),
+            spacing=6,
+        )
+
+        self.lbl_hitl_queue_summary = QLabel(
+            "Round 0 | High-Confidence: 0 | HIGH: 0 | Pending LOW: 0 | Verified: 0"
+        )
+        self.lbl_hitl_queue_summary.setWordWrap(True)
+        self.lbl_hitl_queue_summary.setStyleSheet("color: #CFD8DC; font-size: 11px;")
+        bl_queue.addWidget(self.lbl_hitl_queue_summary)
+
+        # Row 1: Canvas grid mode + Show on Canvas / Exit Grid
+        row_canvas = QHBoxLayout()
+        row_canvas.setSpacing(4)
+        row_canvas.addWidget(QLabel("Canvas:"))
+        self.combo_dock_grid_mode = QComboBox()
+        self.combo_dock_grid_mode.addItems([
+            "Selected Cluster",
+            "Marker Split",
+        ])
+        self.combo_dock_grid_mode.currentTextChanged.connect(
+            self._on_dock_grid_mode_changed
+        )
+        row_canvas.addWidget(self.combo_dock_grid_mode, 1)
+
+        self.btn_dock_show_grid = QPushButton("Show on Canvas")
+        self.btn_dock_show_grid.setStyleSheet(BUTTON_PRIMARY)
+        self.btn_dock_show_grid.setMinimumHeight(26)
+        self.btn_dock_show_grid.clicked.connect(self._on_dock_show_grid_clicked)
+        row_canvas.addWidget(self.btn_dock_show_grid)
+
+        self.btn_dock_exit_grid = QPushButton("Exit Grid")
+        self.btn_dock_exit_grid.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_dock_exit_grid.setMinimumHeight(26)
+        self.btn_dock_exit_grid.clicked.connect(self._on_dock_exit_grid_clicked)
+        row_canvas.addWidget(self.btn_dock_exit_grid)
+        bl_queue.addLayout(row_canvas)
+
+        # Row 2: Fit Grid + Rows x Cols + Focus Channels
+        row_grid_tools = QHBoxLayout()
+        row_grid_tools.setSpacing(4)
+        self.btn_hitl_dock_fit_grid = QPushButton("Fit Grid")
+        self.btn_hitl_dock_fit_grid.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_hitl_dock_fit_grid.setMinimumHeight(26)
+        self.btn_hitl_dock_fit_grid.setToolTip("Fit the active patch grid to the IRIS canvas")
+        self.btn_hitl_dock_fit_grid.clicked.connect(self._on_dock_fit_grid_clicked)
+        row_grid_tools.addWidget(self.btn_hitl_dock_fit_grid)
+
+        row_grid_tools.addWidget(QLabel("Grid:"))
+        self.spin_hitl_dock_rows = QSpinBox()
+        self.spin_hitl_dock_rows.setRange(1, 8)
+        self.spin_hitl_dock_rows.setValue(4)
+        self.spin_hitl_dock_rows.setMinimumWidth(44)
+        self.spin_hitl_dock_rows.setMaximumWidth(54)
+        self.spin_hitl_dock_rows.setToolTip("Patch grid rows (1-8)")
+        self.spin_hitl_dock_rows.valueChanged.connect(self._on_dock_grid_dims_changed)
+        row_grid_tools.addWidget(self.spin_hitl_dock_rows)
+
+        row_grid_tools.addWidget(QLabel("x"))
+        self.spin_hitl_dock_cols = QSpinBox()
+        self.spin_hitl_dock_cols.setRange(1, 10)
+        self.spin_hitl_dock_cols.setValue(4)
+        self.spin_hitl_dock_cols.setMinimumWidth(44)
+        self.spin_hitl_dock_cols.setMaximumWidth(54)
+        self.spin_hitl_dock_cols.setToolTip("Patch grid columns (1-10)")
+        self.spin_hitl_dock_cols.valueChanged.connect(self._on_dock_grid_dims_changed)
+        row_grid_tools.addWidget(self.spin_hitl_dock_cols)
+
+        self.btn_hitl_dock_focus_channels = QPushButton("Focus Channels")
+        self.btn_hitl_dock_focus_channels.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_hitl_dock_focus_channels.setMinimumHeight(26)
+        self.btn_hitl_dock_focus_channels.setToolTip(
+            "Focus Napari channels on defining markers for the active cluster"
+        )
+        self.btn_hitl_dock_focus_channels.clicked.connect(self._on_dock_focus_channels_clicked)
+        row_grid_tools.addWidget(self.btn_hitl_dock_focus_channels)
+        row_grid_tools.addStretch(1)
+        bl_queue.addLayout(row_grid_tools)
+
+        # Row 3: Dual contour widths
+        row_canvas_tools = QHBoxLayout()
+        row_canvas_tools.setSpacing(4)
+        row_canvas_tools.addWidget(QLabel("Target W:"))
+        self.spin_hitl_dock_target_w = QDoubleSpinBox()
+        self.spin_hitl_dock_target_w.setRange(0.0, 8.0)
+        self.spin_hitl_dock_target_w.setSingleStep(0.5)
+        self.spin_hitl_dock_target_w.setDecimals(1)
+        self.spin_hitl_dock_target_w.setValue(2.0)
+        self.spin_hitl_dock_target_w.setMinimumWidth(52)
+        self.spin_hitl_dock_target_w.setMaximumWidth(64)
+        self.spin_hitl_dock_target_w.setToolTip("Target cell contour line width")
+        self.spin_hitl_dock_target_w.valueChanged.connect(self._on_dock_contour_widths_changed)
+        row_canvas_tools.addWidget(self.spin_hitl_dock_target_w)
+
+        row_canvas_tools.addWidget(QLabel("Neighbor W:"))
+        self.spin_hitl_dock_neighbor_w = QDoubleSpinBox()
+        self.spin_hitl_dock_neighbor_w.setRange(0.0, 6.0)
+        self.spin_hitl_dock_neighbor_w.setSingleStep(0.5)
+        self.spin_hitl_dock_neighbor_w.setDecimals(1)
+        self.spin_hitl_dock_neighbor_w.setValue(1.2)
+        self.spin_hitl_dock_neighbor_w.setMinimumWidth(52)
+        self.spin_hitl_dock_neighbor_w.setMaximumWidth(64)
+        self.spin_hitl_dock_neighbor_w.setToolTip("Neighbor cell contour line width")
+        self.spin_hitl_dock_neighbor_w.valueChanged.connect(self._on_dock_contour_widths_changed)
+        row_canvas_tools.addWidget(self.spin_hitl_dock_neighbor_w)
+        row_canvas_tools.addStretch(1)
+        bl_queue.addLayout(row_canvas_tools)
+
+        # Row 4: Compartment contour styles (Nuc & Cyto)
+        row_contour_styles = QHBoxLayout()
+        row_contour_styles.setSpacing(4)
+        row_contour_styles.addWidget(QLabel("Nuc:"))
+        self.combo_hitl_dock_nuc_style = QComboBox()
+        self.combo_hitl_dock_nuc_style.addItems(["Solid", "Dashed", "Dotted", "Hidden"])
+        self.combo_hitl_dock_nuc_style.setCurrentText("Solid")
+        self.combo_hitl_dock_nuc_style.setToolTip("Nuclear compartment contour style")
+        self.combo_hitl_dock_nuc_style.currentTextChanged.connect(
+            self._on_dock_contour_styles_changed
+        )
+        row_contour_styles.addWidget(self.combo_hitl_dock_nuc_style, 1)
+
+        row_contour_styles.addWidget(QLabel("Cyto:"))
+        self.combo_hitl_dock_cyto_style = QComboBox()
+        self.combo_hitl_dock_cyto_style.addItems(["Solid", "Dashed", "Dotted", "Hidden"])
+        self.combo_hitl_dock_cyto_style.setCurrentText("Dashed")
+        self.combo_hitl_dock_cyto_style.setToolTip("Cytoplasm / whole-cell contour style")
+        self.combo_hitl_dock_cyto_style.currentTextChanged.connect(
+            self._on_dock_contour_styles_changed
+        )
+        row_contour_styles.addWidget(self.combo_hitl_dock_cyto_style, 1)
+        bl_queue.addLayout(row_contour_styles)
+
+        # Row 3: Queue & canvas navigation
+        row_nav = QHBoxLayout()
+        row_nav.setSpacing(4)
+        self.btn_dock_prev = QPushButton("< Prev")
+        self.btn_dock_prev.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_dock_prev.setMinimumHeight(26)
+        self.btn_dock_prev.clicked.connect(
+            lambda _checked=False: self._on_dock_step_queue(-1)
+        )
+        row_nav.addWidget(self.btn_dock_prev)
+
+        self.lbl_dock_review_target = QLabel("No active review queue")
+        self.lbl_dock_review_target.setWordWrap(True)
+        self.lbl_dock_review_target.setStyleSheet("color: #CFD8DC; font-size: 11px;")
+        row_nav.addWidget(self.lbl_dock_review_target, 1)
+
+        self.btn_dock_next = QPushButton("Next >")
+        self.btn_dock_next.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_dock_next.setMinimumHeight(26)
+        self.btn_dock_next.clicked.connect(
+            lambda _checked=False: self._on_dock_step_queue(1)
+        )
+        row_nav.addWidget(self.btn_dock_next)
+        bl_queue.addLayout(row_nav)
+
+        # Row 3: Quick adjudication actions
+        row_adj = QHBoxLayout()
+        row_adj.setSpacing(4)
+        self.btn_dock_accept = QPushButton("Accept")
+        self.btn_dock_accept.setStyleSheet(BUTTON_CTA)
+        self.btn_dock_accept.setMinimumHeight(26)
+        self.btn_dock_accept.setToolTip("Accept ensemble candidate label")
+        self.btn_dock_accept.clicked.connect(
+            lambda _checked=False: self._on_dock_adjudicate("accept")
+        )
+        row_adj.addWidget(self.btn_dock_accept, 1)
+
+        self.btn_dock_runner_up = QPushButton("Runner-Up")
+        self.btn_dock_runner_up.setStyleSheet(BUTTON_PRIMARY)
+        self.btn_dock_runner_up.setMinimumHeight(26)
+        self.btn_dock_runner_up.setToolTip("Assign runner-up candidate label")
+        self.btn_dock_runner_up.clicked.connect(
+            lambda _checked=False: self._on_dock_adjudicate("runner_up")
+        )
+        row_adj.addWidget(self.btn_dock_runner_up, 1)
+
+        self.btn_dock_unassigned = QPushButton("Unassigned")
+        self.btn_dock_unassigned.setStyleSheet(BUTTON_DANGER)
+        self.btn_dock_unassigned.setMinimumHeight(26)
+        self.btn_dock_unassigned.clicked.connect(
+            lambda _checked=False: self._on_dock_adjudicate("unassigned")
+        )
+        row_adj.addWidget(self.btn_dock_unassigned, 1)
+        bl_queue.addLayout(row_adj)
+
+        # Row 4: Editable custom phenotype + Assign + Retrain
+        row_custom = QHBoxLayout()
+        row_custom.setSpacing(4)
+        self.combo_dock_phenotype = QComboBox()
+        self.combo_dock_phenotype.setEditable(True)
+        self.combo_dock_phenotype.setInsertPolicy(QComboBox.NoInsert)
+        if self.combo_dock_phenotype.lineEdit() is not None:
+            self.combo_dock_phenotype.lineEdit().setPlaceholderText("Phenotype label")
+        row_custom.addWidget(self.combo_dock_phenotype, 1)
+
+        self.btn_dock_assign = QPushButton("Assign")
+        self.btn_dock_assign.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_dock_assign.setMinimumHeight(26)
+        self.btn_dock_assign.clicked.connect(self._on_dock_assign_custom)
+        row_custom.addWidget(self.btn_dock_assign)
+
+        self.btn_dock_retrain = QPushButton("Retrain")
+        self.btn_dock_retrain.setStyleSheet(BUTTON_PRIMARY)
+        self.btn_dock_retrain.setMinimumHeight(26)
+        self.btn_dock_retrain.clicked.connect(self._on_dock_retrain_clicked)
+        row_custom.addWidget(self.btn_dock_retrain)
+        bl_queue.addLayout(row_custom)
+
+        self.btn_hitl_review_queue = QPushButton("Open Review in Studio")
+        self.btn_hitl_review_queue.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_hitl_review_queue.setMinimumHeight(28)
+        self.btn_hitl_review_queue.clicked.connect(
+            lambda _checked=False: self.open_ensemble_studio_dialog(stage_index=3)
+        )
+        bl_queue.addWidget(self.btn_hitl_review_queue)
+
+        layout.addWidget(box_queue)
+        layout.addStretch(1)
+
+        self._on_hitl_mode_changed()
+        self._on_studio_review_state_changed({})
+
+        scroll.setWidget(content)
+        panel = QWidget()
+        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        p_lyt = QVBoxLayout(panel)
+        p_lyt.setContentsMargins(0, 0, 0, 0)
+        p_lyt.addWidget(scroll)
+        return panel
+
+    def _get_or_create_ensemble_studio(self) -> Any:
+        is_new = self.ensemble_studio_dialog is None
+        return self._ensure_ensemble_studio_dialog(refresh=is_new)
+
+    @staticmethod
+    def _sanitize_dock_target_text(text: str) -> str:
+        """Strip legacy Bio- prefix (keeping 001) and internal MC-xxx / Cxxxx IDs."""
+        cleaned = re.sub(r"\bBio-(?=\d)", "", str(text or ""), flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bMC-\d+\b\s*[:|\-]?\s*", "", cleaned)
+        cleaned = re.sub(r"\bC\d{3,}\b\s*[:|\-]?\s*", "", cleaned)
+        return re.sub(r"\s{2,}", " ", cleaned).strip(" |:-")
+
+    @staticmethod
+    def _shorten_dock_label(label: str, max_len: int = 16) -> str:
+        """Shorten a phenotype label for compact docked buttons without ellipsis."""
+        clean = str(label or "").strip()
+        if len(clean) <= max_len:
+            return clean
+        return clean[:max_len].rstrip(" .:-/")
+
+    @classmethod
+    def _format_dock_target_label(cls, data: Dict[str, Any]) -> str:
+        """Build clean biological cluster / top-2 / canvas navigation text."""
+        has_queue = bool(data.get("has_queue", False))
+        grid_active = bool(data.get("grid_active", False))
+        display_name = cls._sanitize_dock_target_text(str(data.get("display_name", "") or ""))
+        top2_summary = cls._sanitize_dock_target_text(str(data.get("top2_summary", "") or ""))
+        marker_sig = cls._sanitize_dock_target_text(str(data.get("marker_signature", "") or ""))
+        target_summary = cls._sanitize_dock_target_text(str(data.get("target_summary", "") or ""))
+        canvas_nav = cls._sanitize_dock_target_text(str(data.get("canvas_nav_text", "") or ""))
+        page_info = cls._sanitize_dock_target_text(str(data.get("page_info", "") or ""))
+
+        if display_name:
+            if top2_summary and top2_summary not in display_name:
+                header_txt = f"{display_name} | {top2_summary}"
+            else:
+                header_txt = display_name
+        elif marker_sig and top2_summary:
+            header_txt = f"{marker_sig} | {top2_summary}"
+        elif top2_summary:
+            header_txt = top2_summary
+        else:
+            header_txt = target_summary
+
+        nav_txt = canvas_nav or page_info
+        if header_txt:
+            if nav_txt and nav_txt not in header_txt:
+                return f"{header_txt}\n{nav_txt}"
+            return header_txt
+        if has_queue or grid_active:
+            return nav_txt or "Review queue ready"
+        return "No active review queue"
+
+    def _on_studio_review_state_changed(self, payload: Optional[Dict[str, Any]]) -> None:
+        """Sync docked IRIS Canvas Patch Review controls from Studio state snapshot."""
+        if not hasattr(self, "lbl_dock_review_target"):
+            return
+        if payload is None:
+            data: Dict[str, Any] = {}
+        elif isinstance(payload, dict):
+            data = dict(payload)
+        else:
+            try:
+                data = dict(payload)
+            except (TypeError, ValueError):
+                data = {}
+        has_queue = bool(data.get("has_queue", False))
+        grid_active = bool(data.get("grid_active", False))
+        grid_mode = str(data.get("grid_mode", "") or "").strip()
+        candidate_label = str(data.get("candidate_label", "") or "").strip()
+        runner_up_label = str(data.get("runner_up_label", "") or "").strip()
+        phenotypes = [
+            str(p).strip() for p in (data.get("phenotypes") or []) if str(p).strip()
+        ]
+        n_verified = int(data.get("n_verified", 0) or 0)
+
+        self._syncing_dock_review = True
+        try:
+            if grid_mode and self.combo_dock_grid_mode.findText(grid_mode) >= 0:
+                self.combo_dock_grid_mode.blockSignals(True)
+                try:
+                    self.combo_dock_grid_mode.setCurrentText(grid_mode)
+                finally:
+                    self.combo_dock_grid_mode.blockSignals(False)
+
+            self.lbl_dock_review_target.setText(self._format_dock_target_label(data))
+
+            for attr_name, key in (
+                ("spin_hitl_dock_rows", "grid_rows"),
+                ("spin_hitl_dock_cols", "grid_cols"),
+            ):
+                spin_i = getattr(self, attr_name, None)
+                if spin_i is not None and key in data and data[key] is not None:
+                    spin_i.blockSignals(True)
+                    try:
+                        val_i = int(data[key])
+                        val_i = max(spin_i.minimum(), min(spin_i.maximum(), val_i))
+                        if spin_i.value() != val_i:
+                            spin_i.setValue(val_i)
+                    except (TypeError, ValueError):
+                        pass
+                    finally:
+                        spin_i.blockSignals(False)
+
+            for attr_name, key in (
+                ("combo_hitl_dock_nuc_style", "nuclear_contour_style"),
+                ("combo_hitl_dock_cyto_style", "cyto_contour_style"),
+            ):
+                combo_s = getattr(self, attr_name, None)
+                style_val = str(data.get(key, "") or "").strip()
+                if combo_s is not None and style_val:
+                    idx_s = combo_s.findText(style_val, Qt.MatchFixedString)
+                    if idx_s >= 0:
+                        combo_s.blockSignals(True)
+                        try:
+                            if combo_s.currentIndex() != idx_s:
+                                combo_s.setCurrentIndex(idx_s)
+                        finally:
+                            combo_s.blockSignals(False)
+
+            for attr_name, key in (
+                ("spin_hitl_dock_target_w", "target_contour_width"),
+                ("spin_hitl_dock_neighbor_w", "neighbor_contour_width"),
+            ):
+                spin = getattr(self, attr_name, None)
+                if spin is not None and key in data and data[key] is not None:
+                    spin.blockSignals(True)
+                    try:
+                        val = float(data[key])
+                        if abs(spin.value() - val) > 1e-6:
+                            spin.setValue(val)
+                    except (TypeError, ValueError):
+                        pass
+                    finally:
+                        spin.blockSignals(False)
+
+            prev_text = self.combo_dock_phenotype.currentText().strip()
+            self.combo_dock_phenotype.blockSignals(True)
+            try:
+                self.combo_dock_phenotype.clear()
+                if phenotypes:
+                    self.combo_dock_phenotype.addItems(list(dict.fromkeys(phenotypes)))
+                if candidate_label and self.combo_dock_phenotype.findText(candidate_label) >= 0:
+                    self.combo_dock_phenotype.setCurrentText(candidate_label)
+                elif prev_text and (
+                    self.combo_dock_phenotype.findText(prev_text) >= 0 or not phenotypes
+                ):
+                    self.combo_dock_phenotype.setEditText(prev_text)
+                elif phenotypes:
+                    self.combo_dock_phenotype.setCurrentIndex(0)
+            finally:
+                self.combo_dock_phenotype.blockSignals(False)
+
+            cand_clean = (
+                candidate_label
+                if candidate_label.lower() not in ("", "none", "nan")
+                else ""
+            )
+            rup_clean = (
+                runner_up_label
+                if runner_up_label.lower() not in ("", "none", "nan")
+                else ""
+            )
+            if has_queue and cand_clean:
+                self.btn_dock_accept.setText(f"Accept: {self._shorten_dock_label(cand_clean)}")
+                self.btn_dock_accept.setToolTip(f"Accept ensemble candidate: {cand_clean}")
+            else:
+                self.btn_dock_accept.setText("Accept")
+                self.btn_dock_accept.setToolTip("Accept ensemble candidate label")
+
+            if has_queue and rup_clean and rup_clean != cand_clean:
+                self.btn_dock_runner_up.setText(
+                    f"Runner-Up: {self._shorten_dock_label(rup_clean)}"
+                )
+                self.btn_dock_runner_up.setToolTip(f"Assign runner-up label: {rup_clean}")
+            else:
+                self.btn_dock_runner_up.setText("Runner-Up")
+                self.btn_dock_runner_up.setToolTip("Assign runner-up candidate label")
+
+            self.btn_dock_show_grid.setEnabled(has_queue)
+            self.btn_dock_exit_grid.setEnabled(grid_active)
+            if hasattr(self, "btn_hitl_dock_fit_grid"):
+                self.btn_hitl_dock_fit_grid.setEnabled(grid_active)
+            self.btn_dock_prev.setEnabled(has_queue or grid_active)
+            self.btn_dock_next.setEnabled(has_queue or grid_active)
+            self.btn_dock_accept.setEnabled(has_queue)
+            self.btn_dock_runner_up.setEnabled(has_queue)
+            self.btn_dock_unassigned.setEnabled(has_queue)
+            self.combo_dock_phenotype.setEnabled(has_queue)
+            self.btn_dock_assign.setEnabled(has_queue)
+            self.btn_dock_retrain.setEnabled(has_queue or n_verified > 0)
+        finally:
+            self._syncing_dock_review = False
+
+        if self.ensemble_studio_dialog is not None and hasattr(
+            self.ensemble_studio_dialog, "get_session_summary"
+        ):
+            self._sync_hitl_telemetry_from_dialog(self.ensemble_studio_dialog)
+
+    def _on_dock_grid_mode_changed(self, mode_text: str) -> None:
+        if self._syncing_dock_review:
+            return
+        dlg = self.ensemble_studio_dialog
+        if dlg is None:
+            return
+        combo = getattr(dlg, "combo_canvas_grid_mode", None)
+        if combo is not None and combo.findText(mode_text) >= 0:
+            combo.blockSignals(True)
+            combo.setCurrentText(mode_text)
+            combo.blockSignals(False)
+        ctrl = getattr(dlg, "canvas_grid_ctrl", None)
+        if ctrl is not None and getattr(ctrl, "is_active", False) and hasattr(
+            dlg, "show_on_iris_canvas"
+        ):
+            dlg.show_on_iris_canvas(grid_mode=mode_text)
+
+    def _on_dock_show_grid_clicked(self) -> None:
+        was_none = self.ensemble_studio_dialog is None
+        pre_rows = (
+            int(self.spin_hitl_dock_rows.value())
+            if hasattr(self, "spin_hitl_dock_rows")
+            else 4
+        )
+        pre_cols = (
+            int(self.spin_hitl_dock_cols.value())
+            if hasattr(self, "spin_hitl_dock_cols")
+            else 4
+        )
+        pre_nuc = (
+            self.combo_hitl_dock_nuc_style.currentText()
+            if hasattr(self, "combo_hitl_dock_nuc_style")
+            else "Solid"
+        )
+        pre_cyto = (
+            self.combo_hitl_dock_cyto_style.currentText()
+            if hasattr(self, "combo_hitl_dock_cyto_style")
+            else "Dashed"
+        )
+        dlg = self._get_or_create_ensemble_studio()
+        if was_none:
+            if (pre_rows, pre_cols) != (4, 4) and hasattr(dlg, "set_grid_dimensions"):
+                dlg.set_grid_dimensions(pre_rows, pre_cols)
+            if (pre_nuc, pre_cyto) != ("Solid", "Dashed") and hasattr(
+                dlg, "set_compartment_contour_styles"
+            ):
+                dlg.set_compartment_contour_styles(pre_nuc, pre_cyto)
+        if hasattr(dlg, "show_on_iris_canvas"):
+            dlg.show_on_iris_canvas(grid_mode=self.combo_dock_grid_mode.currentText())
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_exit_grid_clicked(self) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "exit_iris_canvas_grid"):
+            dlg.exit_iris_canvas_grid()
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_fit_grid_clicked(self) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "fit_canvas_grid"):
+            dlg.fit_canvas_grid()
+        else:
+            ctrl = getattr(dlg, "canvas_grid_ctrl", None)
+            if ctrl is not None and hasattr(ctrl, "fit_to_grid"):
+                ctrl.fit_to_grid()
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_grid_dims_changed(self, *_args: Any) -> None:
+        if getattr(self, "_syncing_dock_review", False):
+            return
+        dlg = self.ensemble_studio_dialog
+        if dlg is None:
+            return
+        rows = int(self.spin_hitl_dock_rows.value())
+        cols = int(self.spin_hitl_dock_cols.value())
+        if hasattr(dlg, "set_grid_dimensions"):
+            dlg.set_grid_dimensions(rows, cols)
+
+    def _on_dock_contour_styles_changed(self, *_args: Any) -> None:
+        if getattr(self, "_syncing_dock_review", False):
+            return
+        dlg = self.ensemble_studio_dialog
+        if dlg is None:
+            return
+        nuc_style = self.combo_hitl_dock_nuc_style.currentText()
+        cyto_style = self.combo_hitl_dock_cyto_style.currentText()
+        if hasattr(dlg, "set_compartment_contour_styles"):
+            dlg.set_compartment_contour_styles(nuc_style, cyto_style)
+
+    def _on_dock_focus_channels_clicked(self) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "focus_defining_channels"):
+            dlg.focus_defining_channels()
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_contour_widths_changed(self, *_args: Any) -> None:
+        if getattr(self, "_syncing_dock_review", False):
+            return
+        dlg = self.ensemble_studio_dialog
+        if dlg is None:
+            return
+        target_w = float(self.spin_hitl_dock_target_w.value())
+        neighbor_w = float(self.spin_hitl_dock_neighbor_w.value())
+        if hasattr(dlg, "set_dual_contour_widths"):
+            dlg.set_dual_contour_widths(target_w, neighbor_w)
+
+    def _on_hitl_dock_step_cluster(self, delta: int) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "step_review_queue"):
+            dlg.step_review_queue(int(delta))
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_step_queue(self, delta: int) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        ctrl = getattr(dlg, "canvas_grid_ctrl", None)
+        if ctrl is not None and getattr(ctrl, "is_active", False):
+            stepped = False
+            if delta < 0 and hasattr(dlg, "step_canvas_prev"):
+                dlg.step_canvas_prev()
+                stepped = True
+            elif delta > 0 and hasattr(dlg, "step_canvas_next"):
+                dlg.step_canvas_next()
+                stepped = True
+            if stepped:
+                if hasattr(dlg, "get_review_state_snapshot"):
+                    self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+                return
+        self._on_hitl_dock_step_cluster(delta)
+
+    def _on_dock_adjudicate(self, action: str, custom_label: str = "") -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "adjudicate_from_dock"):
+            if action == "custom":
+                dlg.adjudicate_from_dock("custom", custom_label)
+            else:
+                dlg.adjudicate_from_dock(action)
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_dock_assign_custom(self) -> None:
+        label = self.combo_dock_phenotype.currentText().strip()
+        if not label:
+            return
+        self._on_dock_adjudicate("custom", label)
+
+    def _on_dock_retrain_clicked(self) -> None:
+        dlg = self._get_or_create_ensemble_studio()
+        if hasattr(dlg, "trigger_retrain_from_dock"):
+            dlg.trigger_retrain_from_dock(dry_run=False)
+        if hasattr(dlg, "get_review_state_snapshot"):
+            self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+
+    def _on_hitl_mode_changed(self) -> None:
+        if not hasattr(self, "combo_hitl_mode"):
+            return
+        is_bundle = self.combo_hitl_mode.currentText() == "Load Saved Model Bundle"
+        self.edit_hitl_bundle.setEnabled(is_bundle)
+        self.btn_hitl_browse_bundle.setEnabled(is_bundle)
+
+    def _browse_and_load_hitl_prior(self) -> None:
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Prior Marker Matrix",
+            "",
+            "Prior Matrix (*.xlsx *.xls *.csv *.tsv *.txt);;All Files (*)",
+        )
+        if not filepath:
+            return
+        try:
+            dlg = self._ensure_ensemble_studio_dialog(refresh=True)
+            dlg.load_prior_file(filepath)
+            summary = dlg.get_session_summary() if hasattr(dlg, "get_session_summary") else {}
+            n_types = summary.get(
+                "n_phenotypes",
+                summary.get("n_cell_types", summary.get("n_prior_types", "?")),
+            )
+            n_markers = summary.get(
+                "n_phenotyping_markers",
+                summary.get("n_markers", summary.get("n_prior_markers", "?")),
+            )
+            self.lbl_hitl_prior_status.setText(
+                f"Prior: {Path(filepath).name} ({n_types} types, {n_markers} markers)"
+            )
+            self.lbl_hitl_prior_status.setStyleSheet("color: #66BB6A; font-size: 11px;")
+            self._sync_hitl_telemetry_from_dialog(dlg)
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                f"Loaded prior marker matrix from {filepath}.",
+            )
+        except Exception as exc:
+            self.lbl_hitl_prior_status.setText(f"Prior load failed: {str(exc)[:60]}")
+            self.lbl_hitl_prior_status.setStyleSheet("color: #E57373; font-size: 11px;")
+
+    def _seed_hitl_prior_from_gating(self) -> None:
+        try:
+            dlg = self._ensure_ensemble_studio_dialog(refresh=True)
+            dlg.seed_prior_from_gating()
+            summary = dlg.get_session_summary() if hasattr(dlg, "get_session_summary") else {}
+            n_types = summary.get(
+                "n_phenotypes",
+                summary.get("n_cell_types", summary.get("n_prior_types", "?")),
+            )
+            n_markers = summary.get(
+                "n_phenotyping_markers",
+                summary.get("n_markers", summary.get("n_prior_markers", "?")),
+            )
+            self.lbl_hitl_prior_status.setText(
+                f"Prior: Populated from Manual Gating ({n_types} types, {n_markers} markers)"
+            )
+            self.lbl_hitl_prior_status.setStyleSheet("color: #90CAF9; font-size: 11px;")
+            self._sync_hitl_telemetry_from_dialog(dlg)
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                "Populated prior marker matrix from Manual Gating rules.",
+            )
+        except Exception as exc:
+            self.lbl_hitl_prior_status.setText(f"Populate gating failed: {str(exc)[:60]}")
+            self.lbl_hitl_prior_status.setStyleSheet("color: #E57373; font-size: 11px;")
+
+    def _browse_hitl_bundle(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Saved HITL Ensemble Model Bundle",
+            "",
+        )
+        if folder:
+            self.edit_hitl_bundle.setText(folder)
+
+    def _run_hitl_quick_pipeline(self) -> None:
+        raw_df = (
+            self.manual_gating.get_active_dataframe()
+            if hasattr(self, "manual_gating")
+            else None
+        )
+        if raw_df is None or raw_df.empty:
+            self.lbl_hitl_status.setText("No active cell dataframe available.")
+            self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            return
+
+        mode_label = self.combo_hitl_mode.currentText()
+        bundle_dir: Optional[str] = None
+        if mode_label == "Optuna Bayesian HPO":
+            mode = "optuna"
+        elif mode_label == "Load Saved Model Bundle":
+            bundle_dir = self.edit_hitl_bundle.text().strip()
+            if not bundle_dir or not Path(bundle_dir).is_dir():
+                self.lbl_hitl_status.setText(
+                    "Select a valid saved HITL model bundle directory."
+                )
+                self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                return
+            mode = "loaded"
+        else:
+            mode = "fast_preset"
+
+        target_col = self.txt_hitl_col.text().strip() or "HITL_Ensemble_CellType"
+        include_morph = bool(self.chk_hitl_morph.isChecked())
+        enable_eb = bool(self.chk_hitl_eb.isChecked())
+
+        self.btn_run_hitl.setEnabled(False)
+        self.lbl_hitl_status.setText(
+            f"Running HITL Ensemble ({mode_label}) -> '{target_col}'..."
+        )
+        self.lbl_hitl_status.setStyleSheet("color: #44AAFF; font-size: 11px;")
+        iris_log(
+            "IRIS-Phenotyper",
+            "HITL Ensemble",
+            (
+                f"Starting quick pipeline (mode={mode}, morph={include_morph}, "
+                f"eb={enable_eb}, target='{target_col}') on {len(raw_df):,} cells."
+            ),
+        )
+        try:
+            had_dialog = self.ensemble_studio_dialog is not None
+            dlg = self._ensure_ensemble_studio_dialog(refresh=not had_dialog)
+            if had_dialog and getattr(dlg, "raw_df", None) is None:
+                dlg.refresh_from_iris(raw_df)
+            dlg.run_quick_pipeline(
+                mode=mode,
+                target_col=target_col,
+                include_morphology=include_morph,
+                enable_eb_alignment=enable_eb,
+                bundle_dir=bundle_dir,
+            )
+            self._sync_hitl_telemetry_from_dialog(dlg)
+            if hasattr(dlg, "get_review_state_snapshot"):
+                self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+        except Exception as exc:
+            self.lbl_hitl_status.setText(f"HITL Ensemble error: {str(exc)[:80]}")
+            self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                f"Quick pipeline execution error: {exc}",
+                level="ERROR",
+            )
+        finally:
+            self.btn_run_hitl.setEnabled(True)
+
+    def _sync_hitl_telemetry_from_dialog(self, dlg: Any) -> None:
+        if dlg is None or not hasattr(dlg, "get_session_summary"):
+            return
+        try:
+            summary = dlg.get_session_summary() or {}
+        except Exception:
+            return
+        round_num = int(
+            summary.get("round", summary.get("al_round", summary.get("round_num", 0))) or 0
+        )
+        n_seeds = int(
+            summary.get("n_seeds", summary.get("n_high_conf_seeds", summary.get("seeds", 0)))
+            or 0
+        )
+        n_high = int(summary.get("n_high", 0) or 0)
+        n_pending_low = int(summary.get("n_pending_low", summary.get("n_low", 0)) or 0)
+        if "n_verified" in summary:
+            n_verified = int(summary.get("n_verified") or 0)
+        else:
+            n_verified = int(summary.get("n_human_verified", 0) or 0) + int(
+                summary.get("n_verified_unassigned", 0) or 0
+            )
+        if hasattr(self, "lbl_hitl_queue_summary"):
+            self.lbl_hitl_queue_summary.setText(
+                f"Round {round_num} | High-Confidence: {n_seeds:,} | HIGH: {n_high:,} | "
+                f"Pending LOW: {n_pending_low:,} | Verified: {n_verified:,}"
+            )
+
+    def _refresh_hitl_dock_summary_from_df(self, df: Optional[pd.DataFrame]) -> None:
+        if df is None or df.empty or not hasattr(self, "lbl_hitl_queue_summary"):
+            return
+        target_col = (
+            self.txt_hitl_col.text().strip()
+            if hasattr(self, "txt_hitl_col") and self.txt_hitl_col.text().strip()
+            else "HITL_Ensemble_CellType"
+        )
+        level_col = f"{target_col}_ConfidenceLevel"
+        if level_col not in df.columns:
+            return
+        levels = df[level_col].astype(str)
+        n_high = int((levels == "HIGH").sum())
+        n_low = int((levels == "LOW").sum())
+        n_verified = int(levels.isin(["HUMAN_VERIFIED", "VERIFIED_UNASSIGNED"]).sum())
+        round_num = 0
+        n_seeds = 0
+        if self.ensemble_studio_dialog is not None and hasattr(
+            self.ensemble_studio_dialog, "get_session_summary"
+        ):
+            try:
+                s = self.ensemble_studio_dialog.get_session_summary() or {}
+                round_num = int(s.get("round", s.get("al_round", s.get("round_num", 0))) or 0)
+                n_seeds = int(
+                    s.get("n_seeds", s.get("n_high_conf_seeds", s.get("seeds", 0))) or 0
+                )
+            except Exception:
+                pass
+        self.lbl_hitl_queue_summary.setText(
+            f"Round {round_num} | High-Confidence: {n_seeds:,} | HIGH: {n_high:,} | "
+            f"Pending LOW: {n_low:,} | Verified: {n_verified:,}"
+        )
+
+    def _on_studio_predictions_applied(self, summary: Dict[str, Any]) -> None:
+        if hasattr(self, "btn_run_hitl"):
+            self.btn_run_hitl.setEnabled(True)
+        if not isinstance(summary, dict):
+            return
+        target_col = str(summary.get("target_col", "HITL_Ensemble_CellType"))
+        n_cells = int(summary.get("n_cells", 0) or 0)
+        n_high = int(summary.get("n_high", 0) or 0)
+        n_low = int(summary.get("n_low", 0) or 0)
+        n_pending_low = int(summary.get("n_pending_low", n_low) or 0)
+        if "n_verified" in summary:
+            n_verified = int(summary.get("n_verified") or 0)
+        else:
+            n_verified = int(summary.get("n_human_verified", 0) or 0) + int(
+                summary.get("n_verified_unassigned", 0) or 0
+            )
+        round_num = int(
+            summary.get("round", summary.get("al_round", summary.get("round_num", 0))) or 0
+        )
+        n_seeds = int(
+            summary.get("n_seeds", summary.get("n_high_conf_seeds", summary.get("seeds", 0)))
+            or 0
+        )
+        if (round_num == 0 or n_seeds == 0) and self.ensemble_studio_dialog is not None:
+            try:
+                ds = self.ensemble_studio_dialog.get_session_summary() or {}
+                round_num = round_num or int(
+                    ds.get("round", ds.get("al_round", ds.get("round_num", 0))) or 0
+                )
+                n_seeds = n_seeds or int(
+                    ds.get("n_seeds", ds.get("n_high_conf_seeds", ds.get("seeds", 0))) or 0
+                )
+            except Exception:
+                pass
+        if hasattr(self, "lbl_hitl_status"):
+            self.lbl_hitl_status.setText(
+                f"HITL Ensemble applied: {n_cells:,} cells -> '{target_col}' "
+                f"({n_high:,} HIGH, {n_low:,} LOW)."
+            )
+            self.lbl_hitl_status.setStyleSheet(
+                "color: #66BB6A; font-weight: bold; font-size: 11px;"
+            )
+        if hasattr(self, "lbl_hitl_queue_summary"):
+            self.lbl_hitl_queue_summary.setText(
+                f"Round {round_num} | High-Confidence: {n_seeds:,} | HIGH: {n_high:,} | "
+                f"Pending LOW: {n_pending_low:,} | Verified: {n_verified:,}"
+            )
+        if self.ensemble_studio_dialog is not None:
+            dlg = self.ensemble_studio_dialog
+            if (
+                getattr(dlg, "df_working", None) is not None
+                and hasattr(dlg, "_refresh_review_filters_and_queue")
+                and not getattr(dlg, "_all_clusters", None)
+                and not getattr(dlg, "_all_filtered_queue_indices", None)
+            ):
+                try:
+                    dlg._refresh_review_filters_and_queue()
+                except Exception:
+                    pass
+            if hasattr(dlg, "get_review_state_snapshot"):
+                try:
+                    self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+                except Exception:
+                    pass
 
     def _on_maps_mode_changed(self) -> None:
         if not hasattr(self, "combo_maps_mode"):
@@ -1026,7 +2025,7 @@ class PhenotyperPanelWidget(QWidget):
         if filepath:
             self.edit_nimbus_ckpt.setText(filepath)
 
-    def open_diagnostics_dialog(self) -> PhenotyperDiagnosticDialog:
+    def open_phenotyping_diagnostics(self) -> PhenotyperDiagnosticDialog:
         """Open or refresh the pop-up Phenotyping Diagnostics & Concordance dialog."""
         raw_df = (
             self.manual_gating.get_active_dataframe()
@@ -1047,6 +2046,74 @@ class PhenotyperPanelWidget(QWidget):
         self.diagnostics_dialog.raise_()
         self.diagnostics_dialog.activateWindow()
         return self.diagnostics_dialog
+
+    def _ensure_ensemble_studio_dialog(self, *, refresh: bool = True) -> Any:
+        """Lazily create or refresh the HITL Ensemble Studio dialog instance."""
+        from iris_viewer.widgets.phenotyping.ensemble_studio_dialog import (
+            HITLEnsembleStudioDialog,
+        )
+
+        raw_df = (
+            self.manual_gating.get_active_dataframe()
+            if hasattr(self, "manual_gating")
+            else None
+        )
+        if self.ensemble_studio_dialog is None:
+            parent_win = self.window() if hasattr(self, "window") else None
+            self.ensemble_studio_dialog = HITLEnsembleStudioDialog(
+                df=raw_df,
+                ctx=self.ctx,
+                host_panel=self,
+                parent=parent_win,
+            )
+            if hasattr(self.ensemble_studio_dialog, "predictionsApplied"):
+                self.ensemble_studio_dialog.predictionsApplied.connect(
+                    self._on_studio_predictions_applied
+                )
+        else:
+            self.ensemble_studio_dialog.ctx = self.ctx
+            self.ensemble_studio_dialog.host_panel = self
+            if refresh:
+                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+
+        dlg = self.ensemble_studio_dialog
+        if (
+            hasattr(dlg, "reviewStateChanged")
+            and getattr(self, "_connected_review_studio_id", None) != id(dlg)
+        ):
+            dlg.reviewStateChanged.connect(self._on_studio_review_state_changed)
+            self._connected_review_studio_id = id(dlg)
+        if hasattr(dlg, "get_review_state_snapshot"):
+            try:
+                self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+            except Exception:
+                pass
+        return dlg
+
+    def open_ensemble_studio_dialog(self, stage_index: Optional[int] = None) -> Any:
+        """Open or focus the 4-stage HITL Ensemble Phenotyping Studio dialog."""
+        dlg = self._ensure_ensemble_studio_dialog(refresh=True)
+        if isinstance(stage_index, int) and not isinstance(stage_index, bool):
+            dlg.show_stage_tab(stage_index)
+        if hasattr(dlg, "get_review_state_snapshot"):
+            try:
+                self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
+            except Exception:
+                pass
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def open_diagnostics_dialog(self) -> Any:
+        """Route Pop-up Window to HITL Ensemble Studio when active, else Diagnostics."""
+        if (
+            hasattr(self, "stack")
+            and hasattr(self, "hitl_ensemble_widget")
+            and self.stack.currentWidget() is self.hitl_ensemble_widget
+        ):
+            return self.open_ensemble_studio_dialog()
+        return self.open_phenotyping_diagnostics()
 
     open_popup_window = open_diagnostics_dialog
 
@@ -1350,7 +2417,6 @@ class PhenotyperPanelWidget(QWidget):
         p_lyt.setContentsMargins(0, 0, 0, 0)
         p_lyt.addWidget(scroll)
         return panel
-
     def _should_run_async(self) -> bool:
         return (
             self.ctx is not None
@@ -1451,6 +2517,7 @@ class PhenotyperPanelWidget(QWidget):
             "STELLAR_CellType",
             "CellSighter_CellType",
             "Nimbus_CellType",
+            "HITL_Ensemble_CellType",
         ]
         skip = {
             "x",
@@ -1481,7 +2548,15 @@ class PhenotyperPanelWidget(QWidget):
             if (
                 c_str in cols
                 or c_low in skip
-                or c_low.endswith(("_mean", "_median", "_confidence", "_isnovel", "_nimbus_positivity"))
+                or c_low.endswith((
+                    "_mean",
+                    "_median",
+                    "_confidence",
+                    "_agreement",
+                    "_isnovel",
+                    "_islowconf",
+                    "_nimbus_positivity",
+                ))
             ):
                 continue
             ser = raw_df[col]
@@ -1681,6 +2756,514 @@ class PhenotyperPanelWidget(QWidget):
                 self.diagnostics_dialog.refresh_data(raw_df)
             except Exception:
                 pass
+        if (
+            not getattr(self, "_applying_hitl_predictions", False)
+            and getattr(self, "ensemble_studio_dialog", None) is not None
+            and self.ensemble_studio_dialog.isVisible()
+        ):
+            try:
+                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+            except Exception:
+                pass
+
+    def resolve_fov_for_cell_crop(
+        self, sample_name: Optional[str]
+    ) -> Optional[Tuple[np.ndarray, Optional[np.ndarray], List[str]]]:
+        """Return ``(img_chw, mask_hw_or_none, channel_names)`` for a sample or ``None``."""
+        if self.ctx is None or getattr(self.ctx, "state", None) is None:
+            return None
+        state = self.ctx.state
+        loaded = self._load_fov_for_sample(
+            sample_name, state, load_from_disk=True, require_mask=False
+        )
+        if loaded is None and sample_name in (None, "", "Sample_1"):
+            multi_imgs = getattr(state, "multi_sample_images", None) or {}
+            file_map = getattr(state, "file_map", None) or {}
+            if len(multi_imgs) <= 1 and len(file_map) <= 1:
+                loaded = self._load_fov_for_sample(
+                    None, state, load_from_disk=True, require_mask=False
+                )
+                if loaded is None and len(file_map) == 1:
+                    sole_sample = next(iter(file_map.keys()))
+                    loaded = self._load_fov_for_sample(
+                        sole_sample, state, load_from_disk=True, require_mask=False
+                    )
+                elif loaded is None and len(multi_imgs) == 1:
+                    sole_sample = next(iter(multi_imgs.keys()))
+                    loaded = self._load_fov_for_sample(
+                        sole_sample, state, load_from_disk=True, require_mask=False
+                    )
+        if loaded is None:
+            return None
+
+        _resolved_name, img_chw, mask_hw = loaded
+        try:
+            raw_df = (
+                self.manual_gating.get_active_dataframe()
+                if hasattr(self, "manual_gating")
+                else None
+            )
+        except Exception:
+            raw_df = getattr(state, "master_df", None)
+        if raw_df is None:
+            raw_df = pd.DataFrame()
+        ch_names = self._resolve_channel_names_for_image(raw_df, int(img_chw.shape[0]))
+        return img_chw, mask_hw, ch_names
+
+    def _resolve_sample_canvas_translate(
+        self, sample_name: Optional[str]
+    ) -> Tuple[float, float]:
+        """Extract ``(dy, dx)`` translation offset from ``sample_layers_map``."""
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is None:
+            return (0.0, 0.0)
+        smap = getattr(state, "sample_layers_map", None) or {}
+        target = sample_name or getattr(state, "current_sample_name", None)
+        layers = (
+            self._lookup_dict_by_sample(smap, str(target))
+            if target is not None and smap
+            else None
+        )
+        if not layers and len(smap) == 1:
+            layers = next(iter(smap.values()))
+        if not layers:
+            return (0.0, 0.0)
+
+        if target is not None:
+            bounds_name = f"Bounds - {target}"
+            for lyr in layers:
+                if getattr(lyr, "name", None) == bounds_name:
+                    t = getattr(lyr, "translate", None)
+                    if isinstance(t, (tuple, list, np.ndarray)) and len(t) >= 2:
+                        return (float(t[-2]), float(t[-1]))
+        for lyr in layers:
+            t = getattr(lyr, "translate", None)
+            if isinstance(t, (tuple, list, np.ndarray)) and len(t) >= 2:
+                return (float(t[-2]), float(t[-1]))
+        return (0.0, 0.0)
+
+    def jump_to_cell_on_canvas(
+        self,
+        sample_name: Optional[str],
+        pos_x: float,
+        pos_y: float,
+        cell_id: Optional[int] = None,
+    ) -> bool:
+        """Center the Napari camera and highlight ring on ``(pos_x, pos_y)``."""
+        try:
+            x_val = float(pos_x)
+            y_val = float(pos_y)
+        except (TypeError, ValueError):
+            return False
+        if not (np.isfinite(x_val) and np.isfinite(y_val)):
+            return False
+        if self.ctx is None or getattr(self.ctx, "viewer", None) is None:
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                "Cannot jump to cell: no active IRIS viewer canvas.",
+                level="WARN",
+            )
+            return False
+
+        viewer = self.ctx.viewer
+        state = getattr(self.ctx, "state", None)
+        if state is None:
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                "Cannot jump to cell: IRIS viewer state is unavailable.",
+                level="WARN",
+            )
+            return False
+
+        req_sample = str(sample_name).strip() if sample_name is not None else ""
+        smap = getattr(state, "sample_layers_map", None) or {}
+        layers = getattr(viewer, "layers", None)
+
+        if smap:
+            target_key = req_sample or str(getattr(state, "current_sample_name", "") or "").strip()
+            matched_layers = (
+                self._lookup_dict_by_sample(smap, target_key) if target_key else None
+            )
+            if not matched_layers:
+                iris_log(
+                    "IRIS-Phenotyper",
+                    "HITL Ensemble",
+                    (
+                        f"Cannot jump to cell: sample '{target_key or 'Unknown'}' is not "
+                        "loaded on the active IRIS canvas."
+                    ),
+                    level="WARN",
+                )
+                return False
+        else:
+            has_raw = getattr(state, "raw_image", None) is not None
+            has_canvas_layers = any(
+                getattr(lyr, "name", None) != "HITL Selected Cell"
+                for lyr in (layers or [])
+            )
+            if not (has_raw or has_canvas_layers):
+                iris_log(
+                    "IRIS-Phenotyper",
+                    "HITL Ensemble",
+                    (
+                        f"Cannot jump to cell ({req_sample or 'active'}): active IRIS canvas "
+                        "has no loaded image or layers."
+                    ),
+                    level="WARN",
+                )
+                return False
+            cur_sample = str(getattr(state, "current_sample_name", "") or "").strip()
+            if req_sample and cur_sample and not self._sample_names_match(req_sample, cur_sample):
+                iris_log(
+                    "IRIS-Phenotyper",
+                    "HITL Ensemble",
+                    (
+                        f"Cannot jump to cell: sample '{req_sample}' does not match "
+                        f"active canvas sample '{cur_sample}'."
+                    ),
+                    level="WARN",
+                )
+                return False
+
+        dy, dx = self._resolve_sample_canvas_translate(sample_name)
+        scale = (
+            float(self._scale_factor)
+            if self._scale_calibrated and self._scale_factor > 0
+            else 1.0
+        )
+
+        camera = getattr(viewer, "camera", None)
+        if camera is not None:
+            camera.center = (y_val * scale + dy, x_val * scale + dx)
+            cur_zoom = float(getattr(camera, "zoom", 1.0))
+            camera.zoom = max(cur_zoom if np.isfinite(cur_zoom) else 1.0, 4.0)
+
+        coords = np.array([[y_val, x_val]], dtype=float)
+        layer_name = "HITL Selected Cell"
+        layers = getattr(viewer, "layers", None)
+        if layers is not None and layer_name in layers:
+            try:
+                lyr = layers[layer_name]
+                lyr.data = coords
+                lyr.scale = (scale, scale)
+                lyr.translate = (dy, dx)
+                lyr.visible = True
+            except Exception:
+                pass
+        elif hasattr(viewer, "add_points"):
+            try:
+                viewer.add_points(
+                    coords,
+                    name=layer_name,
+                    size=24,
+                    face_color="transparent",
+                    border_color="#00E5FF",
+                    symbol="ring",
+                    scale=(scale, scale),
+                    translate=(dy, dx),
+                )
+            except TypeError:
+                try:
+                    viewer.add_points(
+                        coords,
+                        name=layer_name,
+                        size=24,
+                        face_color="transparent",
+                        edge_color="#00E5FF",
+                        symbol="ring",
+                        scale=(scale, scale),
+                        translate=(dy, dx),
+                    )
+                except TypeError:
+                    viewer.add_points(coords, name=layer_name)
+
+        cid_txt = f"cell_id={cell_id}" if cell_id is not None else "cell"
+        iris_log(
+            "IRIS-Phenotyper",
+            "HITL Ensemble",
+            (
+                f"Focused canvas on {cid_txt} ({sample_name or 'active'}) "
+                f"at ({x_val:.1f}, {y_val:.1f})."
+            ),
+        )
+        return True
+
+    def _align_hitl_predictions_to_raw_df(
+        self,
+        raw_df: pd.DataFrame,
+        pred_df: pd.DataFrame,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(raw_row_mask, matched_pred_positions)`` aligning *pred_df* onto *raw_df*."""
+        n_raw = len(raw_df)
+        n_pred = len(pred_df)
+        row_mask = np.zeros(n_raw, dtype=bool)
+        if n_raw == 0 or n_pred == 0:
+            return row_mask, np.zeros(0, dtype=int)
+
+        if "_source_row_idx" in pred_df.columns and n_pred == n_raw:
+            src_idx = pd.to_numeric(pred_df["_source_row_idx"], errors="coerce")
+            if src_idx.notna().all():
+                idx_arr = src_idx.to_numpy(dtype=np.int64)
+                if np.all((idx_arr >= 0) & (idx_arr < n_raw)) and len(np.unique(idx_arr)) == n_raw:
+                    row_mask[:] = True
+                    return row_mask, np.argsort(idx_arr)
+
+        def _match_by_keys(
+            raw_id_series: pd.Series,
+            pred_id_series: pd.Series,
+        ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+            raw_scol = find_sample_column(raw_df)
+            pred_scol = find_sample_column(pred_df) or (
+                "file" if "file" in pred_df.columns else None
+            )
+            use_sample = raw_scol is not None and pred_scol is not None
+            lookup: Dict[Any, int] = {}
+            p_ids = pd.to_numeric(pred_id_series, errors="coerce").to_numpy()
+            if use_sample:
+                p_samples = pred_df[pred_scol].astype(str).str.strip().tolist()
+                for p_pos, (ps, pid) in enumerate(zip(p_samples, p_ids)):
+                    if np.isfinite(pid):
+                        norm_s = _normalize_sample_name(ps) or ps
+                        lookup[(norm_s, int(pid))] = p_pos
+            else:
+                for p_pos, pid in enumerate(p_ids):
+                    if np.isfinite(pid):
+                        lookup[int(pid)] = p_pos
+
+            if not lookup:
+                return None
+
+            r_ids = pd.to_numeric(raw_id_series, errors="coerce").to_numpy()
+            matched_raw: List[int] = []
+            matched_pred: List[int] = []
+            if use_sample:
+                r_samples = raw_df[raw_scol].astype(str).str.strip().tolist()
+                for r_pos, (rs, rid) in enumerate(zip(r_samples, r_ids)):
+                    if np.isfinite(rid):
+                        norm_s = _normalize_sample_name(rs) or rs
+                        p_pos = lookup.get((norm_s, int(rid)))
+                        if p_pos is not None:
+                            matched_raw.append(r_pos)
+                            matched_pred.append(p_pos)
+            else:
+                for r_pos, rid in enumerate(r_ids):
+                    if np.isfinite(rid):
+                        p_pos = lookup.get(int(rid))
+                        if p_pos is not None:
+                            matched_raw.append(r_pos)
+                            matched_pred.append(p_pos)
+
+            if not matched_raw:
+                return None
+            out_mask = np.zeros(n_raw, dtype=bool)
+            out_mask[np.asarray(matched_raw, dtype=int)] = True
+            return out_mask, np.asarray(matched_pred, dtype=int)
+
+        pred_obj_col = (
+            "_orig_object_number"
+            if "_orig_object_number" in pred_df.columns
+            else ("ObjectNumber" if "ObjectNumber" in pred_df.columns else None)
+        )
+        raw_obj_col = next(
+            (c for c in ("ObjectNumber", "object_number") if c in raw_df.columns), None
+        )
+        if pred_obj_col is not None and raw_obj_col is not None:
+            matched = _match_by_keys(raw_df[raw_obj_col], pred_df[pred_obj_col])
+            if matched is not None:
+                return matched
+
+        raw_id_col = next(
+            (
+                c
+                for c in ("cell_id", "Cell_ID", "ObjectNumber", "object_number")
+                if c in raw_df.columns
+            ),
+            None,
+        )
+        if raw_id_col is not None and "cell_id" in pred_df.columns:
+            matched = _match_by_keys(raw_df[raw_id_col], pred_df["cell_id"])
+            if matched is not None:
+                return matched
+
+        if n_pred == n_raw:
+            row_mask[:] = True
+            return row_mask, np.arange(n_raw, dtype=int)
+
+        if "_source_row_idx" in pred_df.columns:
+            src_idx = pd.to_numeric(pred_df["_source_row_idx"], errors="coerce")
+            valid_pos = [
+                (int(r_idx), p_pos)
+                for p_pos, r_idx in enumerate(src_idx)
+                if pd.notna(r_idx) and 0 <= int(r_idx) < n_raw
+            ]
+            if valid_pos:
+                seen_r: Dict[int, int] = {}
+                for r_idx, p_pos in valid_pos:
+                    seen_r[r_idx] = p_pos
+                ordered_r = sorted(seen_r.keys())
+                row_mask[np.asarray(ordered_r, dtype=int)] = True
+                return row_mask, np.asarray([seen_r[r] for r in ordered_r], dtype=int)
+
+        return row_mask, np.zeros(0, dtype=int)
+
+    def apply_hitl_predictions(
+        self,
+        pred_df: pd.DataFrame,
+        *,
+        target_col: str = "HITL_Ensemble_CellType",
+        markers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Align *pred_df* onto active IRIS table, write 6 HITL columns, and propagate."""
+        raw_df = (
+            self.manual_gating.get_active_dataframe()
+            if hasattr(self, "manual_gating")
+            else None
+        )
+        if raw_df is None or raw_df.empty:
+            raise ValueError("No active cell dataframe available in IRIS.")
+        if pred_df is None or pred_df.empty:
+            raise ValueError("Prediction DataFrame is empty.")
+
+        col_name = (target_col or "").strip() or "HITL_Ensemble_CellType"
+        pred_clean = pred_df.reset_index(drop=True)
+        row_mask, pred_pos = self._align_hitl_predictions_to_raw_df(raw_df, pred_clean)
+        if not np.any(row_mask):
+            raise ValueError("Could not align HITL predictions back onto active IRIS rows.")
+
+        matched = pred_clean.iloc[pred_pos]
+        label_src = (
+            "ensemble_label"
+            if "ensemble_label" in matched.columns
+            else ("cell_type" if "cell_type" in matched.columns else None)
+        )
+        labels_arr = (
+            matched[label_src].fillna("Unassigned").astype(str).to_numpy()
+            if label_src is not None
+            else np.full(len(matched), "Unassigned", dtype=object)
+        )
+        conf_src = (
+            "ensemble_confidence"
+            if "ensemble_confidence" in matched.columns
+            else ("confidence" if "confidence" in matched.columns else None)
+        )
+        conf_arr = (
+            pd.to_numeric(matched[conf_src], errors="coerce").to_numpy(dtype=float)
+            if conf_src is not None
+            else np.full(len(matched), np.nan, dtype=float)
+        )
+        agree_arr = (
+            pd.to_numeric(matched["ensemble_agreement"], errors="coerce").to_numpy(dtype=float)
+            if "ensemble_agreement" in matched.columns
+            else np.full(len(matched), np.nan, dtype=float)
+        )
+        level_arr = (
+            matched["confidence_level"].fillna("LOW").astype(str).to_numpy()
+            if "confidence_level" in matched.columns
+            else np.full(len(matched), "HIGH", dtype=object)
+        )
+        reason_arr = (
+            matched["triage_reason"].fillna("").astype(str).to_numpy()
+            if "triage_reason" in matched.columns
+            else np.full(len(matched), "", dtype=object)
+        )
+        low_bool_arr = np.asarray(level_arr == "LOW", dtype=bool)
+
+        conf_col = f"{col_name}_Confidence"
+        agree_col = f"{col_name}_Agreement"
+        level_col = f"{col_name}_ConfidenceLevel"
+        reason_col = f"{col_name}_TriageReason"
+        low_col = f"{col_name}_IsLowConf"
+
+        self._assign_scoped_column(
+            raw_df, row_mask, col_name, labels_arr, default_value="Unassigned"
+        )
+        self._assign_scoped_column(raw_df, row_mask, conf_col, conf_arr, default_value=np.nan)
+        self._assign_scoped_column(raw_df, row_mask, agree_col, agree_arr, default_value=np.nan)
+        self._assign_scoped_column(
+            raw_df, row_mask, level_col, level_arr, default_value="Unassigned"
+        )
+        self._assign_scoped_column(raw_df, row_mask, reason_col, reason_arr, default_value="")
+        self._assign_scoped_column(raw_df, row_mask, low_col, low_bool_arr, default_value=False)
+
+        cols_written = [col_name, conf_col, agree_col, level_col, reason_col, low_col]
+        unique_cts = [
+            str(ct)
+            for ct in raw_df.loc[row_mask, col_name].dropna().unique()
+            if str(ct) not in ("Unassigned", "Unknown", "Unresolved", "VERIFIED_UNASSIGNED", "")
+        ]
+        resolved_markers = markers if markers is not None else self._resolve_panel_markers(raw_df)
+
+        self._applying_hitl_predictions = True
+        try:
+            self._propagate_prediction_columns(
+                raw_df,
+                cols_written,
+                primary_col=col_name,
+                unique_types=unique_cts,
+                markers=resolved_markers,
+            )
+        finally:
+            self._applying_hitl_predictions = False
+
+        n_cells = int(np.sum(row_mask))
+        levels_s = pd.Series(level_arr, dtype=str)
+        n_high = int((levels_s == "HIGH").sum())
+        n_low = int((levels_s == "LOW").sum())
+        n_human_verified = int((levels_s == "HUMAN_VERIFIED").sum())
+        n_verified_unassigned = int((levels_s == "VERIFIED_UNASSIGNED").sum())
+        if "review_status" in matched.columns:
+            rev_s = matched["review_status"].fillna("").astype(str).str.lower()
+            reviewed_flags = levels_s.isin(["HUMAN_VERIFIED", "VERIFIED_UNASSIGNED"]) | rev_s.isin(
+                ["human_verified", "verified_unassigned", "reviewed", "accepted", "reassigned"]
+            )
+            n_verified = int(reviewed_flags.sum())
+            n_pending_low = int(((levels_s == "LOW") & (~reviewed_flags)).sum())
+        else:
+            n_verified = n_human_verified + n_verified_unassigned
+            n_pending_low = n_low
+
+        round_num = 0
+        n_seeds = 0
+        if self.ensemble_studio_dialog is not None and hasattr(
+            self.ensemble_studio_dialog, "get_session_summary"
+        ):
+            try:
+                ds = self.ensemble_studio_dialog.get_session_summary() or {}
+                round_num = int(
+                    ds.get("round", ds.get("al_round", ds.get("round_num", 0))) or 0
+                )
+                n_seeds = int(
+                    ds.get("n_seeds", ds.get("n_high_conf_seeds", ds.get("seeds", 0))) or 0
+                )
+            except Exception:
+                pass
+
+        summary: Dict[str, Any] = {
+            "target_col": col_name,
+            "n_cells": n_cells,
+            "n_high": n_high,
+            "n_low": n_low,
+            "n_pending_low": n_pending_low,
+            "n_human_verified": n_human_verified,
+            "n_verified_unassigned": n_verified_unassigned,
+            "n_verified": n_verified,
+            "classes": unique_cts,
+            "round": round_num,
+            "n_seeds": n_seeds,
+        }
+        self._on_studio_predictions_applied(summary)
+        iris_log(
+            "IRIS-Phenotyper",
+            "HITL Ensemble",
+            (
+                f"Applied {n_cells:,} predictions -> '{col_name}' "
+                f"(HIGH={n_high:,}, LOW={n_low:,}, Verified={n_verified:,}, "
+                f"classes={len(unique_cts)})."
+            ),
+        )
+        return summary
 
     @staticmethod
     def _sample_names_match(a: Optional[str], b: Optional[str]) -> bool:
@@ -1939,9 +3522,108 @@ class PhenotyperPanelWidget(QWidget):
         return None
 
     @staticmethod
-    def _find_companion_mask_path(sample_name: str, img_path: Path) -> Optional[Path]:
+    def _count_mask_cells(mask_path: Path) -> Optional[int]:
+        """Count distinct positive instance IDs in the combined whole-cell mask."""
+        try:
+            from iris_viewer.io.loaders import load_existing_mask
+
+            raw = load_existing_mask(mask_path)
+            combined = combine_whole_cell_mask(raw)
+            if combined is None or combined.size == 0:
+                return 0
+            max_v = int(combined.max())
+            if max_v <= 0:
+                return 0
+            if (
+                np.issubdtype(combined.dtype, np.unsignedinteger)
+                or (np.issubdtype(combined.dtype, np.integer) and int(combined.min()) >= 0)
+            ) and max_v <= 2_000_000:
+                bins = np.bincount(combined.ravel())
+                return int(np.count_nonzero(bins[1:] > 0))
+            uniq = np.unique(combined)
+            return int(np.count_nonzero(uniq > 0))
+        except Exception:
+            return None
+
+    def _expected_cell_count_for_sample(
+        self,
+        sample_name: str,
+        *,
+        img_path: Optional[Path] = None,
+    ) -> Optional[int]:
+        """Return expected cell count for *sample_name* from active IRIS dataframe."""
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         norm_name = _normalize_sample_name(sample_name) or sample_name
-        candidates = [
+        img_stem = img_path.stem if img_path is not None else ""
+        img_stem_norm = (
+            _normalize_sample_name(img_path.name) or img_stem
+            if img_path is not None
+            else ""
+        )
+
+        if state is not None:
+            resolved_dfs = getattr(state, "resolved_dfs", None) or {}
+            for probe in (sample_name, norm_name, img_stem, img_stem_norm):
+                if not probe:
+                    continue
+                sub = self._lookup_dict_by_sample(resolved_dfs, probe)
+                if isinstance(sub, pd.DataFrame) and not sub.empty:
+                    return int(len(sub))
+
+        df: Optional[pd.DataFrame] = None
+        if hasattr(self, "manual_gating"):
+            try:
+                df = self.manual_gating.get_active_dataframe()
+            except Exception:
+                df = None
+        if (df is None or df.empty) and state is not None:
+            df = getattr(state, "current_mapped_df", None)
+            if df is None or df.empty:
+                df = getattr(state, "master_df", None)
+        if df is None or df.empty:
+            return None
+
+        scol = find_sample_column(df)
+        if scol is None and "file" in df.columns:
+            scol = "file"
+        file_map = (getattr(state, "file_map", None) or {}) if state is not None else {}
+
+        if scol is not None:
+            target_raw = {
+                str(k).strip()
+                for k in (sample_name, norm_name, img_stem, img_stem_norm)
+                if str(k or "").strip()
+            }
+            target_norm = {
+                _normalize_sample_name(k)
+                for k in (sample_name, norm_name, img_stem, img_stem_norm)
+                if _normalize_sample_name(k)
+            }
+            s_vals = df[scol].astype(str).str.strip()
+            mask = s_vals.isin(target_raw)
+            if target_norm:
+                mask = mask | s_vals.map(_normalize_sample_name).isin(target_norm)
+            cnt = int(mask.sum())
+            if cnt > 0:
+                return cnt
+            if df[scol].nunique(dropna=True) <= 1 and len(file_map) <= 1:
+                return int(len(df))
+            return None
+
+        if len(file_map) <= 1:
+            return int(len(df))
+        return None
+
+    @_ClassOrInstanceMethod
+    def _find_companion_mask_path(
+        panel_inst: Optional["PhenotyperPanelWidget"],
+        sample_name: str,
+        img_path: Path,
+        expected_cell_count: Optional[int] = None,
+    ) -> Optional[Path]:
+        norm_name = _normalize_sample_name(sample_name) or sample_name
+        img_stem_norm = _normalize_sample_name(img_path.name) or img_path.stem
+        root_candidates = [
             img_path.parent / f"{sample_name}_mask.tiff",
             img_path.parent / f"{sample_name}_mask.tif",
             img_path.parent / f"{norm_name}_mask.tiff",
@@ -1949,73 +3631,348 @@ class PhenotyperPanelWidget(QWidget):
             img_path.parent / f"{img_path.stem}_mask.tiff",
             img_path.parent / f"{img_path.stem}_mask.tif",
             img_path.with_name(f"{sample_name}_segmentation_mask.tiff"),
+            img_path.with_name(f"{sample_name}_segmentation_mask.tif"),
             img_path.with_name(f"{norm_name}_segmentation_mask.tiff"),
+            img_path.with_name(f"{norm_name}_segmentation_mask.tif"),
         ]
-        for cand in candidates:
+
+        excluded_names = {
+            "exclusion_mask.tiff",
+            "exclusion_mask.tif",
+            "annotated_regions_mask.tiff",
+            "annotated_regions_mask.tif",
+        }
+
+        def _is_excluded(pipeline_name: str, cand: Path) -> bool:
+            low_name = cand.name.lower()
+            low_pipe = str(pipeline_name or "").strip().lower()
+            if cand.name.startswith(".") or low_name in excluded_names:
+                return True
+            if "exclusion_mask" in low_name or "annotated_regions_mask" in low_name:
+                return True
+            if "exclusion_mask" in low_pipe or "annotated_regions_mask" in low_pipe:
+                return True
+            return False
+
+        def _rank_pipeline_mask(pipeline_name: str, cand: Path) -> Tuple[int, str]:
+            pname = str(pipeline_name or "").strip().lower().replace("_", " ")
+            fname = cand.name.lower()
+            combined = f"{pname} {fname}"
+            if "final curated" in combined or "final_curated" in fname:
+                prio = 0
+            elif "whole cell" in combined or "whole_cell" in fname:
+                prio = 1
+            elif "cellpose" in combined:
+                prio = 2
+            elif "stardist" in combined:
+                prio = 3
+            elif "instanseg" in combined:
+                prio = 4
+            elif "cyto" in combined:
+                prio = 5
+            else:
+                prio = 6
+            return (prio, fname)
+
+        best_by_path: Dict[Path, Tuple[Tuple[int, int, str], Path]] = {}
+
+        def _add_candidate(rank_tuple: Tuple[int, int, str], cand: Path) -> None:
+            if not cand.is_file():
+                return
+            try:
+                key = cand.resolve()
+            except OSError:
+                key = cand
+            prev = best_by_path.get(key)
+            if prev is None or rank_tuple < prev[0]:
+                best_by_path[key] = (rank_tuple, cand)
+
+        for idx, cand in enumerate(root_candidates):
             if cand.is_file():
-                return cand
+                _add_candidate((-1, idx, cand.name.lower()), cand)
+
+        target_keys = {
+            str(k).strip().lower()
+            for k in (sample_name, norm_name, img_stem_norm, img_path.stem)
+            if str(k or "").strip()
+        }
+        target_norms = {
+            _normalize_sample_name(k).lower()
+            for k in (sample_name, norm_name, img_stem_norm, img_path.stem)
+            if _normalize_sample_name(k)
+        }
+
+        try:
+            from iris_viewer.io.mask_store import discover_saved_masks_in_directory
+
+            discovered = discover_saved_masks_in_directory(img_path.parent) or {}
+            for disc_sample, pipe_map in discovered.items():
+                ds_str = str(disc_sample or "").strip()
+                ds_norm = _normalize_sample_name(ds_str).lower()
+                if ds_str.lower() not in target_keys and ds_norm not in target_norms:
+                    continue
+                if not isinstance(pipe_map, dict):
+                    continue
+                for p_name, p_path in pipe_map.items():
+                    cand = Path(p_path)
+                    if not cand.is_file() or _is_excluded(str(p_name), cand):
+                        continue
+                    prio, fname = _rank_pipeline_mask(str(p_name), cand)
+                    _add_candidate((prio, 0, fname), cand)
+        except Exception:
+            pass
+
+        iris_masks_dir = img_path.parent / "iris_masks"
+        if iris_masks_dir.is_dir():
+            dir_names: List[str] = []
+            for cand_name in (sample_name, norm_name, img_stem_norm, img_path.stem):
+                cleaned = str(cand_name or "").strip()
+                if cleaned and cleaned not in dir_names:
+                    dir_names.append(cleaned)
+            for d_name in dir_names:
+                sample_dir = iris_masks_dir / d_name
+                if not sample_dir.is_dir():
+                    continue
+                for cand in sorted(sample_dir.iterdir()):
+                    if not cand.is_file() or _is_excluded("", cand):
+                        continue
+                    low = cand.name.lower()
+                    if low.endswith((".tiff", ".tif")) and (
+                        "_mask." in low
+                        or low.endswith(("_mask.tiff", "_mask.tif"))
+                        or "whole_cell" in low
+                        or "cellpose" in low
+                        or "stardist" in low
+                        or "instanseg" in low
+                        or "final_curated" in low
+                        or low in ("mask.tiff", "mask.tif")
+                    ):
+                        prio, fname = _rank_pipeline_mask(cand.stem, cand)
+                        _add_candidate((prio, 1, fname), cand)
+
+        all_cands = sorted(best_by_path.values(), key=lambda item: item[0])
+        if not all_cands:
+            return None
+        if len(all_cands) == 1:
+            return all_cands[0][1]
+
+        expected = expected_cell_count
+        if expected is None and panel_inst is not None:
+            expected = panel_inst._expected_cell_count_for_sample(
+                sample_name, img_path=img_path
+            )
+        if expected is not None and expected > 0:
+            best_score: Optional[Tuple[int, Tuple[int, int, str]]] = None
+            best_path: Optional[Path] = None
+            for prio_tuple, cand_path in all_cands:
+                n_cells = PhenotyperPanelWidget._count_mask_cells(cand_path)
+                diff = abs(n_cells - expected) if n_cells is not None else 10**12
+                score = (diff, prio_tuple)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_path = cand_path
+            if best_path is not None:
+                return best_path
+
+        return all_cands[0][1]
+
+    @staticmethod
+    def _combine_nuc_cyto_masks(
+        nuc_mask: Any,
+        cyto_mask: Any,
+    ) -> Optional[np.ndarray]:
+        """Combine nuclear and cytoplasm masks into one solid whole-cell 2D array."""
+        nuc_2d = PhenotyperPanelWidget._coerce_2d_mask(nuc_mask) if nuc_mask is not None else None
+        cyto_2d = PhenotyperPanelWidget._coerce_2d_mask(cyto_mask) if cyto_mask is not None else None
+        if nuc_2d is not None and nuc_2d.size > 0 and cyto_2d is not None and cyto_2d.size > 0:
+            if nuc_2d.shape == cyto_2d.shape:
+                return np.where(cyto_2d > 0, cyto_2d, nuc_2d)
+            return cyto_2d if np.max(cyto_2d) > 0 else nuc_2d
+        if cyto_2d is not None and cyto_2d.size > 0:
+            return cyto_2d
+        if nuc_2d is not None and nuc_2d.size > 0:
+            return nuc_2d
         return None
 
     @staticmethod
-    def _extract_mask_from_batch(batch_entry: Any) -> Optional[np.ndarray]:
+    def _extract_mask_from_batch(
+        batch_entry: Any,
+        *,
+        preferred_method: Optional[str] = None,
+    ) -> Optional[np.ndarray]:
         if batch_entry is None:
             return None
         if not isinstance(batch_entry, dict):
-            return np.asarray(batch_entry)
-        for key in ("cytoplasm", "cytoplasm_mask", "nuclear", "nuclear_mask", "mask"):
-            arr = batch_entry.get(key)
-            if arr is not None:
-                np_arr = np.asarray(arr)
-                if np_arr.size > 0 and np.max(np_arr) > 0:
-                    return np_arr
-        for key in ("nuclear", "nuclear_mask", "mask"):
-            arr = batch_entry.get(key)
-            if arr is not None:
-                return np.asarray(arr)
-        return None
+            return PhenotyperPanelWidget._coerce_2d_mask(batch_entry)
+
+        mask_keys = ("cytoplasm", "cytoplasm_mask", "nuclear", "nuclear_mask", "mask")
+        if any(k in batch_entry for k in mask_keys):
+            nuc_raw = next(
+                (batch_entry[k] for k in ("nuclear", "nuclear_mask") if batch_entry.get(k) is not None),
+                None,
+            )
+            cyto_raw = next(
+                (
+                    batch_entry[k]
+                    for k in ("cytoplasm", "cytoplasm_mask")
+                    if batch_entry.get(k) is not None
+                ),
+                None,
+            )
+            gen_raw = batch_entry.get("mask")
+            if nuc_raw is not None or cyto_raw is not None:
+                combined = PhenotyperPanelWidget._combine_nuc_cyto_masks(nuc_raw, cyto_raw)
+                if combined is not None and combined.size > 0 and np.max(combined) > 0:
+                    return combined
+                if gen_raw is not None:
+                    gen_2d = PhenotyperPanelWidget._coerce_2d_mask(gen_raw)
+                    if gen_2d is not None and gen_2d.size > 0 and np.max(gen_2d) > 0:
+                        return gen_2d
+                return combined
+            if gen_raw is not None:
+                return PhenotyperPanelWidget._coerce_2d_mask(gen_raw)
+            return None
+
+        # Nested method/pipeline dictionary (e.g. state.segmentation_results or batch_results[sample])
+        ordered_keys: List[Any] = []
+        for pref in (preferred_method, "Final Curated", "Whole Cell"):
+            if pref and pref in batch_entry and pref not in ordered_keys:
+                ordered_keys.append(pref)
+        for k in batch_entry.keys():
+            if k not in ordered_keys:
+                ordered_keys.append(k)
+
+        fallback_mask: Optional[np.ndarray] = None
+        for key in ordered_keys:
+            val = batch_entry.get(key)
+            if isinstance(val, dict) or hasattr(val, "shape") or hasattr(val, "compute"):
+                sub = PhenotyperPanelWidget._extract_mask_from_batch(
+                    val, preferred_method=preferred_method
+                )
+                if sub is not None and sub.size > 0:
+                    if np.max(sub) > 0:
+                        return sub
+                    if fallback_mask is None:
+                        fallback_mask = sub
+        return fallback_mask
 
     @classmethod
     def _extract_active_mask(cls, state: Any) -> Optional[np.ndarray]:
-        """Extract active 2D/3D segmentation mask from IrisViewerState or lightweight mock."""
+        """Extract active whole-cell 2D segmentation mask from IrisViewerState or mock."""
+        active_method = getattr(state, "active_segmentation_method", None)
+        empty_fallback: Optional[np.ndarray] = None
         get_masks = getattr(state, "get_active_masks", None)
         if callable(get_masks):
             res = get_masks()
             if isinstance(res, tuple):
                 nuc_mask = res[0] if len(res) > 0 else None
                 cyto_mask = res[1] if len(res) > 1 else None
-                has_cyto = cyto_mask is not None and np.max(cyto_mask) > 0
-                chosen = cyto_mask if has_cyto else nuc_mask
-                if chosen is not None:
-                    return np.asarray(chosen)
+                combined = cls._combine_nuc_cyto_masks(nuc_mask, cyto_mask)
+                if combined is not None and combined.size > 0:
+                    if np.max(combined) > 0:
+                        return combined
+                    empty_fallback = combined
             elif res is not None:
-                return np.asarray(res)
-        cyto = getattr(state, "cytoplasm_mask", None)
-        if cyto is not None and np.max(cyto) > 0:
-            return np.asarray(cyto)
+                coerced = cls._coerce_2d_mask(res)
+                if coerced is not None and coerced.size > 0:
+                    if np.max(coerced) > 0:
+                        return coerced
+                    empty_fallback = coerced
+
+        nuc = getattr(state, "nuclear_mask", None)
         cur = getattr(state, "current_mask", None)
-        if cur is not None:
-            return np.asarray(cur)
-        return cls._extract_mask_from_batch(getattr(state, "segmentation_results", None))
+        cyto = getattr(state, "cytoplasm_mask", None)
+        nuc_eff = nuc if nuc is not None else cur
+        if nuc_eff is not None or cyto is not None:
+            combined_attr = cls._combine_nuc_cyto_masks(nuc_eff, cyto)
+            if combined_attr is not None and combined_attr.size > 0:
+                if np.max(combined_attr) > 0:
+                    return combined_attr
+                if empty_fallback is None:
+                    empty_fallback = combined_attr
+
+        seg_mask = cls._extract_mask_from_batch(
+            getattr(state, "segmentation_results", None),
+            preferred_method=active_method,
+        )
+        if seg_mask is not None:
+            return seg_mask
+        return empty_fallback
 
     @staticmethod
-    def _coerce_2d_mask(msk: np.ndarray) -> np.ndarray:
-        arr = np.squeeze(np.asarray(msk))
+    def _coerce_2d_mask(msk: Any) -> Optional[np.ndarray]:
+        if msk is None:
+            return None
+        if isinstance(msk, dict):
+            return PhenotyperPanelWidget._extract_mask_from_batch(msk)
+        combined = combine_whole_cell_mask(msk)
+        if combined is not None:
+            return combined
+        raw = msk.compute() if hasattr(msk, "compute") else msk
+        arr = np.squeeze(np.asarray(raw))
         if arr.ndim == 3:
-            if arr.shape[0] > 1 and np.max(arr[1]) > 0:
-                return arr[1]
+            if arr.shape[0] >= 2:
+                return np.where(arr[1] > 0, arr[1], arr[0])
             return arr[0]
         return arr
 
     @staticmethod
-    def _coerce_chw_image(img: np.ndarray) -> np.ndarray:
-        arr = np.asarray(img)
+    def _coerce_chw_image(img: Any, mask_hw: Optional[np.ndarray] = None) -> Any:
+        is_lazy = hasattr(img, "compute")
+        arr = img if is_lazy else np.asarray(img)
+        while arr.ndim > 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim == 4:
+            arr = arr[0]
         if arr.ndim == 2:
             return arr[np.newaxis, ...]
-        if arr.ndim == 3 and arr.shape[-1] in (3, 4) and arr.shape[0] > 4:
-            return np.moveaxis(arr, -1, 0)
-        if arr.ndim == 4:
-            return arr[0]
+        if arr.ndim == 3:
+            if mask_hw is not None and getattr(mask_hw, "ndim", 0) == 2:
+                mh, mw = int(mask_hw.shape[0]), int(mask_hw.shape[1])
+                if (
+                    arr.shape[0] == mh
+                    and arr.shape[1] == mw
+                    and arr.shape[2] <= 64
+                    and arr.shape[2] != mh
+                ):
+                    return arr.transpose((2, 0, 1)) if is_lazy else np.moveaxis(arr, -1, 0)
+                if arr.shape[1] == mh and arr.shape[2] == mw:
+                    return arr
+            if arr.shape[2] <= 64 and (
+                (arr.shape[0] > 64 and arr.shape[1] > 64)
+                or (arr.shape[0] > arr.shape[2] and arr.shape[1] > arr.shape[2])
+                or (arr.shape[-1] in (3, 4) and arr.shape[0] > 4)
+            ):
+                return arr.transpose((2, 0, 1)) if is_lazy else np.moveaxis(arr, -1, 0)
         return arr
+
+    def _extract_sample_mem_mask(
+        self,
+        state: Any,
+        sample_name: str,
+    ) -> Optional[np.ndarray]:
+        """Resolve in-memory sample mask, preferring combined nuc+cyto over nuclear-only."""
+        masks_map = getattr(state, "masks_map", None) or {}
+        batch_res = getattr(state, "batch_results", None) or {}
+        active_method = getattr(state, "active_segmentation_method", None)
+        masks_entry = self._lookup_dict_by_sample(masks_map, sample_name)
+        batch_entry = self._lookup_dict_by_sample(batch_res, sample_name)
+        if isinstance(masks_entry, dict) or (
+            masks_entry is not None and np.ndim(masks_entry) >= 3
+        ):
+            m_val = self._extract_mask_from_batch(
+                masks_entry, preferred_method=active_method
+            )
+            if m_val is not None:
+                return m_val
+        b_val = self._extract_mask_from_batch(
+            batch_entry, preferred_method=active_method
+        )
+        if b_val is not None:
+            return b_val
+        return self._extract_mask_from_batch(
+            masks_entry, preferred_method=active_method
+        )
 
     def _can_resolve_fovs(self, target_samples: Optional[Sequence[str]] = None) -> bool:
         """Fast check (no disk TIFF reads) whether at least one scoped FOV has image+mask."""
@@ -2050,7 +4007,7 @@ class PhenotyperPanelWidget(QWidget):
                 p = Path(fpath)
                 if p.is_file() and (
                     _has_stored_mask(sname)
-                    or self._find_companion_mask_path(sname, p) is not None
+                    or PhenotyperPanelWidget._find_companion_mask_path(sname, p) is not None
                 ):
                     return True
             return False
@@ -2067,7 +4024,7 @@ class PhenotyperPanelWidget(QWidget):
                 p = Path(fpath)
                 if p.is_file() and (
                     _has_stored_mask(sname)
-                    or self._find_companion_mask_path(sname, p) is not None
+                    or PhenotyperPanelWidget._find_companion_mask_path(sname, p) is not None
                 ):
                     return True
         return False
@@ -2078,14 +4035,29 @@ class PhenotyperPanelWidget(QWidget):
         state: Any,
         *,
         load_from_disk: bool = True,
-    ) -> Optional[Tuple[Optional[str], np.ndarray, np.ndarray]]:
-        """Resolve (sample_name, (C, H, W) image, (H, W) mask) for one sample."""
+        require_mask: bool = True,
+    ) -> Optional[Tuple[Optional[str], Any, Optional[np.ndarray]]]:
+        """Resolve (sample_name, (C, H, W) image (lazy if Dask), (H, W) mask or None)."""
         raw_img = getattr(state, "raw_image", None)
         cur_name = getattr(state, "current_sample_name", None)
-        masks_map = getattr(state, "masks_map", None) or {}
-        batch_res = getattr(state, "batch_results", None) or {}
         multi_imgs = getattr(state, "multi_sample_images", None) or {}
         file_map = getattr(state, "file_map", None) or {}
+
+        def _load_disk_mask_for(sname: Optional[str]) -> Optional[np.ndarray]:
+            if not load_from_disk or sname is None:
+                return None
+            fpath = self._lookup_dict_by_sample(file_map, sname)
+            if fpath is None:
+                return None
+            img_path = Path(fpath)
+            if not img_path.is_file():
+                return None
+            mask_path = self._find_companion_mask_path(sname, img_path)
+            if mask_path is None:
+                return None
+            from iris_viewer.io.loaders import load_existing_mask
+
+            return load_existing_mask(mask_path)
 
         # 1. Check active in-memory raw_image + active mask when matching active sample
         if raw_img is not None and (
@@ -2093,16 +4065,19 @@ class PhenotyperPanelWidget(QWidget):
             or cur_name is None
             or self._sample_names_match(sample_name, cur_name)
         ):
+            lookup_name = sample_name or (str(cur_name) if cur_name is not None else None)
             mask = self._extract_active_mask(state)
-            if mask is None and sample_name is not None:
-                mask = self._extract_mask_from_batch(
-                    self._lookup_dict_by_sample(masks_map, sample_name)
-                )
-            if mask is not None:
+            if mask is None and lookup_name is not None:
+                mask = self._extract_sample_mem_mask(state, lookup_name)
+            if mask is None:
+                mask = _load_disk_mask_for(lookup_name)
+            if mask is not None or not require_mask:
+                mask_hw = self._coerce_2d_mask(mask) if mask is not None else None
+                img_in = raw_img if hasattr(raw_img, "compute") else np.asarray(raw_img)
                 return (
                     sample_name or cur_name,
-                    self._coerce_chw_image(np.asarray(raw_img)),
-                    self._coerce_2d_mask(mask),
+                    self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                    mask_hw,
                 )
 
         if sample_name is None:
@@ -2110,21 +4085,20 @@ class PhenotyperPanelWidget(QWidget):
 
         # 2. Check multi_sample_images + masks_map / batch_results
         img_in_mem = self._lookup_dict_by_sample(multi_imgs, sample_name)
-        mask_in_mem = self._extract_mask_from_batch(
-            self._lookup_dict_by_sample(masks_map, sample_name)
-        )
-        if mask_in_mem is None:
-            mask_in_mem = self._extract_mask_from_batch(
-                self._lookup_dict_by_sample(batch_res, sample_name)
-            )
-        if img_in_mem is not None and mask_in_mem is not None:
-            return (
-                sample_name,
-                self._coerce_chw_image(np.asarray(img_in_mem)),
-                self._coerce_2d_mask(mask_in_mem),
-            )
+        mask_in_mem = self._extract_sample_mem_mask(state, sample_name)
+        if img_in_mem is not None:
+            if mask_in_mem is None:
+                mask_in_mem = _load_disk_mask_for(sample_name)
+            if mask_in_mem is not None or not require_mask:
+                mask_hw = self._coerce_2d_mask(mask_in_mem) if mask_in_mem is not None else None
+                img_in = img_in_mem if hasattr(img_in_mem, "compute") else np.asarray(img_in_mem)
+                return (
+                    sample_name,
+                    self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                    mask_hw,
+                )
 
-        # 3. Load from disk via ctx.state.file_map (image + masks_map or *_mask.tiff)
+        # 3. Load from disk via ctx.state.file_map (lazy Dask image + companion/curated mask)
         if load_from_disk:
             fpath = self._lookup_dict_by_sample(file_map, sample_name)
             if fpath is not None:
@@ -2140,13 +4114,14 @@ class PhenotyperPanelWidget(QWidget):
                         mask_path = self._find_companion_mask_path(sample_name, img_path)
                         if mask_path is not None:
                             msk = load_existing_mask(mask_path)
-                    if msk is not None:
+                    if msk is not None or not require_mask:
                         da_img, _ = load_multichannel_tiff(img_path)
-                        img_np = np.asarray(da_img.compute() if hasattr(da_img, "compute") else da_img)
+                        mask_hw = self._coerce_2d_mask(msk) if msk is not None else None
+                        img_in = da_img if hasattr(da_img, "compute") else np.asarray(da_img)
                         return (
                             sample_name,
-                            self._coerce_chw_image(img_np),
-                            self._coerce_2d_mask(np.asarray(msk)),
+                            self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                            mask_hw,
                         )
         return None
 
@@ -2161,6 +4136,15 @@ class PhenotyperPanelWidget(QWidget):
             return []
         state = self.ctx.state
 
+        def _materialize_fov(
+            item: Tuple[Optional[str], Any, Optional[np.ndarray]],
+        ) -> Tuple[Optional[str], np.ndarray, np.ndarray]:
+            sname, img_arr, msk_arr = item
+            img_np = np.asarray(
+                img_arr.compute() if hasattr(img_arr, "compute") else img_arr
+            )
+            return (sname, img_np, msk_arr)
+
         samples = list(target_samples) if target_samples is not None else []
         if not samples and hasattr(self, "sample_scope_bar") and self.sample_scope_bar._all_samples:
             samples = self.sample_scope_bar.resolve_samples()
@@ -2172,7 +4156,7 @@ class PhenotyperPanelWidget(QWidget):
                     sname, state, load_from_disk=load_from_disk
                 )
                 if loaded is not None:
-                    fovs.append(loaded)
+                    fovs.append(_materialize_fov(loaded))
             if fovs:
                 return fovs
             # Fallback when single unnamed raw_image is loaded and sample name wasn't matched
@@ -2181,7 +4165,8 @@ class PhenotyperPanelWidget(QWidget):
                     None, state, load_from_disk=load_from_disk
                 )
                 if loaded is not None:
-                    return [(samples[0], loaded[1], loaded[2])]
+                    sname_f, img_np, msk_np = _materialize_fov(loaded)
+                    return [(samples[0], img_np, msk_np)]
             return fovs
 
         # Unscoped fallback: single raw_image, else multi_sample_images, else file_map
@@ -2191,7 +4176,7 @@ class PhenotyperPanelWidget(QWidget):
             load_from_disk=load_from_disk,
         )
         if loaded_single is not None:
-            return [loaded_single]
+            return [_materialize_fov(loaded_single)]
 
         fovs = []
         multi_imgs = getattr(state, "multi_sample_images", None) or {}
@@ -2200,7 +4185,7 @@ class PhenotyperPanelWidget(QWidget):
                 sname, state, load_from_disk=load_from_disk
             )
             if loaded is not None:
-                fovs.append(loaded)
+                fovs.append(_materialize_fov(loaded))
         if fovs:
             return fovs
 
@@ -2211,7 +4196,7 @@ class PhenotyperPanelWidget(QWidget):
                     sname, state, load_from_disk=True
                 )
                 if loaded is not None:
-                    fovs.append(loaded)
+                    fovs.append(_materialize_fov(loaded))
         return fovs
 
     def _resolve_channel_names_for_image(
@@ -4094,6 +6079,19 @@ class PhenotyperPanelWidget(QWidget):
     def _switch_sub_panel(self, idx: int):
         self.stack.setCurrentIndex(idx)
         self._update_nav_styles(idx)
+        if hasattr(self, "btn_diagnostics_popout"):
+            is_hitl = (
+                hasattr(self, "hitl_ensemble_widget")
+                and self.stack.currentWidget() is self.hitl_ensemble_widget
+            )
+            if is_hitl:
+                self.btn_diagnostics_popout.setToolTip(
+                    "Open Human-in-the-Loop Active Learning Ensemble Phenotyping Studio Window"
+                )
+            else:
+                self.btn_diagnostics_popout.setToolTip(
+                    "Open Phenotyping Diagnostics, Nimbus Heatmap & Method Concordance Studio"
+                )
 
     def _update_nav_styles(self, active_idx: int):
         for i, btn in enumerate(self.all_nav_buttons):
@@ -4160,11 +6158,45 @@ class PhenotyperPanelWidget(QWidget):
         self._sync_clustering_markers()
         self._sync_reference_columns(df)
         self._sync_stellar_samples(df)
+        raw_df = (
+            df
+            if df is not None
+            else (
+                self.manual_gating.get_active_dataframe()
+                if hasattr(self, "manual_gating")
+                else None
+            )
+        )
+        if (
+            getattr(self, "ensemble_studio_dialog", None) is not None
+            and self.ensemble_studio_dialog.isVisible()
+        ):
+            try:
+                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+            except Exception:
+                pass
+        self._refresh_hitl_dock_summary_from_df(raw_df)
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "ensemble_studio_dialog", None) is not None:
+            dlg = self.ensemble_studio_dialog
+            try:
+                if hasattr(dlg, "exit_iris_canvas_grid"):
+                    dlg.exit_iris_canvas_grid()
+                elif getattr(dlg, "canvas_grid_ctrl", None) is not None and getattr(
+                    dlg.canvas_grid_ctrl, "is_active", False
+                ):
+                    dlg.canvas_grid_ctrl.exit_grid()
+            except Exception:
+                pass
         if getattr(self, "diagnostics_dialog", None) is not None:
             try:
                 self.diagnostics_dialog.close()
+            except Exception:
+                pass
+        if getattr(self, "ensemble_studio_dialog", None) is not None:
+            try:
+                self.ensemble_studio_dialog.close()
             except Exception:
                 pass
         super().closeEvent(event)

@@ -260,10 +260,15 @@ class PhenotyperDiagnosticDialog(QDialog):
         self.combo_conc_b.currentIndexChanged.connect(self._render_concordance_tab)
         ctrl.addWidget(self.combo_conc_b)
 
-        self.chk_conc_norm = QCheckBox("Row-Normalize (%)")
-        self.chk_conc_norm.setChecked(True)
-        self.chk_conc_norm.toggled.connect(self._render_concordance_tab)
-        ctrl.addWidget(self.chk_conc_norm)
+        ctrl.addWidget(QLabel("Matrix Display:"))
+        self.combo_conc_display = QComboBox()
+        self.combo_conc_display.addItems([
+            "Counts + (Percentage)",
+            "Normalized Percentage Only",
+            "Raw Counts Only",
+        ])
+        self.combo_conc_display.currentIndexChanged.connect(self._render_concordance_tab)
+        ctrl.addWidget(self.combo_conc_display)
 
         self.btn_compute_conc = QPushButton("Compute Concordance")
         self.btn_compute_conc.clicked.connect(self._render_concordance_tab)
@@ -296,6 +301,8 @@ class PhenotyperDiagnosticDialog(QDialog):
             "STELLAR_CellType",
             "CellSighter_CellType",
             "Nimbus_CellType",
+            "HITL_Ensemble_CellType",
+            "ensemble_label",
         ]
         found: List[str] = []
         for col in priority:
@@ -308,8 +315,11 @@ class PhenotyperDiagnosticDialog(QDialog):
             if (
                 c_str in found
                 or c_low in _SKIP_CAT_COLS
+                or c_low in {"is_novel", "is_low_confidence", "is_high_confidence"}
                 or c_low.endswith("_confidence")
+                or c_low.endswith("_agreement")
                 or c_low.endswith("_isnovel")
+                or c_low.endswith("_islowconf")
                 or c_low.endswith("_nimbus_positivity")
                 or c_low.endswith("_mean")
                 or c_low.endswith("_median")
@@ -346,7 +356,12 @@ class PhenotyperDiagnosticDialog(QDialog):
         cols: List[str] = []
         for col in df.columns:
             low = str(col).lower()
-            if low.endswith("_isnovel") or low == "is_novel":
+            if (
+                low.endswith("_isnovel")
+                or low == "is_novel"
+                or low.endswith("_islowconf")
+                or low == "is_low_confidence"
+            ):
                 cols.append(str(col))
         return cols
 
@@ -625,9 +640,14 @@ class PhenotyperDiagnosticDialog(QDialog):
                 for c in range(n_cols):
                     v = vals[r, c]
                     txt = str(annot_matrix[r, c]) if annot_matrix is not None else format(v, fmt)
-                    rgba = cmap((v - lo) / denom)
-                    lum = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
-                    tc = "black" if lum > 0.55 else "white"
+                    norm_v = (
+                        0.5
+                        if not np.isfinite(v) or denom <= 1e-12
+                        else float(np.clip((v - lo) / denom, 0.0, 1.0))
+                    )
+                    rgba = cmap(norm_v)
+                    lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
+                    tc = "#111111" if lum > 0.55 else "#FFFFFF"
                     ax.text(c, r, txt, ha="center", va="center", color=tc, fontsize=8, fontweight="bold")
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -718,6 +738,37 @@ class PhenotyperDiagnosticDialog(QDialog):
             "confusion_norm": cm_norm_df,
         }
 
+    @staticmethod
+    def _build_concordance_display_data(
+        res: Dict[str, Any], display_mode: str
+    ) -> Tuple[pd.DataFrame, np.ndarray, Optional[float], str]:
+        """Build plot values, cell annotations, vmax, and colorbar label for concordance mode."""
+        raw_arr = res["confusion_raw"].to_numpy()
+        norm_arr = res["confusion_norm"].to_numpy()
+        annot = np.empty(raw_arr.shape, dtype=object)
+        if display_mode == "Raw Counts Only":
+            plot_df = res["confusion_raw"].astype(float).copy()
+            vmax: Optional[float] = None
+            cbar_label = "Cell Count"
+            for r in range(raw_arr.shape[0]):
+                for c in range(raw_arr.shape[1]):
+                    annot[r, c] = f"{int(raw_arr[r, c])}"
+        elif display_mode == "Normalized Percentage Only":
+            plot_df = res["confusion_norm"].copy()
+            vmax = 100.0
+            cbar_label = "Row Agreement (%)"
+            for r in range(raw_arr.shape[0]):
+                for c in range(raw_arr.shape[1]):
+                    annot[r, c] = f"{norm_arr[r, c]:.1f}%"
+        else:
+            plot_df = res["confusion_norm"].copy()
+            vmax = 100.0
+            cbar_label = "Row Agreement (%)"
+            for r in range(raw_arr.shape[0]):
+                for c in range(raw_arr.shape[1]):
+                    annot[r, c] = f"{int(raw_arr[r, c])}\n({norm_arr[r, c]:.0f}%)"
+        return plot_df, annot, vmax, cbar_label
+
     def _render_concordance_tab(self) -> None:
         col_a = self.combo_conc_a.currentText().strip()
         col_b = self.combo_conc_b.currentText().strip()
@@ -760,19 +811,10 @@ class PhenotyperDiagnosticDialog(QDialog):
             f"Cohen's Kappa: {res['cohens_kappa']:.3f}"
         )
 
-        use_norm = self.chk_conc_norm.isChecked()
-        plot_df = res["confusion_norm"] if use_norm else res["confusion_raw"].astype(float)
-        raw_arr = res["confusion_raw"].to_numpy()
-        norm_arr = res["confusion_norm"].to_numpy()
-
-        annot = np.empty(raw_arr.shape, dtype=object)
-        for r in range(raw_arr.shape[0]):
-            for c in range(raw_arr.shape[1]):
-                annot[r, c] = (
-                    f"{raw_arr[r, c]}\n({norm_arr[r, c]:.0f}%)"
-                    if use_norm
-                    else f"{raw_arr[r, c]}"
-                )
+        display_mode = self.combo_conc_display.currentText()
+        plot_df, annot, vmax, cbar_label = self._build_concordance_display_data(
+            res, display_mode
+        )
 
         self.fig_conc.clear()
         self._draw_heatmap_matrix(
@@ -780,8 +822,8 @@ class PhenotyperDiagnosticDialog(QDialog):
             plot_df,
             cmap_name="viridis",
             vmin=0.0,
-            vmax=100.0 if use_norm else None,
-            cbar_label="Row Agreement (%)" if use_norm else "Cell Count",
+            vmax=vmax,
+            cbar_label=cbar_label,
             title=(
                 f"{col_a} vs {col_b}  "
                 f"(Acc={res['accuracy']:.3f}, Kappa={res['cohens_kappa']:.3f})"
@@ -874,7 +916,12 @@ class PhenotyperDiagnosticDialog(QDialog):
                     "RdBu_r": "RdBu_r",
                     "coolwarm": "coolwarm",
                 }
-                cmap_choice = cmap_map.get(style_cfg.palette_name, "YlGnBu")
+                req_cmap = str(getattr(style_cfg, "cmap_name", "Auto") or "Auto")
+                cmap_choice = (
+                    req_cmap
+                    if req_cmap != "Auto"
+                    else cmap_map.get(style_cfg.palette_name, "YlGnBu")
+                )
                 self._draw_heatmap_matrix(
                     fig,
                     mat,
@@ -901,20 +948,10 @@ class PhenotyperDiagnosticDialog(QDialog):
             res = dict(self._cached_conc_metrics)
             col_a = self.combo_conc_a.currentText().strip()
             col_b = self.combo_conc_b.currentText().strip()
-            use_norm = self.chk_conc_norm.isChecked()
-            plot_df = (
-                res["confusion_norm"].copy() if use_norm else res["confusion_raw"].astype(float)
+            display_mode = self.combo_conc_display.currentText()
+            plot_df, annot, vmax, cbar_label = self._build_concordance_display_data(
+                res, display_mode
             )
-            raw_arr = res["confusion_raw"].to_numpy()
-            norm_arr = res["confusion_norm"].to_numpy()
-            annot = np.empty(raw_arr.shape, dtype=object)
-            for r in range(raw_arr.shape[0]):
-                for c in range(raw_arr.shape[1]):
-                    annot[r, c] = (
-                        f"{raw_arr[r, c]}\n({norm_arr[r, c]:.0f}%)"
-                        if use_norm
-                        else f"{raw_arr[r, c]}"
-                    )
             summary_df = res["confusion_raw"].copy()
             stats_df = pd.DataFrame(
                 [
@@ -945,14 +982,19 @@ class PhenotyperDiagnosticDialog(QDialog):
                     "RdBu_r": "RdBu_r",
                     "coolwarm": "coolwarm",
                 }
-                cmap_choice = cmap_map.get(style_cfg.palette_name, "viridis")
+                req_cmap = str(getattr(style_cfg, "cmap_name", "Auto") or "Auto")
+                cmap_choice = (
+                    req_cmap
+                    if req_cmap != "Auto"
+                    else cmap_map.get(style_cfg.palette_name, "viridis")
+                )
                 self._draw_heatmap_matrix(
                     fig,
                     plot_df,
                     cmap_name=cmap_choice,
                     vmin=0.0,
-                    vmax=100.0 if use_norm else None,
-                    cbar_label="Row Agreement (%)" if use_norm else "Cell Count",
+                    vmax=vmax,
+                    cbar_label=cbar_label,
                     title=style_cfg.title or default_title,
                     xlabel=style_cfg.xlabel or col_b,
                     ylabel=style_cfg.ylabel or col_a,

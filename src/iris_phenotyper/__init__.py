@@ -15,6 +15,7 @@ from .evaluation import EvaluationResult, evaluate_predictions, format_benchmark
 if TYPE_CHECKING:
     from .astir import ASTIRPhenotyper
     from .cellsighter import CellSighterPhenotyper
+    from .hitl_ensemble import HITLEnsemblePhenotyper
     from .maps import MAPSPhenotyper
     from .nimbus import NimbusPhenotyper
     from .stellar import STELLARPhenotyper
@@ -27,6 +28,7 @@ _LAZY_ADAPTER_SUBPACKAGES = {
     "CellSighterPhenotyper": "iris_phenotyper.cellsighter",
     "ASTIRPhenotyper": "iris_phenotyper.astir",
     "NimbusPhenotyper": "iris_phenotyper.nimbus",
+    "HITLEnsemblePhenotyper": "iris_phenotyper.hitl_ensemble",
 }
 
 
@@ -55,4 +57,5 @@ __all__ = [
     "CellSighterPhenotyper",
     "ASTIRPhenotyper",
     "NimbusPhenotyper",
+    "HITLEnsemblePhenotyper",
 ]
