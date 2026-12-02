@@ -33,6 +33,38 @@ from iris_viewer.io.exporters import (
 from iris_viewer.io.loaders import load_multichannel_tiff
 
 
+def _save_companion_mask_safe(
+    output_dir: Path,
+    sample_name: str,
+    nuclear_mask,
+    cytoplasm_mask=None,
+    mask_root: Optional[Path] = None,
+    source_pipeline: Optional[str] = None,
+) -> Optional[Path]:
+    """Save ``<sample_name>_mask.tiff`` alongside the sample image via mask_store."""
+    try:
+        from iris_viewer.io.mask_store import save_companion_sample_mask
+
+        return save_companion_sample_mask(
+            output_dir,
+            sample_name,
+            nuclear_mask,
+            cytoplasm_mask=cytoplasm_mask,
+            mask_root=mask_root,
+            source_pipeline=source_pipeline,
+        )
+    except ImportError:
+        if nuclear_mask is None and cytoplasm_mask is None:
+            return None
+        out_path = Path(output_dir) / f"{sample_name}_mask.tiff"
+        primary = nuclear_mask if _has_positive_labels(nuclear_mask) else cytoplasm_mask
+        if primary is None:
+            primary = nuclear_mask
+        cyto_arg = cytoplasm_mask if (_has_positive_labels(nuclear_mask) and _has_positive_labels(cytoplasm_mask)) else None
+        export_segmentation_mask(out_path, primary, cyto_arg)
+        return out_path
+
+
 def _save_mask_to_store(
     image_dir: Path,
     sample_name: str,
@@ -330,10 +362,18 @@ class BatchService:
                 )
 
                 out_dir = img_path.parent
-                export_segmentation_mask(
-                    out_dir / f"{sample_name}_segmentation_mask.tiff",
+                companion_mask_root = (
+                    Path(saved_masks_dir)
+                    if saved_masks_dir is not None
+                    else _get_default_mask_root_safe(out_dir)
+                )
+                _save_companion_mask_safe(
+                    out_dir,
+                    sample_name,
                     primary_mask,
                     cyto_arg,
+                    mask_root=companion_mask_root,
+                    source_pipeline=active_name,
                 )
                 export_features_csv(
                     out_dir / f"{sample_name}_features.csv",

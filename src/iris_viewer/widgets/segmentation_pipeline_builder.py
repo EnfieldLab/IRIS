@@ -11,6 +11,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -72,6 +73,41 @@ from iris_viewer.widgets.styles import (
     configure_tab_widget,
     create_section_card,
 )
+
+_GENERIC_MARKER_RE = re.compile(r"^(?:ch|channel)[_\s-]*\d+$", re.IGNORECASE)
+
+
+def _is_nuclear_marker(name: str) -> bool:
+    """Return True if *name* matches common nuclear stain conventions."""
+    try:
+        from iris_viewer.io.loaders import is_nuclear_marker_name
+
+        return bool(is_nuclear_marker_name(name))
+    except ImportError:
+        norm = re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+        if norm in ("dna", "h3"):
+            return True
+        return norm.startswith(
+            (
+                "dapi",
+                "hoechst",
+                "dsdna",
+                "dna1",
+                "dna2",
+                "histone",
+                "histoneh3",
+                "sytox",
+                "draq5",
+                "191ir",
+                "193ir",
+            )
+        )
+
+
+def _is_generic_marker_fallback(name: str) -> bool:
+    """Return True for placeholder channel labels such as ``Ch_1`` or ``Channel 1``."""
+    cleaned = str(name or "").strip()
+    return (not cleaned) or bool(_GENERIC_MARKER_RE.match(cleaned))
 
 
 def get_supported_cellpose_models() -> List[str]:
@@ -1382,9 +1418,18 @@ class StepWidget(QFrame):
             self.combo_nuc.addItem(m)
         self.combo_mem.addItems(self.markers)
 
-        if curr_nuc in self.markers:
+        nuclear_match = next(
+            (m for m in self.markers if _is_nuclear_marker(m)),
+            None,
+        )
+        keep_current = curr_nuc in self.markers and not (
+            nuclear_match is not None and _is_generic_marker_fallback(curr_nuc)
+        )
+        if keep_current:
             self.combo_nuc.setCurrentText(curr_nuc)
-        else:
+        elif nuclear_match is not None:
+            self.combo_nuc.setCurrentText(nuclear_match)
+        elif self.markers:
             self.combo_nuc.setCurrentIndex(0)
 
         self.combo_mem.set_checked_items(checked_mems)

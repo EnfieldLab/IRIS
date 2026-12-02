@@ -7,28 +7,117 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import matplotlib.colors as mcolors
 import numpy as np
 from napari.qt import thread_worker
 from napari.utils.colormaps import Colormap
-from qtpy.QtWidgets import QMessageBox
+from qtpy.QtCore import Qt
+from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.color_service import ColorService
 from iris_viewer.engine.pipeline import _count_labels, _has_positive_labels
 from iris_viewer.io.loaders import (
-    discover_image_files,
+    SampleImageSource,
+    deduplicate_marker_names,
+    discover_sample_sources,
     load_existing_mask,
     load_multichannel_tiff,
     probe_channel_count,
+    probe_panel_metadata,
+    write_standardized_image_tiff,
 )
 from iris_viewer.widgets.config_dialogs import ViewerPanelConfigDialog
 from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
 
 
-def _discover_masks_safe(image_dir: Path, mask_root: Optional[Path] = None) -> tuple:
+def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
+    """Compute finite ``[1%, 99.9%]`` contrast limits for a sub-sampled channel."""
+    arr = np.asarray(small_chan, dtype=np.float64)
+    if arr.size == 0:
+        return [0.0, 1.0]
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return [0.0, 1.0]
+    lo = float(np.nanpercentile(finite, 1))
+    hi = float(np.nanpercentile(finite, 99.9))
+    if not np.isfinite(lo):
+        lo = 0.0
+    if not np.isfinite(hi) or lo >= hi:
+        hi = lo + 1.0
+    return [lo, hi]
+
+
+def _sample_channel_count(src: SampleImageSource) -> int:
+    """Return total source channel count for a discovered ``SampleImageSource``."""
+    channel_paths = getattr(src, "channel_paths", None)
+    if not getattr(src, "is_standardized", False) and channel_paths:
+        return len(channel_paths)
+    return int(probe_channel_count(src.primary_path))
+
+
+def _sample_needs_standardization(
+    src: SampleImageSource,
+    selected_indices: Optional[Sequence[int]],
+) -> bool:
+    """Return True if *src* is non-standardized or requires channel subsetting."""
+    if not getattr(src, "is_standardized", False):
+        return True
+    if selected_indices is None:
+        return False
+    n_ch = _sample_channel_count(src)
+    return [int(i) for i in selected_indices] != list(range(n_ch))
+
+
+def standardize_directory_samples(
+    sources: Dict[str, SampleImageSource],
+    selected_indices: Optional[Sequence[int]],
+    marker_names: Sequence[str],
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Path]:
+    """Ensure every sample has a standardized OME-TIFF without overwriting raw files.
+
+    - Converts non-standardized or channel-subsetted samples via ``write_standardized_image_tiff``
+    - Leaves already-standardized full-panel ``*_image.tiff`` files untouched
+    """
+    out_paths: Dict[str, Path] = {}
+    to_convert: List[tuple[str, SampleImageSource, Path, Optional[List[int]]]] = []
+    sel_list = [int(i) for i in selected_indices] if selected_indices is not None else None
+
+    for sample_name, src in sources.items():
+        if _sample_needs_standardization(src, sel_list):
+            if getattr(src, "is_standardized", False):
+                target_path = src.output_dir / f"{sample_name}_subset_image.tiff"
+            else:
+                target_path = src.standardized_image_path
+            to_convert.append((sample_name, src, target_path, sel_list))
+        else:
+            out_paths[sample_name] = src.primary_path
+
+    total = len(to_convert)
+    for idx, (sample_name, src, target_path, sel) in enumerate(to_convert):
+        if progress_callback is not None:
+            progress_callback(idx, total, sample_name)
+        written = write_standardized_image_tiff(
+            src,
+            target_path,
+            selected_indices=sel,
+            channel_names=list(marker_names),
+        )
+        out_paths[sample_name] = Path(written)
+
+    if progress_callback is not None and total > 0:
+        progress_callback(total, total, "")
+    return out_paths
+
+
+def _discover_masks_safe(
+    image_dir: Path,
+    mask_root: Optional[Path] = None,
+    sample_names: Optional[Sequence[str]] = None,
+) -> tuple:
     """Safely discover saved masks on disk via mask_store."""
     try:
         from iris_viewer.io.mask_store import (
@@ -38,8 +127,45 @@ def _discover_masks_safe(image_dir: Path, mask_root: Optional[Path] = None) -> t
     except ImportError:
         return Path(image_dir) / "iris_masks", {}
 
+    def _call_discover(root_dir: Optional[Path]) -> Dict[str, Dict[str, Path]]:
+        if sample_names is not None:
+            try:
+                return discover_saved_masks_in_directory(
+                    image_dir,
+                    mask_root=root_dir,
+                    sample_names=list(sample_names),
+                )
+            except TypeError:
+                pass
+        return discover_saved_masks_in_directory(image_dir, mask_root=root_dir)
+
     resolved_root = mask_root if mask_root is not None else get_default_mask_root(image_dir)
-    discovered = discover_saved_masks_in_directory(image_dir, mask_root=resolved_root)
+    discovered = _call_discover(resolved_root)
+
+    if mask_root is None:
+        resolved_abs = resolved_root.resolve()
+        has_iris_entries = resolved_root.is_dir() and any(
+            resolved_abs in Path(p).resolve().parents
+            for p_map in discovered.values()
+            for p in p_map.values()
+            if p is not None
+        )
+        if not has_iris_entries:
+            for sub_name in ("masks", "segmentation"):
+                cand_dir = Path(image_dir) / sub_name
+                if not cand_dir.is_dir():
+                    continue
+                alt = _call_discover(cand_dir)
+                cand_abs = cand_dir.resolve()
+                has_cand_entries = any(
+                    cand_abs in Path(p).resolve().parents
+                    for p_map in alt.values()
+                    for p in p_map.values()
+                    if p is not None
+                )
+                if has_cand_entries:
+                    return cand_dir, alt
+
     return resolved_root, discovered
 
 
@@ -58,7 +184,15 @@ def _load_sample_masks_safe(
     except ImportError:
         return {}
 
-    loaded = load_saved_sample_masks(image_dir, sample_name, mask_root=mask_root)
+    try:
+        loaded = load_saved_sample_masks(
+            image_dir,
+            sample_name,
+            mask_root=mask_root,
+            discovered_entries=saved_entries,
+        )
+    except TypeError:
+        loaded = load_saved_sample_masks(image_dir, sample_name, mask_root=mask_root)
     if saved_entries:
         for p_name, p_path in saved_entries.items():
             if p_name not in loaded and p_path is not None and Path(p_path).is_file():
@@ -104,35 +238,110 @@ class ImageService:
 
     # Directory & Sample Loading
 
-    def on_load_directory(self, dir_path: str) -> None:
-        """Discover images and prompt the user to assign marker channels."""
+    def on_load_directory(
+        self,
+        dir_path: str,
+        *,
+        selected_indices: Optional[Sequence[int]] = None,
+        markers_override: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Discover images, prompt for panel mapping/subsetting, and standardize."""
         ctx = self.ctx
         ctx.state.image_dir = Path(dir_path)
-        ctx.state.file_map = discover_image_files(ctx.state.image_dir)
+        sources = discover_sample_sources(ctx.state.image_dir)
+        ctx.state.sample_sources = sources
+        ctx.state.file_map = {name: src.primary_path for name, src in sources.items()}
 
         if not ctx.state.file_map:
             QMessageBox.warning(
-                ctx.control_widget, "No Images Found",
-                f"No TIFF images found in:\n{dir_path}\n\n"
-                "Expected files matching *_image.tiff or *.tiff / *.tif."
+                ctx.control_widget,
+                "No Images Found",
+                f"No supported TIFF images found in:\n{dir_path}\n\n"
+                "Expected *_image.tiff, *.ome.tiff, *.qptiff, *.tiff/*.tif, "
+                "or 1-channel-per-TIFF folders.",
             )
             return
 
-        sample_names = sorted(ctx.state.file_map.keys())
+        sample_names = sorted(sources.keys())
+        sel_indices: Optional[Sequence[int]] = selected_indices
+        already_loaded = bool(getattr(ctx.state, "_directory_loaded_once", False))
+        skip_dialog = (markers_override is not None) or (
+            bool(ctx.state.markers) and not already_loaded
+        )
 
-        # Only re-run the channel assignment dialog when markers are not yet set
-        if not ctx.state.markers:
-            first_path = ctx.state.file_map[sample_names[0]]
-            num_channels = probe_channel_count(first_path)
-            dialog = ViewerPanelConfigDialog(num_channels, parent=ctx.control_widget)
+        if markers_override is not None:
+            ctx.state.markers = deduplicate_marker_names(list(markers_override))
+        elif not skip_dialog:
+            meta = probe_panel_metadata(
+                sources[sample_names[0]], directory=ctx.state.image_dir
+            )
+            num_channels = int(meta.get("num_channels") or 1)
+            initial_markers = list(meta.get("channel_names") or [])
+            dialog = ViewerPanelConfigDialog(
+                num_channels,
+                parent=ctx.control_widget,
+                initial_markers=initial_markers,
+            )
             if not dialog.exec_():
                 QMessageBox.warning(
-                    ctx.control_widget, "Cancelled",
-                    "Channel assignment was cancelled.  No images loaded."
+                    ctx.control_widget,
+                    "Cancelled",
+                    "Channel assignment was cancelled.  No images loaded.",
                 )
                 return
 
-            ctx.state.markers = dialog.marker_panel
+            ctx.state.markers = list(dialog.marker_panel)
+            sel_indices = list(dialog.selected_channel_indices)
+
+        ctx.state._directory_loaded_once = True
+
+        needs_conversion = any(
+            _sample_needs_standardization(src, sel_indices) for src in sources.values()
+        )
+        progress_dlg = None
+        cw = getattr(ctx, "control_widget", None)
+        if needs_conversion and cw is not None and callable(getattr(cw, "isVisible", None)):
+            try:
+                if cw.isVisible():
+                    progress_dlg = QProgressDialog(
+                        "Standardizing multi-channel images...",
+                        "",
+                        0,
+                        len(sources),
+                        cw,
+                    )
+                    progress_dlg.setWindowTitle("IRIS — Standardizing Images")
+                    progress_dlg.setWindowModality(Qt.WindowModal)
+                    progress_dlg.setCancelButton(None)
+                    progress_dlg.setMinimumDuration(0)
+                    progress_dlg.show()
+                    QApplication.processEvents()
+            except Exception:
+                progress_dlg = None
+
+        def _on_std_progress(done: int, total: int, sample_name: str) -> None:
+            if progress_dlg is None:
+                return
+            progress_dlg.setMaximum(max(1, total))
+            progress_dlg.setValue(done)
+            if sample_name:
+                progress_dlg.setLabelText(
+                    f"Standardizing {sample_name} ({done + 1}/{total})..."
+                )
+            QApplication.processEvents()
+
+        try:
+            ctx.state.file_map = standardize_directory_samples(
+                sources,
+                sel_indices,
+                ctx.state.markers,
+                progress_callback=_on_std_progress if progress_dlg is not None else None,
+            )
+        finally:
+            if progress_dlg is not None:
+                progress_dlg.close()
+        ctx.state.sample_sources = sources
+
         if ctx.state.markers:
             if hasattr(ctx, "segmentation_panel") and hasattr(
                 ctx.segmentation_panel, "update_channel_dropdowns"
@@ -153,7 +362,10 @@ class ImageService:
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             ctx.segmentation_panel.sync_sample_scope(sample_names, active_samples=sample_names[:1])
 
-        mask_root, discovered_masks = _discover_masks_safe(ctx.state.image_dir)
+        mask_root, discovered_masks = _discover_masks_safe(
+            ctx.state.image_dir,
+            sample_names=sample_names,
+        )
         if hasattr(ctx.state, "saved_masks_dir"):
             ctx.state.saved_masks_dir = mask_root
         if hasattr(ctx.state, "saved_mask_index"):
@@ -273,11 +485,7 @@ class ImageService:
             if hasattr(small_chan, 'compute'):
                 small_chan = small_chan.compute()
 
-            lo = float(np.percentile(small_chan, 1))
-            hi = float(np.percentile(small_chan, 99.9))
-            if lo >= hi:
-                hi = lo + 1.0
-            clims = [lo, hi]
+            clims = compute_channel_contrast_limits(small_chan)
             ctx.state.channel_contrast_limits[marker] = clims
 
             cname = self.get_marker_color(marker)
@@ -337,6 +545,10 @@ class ImageService:
         # Auto-load companion mask if it exists alongside the image
         img_path = ctx.state.file_map[sample_name]
         mask_path = img_path.with_name(f"{sample_name}_mask.tiff")
+        if not mask_path.exists():
+            alt_mask_path = img_path.with_name(f"{sample_name}_mask.tif")
+            if alt_mask_path.exists():
+                mask_path = alt_mask_path
         if mask_path.exists():
             self.load_and_display_mask(mask_path, sample_name, scale_val)
 
@@ -512,13 +724,16 @@ class ImageService:
         sample_dir = Path(saved_root) / sample_name if saved_root is not None else None
         image_dir = getattr(ctx.state, "image_dir", None) or img_path.parent
         default_sample_dir = Path(image_dir) / "iris_masks" / sample_name
-        seg_mask_companion = img_path.with_name(f"{sample_name}_segmentation_mask.tiff")
+        seg_mask_companion = any(
+            img_path.with_name(f"{sample_name}{sfx}").is_file()
+            for sfx in ("_segmentation_mask.tiff", "_segmentation_mask.tif")
+        )
 
         has_saved = (
             sample_name in saved_idx
             or (sample_dir is not None and sample_dir.is_dir())
             or default_sample_dir.is_dir()
-            or seg_mask_companion.is_file()
+            or seg_mask_companion
         )
         if not has_saved:
             return

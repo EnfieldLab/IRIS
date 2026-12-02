@@ -194,6 +194,10 @@ class SegmentationBackend(ABC):
         arr = np.asarray(channel, dtype=np.float32)
         if arr.size == 0:
             return arr
+        if not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(
+                np.float32, copy=False
+            )
 
         if gaussian_sigma is not None and float(gaussian_sigma) > 0.0:
             from scipy.ndimage import gaussian_filter

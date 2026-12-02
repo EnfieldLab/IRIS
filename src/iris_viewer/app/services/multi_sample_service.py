@@ -22,6 +22,7 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.annotation_service import AnnotationService
 from iris_viewer.app.services.color_service import ColorService
+from iris_viewer.app.services.image_service import compute_channel_contrast_limits
 from iris_viewer.core.layers import get_layer_base_name, get_layer_sample_name, get_layer_type
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
@@ -527,11 +528,7 @@ class MultiSampleService:
                         small_chan = chan[::step_h, ::step_w]
                         if hasattr(small_chan, "compute"):
                             small_chan = small_chan.compute()
-                        lo = float(np.percentile(small_chan, 1))
-                        hi = float(np.percentile(small_chan, 99.9))
-                        if lo >= hi:
-                            hi = lo + 1.0
-                        img_data.append((m, chan, [lo, hi]))
+                        img_data.append((m, chan, compute_channel_contrast_limits(small_chan)))
 
                 # Masks (iris_masks + companion <sample>_mask.tiff + artifact QC masks/annotations)
                 (
@@ -627,6 +624,10 @@ class MultiSampleService:
         """Load iris_masks pipelines, companion ``_mask.tiff``, and Artifact QC data for *sample_name*."""
         base_dir = Path(image_dir) if image_dir is not None else img_path.parent
         mask_path = img_path.parent / f"{sample_name}_mask.tiff"
+        if not mask_path.exists():
+            alt_tif = img_path.parent / f"{sample_name}_mask.tif"
+            if alt_tif.exists():
+                mask_path = alt_tif
         named_pipelines: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
         store_saved_mask: Optional[Dict[str, Optional[np.ndarray]]] = None
         excl_mask: Optional[np.ndarray] = None
@@ -743,7 +744,9 @@ class MultiSampleService:
 
         companion_entry: Optional[Dict[str, Optional[np.ndarray]]] = None
         if mask_path.exists():
-            mask_raw = tifffile.imread(str(mask_path)).astype(np.uint32)
+            mask_raw = load_existing_mask(mask_path)
+            if mask_raw is None:
+                mask_raw = tifffile.imread(str(mask_path)).astype(np.uint32)
             if mask_raw.ndim == 2:
                 companion_entry = {"nuclear": mask_raw, "cytoplasm": None}
             else:
@@ -754,17 +757,19 @@ class MultiSampleService:
         elif store_saved_mask is not None:
             companion_entry = store_saved_mask
         else:
-            seg_mask_path = img_path.with_name(f"{sample_name}_segmentation_mask.tiff")
-            if seg_mask_path.exists():
-                arr = load_existing_mask(seg_mask_path)
-                if arr is not None:
-                    if arr.ndim == 2:
-                        companion_entry = {"nuclear": arr, "cytoplasm": None}
-                    else:
-                        companion_entry = {
-                            "nuclear": arr[0],
-                            "cytoplasm": arr[1] if arr.shape[0] > 1 else None,
-                        }
+            for sfx in ("_segmentation_mask.tiff", "_segmentation_mask.tif"):
+                seg_mask_path = img_path.with_name(f"{sample_name}{sfx}")
+                if seg_mask_path.exists():
+                    arr = load_existing_mask(seg_mask_path)
+                    if arr is not None:
+                        if arr.ndim == 2:
+                            companion_entry = {"nuclear": arr, "cytoplasm": None}
+                        else:
+                            companion_entry = {
+                                "nuclear": arr[0],
+                                "cytoplasm": arr[1] if arr.shape[0] > 1 else None,
+                            }
+                    break
 
         merged_pipelines: Dict[str, Dict[str, Optional[np.ndarray]]] = dict(named_pipelines)
         if companion_entry is not None:

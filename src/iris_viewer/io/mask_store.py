@@ -25,7 +25,11 @@ from iris_viewer.engine.artifact_qc import (
     normalize_qc_class_name,
 )
 from iris_viewer.io.exporters import export_segmentation_mask
-from iris_viewer.io.loaders import load_existing_mask
+from iris_viewer.io.loaders import (
+    _is_ignored_artifact,
+    discover_image_files,
+    load_existing_mask,
+)
 
 DEFAULT_MASK_SUBDIR = "iris_masks"
 EXCLUSION_MASK_FILENAME = "exclusion_mask.tiff"
@@ -37,6 +41,28 @@ _IGNORED_MASK_FILENAMES = (
     "exclusion_mask.tif",
     ANNOTATED_REGIONS_MASK_FILENAME,
     "annotated_regions_mask.tif",
+)
+_EXTERNAL_MASK_SUFFIXES = (
+    "_image_segmentation_mask.tiff",
+    "_image_segmentation_mask.tif",
+    "_segmentation_mask.tiff",
+    "_segmentation_mask.tif",
+    "_image_whole_cell.tiff",
+    "_image_whole_cell.tif",
+    "_whole_cell.tiff",
+    "_whole_cell.tif",
+    "_image_cell_mask.tiff",
+    "_image_cell_mask.tif",
+    "_cell_mask.tiff",
+    "_cell_mask.tif",
+    "_image_mask.tiff",
+    "_image_mask.tif",
+    "_mask.tiff",
+    "_mask.tif",
+    ".ome.tiff",
+    ".ome.tif",
+    ".tiff",
+    ".tif",
 )
 
 _MANIFEST_LOCK = threading.Lock()
@@ -92,6 +118,79 @@ def _strip_unindexed_mask_suffix(filename: str) -> Optional[str]:
             stem = filename[: -len(suffix)]
             return stem or "Saved Mask"
     return None
+
+
+def _is_external_mask_root(
+    image_dir: Optional[Path],
+    mask_root: Optional[Path],
+) -> bool:
+    """Return True when *mask_root* is an external mask directory distinct from *image_dir*."""
+    if mask_root is None:
+        return False
+    mr = Path(mask_root)
+    if mr.name == DEFAULT_MASK_SUBDIR or not mr.is_dir():
+        return False
+    if image_dir is not None:
+        try:
+            if mr.resolve() == Path(image_dir).resolve():
+                return False
+        except OSError:
+            if mr == Path(image_dir):
+                return False
+    return True
+
+
+def _strip_external_mask_stem(filename: str) -> Optional[str]:
+    """Extract sample stem from an external mask filename (``*_whole_cell``, ``*_cell_mask``, etc.)."""
+    lower = filename.lower()
+    if lower in _IGNORED_MASK_FILENAMES:
+        return None
+    for suffix in _EXTERNAL_MASK_SUFFIXES:
+        if lower.endswith(suffix):
+            stem = filename[: -len(suffix)]
+            if stem.endswith("_image"):
+                stem = stem[: -len("_image")]
+            return stem or None
+    return None
+
+
+def _is_duplicate_companion_file(
+    cand: Path,
+    manifest: Dict[str, Any],
+    indexed_paths: Sequence[Path],
+) -> bool:
+    """Return True when companion *cand* duplicates manifest ``companion_mask`` or a pipeline file."""
+    if not indexed_paths or not cand.is_file():
+        return False
+
+    try:
+        cand_size = int(cand.stat().st_size)
+    except OSError:
+        cand_size = None
+
+    comp_meta = manifest.get("companion_mask")
+    if isinstance(comp_meta, dict):
+        meta_path = comp_meta.get("path")
+        meta_file = comp_meta.get("file")
+        meta_size = comp_meta.get("size_bytes")
+        size_matches = meta_size is None or (cand_size is not None and cand_size == int(meta_size))
+        if meta_path:
+            try:
+                if Path(meta_path).resolve() == cand.resolve() and size_matches:
+                    return True
+            except OSError:
+                pass
+        if meta_file and cand.name == meta_file and size_matches:
+            return True
+
+    if cand_size is not None:
+        for p in indexed_paths:
+            try:
+                if p.is_file() and int(p.stat().st_size) == cand_size:
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def _read_manifest_dict(manifest_path: Path) -> Dict[str, Any]:
@@ -268,16 +367,87 @@ def save_pipeline_mask_for_sample(
     return out_path
 
 
-def _scan_sample_subdir(sample_dir: Path) -> Optional[tuple[str, Dict[str, Path]]]:
+def save_companion_sample_mask(
+    output_dir: Path,
+    sample_name: str,
+    nuclear_mask: Optional[np.ndarray],
+    cytoplasm_mask: Optional[np.ndarray] = None,
+    mask_root: Optional[Path] = None,
+    source_pipeline: Optional[str] = None,
+) -> Optional[Path]:
+    """Write ``<output_dir>/<sample_name>_mask.tiff`` and optionally record manifest metadata."""
+    if nuclear_mask is None and cytoplasm_mask is None:
+        return None
+
+    nuc_arr = np.asarray(nuclear_mask, dtype=np.uint32) if nuclear_mask is not None else None
+    cyto_arr = np.asarray(cytoplasm_mask, dtype=np.uint32) if cytoplasm_mask is not None else None
+    if nuc_arr is not None and nuc_arr.ndim == 3 and nuc_arr.shape[0] == 1:
+        nuc_arr = nuc_arr[0]
+    if cyto_arr is not None and cyto_arr.ndim == 3 and cyto_arr.shape[0] == 1:
+        cyto_arr = cyto_arr[0]
+
+    has_nuc = nuc_arr is not None and nuc_arr.size > 0 and bool(np.any(nuc_arr > 0))
+    has_cyto = cyto_arr is not None and cyto_arr.size > 0 and bool(np.any(cyto_arr > 0))
+
+    if not has_nuc and has_cyto:
+        primary = cyto_arr
+        secondary = None
+    elif nuc_arr is not None:
+        primary = nuc_arr
+        secondary = cyto_arr if has_cyto else None
+    else:
+        primary = cyto_arr
+        secondary = None
+
+    assert primary is not None
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{sample_name}_mask.tiff"
+    export_segmentation_mask(out_path, primary, secondary)
+
+    if mask_root is not None:
+        sample_dir = Path(mask_root) / str(sample_name)
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = sample_dir / "manifest.json"
+        size_bytes = out_path.stat().st_size if out_path.is_file() else 0
+        with _MANIFEST_LOCK:
+            manifest = _read_manifest_dict(manifest_path)
+            manifest["sample_name"] = str(sample_name)
+            manifest["companion_mask"] = {
+                "file": out_path.name,
+                "path": str(out_path),
+                "size_bytes": int(size_bytes),
+                "source_pipeline": str(source_pipeline) if source_pipeline else None,
+                "has_nuclear": bool(has_nuc),
+                "has_cytoplasm": bool(has_cyto),
+            }
+            _atomic_write_json(manifest_path, manifest)
+
+    return out_path
+
+
+def _scan_sample_subdir(
+    sample_dir: Path,
+    *,
+    external_mode: bool = False,
+    sample_lookup: Optional[Dict[str, str]] = None,
+) -> Optional[tuple[str, Dict[str, Path], Dict[str, Any], List[Path]]]:
     """Index a single sample mask directory without loading pixel data."""
-    if not sample_dir.is_dir() or sample_dir.name.startswith("."):
+    if not sample_dir.is_dir() or _is_ignored_artifact(sample_dir):
         return None
 
     manifest_path = sample_dir / "manifest.json"
     manifest = _read_manifest_dict(manifest_path)
     sample_name = str(manifest.get("sample_name") or sample_dir.name)
+    if external_mode and sample_lookup:
+        canonical = sample_lookup.get(sample_name.lower())
+        if canonical is not None:
+            sample_name = canonical
+        elif not manifest:
+            return None
 
     entries: Dict[str, Path] = {}
+    indexed_paths: List[Path] = []
     indexed_resolved: set[Path] = set()
 
     pipelines = manifest.get("pipelines")
@@ -291,25 +461,59 @@ def _scan_sample_subdir(sample_dir: Path) -> Optional[tuple[str, Dict[str, Path]
             cand = sample_dir / str(rel_file)
             if cand.is_file():
                 entries[str(pipeline_name)] = cand
+                indexed_paths.append(cand)
                 indexed_resolved.add(cand.resolve())
 
+    unindexed_tiffs: List[Path] = []
     for cand in sorted(sample_dir.iterdir()):
-        if not cand.is_file():
+        if not cand.is_file() or _is_ignored_artifact(cand):
             continue
         if cand.resolve() in indexed_resolved:
             continue
         p_name = _strip_unindexed_mask_suffix(cand.name)
         if p_name is not None:
+            if external_mode:
+                ext_stem = _strip_external_mask_stem(cand.name)
+                if ext_stem and ext_stem.lower() == sample_name.lower():
+                    entries.setdefault("Saved Mask", cand)
+                    continue
             entries.setdefault(p_name, cand)
+            continue
+        if (
+            external_mode
+            and cand.name.lower() not in _IGNORED_MASK_FILENAMES
+            and cand.suffix.lower() in (".tiff", ".tif")
+        ):
+            unindexed_tiffs.append(cand)
+
+    if external_mode and unindexed_tiffs:
+        generic_stems = {
+            sample_name.lower(),
+            f"{sample_name.lower()}_whole_cell",
+            f"{sample_name.lower()}_cell_mask",
+            f"{sample_name.lower()}_mask",
+            "whole_cell",
+            "cell_mask",
+            "mask",
+        }
+        for cand in unindexed_tiffs:
+            stem_lower = cand.stem.lower()
+            if (stem_lower in generic_stems or len(unindexed_tiffs) == 1) and (
+                "Saved Mask" not in entries
+            ):
+                entries["Saved Mask"] = cand
+            else:
+                entries.setdefault(cand.stem or "Saved Mask", cand)
 
     if not entries:
         return None
-    return sample_name, entries
+    return sample_name, entries, manifest, indexed_paths
 
 
 def discover_saved_masks_in_directory(
-    image_dir: Path,
+    image_dir: Optional[Path],
     mask_root: Optional[Path] = None,
+    sample_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Dict[str, Path]]:
     """Discover saved per-sample masks without reading any TIFF pixel arrays."""
     discovered: Dict[str, Dict[str, Path]] = {}
@@ -319,13 +523,71 @@ def discover_saved_masks_in_directory(
         if mask_root is not None
         else (get_default_mask_root(img_dir) if img_dir is not None else None)
     )
+    sample_list = [str(s) for s in sample_names] if sample_names else []
+    sample_set = set(sample_list)
+    sample_lookup = {s.lower(): s for s in sample_list}
+    is_external = _is_external_mask_root(img_dir, root)
+    manifest_info_by_sample: Dict[str, Tuple[Dict[str, Any], List[Path]]] = {}
 
     if root is not None and root.is_dir():
         for subdir in sorted(root.iterdir()):
-            scanned = _scan_sample_subdir(subdir)
+            scanned = _scan_sample_subdir(
+                subdir,
+                external_mode=is_external,
+                sample_lookup=sample_lookup if sample_list else None,
+            )
             if scanned is not None:
-                sn, entries = scanned
+                sn, entries, man, idx_paths = scanned
                 discovered.setdefault(sn, {}).update(entries)
+                if idx_paths:
+                    manifest_info_by_sample[sn] = (man, idx_paths)
+
+    if is_external and root is not None and root.is_dir():
+        def _ext_rank(path: Path) -> tuple[int, str]:
+            lower = path.name.lower()
+            for idx, sfx in enumerate(_EXTERNAL_MASK_SUFFIXES):
+                if lower.endswith(sfx):
+                    return idx, lower
+            return len(_EXTERNAL_MASK_SUFFIXES), lower
+
+        ext_tiffs = sorted(
+            [
+                cand
+                for cand in root.iterdir()
+                if cand.is_file()
+                and not _is_ignored_artifact(cand)
+                and cand.name.lower() not in _IGNORED_MASK_FILENAMES
+                and cand.suffix.lower() in (".tiff", ".tif")
+            ],
+            key=_ext_rank,
+        )
+        for cand in ext_tiffs:
+            stem = _strip_external_mask_stem(cand.name)
+            if not stem:
+                continue
+            if sample_list:
+                if stem in sample_set:
+                    sn = stem
+                elif stem.lower() in sample_lookup:
+                    sn = sample_lookup[stem.lower()]
+                else:
+                    continue
+            else:
+                sn = stem
+            discovered.setdefault(sn, {}).setdefault("Saved Mask", cand)
+
+        if len(ext_tiffs) == 1:
+            if len(sample_list) == 1 and sample_list[0] not in discovered:
+                discovered[sample_list[0]] = {"Saved Mask": ext_tiffs[0]}
+            elif (
+                not sample_list
+                and not discovered
+                and img_dir is not None
+                and img_dir.is_dir()
+            ):
+                img_keys = list(discover_image_files(img_dir).keys())
+                if len(img_keys) == 1:
+                    discovered[img_keys[0]] = {"Saved Mask": ext_tiffs[0]}
 
     # Support pointing Load Saved Masks directly at an iris_masks root folder.
     if mask_root is None and img_dir is not None and img_dir.is_dir():
@@ -335,14 +597,20 @@ def discover_saved_masks_in_directory(
             if (subdir / "manifest.json").is_file():
                 scanned = _scan_sample_subdir(subdir)
                 if scanned is not None:
-                    sn, entries = scanned
+                    sn, entries, man, idx_paths = scanned
                     discovered.setdefault(sn, {}).update(entries)
+                    if idx_paths:
+                        manifest_info_by_sample[sn] = (man, idx_paths)
 
-    if img_dir is not None and img_dir.is_dir():
+    if not is_external and img_dir is not None and img_dir.is_dir():
         companion_mask_files: List[Path] = []
         companion_seg_files: List[Path] = []
         for cand in sorted(img_dir.iterdir()):
-            if not cand.is_file() or cand.name.lower() in _IGNORED_MASK_FILENAMES:
+            if (
+                not cand.is_file()
+                or _is_ignored_artifact(cand)
+                or cand.name.lower() in _IGNORED_MASK_FILENAMES
+            ):
                 continue
             if cand.name.endswith(("_segmentation_mask.tiff", "_segmentation_mask.tif")):
                 companion_seg_files.append(cand)
@@ -351,8 +619,20 @@ def discover_saved_masks_in_directory(
 
         for cand in companion_mask_files + companion_seg_files:
             sn = _strip_companion_suffix(cand.name)
-            if sn:
-                discovered.setdefault(sn, {}).setdefault("Saved Mask", cand)
+            if not sn:
+                continue
+            if sample_list:
+                if sn in sample_set:
+                    pass
+                elif sn.lower() in sample_lookup:
+                    sn = sample_lookup[sn.lower()]
+                else:
+                    continue
+            if sn in manifest_info_by_sample:
+                man, idx_paths = manifest_info_by_sample[sn]
+                if _is_duplicate_companion_file(cand, man, idx_paths):
+                    continue
+            discovered.setdefault(sn, {}).setdefault("Saved Mask", cand)
 
     return discovered
 
@@ -383,11 +663,13 @@ def load_saved_sample_masks(
     sample_name: str,
     mask_root: Optional[Path] = None,
     pipeline_names: Optional[List[str]] = None,
+    discovered_entries: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, Dict[str, Optional[np.ndarray]]]:
-    """Load saved pipeline masks (or companion TIFF fallback) for *sample_name*."""
+    """Load saved pipeline masks (or companion/external TIFF fallback) for *sample_name*."""
     results: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
     img_dir = Path(image_dir) if image_dir is not None else None
     requested = set(pipeline_names) if pipeline_names is not None else None
+    is_external = _is_external_mask_root(img_dir, mask_root)
 
     candidate_roots = _resolve_candidate_roots(img_dir, mask_root)
 
@@ -395,16 +677,32 @@ def load_saved_sample_masks(
     manifest: Dict[str, Any] = {}
     for root in candidate_roots:
         cand_dir = root / str(sample_name)
+        if not cand_dir.is_dir() and is_external and root.is_dir():
+            for sub in sorted(root.iterdir()):
+                if sub.is_dir() and sub.name.lower() == str(sample_name).lower():
+                    cand_dir = sub
+                    break
         if cand_dir.is_dir():
             cand_manifest = _read_manifest_dict(cand_dir / "manifest.json")
-            if cand_manifest or any(
-                f.is_file() and _strip_unindexed_mask_suffix(f.name) is not None
+            has_tiffs = any(
+                f.is_file()
+                and not _is_ignored_artifact(f)
+                and (
+                    _strip_unindexed_mask_suffix(f.name) is not None
+                    or (
+                        is_external
+                        and f.name.lower() not in _IGNORED_MASK_FILENAMES
+                        and f.suffix.lower() in (".tiff", ".tif")
+                    )
+                )
                 for f in cand_dir.iterdir()
-            ):
+            )
+            if cand_manifest or has_tiffs:
                 sample_dir = cand_dir
                 manifest = cand_manifest
                 break
 
+    indexed_paths: List[Path] = []
     if sample_dir is not None:
         indexed_resolved: set[Path] = set()
         pipelines = manifest.get("pipelines")
@@ -417,6 +715,7 @@ def load_saved_sample_masks(
                     continue
                 cand = sample_dir / str(rel_file)
                 if cand.is_file():
+                    indexed_paths.append(cand)
                     indexed_resolved.add(cand.resolve())
                 if requested is not None and p_name not in requested:
                     continue
@@ -429,19 +728,117 @@ def load_saved_sample_masks(
                     if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
                         results[str(p_name)] = loaded
 
+        ext_subdir_tiffs: List[Path] = []
         for cand in sorted(sample_dir.iterdir()):
-            if not cand.is_file() or cand.resolve() in indexed_resolved:
+            if not cand.is_file() or _is_ignored_artifact(cand):
+                continue
+            if cand.resolve() in indexed_resolved:
                 continue
             p_name = _strip_unindexed_mask_suffix(cand.name)
-            if p_name is None or p_name in results:
+            if p_name is not None:
+                if is_external:
+                    ext_stem = _strip_external_mask_stem(cand.name)
+                    if ext_stem and ext_stem.lower() == str(sample_name).lower():
+                        p_name = "Saved Mask"
+                if p_name in results or (requested is not None and p_name not in requested):
+                    continue
+                loaded = load_saved_pipeline_mask(cand)
+                if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
+                    results[p_name] = loaded
                 continue
+            if (
+                is_external
+                and cand.name.lower() not in _IGNORED_MASK_FILENAMES
+                and cand.suffix.lower() in (".tiff", ".tif")
+            ):
+                ext_subdir_tiffs.append(cand)
+
+        if is_external and ext_subdir_tiffs:
+            generic_stems = {
+                str(sample_name).lower(),
+                f"{str(sample_name).lower()}_whole_cell",
+                f"{str(sample_name).lower()}_cell_mask",
+                f"{str(sample_name).lower()}_mask",
+                "whole_cell",
+                "cell_mask",
+                "mask",
+            }
+            for cand in ext_subdir_tiffs:
+                if (cand.stem.lower() in generic_stems or len(ext_subdir_tiffs) == 1) and (
+                    "Saved Mask" not in results
+                ):
+                    p_name = "Saved Mask"
+                else:
+                    p_name = cand.stem or "Saved Mask"
+                if p_name in results or (requested is not None and p_name not in requested):
+                    continue
+                loaded = load_saved_pipeline_mask(cand)
+                if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
+                    results[p_name] = loaded
+
+    if is_external and mask_root is not None and "Saved Mask" not in results and (
+        requested is None or "Saved Mask" in requested
+    ):
+        mr = Path(mask_root)
+        exact_ext_candidates = [
+            mr / f"{sample_name}_mask.tiff",
+            mr / f"{sample_name}_mask.tif",
+            mr / f"{sample_name}_image_mask.tiff",
+            mr / f"{sample_name}_image_mask.tif",
+            mr / f"{sample_name}_segmentation_mask.tiff",
+            mr / f"{sample_name}_segmentation_mask.tif",
+            mr / f"{sample_name}_image_segmentation_mask.tiff",
+            mr / f"{sample_name}_image_segmentation_mask.tif",
+            mr / f"{sample_name}_whole_cell.tiff",
+            mr / f"{sample_name}_whole_cell.tif",
+            mr / f"{sample_name}_image_whole_cell.tiff",
+            mr / f"{sample_name}_image_whole_cell.tif",
+            mr / f"{sample_name}_cell_mask.tiff",
+            mr / f"{sample_name}_cell_mask.tif",
+            mr / f"{sample_name}_image_cell_mask.tiff",
+            mr / f"{sample_name}_image_cell_mask.tif",
+            mr / f"{sample_name}.ome.tiff",
+            mr / f"{sample_name}.ome.tif",
+            mr / f"{sample_name}.tiff",
+            mr / f"{sample_name}.tif",
+        ]
+        matched_ext: Optional[Path] = next((c for c in exact_ext_candidates if c.is_file()), None)
+        if matched_ext is None and mr.is_dir():
+            ext_tiffs = [
+                cand
+                for cand in sorted(mr.iterdir())
+                if cand.is_file()
+                and not _is_ignored_artifact(cand)
+                and cand.name.lower() not in _IGNORED_MASK_FILENAMES
+                and cand.suffix.lower() in (".tiff", ".tif")
+            ]
+            for cand in ext_tiffs:
+                stem = _strip_external_mask_stem(cand.name)
+                if stem and stem.lower() == str(sample_name).lower():
+                    matched_ext = cand
+                    break
+            if (
+                matched_ext is None
+                and len(ext_tiffs) == 1
+                and not discovered_entries
+                and (img_dir is None or not img_dir.is_dir() or len(discover_image_files(img_dir)) <= 1)
+            ):
+                matched_ext = ext_tiffs[0]
+        if matched_ext is not None:
+            loaded = load_saved_pipeline_mask(matched_ext)
+            if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
+                results["Saved Mask"] = loaded
+
+    if isinstance(discovered_entries, dict):
+        for p_name, p_path in discovered_entries.items():
             if requested is not None and p_name not in requested:
                 continue
-            loaded = load_saved_pipeline_mask(cand)
-            if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
-                results[p_name] = loaded
+            if p_name not in results and p_path is not None and Path(p_path).is_file():
+                loaded = load_saved_pipeline_mask(Path(p_path))
+                if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
+                    results[str(p_name)] = loaded
 
-    if img_dir is not None and img_dir.is_dir():
+    if not is_external and img_dir is not None and img_dir.is_dir():
         if "Saved Mask" not in results and (requested is None or "Saved Mask" in requested):
             companion_candidates = [
                 img_dir / f"{sample_name}_mask.tiff",
@@ -455,6 +852,8 @@ def load_saved_sample_masks(
             ]
             for cand in companion_candidates:
                 if cand.is_file():
+                    if _is_duplicate_companion_file(cand, manifest, indexed_paths):
+                        break
                     loaded = load_saved_pipeline_mask(cand)
                     if loaded["nuclear"] is not None or loaded["cytoplasm"] is not None:
                         results["Saved Mask"] = loaded

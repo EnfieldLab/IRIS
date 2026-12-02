@@ -94,6 +94,7 @@ from iris_viewer.io.mask_store import (
     load_saved_pipeline_mask,
     load_saved_sample_masks,
     save_annotated_regions_mask_for_sample,
+    save_companion_sample_mask,
     save_exclusion_mask_for_sample,
     save_pipeline_mask_for_sample,
     save_region_annotations_for_sample,
@@ -273,9 +274,11 @@ class ViewerController:
         orig_load_dir = getattr(self.image_svc, "on_load_directory", None)
         if callable(orig_load_dir):
 
-            def _wrapped_on_load_directory(dir_path: str) -> None:
+            def _wrapped_on_load_directory(
+                dir_path: str, *args: Any, **kwargs: Any
+            ) -> None:
                 self._on_directory_loaded_artifact_qc(dir_path)
-                orig_load_dir(dir_path)
+                orig_load_dir(dir_path, *args, **kwargs)
 
             self.image_svc.on_load_directory = _wrapped_on_load_directory
 
@@ -462,6 +465,8 @@ class ViewerController:
         cw.sampleSelected.connect(lambda _s: self._sync_downstream_panels())
         cw.loadExistingMaskTriggered.connect(self.image_svc.on_load_existing_mask)
         cw.loadExistingMaskTriggered.connect(lambda _p: self._sync_segmentation_sources())
+        if hasattr(cw, "loadMaskDirectoryTriggered"):
+            cw.loadMaskDirectoryTriggered.connect(self._on_load_saved_masks_requested)
         cw.loadChannelColorTriggered.connect(self._load_colors_smart)
         cw.loadCellTypeColorTriggered.connect(self.color_svc.load_celltype_colors)
         cw.scaleFactorChanged.connect(self.image_svc.update_scale)
@@ -1701,19 +1706,62 @@ class ViewerController:
             self.state.saved_mask_index.setdefault(sample_name, {})[group_name] = saved_p
         return saved_p
 
+    def _sync_companion_mask_on_disk(
+        self,
+        sample_name: Optional[str],
+        nuc: Optional[np.ndarray],
+        cyto: Optional[np.ndarray],
+        *,
+        source_pipeline: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Mirror active masks to ``<sample_name>_mask.tiff`` alongside the sample image."""
+        if not sample_name or (nuc is None and cyto is None):
+            return None
+        file_map = getattr(self.state, "file_map", None) or {}
+        img_entry = file_map.get(sample_name)
+        if img_entry is None:
+            return None
+        img_path = Path(
+            img_entry.primary_path if hasattr(img_entry, "primary_path") else img_entry
+        )
+        if not img_path.parent.is_dir():
+            return None
+        save_to_disk = ViewerController._should_persist_masks_to_disk(self, sample_name)
+        mask_root = (
+            ViewerController._resolve_mask_root(self, sample_name)
+            if save_to_disk
+            else None
+        )
+        return save_companion_sample_mask(
+            img_path.parent,
+            sample_name,
+            nuc,
+            cyto,
+            mask_root=mask_root,
+            source_pipeline=source_pipeline,
+        )
+
     def _on_curation_state_changed(self) -> None:
-        """Persist Final Curated Mask to disk when disk mask storage is active."""
+        """Persist Final Curated Mask to disk and sync companion ``<sample>_mask.tiff``."""
         cur_sample = getattr(self.state, "current_sample_name", None)
         if not cur_sample or FINAL_CURATED_MASK_NAME not in self.state.segmentation_results:
             return
-        if not self._should_persist_masks_to_disk(cur_sample):
-            return
         entry = self.state.segmentation_results[FINAL_CURATED_MASK_NAME]
-        self._persist_pipeline_mask_to_disk(
+        nuc = entry.get("nuclear")
+        cyto = entry.get("cytoplasm")
+        if ViewerController._should_persist_masks_to_disk(self, cur_sample):
+            self._persist_pipeline_mask_to_disk(
+                cur_sample,
+                FINAL_CURATED_MASK_NAME,
+                nuc,
+                cyto,
+            )
+        ViewerController._sync_companion_mask_on_disk(
+            self,
             cur_sample,
-            FINAL_CURATED_MASK_NAME,
-            entry.get("nuclear"),
-            entry.get("cytoplasm"),
+            nuc,
+            cyto,
+            source_pipeline=FINAL_CURATED_MASK_NAME,
         )
 
     def _load_saved_masks_into_sample(
@@ -1729,8 +1777,13 @@ class ViewerController:
         if img_dir is None and sample_name in getattr(self.state, "file_map", {}):
             img_dir = Path(self.state.file_map[sample_name]).parent
         mask_root = getattr(self.state, "saved_masks_dir", None)
-        loaded = load_saved_sample_masks(img_dir, sample_name, mask_root=mask_root)
         sample_entries = getattr(self.state, "saved_mask_index", {}).get(sample_name, {})
+        loaded = load_saved_sample_masks(
+            img_dir,
+            sample_name,
+            mask_root=mask_root,
+            discovered_entries=sample_entries if isinstance(sample_entries, dict) else None,
+        )
         if isinstance(sample_entries, dict):
             for p_name, p_path in sample_entries.items():
                 if p_name not in loaded and p_path is not None and Path(p_path).is_file():
@@ -1818,23 +1871,40 @@ class ViewerController:
         if not folder.is_dir():
             return
 
+        state_img_dir = getattr(self.state, "image_dir", None)
+        if state_img_dir is None:
+            file_map = getattr(self.state, "file_map", None) or {}
+            if file_map:
+                first_img = next(iter(file_map.values()))
+                state_img_dir = Path(
+                    first_img.primary_path if hasattr(first_img, "primary_path") else first_img
+                ).parent
+
         if (folder / DEFAULT_MASK_SUBDIR).is_dir():
             mask_root = get_default_mask_root(folder)
             scan_img_dir = folder
         else:
             has_sub_masks = any(
                 p.is_dir()
-                and ((p / "manifest.json").is_file() or any(p.glob("*_mask.tiff")))
+                and (
+                    (p / "manifest.json").is_file()
+                    or any(p.glob("*_mask.tiff"))
+                    or any(p.glob("*_mask.tif"))
+                )
                 for p in folder.iterdir()
             )
+            mask_root = folder
             if has_sub_masks or folder.name == DEFAULT_MASK_SUBDIR:
-                mask_root = folder
-                scan_img_dir = getattr(self.state, "image_dir", None) or folder.parent
+                scan_img_dir = state_img_dir or folder.parent
             else:
-                mask_root = folder
-                scan_img_dir = folder
+                scan_img_dir = state_img_dir or folder
 
-        discovered = discover_saved_masks_in_directory(scan_img_dir, mask_root=mask_root)
+        known_samples = sorted(getattr(self.state, "file_map", {}).keys())
+        discovered = discover_saved_masks_in_directory(
+            scan_img_dir,
+            mask_root=mask_root,
+            sample_names=known_samples or None,
+        )
         self.state.saved_masks_dir = mask_root
         self.state.saved_mask_index.clear()
         self.state.saved_mask_index.update(discovered)
@@ -1887,6 +1957,18 @@ class ViewerController:
             dp.update_available_samples(qc_samples, active_sample=active_qc)
 
         self._sync_segmentation_sources()
+        if cur_sample and cur_sample in discovered:
+            nuc_act, cyto_act = self.state.get_active_masks()
+            primary_act = (
+                nuc_act
+                if _has_positive_labels(nuc_act)
+                else (cyto_act if _has_positive_labels(cyto_act) else nuc_act)
+            )
+            if primary_act is not None:
+                self.state.masks_map[cur_sample] = primary_act
+                self.state.current_mask = primary_act
+            if cyto_act is not None:
+                self.state.cytoplasm_mask = cyto_act
 
     def _resolve_pipeline_sequences(self, groups: dict) -> Dict[str, SegmentationSequence]:
         """Convert group dict to SegmentationSequence objects, keeping UI sequence options."""
@@ -2321,6 +2403,24 @@ class ViewerController:
                     ):
                         saved_path = save_pipeline_mask_for_sample(
                             sample_mask_root, sample_name, group_name, nuc, cyto
+                        )
+                    if (
+                        group_name == active_group
+                        and img_path is not None
+                        and (nuc is not None or cyto is not None)
+                    ):
+                        raw_img_p = Path(
+                            img_path.primary_path
+                            if hasattr(img_path, "primary_path")
+                            else img_path
+                        )
+                        save_companion_sample_mask(
+                            raw_img_p.parent,
+                            sample_name,
+                            nuc,
+                            cyto,
+                            mask_root=(sample_mask_root if save_to_disk else None),
+                            source_pipeline=group_name,
                         )
 
                     keep_in_ram = (
@@ -2809,14 +2909,22 @@ class ViewerController:
             return
 
         self._sync_segmentation_sources()
+        cur_s = self.state.current_sample_name
         if hasattr(self.disagreement_panel, "update_available_samples"):
-            cur_s = self.state.current_sample_name
             self.disagreement_panel.update_available_samples(
                 [cur_s] if cur_s else [], active_sample=cur_s
             )
         n = len(masks)
         active = self.state.active_segmentation_method or next(iter(masks))
         nuc_active, cyto_active = self.state.get_active_masks()
+        if cur_s:
+            ViewerController._sync_companion_mask_on_disk(
+                self,
+                cur_s,
+                nuc_active,
+                cyto_active,
+                source_pipeline=active,
+            )
         n_cells = _count_labels(
             nuc_active if _has_positive_labels(nuc_active) else cyto_active
         )
@@ -2980,11 +3088,35 @@ class ViewerController:
         if not method or method not in self.state.segmentation_results:
             return
         if hasattr(self, "review_svc") and hasattr(self.review_svc, "set_active_mask_layers"):
-            nuc, _cyto = self.review_svc.set_active_mask_layers(method)
+            nuc, cyto = self.review_svc.set_active_mask_layers(method)
         else:
-            nuc, _cyto = self.state.set_active_segmentation_method(method)
+            nuc, cyto = self.state.set_active_segmentation_method(method)
 
         ViewerController._sync_masks_map_for_method(self, method, nuc)
+        cur_s = getattr(self.state, "current_sample_name", None)
+        file_map = getattr(self.state, "file_map", None) or {}
+        if cur_s and cur_s in file_map:
+            entry = self.state.segmentation_results.get(method, {})
+            nuc_out = entry.get("nuclear", nuc) if isinstance(entry, dict) else nuc
+            cyto_out = entry.get("cytoplasm", cyto) if isinstance(entry, dict) else cyto
+            img_entry = file_map[cur_s]
+            img_p = Path(
+                img_entry.primary_path if hasattr(img_entry, "primary_path") else img_entry
+            )
+            comp_exists = (
+                img_p.with_name(f"{cur_s}_mask.tiff").is_file()
+                or img_p.with_name(f"{cur_s}_mask.tif").is_file()
+            )
+            if (nuc_out is not None or cyto_out is not None) and (
+                comp_exists or bool(self.state.segmentation_results)
+            ):
+                ViewerController._sync_companion_mask_on_disk(
+                    self,
+                    cur_s,
+                    nuc_out,
+                    cyto_out,
+                    source_pipeline=method,
+                )
 
         methods = [
             m
@@ -3177,6 +3309,7 @@ class ViewerController:
                         sample_tag,
                         mask_root=mask_root_single,
                         pipeline_names=[active_method],
+                        discovered_entries=sn_saved if isinstance(sn_saved, dict) else None,
                     )
                     if active_method in loaded_dict:
                         nuc_mask = loaded_dict[active_method].get("nuclear")
@@ -3348,9 +3481,11 @@ class ViewerController:
                         m_root = getattr(
                             self.state, "saved_masks_dir", None
                         ) or get_default_mask_root(Path(base_dir))
-                        if Path(m_root).is_dir() and (Path(m_root) / sn).is_dir():
+                        if Path(m_root).is_dir():
                             disc_sn = discover_saved_masks_in_directory(
-                                Path(base_dir), mask_root=Path(m_root)
+                                Path(base_dir),
+                                mask_root=Path(m_root),
+                                sample_names=[sn],
                             ).get(sn, {})
                             if disc_sn:
                                 self.state.saved_mask_index[sn] = dict(disc_sn)
@@ -3380,7 +3515,12 @@ class ViewerController:
             # (e) companion <sn>_mask.tiff / <sn>_segmentation_mask.tiff
             if nuc_src is None and cyto_src is None and sn in self.state.file_map:
                 img_p = Path(self.state.file_map[sn])
-                for cand_name in (f"{sn}_mask.tiff", f"{sn}_segmentation_mask.tiff"):
+                for cand_name in (
+                    f"{sn}_mask.tiff",
+                    f"{sn}_mask.tif",
+                    f"{sn}_segmentation_mask.tiff",
+                    f"{sn}_segmentation_mask.tif",
+                ):
                     cand_p = img_p.with_name(cand_name)
                     if cand_p.exists():
                         nuc_src = cand_p
@@ -3409,6 +3549,7 @@ class ViewerController:
         ann_masks_snap = dict(getattr(self.state, "annotated_region_masks", {}) or {})
         image_dir_snap = getattr(self.state, "image_dir", None)
         saved_masks_dir_snap = getattr(self.state, "saved_masks_dir", None)
+        saved_mask_index_snap = dict(getattr(self.state, "saved_mask_index", {}) or {})
         file_map_snap = dict(getattr(self.state, "file_map", {}) or {})
 
         @thread_worker
@@ -3430,11 +3571,15 @@ class ViewerController:
                         and nuc_src[0] == "__saved_pipeline__"
                     ):
                         _, mask_p, pipe_name, img_dir_val, m_root_val = nuc_src
+                        sn_entries = saved_mask_index_snap.get(sn)
                         loaded_dict = load_saved_sample_masks(
                             img_dir_val,
                             sn,
                             mask_root=m_root_val,
                             pipeline_names=[pipe_name],
+                            discovered_entries=(
+                                sn_entries if isinstance(sn_entries, dict) else None
+                            ),
                         )
                         if pipe_name in loaded_dict:
                             nuc_arr = loaded_dict[pipe_name].get("nuclear")

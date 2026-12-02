@@ -57,6 +57,7 @@ class ImageControlWidget(QWidget):
     exportFeaturesTriggered = Signal([str], [])
     exportConfidenceTriggered = Signal([str], [])
     loadExistingMaskTriggered = Signal(str)
+    loadMaskDirectoryTriggered = Signal(str)
     loadChannelColorTriggered = Signal(str)
     loadCellTypeColorTriggered = Signal(str)
     loadAnnotationDataTriggered = Signal(str)
@@ -154,11 +155,22 @@ class ImageControlWidget(QWidget):
         layout.addLayout(row_colors)
 
         # Load existing mask & session controls
+        row_masks = QHBoxLayout()
+        row_masks.setSpacing(8)
         self.btn_load_mask = QPushButton("Load Mask File")
         self.btn_load_mask.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_mask.setToolTip("Load an existing segmentation mask TIFF file")
         self.btn_load_mask.clicked.connect(self._on_load_mask_clicked)
-        layout.addWidget(self.btn_load_mask)
+        row_masks.addWidget(self.btn_load_mask)
+
+        self.btn_load_mask_dir = QPushButton("Load Mask Directory")
+        self.btn_load_mask_dir.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_load_mask_dir.setToolTip(
+            "Load saved or external segmentation masks from a directory"
+        )
+        self.btn_load_mask_dir.clicked.connect(self._on_load_mask_dir_clicked)
+        row_masks.addWidget(self.btn_load_mask_dir)
+        layout.addLayout(row_masks)
 
         row_session = QHBoxLayout()
         row_session.setSpacing(8)
@@ -851,10 +863,15 @@ class ImageControlWidget(QWidget):
             self,
             "Load Segmentation Mask",
             "",
-            "TIFF Images (*.tiff *.tif *.ome.tif *.ome.tiff);;All Files (*)",
+            "Mask Files (*.tiff *.tif *.ome.tif *.ome.tiff);;All Files (*)",
         )
         if fname:
             self.loadExistingMaskTriggered.emit(fname)
+
+    def _on_load_mask_dir_clicked(self) -> None:
+        dir_path = QFileDialog.getExistingDirectory(self, "Select Mask Directory")
+        if dir_path:
+            self.loadMaskDirectoryTriggered.emit(dir_path)
 
     # Public API
     def is_scale_calibrated(self) -> bool:

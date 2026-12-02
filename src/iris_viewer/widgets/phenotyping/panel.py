@@ -50,7 +50,9 @@ from iris_common.widgets.sample_scope import (
     SCOPE_ALL,
     SCOPE_SELECTED,
     SampleScopeBar,
-    _normalize_sample_name,
+)
+from iris_common.widgets.sample_scope import (
+    _normalize_sample_name as _base_normalize_sample_name,
 )
 from iris_common.widgets.theme import (
     COLOR_CARD_BORDER,
@@ -88,6 +90,29 @@ from iris_viewer.widgets.styles import (
     create_section_card,
     style_section_header,
 )
+
+_PANEL_IMAGE_SUFFIXES: Tuple[str, ...] = (
+    "_image.ome.tiff",
+    "_image.ome.tif",
+    "_image.qptiff",
+    "_image.tiff",
+    "_image.tif",
+)
+
+
+def _normalize_sample_name(value: object) -> str:
+    """Strip TIFF, OME-TIFF, QPTIFF, and ``_image``/``_mask`` suffixes."""
+    text = _base_normalize_sample_name(value)
+    low = text.lower()
+    for suffix in (*_PANEL_IMAGE_SUFFIXES, ".qptiff"):
+        if low.endswith(suffix):
+            text = text[: -len(suffix)]
+            break
+    if text.lower().endswith("_image"):
+        text = text[:-6]
+    elif text.lower().endswith("_mask"):
+        text = text[:-5]
+    return text
 
 
 def _resolve_nimbus_checkpoint() -> str:
@@ -4031,6 +4056,24 @@ class PhenotyperPanelWidget(QWidget):
                         prio, fname = _rank_pipeline_mask(cand.stem, cand)
                         _add_candidate((prio, 1, fname), cand)
 
+        if panel_inst is not None and getattr(panel_inst, "ctx", None) is not None:
+            st = getattr(panel_inst.ctx, "state", None)
+            s_idx = getattr(st, "saved_mask_index", None) if st is not None else None
+            if isinstance(s_idx, dict):
+                for idx_sample, pipe_map in s_idx.items():
+                    ds_str = str(idx_sample or "").strip()
+                    ds_norm = _normalize_sample_name(ds_str).lower()
+                    if ds_str.lower() not in target_keys and ds_norm not in target_norms:
+                        continue
+                    if not isinstance(pipe_map, dict):
+                        continue
+                    for p_name, p_path in pipe_map.items():
+                        cand = Path(p_path)
+                        if not cand.is_file() or _is_excluded(str(p_name), cand):
+                            continue
+                        prio, fname = _rank_pipeline_mask(str(p_name), cand)
+                        _add_candidate((prio, 2, fname), cand)
+
         all_cands = sorted(best_by_path.values(), key=lambda item: item[0])
         if not all_cands:
             return None
@@ -4289,7 +4332,7 @@ class PhenotyperPanelWidget(QWidget):
                 p = Path(fpath)
                 if p.is_file() and (
                     _has_stored_mask(sname)
-                    or PhenotyperPanelWidget._find_companion_mask_path(sname, p) is not None
+                    or self._find_companion_mask_path(sname, p) is not None
                 ):
                     return True
             return False
@@ -4306,7 +4349,7 @@ class PhenotyperPanelWidget(QWidget):
                 p = Path(fpath)
                 if p.is_file() and (
                     _has_stored_mask(sname)
-                    or PhenotyperPanelWidget._find_companion_mask_path(sname, p) is not None
+                    or self._find_companion_mask_path(sname, p) is not None
                 ):
                     return True
         return False
@@ -4339,6 +4382,16 @@ class PhenotyperPanelWidget(QWidget):
             mask_path = cls._find_companion_mask_path(
                 sname, img_path, expected_cell_count=expected_cell_count
             )
+            if mask_path is None:
+                pipe_map = cls._lookup_dict_by_sample(
+                    getattr(state, "saved_mask_index", None), sname
+                )
+                if isinstance(pipe_map, dict):
+                    for p_path in pipe_map.values():
+                        cand = Path(p_path)
+                        if cand.is_file():
+                            mask_path = cand
+                            break
             if mask_path is None:
                 return None
             from iris_viewer.io.loaders import load_existing_mask
@@ -4390,18 +4443,11 @@ class PhenotyperPanelWidget(QWidget):
             if fpath is not None:
                 img_path = Path(fpath)
                 if img_path.is_file():
-                    from iris_viewer.io.loaders import (
-                        load_existing_mask,
-                        load_multichannel_tiff,
-                    )
+                    from iris_viewer.io.loaders import load_multichannel_tiff
 
                     msk = mask_in_mem
                     if msk is None:
-                        mask_path = cls._find_companion_mask_path(
-                            sample_name, img_path, expected_cell_count=expected_cell_count
-                        )
-                        if mask_path is not None:
-                            msk = load_existing_mask(mask_path)
+                        msk = _load_disk_mask_for(sample_name)
                     if msk is not None or not require_mask:
                         da_img, _ = load_multichannel_tiff(img_path)
                         mask_hw = cls._coerce_2d_mask(msk) if msk is not None else None

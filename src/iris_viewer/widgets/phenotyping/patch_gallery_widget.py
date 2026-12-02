@@ -99,7 +99,11 @@ from iris_phenotyper.hitl_ensemble.schema_bridge import (
     build_prior_from_rules,
     classify_default_channel_roles,
 )
-from iris_viewer.io.loaders import load_multichannel_tiff, probe_ome_channel_names
+from iris_viewer.io.loaders import (
+    load_multichannel_tiff,
+    probe_ome_channel_names,
+    probe_panel_metadata,
+)
 from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
     PriorMarkerMatrixWidget,
     QuantitativeProfileWidget,
@@ -115,6 +119,7 @@ from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
 _IMAGE_SUFFIXES: Tuple[str, ...] = (
     "_image.ome.tiff",
     "_image.ome.tif",
+    "_image.qptiff",
     "_image.tiff",
     "_image.tif",
 )
@@ -187,13 +192,20 @@ _CHANNELS_MENU_QSS = (
 
 
 def _normalize_sample_key(name: Any) -> str:
-    """Normalize sample identifiers across filenames, OME suffixes, and whitespace."""
+    """Normalize sample identifiers across filenames, OME/QPTIFF suffixes, and whitespace."""
     s = str(name or "").strip()
     if not s:
         return ""
     s = Path(s).name
     low = s.lower()
-    for sfx in (*_IMAGE_SUFFIXES, *_MASK_SUFFIXES, *_OME_SUFFIXES, ".tiff", ".tif"):
+    for sfx in (
+        *_IMAGE_SUFFIXES,
+        *_MASK_SUFFIXES,
+        *_OME_SUFFIXES,
+        ".qptiff",
+        ".tiff",
+        ".tif",
+    ):
         if low.endswith(sfx):
             s = s[: -len(sfx)]
             low = s.lower()
@@ -205,7 +217,7 @@ def _normalize_sample_key(name: Any) -> str:
 
 def _strip_tiff_ext(filename: str) -> str:
     low = filename.lower()
-    for sfx in (".ome.tiff", ".ome.tif", ".tiff", ".tif"):
+    for sfx in (".ome.tiff", ".ome.tif", ".qptiff", ".tiff", ".tif"):
         if low.endswith(sfx):
             return filename[: -len(sfx)]
     return Path(filename).stem
@@ -577,7 +589,7 @@ class DiskBackedFOVPatchProvider:
         for path in sorted(root.rglob("*")):
             if not path.is_file():
                 continue
-            if path.suffix.lower() not in (".tif", ".tiff"):
+            if path.suffix.lower() not in (".tif", ".tiff", ".qptiff"):
                 continue
             kind, prio, key = self._classify_tiff_file(path, root)
             if kind == "skip" or not key:
@@ -1056,6 +1068,20 @@ class DiskBackedFOVPatchProvider:
         n_ch = int(img_chw.shape[0]) if img_chw.ndim >= 3 else 1
 
         ch_names = probe_ome_channel_names(img_path)
+        if len(ch_names) < n_ch:
+            try:
+                meta = probe_panel_metadata(img_path, directory=img_path.parent)
+                meta_names = [
+                    str(c).strip()
+                    for c in (meta.get("channel_names") or ())
+                    if str(c).strip()
+                ]
+            except Exception:
+                meta_names = []
+            if len(meta_names) >= n_ch:
+                ch_names = meta_names[:n_ch]
+            elif len(meta_names) > len(ch_names):
+                ch_names = meta_names
         if len(ch_names) != n_ch:
             if len(self._default_channel_names) == n_ch:
                 ch_names = list(self._default_channel_names)

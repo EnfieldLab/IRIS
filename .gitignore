@@ -91,3 +91,5 @@ upstream_repo/
 *.h5ad
 *.qptiff
 *.ndpi
+/examples/
+examples/
