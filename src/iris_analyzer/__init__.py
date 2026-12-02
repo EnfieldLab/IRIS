@@ -1,12 +1,10 @@
-"""
-IRIS Analyzer
-=============
-Downstream spatial statistics, microenvironment analysis, and cohort-level
-biomarker analytics package for the IRIS suite.
+"""IRIS Analyzer spatial statistics, interaction, and microenvironment package.
 
-Exposes the headless computational engines eagerly (zero Qt/Napari imports)
-and loads Qt dock widgets / Publication Studio dialogs lazily via PEP 562
-``__getattr__``.
+- ``density``: polygonal ROI/hole geometry, concave hull estimation, tissue masking, and calibrated cell density
+- ``proportion``: total, parent-lineage, and ROI-compartment proportions, CLR transform, and Shannon/Simpson diversity
+- ``graph`` & ``interactions``: sample-isolated spatial graphs and SpMM pairwise permutation tests
+- ``neighborhoods``: Moving-Window cellular neighborhoods and Jacobi-CG/ADMM Spatial-LDA topic modeling
+- ``widgets``: lazy-loaded Qt dock panels and Figure Studio dialogs
 """
 from __future__ import annotations
 
@@ -20,6 +18,7 @@ from .density import (
     compute_cell_density,
     compute_polygon_area_and_filter,
     generate_concave_hull_polygon,
+    generate_concave_hull_region,
     generate_intensity_tissue_polygons,
 )
 from .graph import (
@@ -58,7 +57,7 @@ if TYPE_CHECKING:
         PairwiseInteractionsWidget,
     )
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 
 _LAZY_WIDGET_EXPORTS = {
     "IrisAnalyzerPanelWidget": "iris_analyzer.widgets.analyzer_panel",
@@ -94,6 +93,7 @@ __all__ = [
     "build_shapely_region",
     "compute_polygon_area_and_filter",
     "generate_concave_hull_polygon",
+    "generate_concave_hull_region",
     "generate_intensity_tissue_polygons",
     "compute_cell_density",
     # Proportions & diversity

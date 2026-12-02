@@ -1,16 +1,9 @@
-"""
-Interactive Gating Studio Dialog
-================================
-Full-size interactive pop-up window for flow-cytometry-style gating on multiplexed
-immunofluorescence and CyTOF single-cell data.
-Supports:
-- 2D Biaxial Scatter & Density gating with draggable cutoff lines
-- 1D Histogram thresholding
-- 3D Trivariate Scatter gating
-- Interactive Polygon & Rectangle shape gating
-- Sequential gating hierarchy tree navigation
-- Automated optimal threshold discovery (Otsu, Valley dip)
-- Real-time cross-sample cohort yield impact inspection
+"""Interactive Gating Studio Dialog.
+
+Full-size interactive pop-up window for flow-cytometry-style gating:
+- 2D biaxial scatter/density gating with draggable cutoff lines and polygon/rectangle shapes.
+- 1D histogram thresholding and 3D trivariate mutually exclusive quadrant/octant gating.
+- Hierarchical gating tree navigation, Otsu/valley cutoff discovery, and cohort impact preview.
 """
 from __future__ import annotations
 
@@ -35,7 +28,7 @@ except ImportError:
 
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 from qtpy.QtCore import Qt, Signal
-from qtpy.QtGui import QColor
+from qtpy.QtGui import QColor, QIcon, QPixmap
 from qtpy.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -72,7 +65,20 @@ from iris_common.widgets.theme import (
     BUTTON_DANGER,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_PRIMARY_HOVER,
+    COLOR_STUDIO_BORDER,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     DIALOG_DARK_THEME,
+    configure_independent_window,
     configure_tab_widget,
     create_section_card,
     style_section_header,
@@ -93,36 +99,108 @@ if TYPE_CHECKING:
     from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 
 
-class GatingStudioDialog(QDialog):
+GATING_MODES: tuple[str, ...] = (
+    "2D Density (High-Throughput)",
+    "2D Biaxial Scatter",
+    "1D Histogram",
+    "3D Trivariate Scatter",
+)
+
+AUTO_THRESHOLD_METHODS: dict[str, str] = {
+    "Otsu": "otsu",
+    "Bimodal Valley": "valley",
+    "Robust MAD": "mad",
+    "98th Percentile": "percentile98",
+}
+
+
+_PROTECTED_GT_COLS = frozenset({"group", "pathologist_gt"})
+
+
+def _make_swatch_icon(hex_color: str, size: int = 12) -> QIcon:
+    """Create a solid colored square swatch icon for tree population rows.
+
+    Args:
+        hex_color: CSS hex color string for the swatch fill.
+        size: Edge length in pixels.
+
+    Returns:
+        Square ``QIcon`` filled with ``hex_color``.
     """
-    Full-size interactive pop-up window for flow-cytometry-style gating on multiplexed IF data.
-    Supports 2D biaxial scatter, 3D trivariate scatter, draggable threshold lines,
-    interactive polygon/rectangle shape gates, hierarchical sequential sub-gating tree,
-    automated optimal threshold calculation, and cohort sample impact preview.
+    pix = QPixmap(size, size)
+    pix.fill(QColor(hex_color or "#00E5FF"))
+    return QIcon(pix)
+
+
+def _fast_hist2d_log1p(
+    vx: np.ndarray, vy: np.ndarray, bins: int = 160
+) -> tuple[np.ndarray, float, float, float, float]:
+    """Compute an O(N) 2D log1p density matrix equivalent to ``np.histogram2d``.
+
+    Args:
+        vx: Transformed marker X values.
+        vy: Transformed marker Y values.
+        bins: Number of histogram bins along each axis.
+
+    Returns:
+        Tuple of ``(log1p_density, x_min, x_max, y_min, y_max)``.
+    """
+    x_min, x_max = float(np.min(vx)), float(np.max(vx))
+    y_min, y_max = float(np.min(vy)), float(np.max(vy))
+    if x_max <= x_min:
+        x_min -= 0.5
+        x_max += 0.5
+    if y_max <= y_min:
+        y_min -= 0.5
+        y_max += 0.5
+    ix = np.clip(((vx - x_min) * (bins / (x_max - x_min))).astype(np.intp), 0, bins - 1)
+    iy = np.clip(((vy - y_min) * (bins / (y_max - y_min))).astype(np.intp), 0, bins - 1)
+    hist = np.bincount(ix * bins + iy, minlength=bins * bins).reshape(bins, bins)
+    return np.log1p(hist.T), x_min, x_max, y_min, y_max
+
+
+class GatingStudioDialog(QDialog):
+    """Interactive pop-up window for multi-dimensional flow-style gating.
+
+    - Supports 1D histogram, 2D biaxial/shape, and 3D trivariate gating.
+    - Tracks hierarchical sub-gating trees, automated cutoffs, and cohort impact previews.
     """
     gateApplied = Signal(dict)
 
-    def __init__(self, parent=None, host_widget: Optional['ManualGatingWidget'] = None):
+    def __init__(self, parent=None, host_widget: Optional["ManualGatingWidget"] = None):
+        """Initialize the Manual Gating Studio dialog.
+
+        Args:
+            parent: Optional parent Qt widget.
+            host_widget: Optional dock ``ManualGatingWidget`` kept synchronized with the studio.
+        """
         super().__init__(parent)
         self.host_widget = host_widget
         self.setWindowTitle("Manual Gating Studio")
         self.resize(1260, 840)
         self.setMinimumSize(980, 680)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         self.poly_selector: Optional[PolygonSelector] = None
         self.rect_selector: Optional[RectangleSelector] = None
         self.polygon_vertices: Optional[np.ndarray] = None
+        self._shape_kind: Optional[str] = None
         self.dragging_line: Optional[str] = None
         self.impact_dialog: Optional[SampleImpactDialog] = None
+        self._user_selected_mode: bool = False
+        self._last_synced_host_mode: Optional[str] = None
+        self._last_synced_df_id: Optional[int] = None
+        self._vector_cache: Optional[tuple[tuple, dict]] = None
+        self._poly_cache: Optional[tuple[tuple, int]] = None
+        self._cached_3d: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
         self._build_ui()
         self._sync_from_host()
 
     def _build_ui(self):
         root = QHBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
         # Left Area: Interactive Canvas & Toolbar
@@ -132,12 +210,16 @@ class GatingStudioDialog(QDialog):
         left_layout.setSpacing(6)
 
         top_bar = QHBoxLayout()
-        self.lbl_status = QLabel("Ready. Adjust cutoff lines or draw a shape gate over positive cell populations.")
-        self.lbl_status.setStyleSheet("color: #66BB6A; font-size: 12px; font-style: italic; padding: 2px 4px;")
+        self.lbl_status = QLabel(
+            "Ready. Adjust cutoff lines or draw a shape gate over positive populations."
+        )
+        self.lbl_status.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 12px; font-style: italic; padding: 2px 4px;"
+        )
         top_bar.addWidget(self.lbl_status)
         top_bar.addStretch(1)
 
-        self.btn_open_impact = QPushButton("Cross-Sample Assessment...")
+        self.btn_open_impact = QPushButton("Cohort Assessment")
         self.btn_open_impact.setToolTip("Open multi-sample cohort distribution impact window")
         self.btn_open_impact.setStyleSheet(BUTTON_STUDIO)
         self.btn_open_impact.setMinimumHeight(28)
@@ -146,26 +228,26 @@ class GatingStudioDialog(QDialog):
         left_layout.addLayout(top_bar)
 
         self.figure = Figure(figsize=(8.5, 7.0), dpi=100)
-        self.figure.patch.set_facecolor('#14161d')
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         if NavigationToolbar is not None:
             self.toolbar = NavigationToolbar(self.canvas, self)
             self.toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
+                f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "
                 "QToolButton { background-color: transparent; border: 1px solid transparent; "
                 "border-radius: 3px; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
+                f"QToolButton:hover {{ background-color: {COLOR_PRIMARY}; border: 1px solid {COLOR_STUDIO_BORDER}; }}"
             )
             left_layout.addWidget(self.toolbar)
 
         left_layout.addWidget(self.canvas, 1)
 
-        self.canvas.mpl_connect('button_press_event', self._on_canvas_press)
-        self.canvas.mpl_connect('motion_notify_event', self._on_canvas_motion)
-        self.canvas.mpl_connect('button_release_event', self._on_canvas_release)
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
+        self.canvas.mpl_connect("motion_notify_event", self._on_canvas_motion)
+        self.canvas.mpl_connect("button_release_event", self._on_canvas_release)
 
         root.addWidget(left_box, 3)
 
@@ -180,7 +262,7 @@ class GatingStudioDialog(QDialog):
         self.tabs.setMinimumWidth(380)
         self.tabs.setMaximumWidth(520)
 
-        # Tab 1: Gating Controls
+        # Tab 0: Gate & Cutoffs
         tab_gating = QWidget()
         tab_gating_layout = QVBoxLayout(tab_gating)
         tab_gating_layout.setContentsMargins(4, 4, 4, 4)
@@ -201,23 +283,23 @@ class GatingStudioDialog(QDialog):
 
         scroll_gating.setWidget(scroll_content)
         tab_gating_layout.addWidget(scroll_gating)
-        self.tabs.addTab(tab_gating, "Gating & Cutoffs")
+        self.tabs.addTab(tab_gating, "Gate & Cutoffs")
 
-        # Tab 2: Sequential Gating Hierarchy
+        # Tab 1: Unified Gating Hierarchy (Hierarchy Tree + Criteria History)
         tab_tree = QWidget()
         tab_tree_layout = QVBoxLayout(tab_tree)
         tab_tree_layout.setContentsMargins(6, 6, 6, 6)
         tab_tree_layout.setSpacing(8)
         self._build_hierarchy_tree_tab(tab_tree_layout)
-        self.tabs.addTab(tab_tree, "Hierarchy Tree")
+        self.tabs.addTab(tab_tree, "Gating Hierarchy")
 
-        # Tab 3: Applied Gates History
-        tab_history = QWidget()
-        tab_hist_layout = QVBoxLayout(tab_history)
-        tab_hist_layout.setContentsMargins(6, 6, 6, 6)
-        tab_hist_layout.setSpacing(8)
-        self._build_history_tab(tab_hist_layout)
-        self.tabs.addTab(tab_history, "Gate History")
+        # Hidden legacy history table for backwards compatibility
+        self.table_history = QTableWidget(0, 4, self)
+        self.table_history.setHorizontalHeaderLabels(
+            ["Gate / Label", "Cells", "% Total", "Markers"]
+        )
+        self.table_history.verticalHeader().setVisible(False)
+        self.table_history.hide()
 
         right_layout.addWidget(self.tabs)
         root.addWidget(right_container, 1)
@@ -229,7 +311,7 @@ class GatingStudioDialog(QDialog):
         row_parent = QHBoxLayout()
         row_parent.addWidget(QLabel("Parent Gate:"))
         self.combo_parent_pop = QComboBox()
-        self.combo_parent_pop.addItem("Root (All Cells)")
+        self.combo_parent_pop.addItem("Root (All Cells)", "Root (All Cells)")
         self.combo_parent_pop.currentIndexChanged.connect(self._on_parent_changed)
         row_parent.addWidget(self.combo_parent_pop)
         layout.addLayout(row_parent)
@@ -253,7 +335,8 @@ class GatingStudioDialog(QDialog):
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel("Mode:"))
         self.combo_mode = QComboBox()
-        self.combo_mode.addItems(["2D Biaxial Scatter", "3D Trivariate Scatter", "1D Histogram"])
+        self.combo_mode.addItems(list(GATING_MODES))
+        self.combo_mode.setCurrentText("2D Biaxial Scatter")
         self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
         row_mode.addWidget(self.combo_mode)
         layout.addLayout(row_mode)
@@ -272,7 +355,7 @@ class GatingStudioDialog(QDialog):
         row_y.addWidget(self.combo_y)
         layout.addLayout(row_y)
 
-        # Dedicated container for Marker Z (strictly hidden in 2D mode)
+        # Dedicated container for Marker Z (strictly hidden in 2D/1D mode)
         self.container_z = QWidget()
         self.container_z.setObjectName("irisCardRow")
         self.container_z.setStyleSheet("QWidget#irisCardRow { background-color: transparent; }")
@@ -289,7 +372,9 @@ class GatingStudioDialog(QDialog):
         row_scale = QHBoxLayout()
         row_scale.addWidget(QLabel("Scale Transformation:"))
         self.combo_scale = QComboBox()
-        self.combo_scale.addItems(["Arcsinh (Cofactor = 5)", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"])
+        self.combo_scale.addItems(
+            ["Arcsinh (Cofactor = 5)", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"]
+        )
         self.combo_scale.currentIndexChanged.connect(self._on_marker_changed)
         row_scale.addWidget(self.combo_scale)
         layout.addLayout(row_scale)
@@ -300,7 +385,16 @@ class GatingStudioDialog(QDialog):
     def _build_cutoffs_group(self):
         box, layout = create_section_card("Thresholds & Gating Cutoffs")
 
-        # Threshold X with Auto Buttons
+        # Consolidated automated threshold method selector
+        row_auto = QHBoxLayout()
+        row_auto.addWidget(QLabel("Auto Method:"))
+        self.combo_auto_method = QComboBox()
+        self.combo_auto_method.addItems(list(AUTO_THRESHOLD_METHODS.keys()))
+        self.combo_auto_method.setToolTip("Algorithm used by Auto X and Auto Y threshold buttons")
+        row_auto.addWidget(self.combo_auto_method, 1)
+        layout.addLayout(row_auto)
+
+        # Threshold X with Auto button
         row_tx = QHBoxLayout()
         row_tx.addWidget(QLabel("X Cutoff:"))
         self.spin_tx = QDoubleSpinBox()
@@ -308,20 +402,16 @@ class GatingStudioDialog(QDialog):
         self.spin_tx.setDecimals(2)
         self.spin_tx.setSingleStep(0.2)
         self.spin_tx.valueChanged.connect(self._on_threshold_changed)
-        row_tx.addWidget(self.spin_tx)
+        row_tx.addWidget(self.spin_tx, 1)
 
-        btn_auto_x = QPushButton("Auto (Otsu)")
-        btn_auto_x.setToolTip("Automatically compute optimal Otsu threshold for Marker X")
-        btn_auto_x.clicked.connect(lambda: self._auto_threshold('x', 'otsu'))
-        row_tx.addWidget(btn_auto_x)
-
-        btn_val_x = QPushButton("Valley")
-        btn_val_x.setToolTip("Find the bimodal dip between negative background and positive signal")
-        btn_val_x.clicked.connect(lambda: self._auto_threshold('x', 'valley'))
-        row_tx.addWidget(btn_val_x)
+        self.btn_auto_x = QPushButton("Auto X")
+        self.btn_auto_x.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_auto_x.setToolTip("Compute Marker X cutoff using the selected Auto Method")
+        self.btn_auto_x.clicked.connect(lambda: self._auto_threshold("x"))
+        row_tx.addWidget(self.btn_auto_x)
         layout.addLayout(row_tx)
 
-        # Threshold Y with Auto Buttons
+        # Threshold Y with Auto button
         self.row_ty = QHBoxLayout()
         self.row_ty.addWidget(QLabel("Y Cutoff:"))
         self.spin_ty = QDoubleSpinBox()
@@ -329,17 +419,13 @@ class GatingStudioDialog(QDialog):
         self.spin_ty.setDecimals(2)
         self.spin_ty.setSingleStep(0.2)
         self.spin_ty.valueChanged.connect(self._on_threshold_changed)
-        self.row_ty.addWidget(self.spin_ty)
+        self.row_ty.addWidget(self.spin_ty, 1)
 
-        btn_auto_y = QPushButton("Auto (Otsu)")
-        btn_auto_y.setToolTip("Automatically compute optimal Otsu threshold for Marker Y")
-        btn_auto_y.clicked.connect(lambda: self._auto_threshold('y', 'otsu'))
-        self.row_ty.addWidget(btn_auto_y)
-
-        btn_val_y = QPushButton("Valley")
-        btn_val_y.setToolTip("Find the bimodal dip between negative background and positive signal")
-        btn_val_y.clicked.connect(lambda: self._auto_threshold('y', 'valley'))
-        self.row_ty.addWidget(btn_val_y)
+        self.btn_auto_y = QPushButton("Auto Y")
+        self.btn_auto_y.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_auto_y.setToolTip("Compute Marker Y cutoff using the selected Auto Method")
+        self.btn_auto_y.clicked.connect(lambda: self._auto_threshold("y"))
+        self.row_ty.addWidget(self.btn_auto_y)
         layout.addLayout(self.row_ty)
 
         # Threshold Z (3D container)
@@ -354,13 +440,15 @@ class GatingStudioDialog(QDialog):
         self.spin_tz.setDecimals(2)
         self.spin_tz.setSingleStep(0.2)
         self.spin_tz.valueChanged.connect(self._on_threshold_changed)
-        row_tz.addWidget(self.spin_tz)
+        row_tz.addWidget(self.spin_tz, 1)
         layout.addWidget(self.container_tz)
         self.container_tz.hide()
 
-        # Quadrant summary table
-        self.lbl_quad_stats = QLabel("Quadrant Breakdown (Marker-Specific):")
-        self.lbl_quad_stats.setStyleSheet("font-weight: bold; color: #BBB; font-size: 11px;")
+        # Quadrant summary table (interactive click -> selects target gate & label)
+        self.lbl_quad_stats = QLabel("Quadrant Breakdown (Click row to select gate):")
+        self.lbl_quad_stats.setStyleSheet(
+            f"font-weight: bold; color: {COLOR_MUTED}; font-size: 11px;"
+        )
         layout.addWidget(self.lbl_quad_stats)
 
         self.table_quads = QTableWidget(4, 2)
@@ -370,18 +458,30 @@ class GatingStudioDialog(QDialog):
         self.table_quads.verticalHeader().setDefaultSectionSize(26)
         self.table_quads.horizontalHeader().setFixedHeight(26)
         self.table_quads.horizontalHeader().setStretchLastSection(True)
+        self.table_quads.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table_quads.setSelectionMode(QTableWidget.SingleSelection)
         self.table_quads.setFixedHeight(145)
         self.table_quads.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.table_quads.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table_quads.cellClicked.connect(self._on_quad_table_clicked)
         layout.addWidget(self.table_quads)
 
-        # Shape Gating Action Buttons
+        # Shape Gating Action Buttons (Polygon & Box)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.btn_draw_poly = QPushButton("Draw Polygon Gate")
-        self.btn_draw_poly.setToolTip("Click on canvas to draw polygon vertices, double-click or Enter to close.")
+        self.btn_draw_poly = QPushButton("Draw Polygon")
+        self.btn_draw_poly.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_draw_poly.setToolTip(
+            "Click on canvas to place polygon vertices; double-click or press Enter to close."
+        )
         self.btn_draw_poly.clicked.connect(self._toggle_polygon_tool)
         btn_row.addWidget(self.btn_draw_poly)
+
+        self.btn_draw_rect = QPushButton("Draw Box")
+        self.btn_draw_rect.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_draw_rect.setToolTip("Click and drag on canvas to draw a rectangular box gate.")
+        self.btn_draw_rect.clicked.connect(self._toggle_rect_tool)
+        btn_row.addWidget(self.btn_draw_rect)
 
         self.btn_clear_poly = QPushButton("Clear Shape")
         self.btn_clear_poly.setStyleSheet(BUTTON_SECONDARY)
@@ -402,6 +502,7 @@ class GatingStudioDialog(QDialog):
         row_pop = QHBoxLayout()
         row_pop.addWidget(QLabel("Target Gate:"))
         self.combo_target_pop = QComboBox()
+        self.combo_target_pop.currentIndexChanged.connect(self._on_target_pop_changed)
         row_pop.addWidget(self.combo_target_pop)
         layout.addLayout(row_pop)
 
@@ -441,130 +542,214 @@ class GatingStudioDialog(QDialog):
         layout.addWidget(self.btn_apply)
 
         self.lbl_apply_feedback = QLabel("")
-        self.lbl_apply_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+        self.lbl_apply_feedback.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+        )
         layout.addWidget(self.lbl_apply_feedback)
 
         self.scroll_layout.addWidget(box)
 
-    # Sequential Gating Hierarchy Tab
+    # Sequential Gating Hierarchy Tab (merged Hierarchy + History)
     def _build_hierarchy_tree_tab(self, layout: QVBoxLayout):
         desc = QLabel(
-            "Sequential gating hierarchy (FlowJo-style sub-gating tree). "
-            "Double click a population to gate within it."
+            "Sequential gating hierarchy and gate history. "
+            "Double-click any population to sub-gate within it."
         )
         desc.setWordWrap(True)
         style_section_header(desc, subtitle=True)
         layout.addWidget(desc)
 
         self.tree_hierarchy = QTreeWidget()
-        self.tree_hierarchy.setHeaderLabels(["Population", "Cells", "% Parent", "% Total", "Markers"])
+        self.tree_hierarchy.setHeaderLabels(
+            ["Population", "Cells", "% Parent", "% Total", "Markers", "Criteria"]
+        )
         self.tree_hierarchy.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.tree_hierarchy.header().setStretchLastSection(True)
         self.tree_hierarchy.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
         layout.addWidget(self.tree_hierarchy, 1)
 
         btn_row = QHBoxLayout()
-        self.btn_gate_on_selected = QPushButton("Gate on Selected")
+        self.btn_gate_on_selected = QPushButton("Sub-gate Selected")
+        self.btn_gate_on_selected.setStyleSheet(BUTTON_SECONDARY)
         self.btn_gate_on_selected.setToolTip(
             "Set selected population as the active parent for subsequent sub-gating"
         )
         self.btn_gate_on_selected.clicked.connect(self._gate_on_tree_selection)
         btn_row.addWidget(self.btn_gate_on_selected)
 
-        self.btn_apply_hierarchy = QPushButton("Apply Tree to Canvas")
-        self.btn_apply_hierarchy.setStyleSheet(BUTTON_CTA)
-        self.btn_apply_hierarchy.setToolTip(
-            "Flatten tree and write classified leaf populations to dataset and Napari canvas"
-        )
-        self.btn_apply_hierarchy.clicked.connect(self._apply_entire_hierarchy)
-        btn_row.addWidget(self.btn_apply_hierarchy)
-        layout.addLayout(btn_row)
-
-        btn_row2 = QHBoxLayout()
         self.btn_delete_gate = QPushButton("Delete Gate")
         self.btn_delete_gate.setStyleSheet(BUTTON_DANGER)
         self.btn_delete_gate.clicked.connect(self._delete_selected_tree_gate)
-        btn_row2.addWidget(self.btn_delete_gate)
+        btn_row.addWidget(self.btn_delete_gate)
+        layout.addLayout(btn_row)
 
-        self.btn_export_tree = QPushButton("Export Hierarchy (.csv)")
+        btn_row2 = QHBoxLayout()
+        self.btn_clear_gates = QPushButton("Reset Tree")
+        self.btn_clear_gates.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_clear_gates.setToolTip("Clear all child gates and return hierarchy to Root")
+        self.btn_clear_gates.clicked.connect(self._clear_applied_gates)
+        btn_row2.addWidget(self.btn_clear_gates)
+
+        self.btn_export_tree = QPushButton("Export CSV")
+        self.btn_export_tree.setStyleSheet(BUTTON_CTA)
         self.btn_export_tree.clicked.connect(self._export_hierarchy_csv)
         btn_row2.addWidget(self.btn_export_tree)
         layout.addLayout(btn_row2)
 
-    # History Tab
-    def _build_history_tab(self, layout: QVBoxLayout):
-        self.table_history = QTableWidget(0, 4)
-        self.table_history.setAlternatingRowColors(True)
-        self.table_history.setHorizontalHeaderLabels(["Gate / Label", "Cells", "% Total", "Markers"])
-        self.table_history.verticalHeader().setVisible(False)
-        self.table_history.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table_history, 1)
-
-        btn_row = QHBoxLayout()
-        self.btn_clear_gates = QPushButton("Reset Gate History")
-        self.btn_clear_gates.setStyleSheet(BUTTON_DANGER)
-        self.btn_clear_gates.clicked.connect(self._clear_applied_gates)
-        btn_row.addWidget(self.btn_clear_gates)
-
-        self.btn_export_history = QPushButton("Export History (.csv)")
-        self.btn_export_history.clicked.connect(self._export_gates_csv)
-        btn_row.addWidget(self.btn_export_history)
-        layout.addLayout(btn_row)
+        # Secondary hidden compatibility action for legacy callers
+        self.btn_apply_hierarchy = QPushButton("Sync All Leaf Gates", self)
+        self.btn_apply_hierarchy.setToolTip(
+            "Re-apply all gated populations to dataset and Napari canvas"
+        )
+        self.btn_apply_hierarchy.clicked.connect(self._apply_entire_hierarchy)
+        self.btn_apply_hierarchy.hide()
 
     # Synchronization & Data Handling
+    def _invalidate_caches(self) -> None:
+        self._vector_cache = None
+        self._poly_cache = None
+        self._cached_3d = None
+
+    def _selected_auto_method(self) -> str:
+        if hasattr(self, "combo_auto_method"):
+            return AUTO_THRESHOLD_METHODS.get(self.combo_auto_method.currentText(), "otsu")
+        return "otsu"
+
+    def _apply_scope_ui(self) -> None:
+        scope = self.combo_scope.currentText()
+        if not hasattr(self, "combo_sample"):
+            return
+        if scope.startswith("Selected"):
+            self.combo_sample.setEnabled(True)
+        elif scope.startswith("Active"):
+            self.combo_sample.setEnabled(False)
+            act = self.host_widget._get_active_sample() if self.host_widget else None
+            if act:
+                idx = self.combo_sample.findText(act)
+                if idx != -1:
+                    self.combo_sample.blockSignals(True)
+                    self.combo_sample.setCurrentIndex(idx)
+                    self.combo_sample.blockSignals(False)
+        else:
+            self.combo_sample.setEnabled(False)
+
+    def _apply_mode_ui(self) -> None:
+        mode = self.combo_mode.currentText()
+        is_3d = mode.startswith("3D")
+        is_1d = mode.startswith("1D")
+        is_2d = mode.startswith("2D")
+        self.container_z.setVisible(is_3d)
+        self.container_tz.setVisible(is_3d)
+        self.combo_y.setEnabled(not is_1d)
+        self.spin_ty.setEnabled(not is_1d)
+        if hasattr(self, "btn_auto_y"):
+            self.btn_auto_y.setEnabled(not is_1d)
+        for btn_name in ("btn_draw_poly", "btn_draw_rect", "btn_clear_poly"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setEnabled(is_2d)
+
     def _sync_from_host(self):
         if self.host_widget is None:
             return
+        self._invalidate_caches()
         markers = self.host_widget.available_markers or []
-        for combo in (self.combo_x, self.combo_y, self.combo_z):
+        host_combos = (
+            getattr(self.host_widget, "combo_x", None),
+            getattr(self.host_widget, "combo_y", None),
+            getattr(self.host_widget, "combo_z", None),
+        )
+        for idx_pos, (combo, host_cb) in enumerate(
+            zip((self.combo_x, self.combo_y, self.combo_z), host_combos)
+        ):
             combo.blockSignals(True)
             combo.clear()
             combo.addItems(markers)
+            host_txt = host_cb.currentText() if host_cb is not None else ""
+            m_idx = combo.findText(host_txt) if host_txt else -1
+            if m_idx >= 0:
+                combo.setCurrentIndex(m_idx)
+            elif idx_pos < len(markers):
+                combo.setCurrentIndex(idx_pos)
             combo.blockSignals(False)
-
-        if len(markers) > 0:
-            self.combo_x.setCurrentIndex(0)
-        if len(markers) > 1:
-            self.combo_y.setCurrentIndex(1)
-        if len(markers) > 2:
-            self.combo_z.setCurrentIndex(2)
 
         if hasattr(self.host_widget, "combo_scale") and hasattr(self, "combo_scale"):
             self.combo_scale.blockSignals(True)
             self.combo_scale.setCurrentText(self.host_widget.combo_scale.currentText())
             self.combo_scale.blockSignals(False)
 
-        self.spin_tx.setValue(self.host_widget.spin_tx.value())
-        self.spin_ty.setValue(self.host_widget.spin_ty.value())
+        if hasattr(self.host_widget, "combo_auto_method") and hasattr(self, "combo_auto_method"):
+            self.combo_auto_method.blockSignals(True)
+            self.combo_auto_method.setCurrentText(self.host_widget.combo_auto_method.currentText())
+            self.combo_auto_method.blockSignals(False)
 
-        if hasattr(self, 'combo_sample'):
+        self.spin_tx.blockSignals(True)
+        self.spin_tx.setValue(self.host_widget.spin_tx.value())
+        self.spin_tx.blockSignals(False)
+        self.spin_ty.blockSignals(True)
+        self.spin_ty.setValue(self.host_widget.spin_ty.value())
+        self.spin_ty.blockSignals(False)
+
+        raw_df = self._get_raw_data()
+        if hasattr(self, "combo_sample"):
             self.combo_sample.blockSignals(True)
             self.combo_sample.clear()
             samples = []
-            raw_df = self._get_raw_data()
             if raw_df is not None and not raw_df.empty:
                 scol = find_sample_column(raw_df)
                 if scol:
                     samples = [str(s) for s in raw_df[scol].unique()]
-            if not samples and hasattr(self.host_widget, '_get_selected_samples'):
+            if not samples and hasattr(self.host_widget, "_get_selected_samples"):
                 samples = self.host_widget._get_selected_samples()
             if not samples:
                 samples = ["Sample_1"]
             self.combo_sample.addItems(samples)
-            if hasattr(self.host_widget, 'combo_sample'):
+            if hasattr(self.host_widget, "combo_sample"):
                 target_s = self.host_widget.combo_sample.currentText()
                 if target_s in samples:
                     self.combo_sample.setCurrentText(target_s)
             self.combo_sample.blockSignals(False)
 
-        if hasattr(self.host_widget, 'combo_scope') and hasattr(self, 'combo_scope'):
+        if hasattr(self.host_widget, "combo_scope") and hasattr(self, "combo_scope"):
             self.combo_scope.blockSignals(True)
             self.combo_scope.setCurrentText(self.host_widget.combo_scope.currentText())
             self.combo_scope.blockSignals(False)
-            self._on_scope_changed()
+            self._apply_scope_ui()
+
+        df_id = id(raw_df) if raw_df is not None else None
+        if df_id != self._last_synced_df_id:
+            self._last_synced_df_id = df_id
+            self._user_selected_mode = False
+
+        host_mode = (
+            self.host_widget.combo_mode.currentText()
+            if hasattr(self.host_widget, "combo_mode")
+            else None
+        )
+        if not self._user_selected_mode:
+            target_mode = host_mode or "2D Biaxial Scatter"
+            if (
+                raw_df is not None
+                and len(raw_df) > 10_000
+                and not getattr(self.host_widget, "_user_selected_mode", False)
+            ):
+                target_mode = "2D Density (High-Throughput)"
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentText(target_mode)
+            self.combo_mode.blockSignals(False)
+            self._last_synced_host_mode = host_mode
+        elif host_mode and host_mode != self._last_synced_host_mode:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentText(host_mode)
+            self.combo_mode.blockSignals(False)
+            self._last_synced_host_mode = host_mode
 
         self._refresh_parent_combo()
+        self._refresh_hierarchy_tree_view()
+        self._sync_history_table_from_tree()
         self._update_marker_quadrant_labels()
-        self._on_mode_changed()
+        self._apply_mode_ui()
+        self._render_plot()
 
     def _pick_color(self):
         color = QColorDialog.getColor(QColor(self.selected_color), self, "Select Phenotype Color")
@@ -573,85 +758,140 @@ class GatingStudioDialog(QDialog):
             self._update_color_btn()
 
     def _update_color_btn(self):
-        self.btn_color.setStyleSheet(f"background-color: {self.selected_color}; border: 1px solid #777; border-radius: 3px;")
+        self.btn_color.setStyleSheet(
+            f"background-color: {self.selected_color}; border: 1px solid {COLOR_MUTED}; "
+            "border-radius: 3px;"
+        )
 
     def _on_mode_changed(self):
-        is_3d = self.combo_mode.currentText().startswith("3D")
-        is_1d = self.combo_mode.currentText().startswith("1D")
-        self.container_z.setVisible(is_3d)
-        self.container_tz.setVisible(is_3d)
-        self.combo_y.setEnabled(not is_1d)
-        self.spin_ty.setEnabled(not is_1d)
+        self._user_selected_mode = True
+        self._apply_mode_ui()
         self._update_marker_quadrant_labels()
         self._render_plot()
 
     def _on_scope_changed(self):
-        scope = self.combo_scope.currentText()
-        if hasattr(self, 'combo_sample'):
-            if scope.startswith("Selected"):
-                self.combo_sample.setEnabled(True)
-            elif scope.startswith("Active"):
-                self.combo_sample.setEnabled(False)
-                act = self.host_widget._get_active_sample() if self.host_widget else None
-                if act:
-                    idx = self.combo_sample.findText(act)
-                    if idx != -1:
-                        self.combo_sample.blockSignals(True)
-                        self.combo_sample.setCurrentIndex(idx)
-                        self.combo_sample.blockSignals(False)
-            else:
-                self.combo_sample.setEnabled(False)
+        self._apply_scope_ui()
+        self._invalidate_caches()
         self._render_plot()
 
     def _on_sample_changed(self):
-        if hasattr(self, 'combo_scope') and not self.combo_scope.currentText().startswith("Selected"):
+        if hasattr(self, "combo_scope") and not self.combo_scope.currentText().startswith(
+            "Selected"
+        ):
             self.combo_scope.blockSignals(True)
             self.combo_scope.setCurrentText(SCOPE_SELECTED)
             self.combo_scope.blockSignals(False)
-            if hasattr(self, 'combo_sample'):
+            if hasattr(self, "combo_sample"):
                 self.combo_sample.setEnabled(True)
+        self._invalidate_caches()
         self._render_plot()
 
     def _on_parent_changed(self):
+        self._invalidate_caches()
         self._render_plot()
 
     def _on_marker_changed(self):
+        self._invalidate_caches()
         self._update_marker_quadrant_labels()
-        data = self._get_filtered_parent_data()
-        mx = self.combo_x.currentText()
-        my = self.combo_y.currentText()
-        col_x = resolve_marker_col(data, mx)
-        col_y = resolve_marker_col(data, my)
-        if data is not None and not data.empty and col_x is not None:
-            vx = self._transform_vector(data[col_x].to_numpy())
-            tx = compute_optimal_threshold(vx, 'otsu')
-            self.spin_tx.blockSignals(True)
-            self.spin_tx.setValue(float(tx))
-            self.spin_tx.blockSignals(False)
-        if data is not None and not data.empty and col_y is not None:
-            vy = self._transform_vector(data[col_y].to_numpy())
-            ty = compute_optimal_threshold(vy, 'otsu')
-            self.spin_ty.blockSignals(True)
-            self.spin_ty.setValue(float(ty))
-            self.spin_ty.blockSignals(False)
-
+        cache = self._get_cached_vectors()
+        if cache is not None:
+            method_key = self._selected_auto_method()
+            if len(cache["vx_1d"]) > 0:
+                tx = compute_optimal_threshold(cache["vx_1d"], method_key)
+                self.spin_tx.blockSignals(True)
+                self.spin_tx.setValue(float(tx))
+                self.spin_tx.blockSignals(False)
+            if len(cache["vy_1d"]) > 0:
+                ty = compute_optimal_threshold(cache["vy_1d"], method_key)
+                self.spin_ty.blockSignals(True)
+                self.spin_ty.setValue(float(ty))
+                self.spin_ty.blockSignals(False)
         self._render_plot()
 
-    def _auto_threshold(self, axis: str, method: str):
-        data = self._get_filtered_parent_data()
-        if data is None or data.empty:
+    def _auto_threshold(self, axis: str, method: Optional[str] = None):
+        cache = self._get_cached_vectors()
+        if cache is None:
             return
-        m_name = self.combo_x.currentText() if axis == 'x' else self.combo_y.currentText()
-        col = resolve_marker_col(data, m_name)
-        if col is None:
+        method_key = (
+            AUTO_THRESHOLD_METHODS.get(method, method)
+            if method is not None
+            else self._selected_auto_method()
+        )
+        m_name = self.combo_x.currentText() if axis == "x" else self.combo_y.currentText()
+        vals = cache["vx_1d"] if axis == "x" else cache["vy_1d"]
+        if len(vals) == 0:
             return
-        vals = self._transform_vector(data[col].to_numpy())
-        val = compute_optimal_threshold(vals, method)
-        if axis == 'x':
+        val = compute_optimal_threshold(vals, method_key)
+        if axis == "x":
             self.spin_tx.setValue(float(val))
         else:
             self.spin_ty.setValue(float(val))
-        self.lbl_status.setText(f"Computed {method.upper()} threshold for {m_name}: {val:.2f}")
+        self.lbl_status.setText(
+            f"Computed {method_key.upper()} threshold for {m_name}: {val:.2f}"
+        )
+
+    def _on_quad_table_clicked(self, row: int, _col: int = 0) -> None:
+        mode = self.combo_mode.currentText()
+        mx = self.combo_x.currentText() or "X"
+        my = self.combo_y.currentText() or "Y"
+        mz = self.combo_z.currentText() or "Z"
+
+        if mode.startswith("1D"):
+            mapping = {0: ("Positive", f"{mx}+"), 1: ("Negative", f"{mx}-")}
+        elif mode.startswith("3D"):
+            mapping = {
+                0: ("Triple Positive", f"{mx}+ {my}+ {mz}+"),
+                1: ("Double Positive", f"{mx}+ {my}+ {mz}-"),
+                2: ("Single Positive", f"{mx}+ {my}- {mz}-"),
+                3: ("Triple Negative", f"{mx}- {my}- {mz}-"),
+            }
+        else:
+            mapping = {
+                0: ("Q1", f"{mx}- {my}+"),
+                1: ("Q2", f"{mx}+ {my}+"),
+                2: ("Q3", f"{mx}- {my}-"),
+                3: ("Q4", f"{mx}+ {my}-"),
+            }
+
+        target = mapping.get(row)
+        if not target:
+            return
+        token, label = target
+        for idx in range(self.combo_target_pop.count()):
+            if token in self.combo_target_pop.itemText(idx):
+                self.combo_target_pop.blockSignals(True)
+                self.combo_target_pop.setCurrentIndex(idx)
+                self.combo_target_pop.blockSignals(False)
+                break
+        self.txt_phenotype_name.setText(label)
+        self._update_impact_window_live()
+
+    def _on_target_pop_changed(self) -> None:
+        txt = self.combo_target_pop.currentText()
+        mx = self.combo_x.currentText() or "X"
+        my = self.combo_y.currentText() or "Y"
+        mz = self.combo_z.currentText() or "Z"
+        if "Q2" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+ {my}+")
+        elif "Q1" in txt:
+            self.txt_phenotype_name.setText(f"{mx}- {my}+")
+        elif "Q4" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+ {my}-")
+        elif "Q3" in txt:
+            self.txt_phenotype_name.setText(f"{mx}- {my}-")
+        elif "Triple Positive" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+ {my}+ {mz}+")
+        elif "Double Positive" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+ {my}+ {mz}-")
+        elif "Single Positive" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+ {my}- {mz}-")
+        elif "Triple Negative" in txt:
+            self.txt_phenotype_name.setText(f"{mx}- {my}- {mz}-")
+        elif "(Positive)" in txt:
+            self.txt_phenotype_name.setText(f"{mx}+")
+        elif "(Negative)" in txt:
+            self.txt_phenotype_name.setText(f"{mx}-")
+        self._update_impact_window_live()
 
     def _update_marker_quadrant_labels(self):
         mx = self.combo_x.currentText() or "X"
@@ -665,31 +905,31 @@ class GatingStudioDialog(QDialog):
             mz = self.combo_z.currentText() or "Z"
             q_names = [
                 f"Triple+ ({mx}+ {my}+ {mz}+)",
-                f"Double+ ({mx}+ {my}+)",
-                f"Single+ ({mx}+)",
-                f"Triple- ({mx}- {my}- {mz}-)"
+                f"Double+ ({mx}+ {my}+ {mz}-)",
+                f"Single+ ({mx}+ {my}- {mz}-)",
+                f"Triple- ({mx}- {my}- {mz}-)",
             ]
             pop_items = [
                 f"Triple Positive ({mx}+ {my}+ {mz}+)",
-                f"Double Positive ({mx}+ {my}+)",
-                f"Single Positive ({mx}+)",
-                f"Triple Negative ({mx}- {my}- {mz}-)"
+                f"Double Positive ({mx}+ {my}+ {mz}-)",
+                f"Single Positive ({mx}+ {my}- {mz}-)",
+                f"Triple Negative ({mx}- {my}- {mz}-)",
+                f"All 8 Subsets (Auto-classify {mx}/{my}/{mz})",
             ]
         else:
-            # 2D Biaxial
             q_names = [
                 f"Q1 ({mx}- {my}+)",
                 f"Q2 ({mx}+ {my}+) Double+",
                 f"Q3 ({mx}- {my}-) Double-",
-                f"Q4 ({mx}+ {my}-)"
+                f"Q4 ({mx}+ {my}-)",
             ]
             pop_items = [
                 f"Q2 ({mx}+ {my}+) Double Positive",
                 f"Q1 ({mx}- {my}+)",
                 f"Q4 ({mx}+ {my}-)",
                 f"Q3 ({mx}- {my}-) Double Negative",
-                "Inside Polygon Gate",
-                f"All 4 Subsets (Auto-classify {mx}/{my})"
+                "Inside Shape Gate",
+                f"All 4 Subsets (Auto-classify {mx}/{my})",
             ]
 
         self.table_quads.setRowCount(len(q_names))
@@ -702,7 +942,6 @@ class GatingStudioDialog(QDialog):
                 self.table_quads.setItem(r, 0, item0)
             else:
                 item0.setText(name)
-                item0.setForeground(QColor("#E0E0E0"))
 
             item1 = self.table_quads.item(r, 1)
             if not item1:
@@ -711,8 +950,6 @@ class GatingStudioDialog(QDialog):
                 item1.setFlags(item1.flags() & ~Qt.ItemIsEditable)
                 item1.setForeground(QColor("#E0E0E0"))
                 self.table_quads.setItem(r, 1, item1)
-            else:
-                item1.setForeground(QColor("#E0E0E0"))
 
         cur_idx = max(0, self.combo_target_pop.currentIndex())
         self.combo_target_pop.blockSignals(True)
@@ -734,6 +971,20 @@ class GatingStudioDialog(QDialog):
         if self.host_widget is not None:
             return self.host_widget.get_active_dataframe()
         return None
+
+    def _build_scope_key(self) -> tuple:
+        scope = self.combo_scope.currentText()
+        if scope.startswith("Selected"):
+            if self.host_widget and getattr(self.host_widget, "_scoped_samples", None):
+                return ("Selected", tuple(self.host_widget._scoped_samples))
+            sel = self.combo_sample.currentText().strip() if hasattr(self, "combo_sample") else ""
+            return ("Selected", (sel,) if sel else ())
+        if scope.startswith("Active"):
+            if self.host_widget and hasattr(self.host_widget, "_get_active_samples"):
+                return ("Active", tuple(self.host_widget._get_active_samples()))
+            act = self._get_active_sample()
+            return ("Active", (str(act),) if act else ())
+        return ("All",)
 
     def _scope_row_mask(self, df: pd.DataFrame) -> np.ndarray:
         scope = self.combo_scope.currentText()
@@ -759,152 +1010,306 @@ class GatingStudioDialog(QDialog):
             return np.ones(len(df), dtype=bool)
 
         if not targets:
-            return np.zeros(len(df), dtype=bool) if scope.startswith("Selected") else np.ones(len(df), dtype=bool)
+            return (
+                np.zeros(len(df), dtype=bool)
+                if scope.startswith("Selected")
+                else np.ones(len(df), dtype=bool)
+            )
         exact = {str(t).strip() for t in targets}
         norms = {_normalize_sample_name(t) for t in targets if _normalize_sample_name(t)}
         vals = df[sample_col].astype(str).str.strip()
         return (vals.isin(exact) | vals.map(_normalize_sample_name).isin(norms)).to_numpy()
+
+    def _resolve_parent_node(self) -> Optional[GatingHierarchyNode]:
+        key = self.combo_parent_pop.currentData()
+        if not key:
+            key = self.combo_parent_pop.currentText().strip()
+        if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+            return self.host_widget.hierarchy_root.find_node(str(key))
+        return None
 
     def _get_filtered_parent_data(self) -> Optional[pd.DataFrame]:
         df = self._get_raw_data()
         if df is None or df.empty:
             return None
 
-        # Filter by hierarchy parent node first
-        parent_name = self.combo_parent_pop.currentText().strip()
-        if self.host_widget and hasattr(self.host_widget, 'hierarchy_root'):
-            node = self.host_widget.hierarchy_root.find_node(parent_name)
-            if node and node.cell_mask is not None:
-                if len(node.cell_mask) == len(df):
-                    df = df[node.cell_mask].copy()
-
-        # Filter by sample scope
-        df = df[self._scope_row_mask(df)]
-        return df
+        row_mask = self._scope_row_mask(df)
+        node = self._resolve_parent_node()
+        if node and node.cell_mask is not None and len(node.cell_mask) == len(df):
+            row_mask = row_mask & node.cell_mask
+        return df[row_mask]
 
     def _transform_vector(self, arr: np.ndarray) -> np.ndarray:
         return transform_values(arr, self.combo_scale.currentText())
 
+    def _get_cached_vectors(self) -> Optional[dict]:
+        """Return cached transformed vectors keyed by dataframe, scope, markers, and scale."""
+        raw_df = self._get_raw_data()
+        if raw_df is None or raw_df.empty:
+            return None
+
+        mx = self.combo_x.currentText()
+        my = self.combo_y.currentText()
+        col_x = resolve_marker_col(raw_df, mx)
+        col_y = resolve_marker_col(raw_df, my)
+        if col_x is None:
+            return None
+
+        node = self._resolve_parent_node()
+        parent_key = node.get_path_string() if node is not None else self.combo_parent_pop.currentText().strip()
+        scope_key = self._build_scope_key()
+        scale_mode = self.combo_scale.currentText()
+        cache_key = (id(raw_df), len(raw_df), parent_key, scope_key, col_x, col_y, scale_mode)
+
+        if (
+            self._vector_cache is not None
+            and self._vector_cache[0] == cache_key
+            and self._vector_cache[1]["raw_df"] is raw_df
+        ):
+            return self._vector_cache[1]
+
+        row_mask = self._scope_row_mask(raw_df)
+        if node and node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
+            row_mask = row_mask & node.cell_mask
+
+        x_raw = transform_values(raw_df[col_x].to_numpy()[row_mask], scale_mode)
+        vx_1d = np.ascontiguousarray(x_raw[np.isfinite(x_raw)], dtype=np.float64)
+        if col_y is not None:
+            y_raw = transform_values(raw_df[col_y].to_numpy()[row_mask], scale_mode)
+            vy_1d = np.ascontiguousarray(y_raw[np.isfinite(y_raw)], dtype=np.float64)
+            valid_mask = np.isfinite(x_raw) & np.isfinite(y_raw)
+            vx = np.ascontiguousarray(x_raw[valid_mask], dtype=np.float64)
+            vy = np.ascontiguousarray(y_raw[valid_mask], dtype=np.float64)
+        else:
+            valid_mask = np.isfinite(x_raw)
+            vx = vx_1d
+            vy = np.zeros_like(vx)
+            vy_1d = np.zeros((0,), dtype=np.float64)
+
+        entry = {
+            "vx": vx,
+            "vy": vy,
+            "valid_mask": valid_mask,
+            "vx_1d": vx_1d,
+            "vy_1d": vy_1d,
+            "row_mask": row_mask,
+            "col_x": col_x,
+            "col_y": col_y,
+            "raw_df": raw_df,
+        }
+        self._vector_cache = (cache_key, entry)
+        self._poly_cache = None
+        self._cached_3d = None
+        return entry
+
+    def _deactivate_shape_selectors(self) -> None:
+        if self.poly_selector is not None:
+            try:
+                self.poly_selector.set_active(False)
+            except Exception:
+                pass
+            self.poly_selector = None
+        if self.rect_selector is not None:
+            try:
+                self.rect_selector.set_active(False)
+            except Exception:
+                pass
+            self.rect_selector = None
+        if hasattr(self, "btn_draw_poly"):
+            self.btn_draw_poly.setText("Draw Polygon")
+            self.btn_draw_poly.setStyleSheet(BUTTON_SECONDARY)
+        if hasattr(self, "btn_draw_rect"):
+            self.btn_draw_rect.setText("Draw Box")
+            self.btn_draw_rect.setStyleSheet(BUTTON_SECONDARY)
+
     # Interactive Plotting & Quadrant Rendering
     def _render_plot(self):
+        self._deactivate_shape_selectors()
         self.figure.clear()
         self.line_x = None
         self.line_y = None
-        df = self._get_filtered_parent_data()
-        if df is None or df.empty:
+        self.ax = None
+
+        cache = self._get_cached_vectors()
+        if cache is None or not np.any(cache["row_mask"]):
             ax = self.figure.add_subplot(111)
-            ax.set_facecolor('#14161d')
-            ax.text(0.5, 0.5, "No cells in selected population / sample scope.\nLoad an annotation table or adjust gating hierarchy.",
-                    color='#888', ha='center', va='center', fontsize=12)
-            self.canvas.draw()
+            ax.set_facecolor(COLOR_WELL_BG)
+            ax.text(
+                0.5,
+                0.5,
+                "No cells in selected population / sample scope.\n"
+                "Load an annotation table or adjust gating hierarchy.",
+                color=COLOR_MUTED,
+                ha="center",
+                va="center",
+                fontsize=12,
+            )
+            self.ax = ax
+            self.canvas.draw_idle()
             return
 
         mx = self.combo_x.currentText()
         my = self.combo_y.currentText()
         mz = self.combo_z.currentText()
         mode = self.combo_mode.currentText()
-
-        col_x = resolve_marker_col(df, mx)
-        col_y = resolve_marker_col(df, my)
-        col_z = resolve_marker_col(df, mz)
-
-        if col_x is None:
-            self.canvas.draw()
-            return
-
-        sample_df = df
-        if len(df) > 25000:
-            sample_df = df.sample(n=25000, random_state=42)
-
-        vx_raw = self._transform_vector(sample_df[col_x].to_numpy())
+        scale_short = self.combo_scale.currentText().split()[0]
 
         if mode.startswith("3D"):
-            if col_y is None or col_z is None:
+            raw_df = cache["raw_df"]
+            col_z = resolve_marker_col(raw_df, mz)
+            if cache["col_y"] is None or col_z is None:
+                self.canvas.draw_idle()
                 return
-            vy_raw = self._transform_vector(sample_df[col_y].to_numpy())
-            vz_raw = self._transform_vector(sample_df[col_z].to_numpy())
-            valid_mask = np.isfinite(vx_raw) & np.isfinite(vy_raw) & np.isfinite(vz_raw)
-            vx = vx_raw[valid_mask]
-            vy = vy_raw[valid_mask]
-            vz = vz_raw[valid_mask]
+            row_mask = cache["row_mask"]
+            scale_mode = self.combo_scale.currentText()
+            x_raw = transform_values(raw_df[cache["col_x"]].to_numpy()[row_mask], scale_mode)
+            y_raw = transform_values(raw_df[cache["col_y"]].to_numpy()[row_mask], scale_mode)
+            z_raw = transform_values(raw_df[col_z].to_numpy()[row_mask], scale_mode)
+            valid_3d = np.isfinite(x_raw) & np.isfinite(y_raw) & np.isfinite(z_raw)
+            vx3 = x_raw[valid_3d]
+            vy3 = y_raw[valid_3d]
+            vz3 = z_raw[valid_3d]
+            self._cached_3d = (vx3, vy3, vz3)
 
-            ax = self.figure.add_subplot(111, projection='3d')
-            ax.set_facecolor('#14161d')
-            ax.scatter(vx, vy, vz, c=vy, cmap='viridis', s=6, alpha=0.6, edgecolors='none')
-            ax.set_xlabel(mx, color='#DDD', fontsize=10)
-            ax.set_ylabel(my, color='#DDD', fontsize=10)
-            ax.set_zlabel(mz, color='#DDD', fontsize=10)
-            ax.tick_params(colors='#888', labelsize=8)
+            if len(vx3) > 25_000:
+                step = max(2, (len(vx3) + 24_999) // 25_000)
+                vx_p, vy_p, vz_p = vx3[::step], vy3[::step], vz3[::step]
+            else:
+                vx_p, vy_p, vz_p = vx3, vy3, vz3
+
+            ax = self.figure.add_subplot(111, projection="3d")
+            ax.set_facecolor(COLOR_WELL_BG)
+            ax.scatter(vx_p, vy_p, vz_p, c=vy_p, cmap="viridis", s=6, alpha=0.6, edgecolors="none")
+            ax.set_xlabel(mx, color=COLOR_TEXT_HEADER, fontsize=10)
+            ax.set_ylabel(my, color=COLOR_TEXT_HEADER, fontsize=10)
+            ax.set_zlabel(mz, color=COLOR_TEXT_HEADER, fontsize=10)
+            ax.tick_params(colors=COLOR_MUTED, labelsize=8)
             ax.xaxis.pane.fill = False
             ax.yaxis.pane.fill = False
             ax.zaxis.pane.fill = False
             self.ax = ax
 
         elif mode.startswith("1D"):
-            vx = vx_raw[np.isfinite(vx_raw)]
+            vx_1d = cache["vx_1d"]
             ax = self.figure.add_subplot(111)
-            ax.set_facecolor('#14161d')
-            ax.hist(vx, bins=60, color='#3A6A9A', edgecolor='#14161d', alpha=0.85)
-            ax.set_xlabel(f"{mx} ({self.combo_scale.currentText().split()[0]})", color='#DDD', fontsize=11)
-            ax.set_ylabel("Cell Count", color='#DDD', fontsize=11)
-            ax.tick_params(colors='#AAA', labelsize=9)
-            ax.grid(True, color='#262930', linestyle='--', linewidth=0.5)
+            ax.set_facecolor(COLOR_WELL_BG)
+            ax.hist(vx_1d, bins=60, color=COLOR_PRIMARY, edgecolor=COLOR_WELL_BG, alpha=0.85)
+            ax.set_xlabel(f"{mx} ({scale_short})", color=COLOR_TEXT_HEADER, fontsize=11)
+            ax.set_ylabel("Cell Count", color=COLOR_TEXT_HEADER, fontsize=11)
+            ax.tick_params(colors=COLOR_MUTED, labelsize=9)
+            for sp in ax.spines.values():
+                sp.set_color(COLOR_CARD_BORDER)
+            ax.grid(True, color=COLOR_CARD_BORDER, linestyle="--", linewidth=0.5, alpha=0.5)
             self.ax = ax
-            self.line_x = ax.axvline(self.spin_tx.value(), color='#FF3B30', linestyle='--', linewidth=2.0)
+            self.line_x = ax.axvline(
+                self.spin_tx.value(), color=COLOR_DANGER, linestyle="--", linewidth=2.0
+            )
 
         else:
-            if col_y is None:
+            if cache["col_y"] is None:
+                self.canvas.draw_idle()
                 return
-            vy_raw = self._transform_vector(sample_df[col_y].to_numpy())
-            valid_mask = np.isfinite(vx_raw) & np.isfinite(vy_raw)
-            vx = vx_raw[valid_mask]
-            vy = vy_raw[valid_mask]
+            vx = cache["vx"]
+            vy = cache["vy"]
+            if len(vx) == 0:
+                self.canvas.draw_idle()
+                return
 
             ax = self.figure.add_subplot(111)
-            ax.set_facecolor('#14161d')
-            ax.scatter(vx, vy, c='#4A7FBA', s=5, alpha=0.45, edgecolors='none', rasterized=True)
-            ax.set_xlabel(f"{mx} ({self.combo_scale.currentText().split()[0]})", color='#DDD', fontsize=11)
-            ax.set_ylabel(f"{my} ({self.combo_scale.currentText().split()[0]})", color='#DDD', fontsize=11)
-            ax.tick_params(colors='#AAA', labelsize=9)
-            ax.grid(True, color='#262930', linestyle='--', linewidth=0.5)
+            ax.set_facecolor(COLOR_WELL_BG)
+            if "Density" in mode or "High-Throughput" in mode:
+                density, x0, x1, y0, y1 = _fast_hist2d_log1p(vx, vy, bins=160)
+                ax.imshow(
+                    density,
+                    origin="lower",
+                    aspect="auto",
+                    cmap="inferno",
+                    extent=[x0, x1, y0, y1],
+                    interpolation="nearest",
+                )
+            else:
+                if len(vx) > 25_000:
+                    step = max(2, (len(vx) + 24_999) // 25_000)
+                    vx_p, vy_p = vx[::step], vy[::step]
+                else:
+                    vx_p, vy_p = vx, vy
+                ax.scatter(
+                    vx_p,
+                    vy_p,
+                    c=COLOR_PRIMARY_HOVER,
+                    s=5,
+                    alpha=0.45,
+                    edgecolors="none",
+                    rasterized=True,
+                )
+
+            ax.set_xlabel(f"{mx} ({scale_short})", color=COLOR_TEXT_HEADER, fontsize=11)
+            ax.set_ylabel(f"{my} ({scale_short})", color=COLOR_TEXT_HEADER, fontsize=11)
+            ax.tick_params(colors=COLOR_MUTED, labelsize=9)
+            for sp in ax.spines.values():
+                sp.set_color(COLOR_CARD_BORDER)
+            ax.grid(True, color=COLOR_CARD_BORDER, linestyle="--", linewidth=0.5, alpha=0.5)
 
             tx = self.spin_tx.value()
             ty = self.spin_ty.value()
-            self.line_x = ax.axvline(tx, color='#FF5252', linestyle='--', linewidth=1.8, label=f"{mx} Cutoff")
-            self.line_y = ax.axhline(ty, color='#448AFF', linestyle='--', linewidth=1.8, label=f"{my} Cutoff")
+            self.line_x = ax.axvline(
+                tx, color=COLOR_DANGER, linestyle="--", linewidth=1.8, label=f"{mx} Cutoff"
+            )
+            self.line_y = ax.axhline(
+                ty, color=COLOR_INFO, linestyle="--", linewidth=1.8, label=f"{my} Cutoff"
+            )
 
             if self.polygon_vertices is not None and len(self.polygon_vertices) > 2:
-                patch = plt.Polygon(self.polygon_vertices, closed=True, fill=True,
-                                    facecolor='#66BB6A', alpha=0.25, edgecolor='#66BB6A', linewidth=2.0)
+                patch = plt.Polygon(
+                    self.polygon_vertices,
+                    closed=True,
+                    fill=True,
+                    facecolor=CONFIDENCE_HIGH_COLOR,
+                    alpha=0.25,
+                    edgecolor=CONFIDENCE_HIGH_COLOR,
+                    linewidth=2.0,
+                )
                 ax.add_patch(patch)
 
             self.ax = ax
 
         self._update_quadrant_stats_and_lines()
-        self.figure.tight_layout()
-        self.canvas.draw()
+        if mode.startswith("3D"):
+            self.figure.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
+        else:
+            self.figure.subplots_adjust(left=0.11, right=0.97, top=0.96, bottom=0.11)
+        self.canvas.draw_idle()
+
+    def _compute_shape_mask(self, vx: np.ndarray, vy: np.ndarray) -> np.ndarray:
+        if self.polygon_vertices is None or len(self.polygon_vertices) <= 2:
+            return np.zeros(len(vx), dtype=bool)
+        if self._shape_kind == "box" and len(self.polygon_vertices) == 4:
+            xs = self.polygon_vertices[:, 0]
+            ys = self.polygon_vertices[:, 1]
+            return (
+                (vx >= float(xs.min()))
+                & (vx <= float(xs.max()))
+                & (vy >= float(ys.min()))
+                & (vy <= float(ys.max()))
+            )
+        path = MplPath(self.polygon_vertices)
+        return path.contains_points(np.column_stack((vx, vy)))
 
     def _update_quadrant_stats_and_lines(self):
-        df = self._get_filtered_parent_data()
-        if df is None or df.empty:
-            return
-        mx = self.combo_x.currentText()
-        my = self.combo_y.currentText()
-        col_x = resolve_marker_col(df, mx)
-        col_y = resolve_marker_col(df, my)
-        if col_x is None:
+        cache = self._get_cached_vectors()
+        if cache is None:
             return
 
-        vx_raw = self._transform_vector(df[col_x].to_numpy())
         tx = self.spin_tx.value()
         ty = self.spin_ty.value()
+        tz = self.spin_tz.value() if hasattr(self, "spin_tz") else 0.0
 
-        if hasattr(self, 'line_x') and self.line_x:
+        if hasattr(self, "line_x") and self.line_x:
             self.line_x.set_xdata([tx, tx])
-        if hasattr(self, 'line_y') and self.line_y:
+        if hasattr(self, "line_y") and self.line_y:
             self.line_y.set_ydata([ty, ty])
 
-        def _set_quad_cell(r, text):
+        def _set_quad_cell(r: int, text: str) -> None:
             item = self.table_quads.item(r, 1)
             if not item:
                 item = QTableWidgetItem(text)
@@ -912,58 +1317,82 @@ class GatingStudioDialog(QDialog):
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 item.setForeground(QColor("#E0E0E0"))
                 self.table_quads.setItem(r, 1, item)
-            else:
+            elif item.text() != text:
                 item.setText(text)
-                item.setForeground(QColor("#E0E0E0"))
 
         mode = self.combo_mode.currentText()
         if mode.startswith("1D"):
-            vx = vx_raw[np.isfinite(vx_raw)]
+            vx = cache["vx_1d"]
             total = len(vx)
             if total == 0:
                 return
-            pos_cnt = int((vx >= tx).sum())
+            pos_cnt = int(np.count_nonzero(vx >= tx))
             neg_cnt = total - pos_cnt
-            p_pos = (pos_cnt / total) * 100.0 if total > 0 else 0.0
-            p_neg = (neg_cnt / total) * 100.0 if total > 0 else 0.0
+            p_pos = (pos_cnt / total) * 100.0
+            p_neg = (neg_cnt / total) * 100.0
             _set_quad_cell(0, f"{pos_cnt:,} ({p_pos:.1f}%)")
             _set_quad_cell(1, f"{neg_cnt:,} ({p_neg:.1f}%)")
-        elif mode.startswith("2D") and col_y is not None:
-            vy_raw = self._transform_vector(df[col_y].to_numpy())
-            valid_mask = np.isfinite(vx_raw) & np.isfinite(vy_raw)
-            vx = vx_raw[valid_mask]
-            vy = vy_raw[valid_mask]
+        elif mode.startswith("3D") and self._cached_3d is not None:
+            vx3, vy3, vz3 = self._cached_3d
+            total = len(vx3)
+            if total == 0:
+                return
+            xp = vx3 >= tx
+            yp = vy3 >= ty
+            zp = vz3 >= tz
+            cnts = (
+                int(np.count_nonzero(xp & yp & zp)),
+                int(np.count_nonzero(xp & yp & (~zp))),
+                int(np.count_nonzero(xp & (~yp) & (~zp))),
+                int(np.count_nonzero((~xp) & (~yp) & (~zp))),
+            )
+            for r, cnt in enumerate(cnts):
+                _set_quad_cell(r, f"{cnt:,} ({(cnt / total) * 100.0:.1f}%)")
+        elif mode.startswith("2D") and cache["col_y"] is not None:
+            vx = cache["vx"]
+            vy = cache["vy"]
             total = len(vx)
             if total == 0:
                 return
 
-            m_q1 = (vx < tx) & (vy >= ty)
-            m_q2 = (vx >= tx) & (vy >= ty)
-            m_q3 = (vx < tx) & (vy < ty)
-            m_q4 = (vx >= tx) & (vy < ty)
+            x_pos = vx >= tx
+            y_pos = vy >= ty
+            n_x_pos = int(np.count_nonzero(x_pos))
+            n_y_pos = int(np.count_nonzero(y_pos))
+            q2_cnt = int(np.count_nonzero(x_pos & y_pos))
+            q1_cnt = n_y_pos - q2_cnt
+            q4_cnt = n_x_pos - q2_cnt
+            q3_cnt = total - q1_cnt - q2_cnt - q4_cnt
 
-            q_counts = [m_q1.sum(), m_q2.sum(), m_q3.sum(), m_q4.sum()]
-            for r, cnt in enumerate(q_counts):
-                pct = (cnt / total) * 100.0 if total > 0 else 0.0
+            for r, cnt in enumerate((q1_cnt, q2_cnt, q3_cnt, q4_cnt)):
+                pct = (cnt / total) * 100.0
                 _set_quad_cell(r, f"{cnt:,} ({pct:.1f}%)")
 
             if self.polygon_vertices is not None and len(self.polygon_vertices) > 2:
-                path = MplPath(self.polygon_vertices)
-                pts = np.column_stack((vx, vy))
-                in_poly = path.contains_points(pts)
-                p_cnt = in_poly.sum()
-                p_pct = (p_cnt / total) * 100.0 if total > 0 else 0.0
-                self.lbl_poly_status.setText(f"Shape Gate: {p_cnt:,} cells ({p_pct:.1f}% of {total:,})")
-                self.lbl_poly_status.setStyleSheet("color: #66BB6A; font-size: 11px; font-weight: bold;")
+                poly_key = (id(vx), total, self._shape_kind, self.polygon_vertices.tobytes())
+                if self._poly_cache is not None and self._poly_cache[0] == poly_key:
+                    p_cnt = self._poly_cache[1]
+                else:
+                    p_cnt = int(np.count_nonzero(self._compute_shape_mask(vx, vy)))
+                    self._poly_cache = (poly_key, p_cnt)
+                p_pct = (p_cnt / total) * 100.0
+                self.lbl_poly_status.setText(
+                    f"Shape Gate: {p_cnt:,} cells ({p_pct:.1f}% of {total:,})"
+                )
+                self.lbl_poly_status.setStyleSheet(
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 11px; font-weight: bold;"
+                )
 
         self.canvas.draw_idle()
         self._update_impact_window_live()
 
     # Interactive Canvas Dragging for Cutoff Lines
     def _on_canvas_press(self, event):
-        if event.inaxes != getattr(self, 'ax', None) or event.button != 1:
+        if event.inaxes != getattr(self, "ax", None) or event.button != 1:
             return
         if self.poly_selector is not None and self.poly_selector.active:
+            return
+        if self.rect_selector is not None and self.rect_selector.active:
             return
 
         tx = self.spin_tx.value()
@@ -972,21 +1401,25 @@ class GatingStudioDialog(QDialog):
         tol_y = (self.ax.get_ylim()[1] - self.ax.get_ylim()[0]) * 0.04
 
         if event.xdata is not None and abs(event.xdata - tx) < tol_x:
-            self.dragging_line = 'x'
-            self.lbl_status.setText(f"Dragging {self.combo_x.currentText()} cutoff line...")
-        elif event.ydata is not None and abs(event.ydata - ty) < tol_y:
-            self.dragging_line = 'y'
-            self.lbl_status.setText(f"Dragging {self.combo_y.currentText()} cutoff line...")
+            self.dragging_line = "x"
+            self.lbl_status.setText(f"Dragging {self.combo_x.currentText()} cutoff line")
+        elif (
+            self.line_y is not None
+            and event.ydata is not None
+            and abs(event.ydata - ty) < tol_y
+        ):
+            self.dragging_line = "y"
+            self.lbl_status.setText(f"Dragging {self.combo_y.currentText()} cutoff line")
 
     def _on_canvas_motion(self, event):
-        if not self.dragging_line or event.inaxes != getattr(self, 'ax', None):
+        if not self.dragging_line or event.inaxes != getattr(self, "ax", None):
             return
-        if self.dragging_line == 'x' and event.xdata is not None:
+        if self.dragging_line == "x" and event.xdata is not None:
             self.spin_tx.blockSignals(True)
             self.spin_tx.setValue(float(event.xdata))
             self.spin_tx.blockSignals(False)
             self._update_quadrant_stats_and_lines()
-        elif self.dragging_line == 'y' and event.ydata is not None:
+        elif self.dragging_line == "y" and event.ydata is not None:
             self.spin_ty.blockSignals(True)
             self.spin_ty.setValue(float(event.ydata))
             self.spin_ty.blockSignals(False)
@@ -994,57 +1427,334 @@ class GatingStudioDialog(QDialog):
 
     def _on_canvas_release(self, event):
         if self.dragging_line:
-            self.lbl_status.setText("Threshold updated. Select target gate and click 'Apply Gate to Cells'.")
+            self.lbl_status.setText(
+                "Threshold updated. Select target gate and click 'Apply Gate to Cells'."
+            )
             self.dragging_line = None
             if self.host_widget is not None:
                 self.host_widget.spin_tx.setValue(self.spin_tx.value())
                 self.host_widget.spin_ty.setValue(self.spin_ty.value())
 
     # Interactive Polygon & Rectangle Gating
+    def _select_shape_target_option(self) -> None:
+        for idx in range(self.combo_target_pop.count()):
+            txt = self.combo_target_pop.itemText(idx)
+            if "Inside Shape" in txt or "Inside Polygon" in txt:
+                self.combo_target_pop.blockSignals(True)
+                self.combo_target_pop.setCurrentIndex(idx)
+                self.combo_target_pop.blockSignals(False)
+                break
+
     def _toggle_polygon_tool(self):
-        if self.combo_mode.currentText().startswith("3D"):
-            QMessageBox.information(self, "Mode Notice", "Switch to 2D Biaxial mode to draw polygon shape gates.")
+        if not self.combo_mode.currentText().startswith("2D"):
+            QMessageBox.information(
+                self, "Mode Notice", "Switch to a 2D mode to draw polygon shape gates."
+            )
+            return
+        if getattr(self, "ax", None) is None:
             return
 
         if self.poly_selector is not None and self.poly_selector.active:
-            self.poly_selector.set_active(False)
-            self.btn_draw_poly.setText("Draw Polygon Gate")
-            self.btn_draw_poly.setStyleSheet("")
+            self._deactivate_shape_selectors()
             return
 
-        self.btn_draw_poly.setText("Drawing Mode Active...")
+        self._deactivate_shape_selectors()
+        self.btn_draw_poly.setText("Cancel Polygon")
         self.btn_draw_poly.setStyleSheet(BUTTON_CTA)
-        self.lbl_status.setText("Click to add polygon vertices. Double click or press Enter to close.")
+        self.lbl_status.setText(
+            "Click to add polygon vertices. Double-click or press Enter to close."
+        )
 
         def on_select(vertices):
-            self.polygon_vertices = np.array(vertices)
-            self.btn_draw_poly.setText("Draw Polygon Gate")
-            self.btn_draw_poly.setStyleSheet("")
-            self.lbl_status.setText("Polygon gate closed. Select 'Inside Polygon Gate' in Target Gate to classify.")
+            self.polygon_vertices = np.array(vertices, dtype=float)
+            self._shape_kind = "polygon"
+            self._poly_cache = None
+            self._select_shape_target_option()
+            self.lbl_status.setText(
+                "Polygon gate closed. Click 'Apply Gate to Cells' to assign phenotype."
+            )
             self._render_plot()
 
         self.poly_selector = PolygonSelector(
             self.ax,
             on_select,
-            props=dict(color='#66BB6A', linestyle='-', linewidth=2, alpha=0.9),
-            draw_bounding_box=False
+            props=dict(color=CONFIDENCE_HIGH_COLOR, linestyle="-", linewidth=2, alpha=0.9),
+            draw_bounding_box=False,
+        )
+
+    def _toggle_rect_tool(self):
+        if not self.combo_mode.currentText().startswith("2D"):
+            QMessageBox.information(
+                self, "Mode Notice", "Switch to a 2D mode to draw rectangular box gates."
+            )
+            return
+        if getattr(self, "ax", None) is None:
+            return
+
+        if self.rect_selector is not None and self.rect_selector.active:
+            self._deactivate_shape_selectors()
+            return
+
+        self._deactivate_shape_selectors()
+        self.btn_draw_rect.setText("Cancel Box")
+        self.btn_draw_rect.setStyleSheet(BUTTON_CTA)
+        self.lbl_status.setText("Click and drag on the plot to draw a rectangular box gate.")
+
+        def on_rect_select(eclick, erelease):
+            if (
+                eclick.xdata is None
+                or erelease.xdata is None
+                or eclick.ydata is None
+                or erelease.ydata is None
+            ):
+                return
+            x_lo, x_hi = sorted((float(eclick.xdata), float(erelease.xdata)))
+            y_lo, y_hi = sorted((float(eclick.ydata), float(erelease.ydata)))
+            if x_hi <= x_lo or y_hi <= y_lo:
+                return
+            self.polygon_vertices = np.array(
+                [[x_lo, y_lo], [x_hi, y_lo], [x_hi, y_hi], [x_lo, y_hi]],
+                dtype=float,
+            )
+            self._shape_kind = "box"
+            self._poly_cache = None
+            self._select_shape_target_option()
+            self.lbl_status.setText(
+                "Box gate drawn. Click 'Apply Gate to Cells' to assign phenotype."
+            )
+            self._render_plot()
+
+        self.rect_selector = RectangleSelector(
+            self.ax,
+            on_rect_select,
+            useblit=False,
+            button=[1],
+            minspanx=1e-6,
+            minspany=1e-6,
+            spancoords="data",
+            interactive=False,
+            props=dict(
+                facecolor=CONFIDENCE_HIGH_COLOR,
+                edgecolor=CONFIDENCE_HIGH_COLOR,
+                alpha=0.25,
+                fill=True,
+                linewidth=2.0,
+            ),
         )
 
     def _clear_polygon(self):
         self.polygon_vertices = None
-        if self.poly_selector:
-            self.poly_selector.set_active(False)
-        self.btn_draw_poly.setText("Draw Polygon Gate")
-        self.btn_draw_poly.setStyleSheet("")
+        self._shape_kind = None
+        self._poly_cache = None
+        self._deactivate_shape_selectors()
         self.lbl_poly_status.setText("Shape Gate: None defined")
-        self.lbl_poly_status.setStyleSheet("color: #888; font-size: 11px; font-style: italic;")
+        self.lbl_poly_status.setStyleSheet(
+            f"color: {COLOR_MUTED}; font-size: 11px; font-style: italic;"
+        )
         self._render_plot()
 
     # Gating Application & Hierarchy Update
+    def _compute_gate_mask_and_criteria(
+        self,
+        vx: np.ndarray,
+        vy: np.ndarray,
+        vz: Optional[np.ndarray],
+        mx: str,
+        my: str,
+        mz: str,
+        tx: float,
+        ty: float,
+        tz: float,
+        target_pop: str,
+    ) -> tuple[np.ndarray, str]:
+        if "Inside Shape" in target_pop or "Inside Polygon" in target_pop:
+            if self.polygon_vertices is not None and len(self.polygon_vertices) > 2:
+                kind = "Box Gate" if self._shape_kind == "box" else "Polygon Gate"
+                return self._compute_shape_mask(vx, vy), kind
+            return np.zeros(len(vx), dtype=bool), "No shape gate defined"
+        if "Triple Positive" in target_pop and vz is not None:
+            return (
+                (vx >= tx) & (vy >= ty) & (vz >= tz),
+                f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} >= {tz:.2f}",
+            )
+        if "Triple Negative" in target_pop and vz is not None:
+            return (
+                (vx < tx) & (vy < ty) & (vz < tz),
+                f"{mx} < {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
+            )
+        if "Double Positive" in target_pop and "Q2" not in target_pop:
+            if vz is not None:
+                return (
+                    (vx >= tx) & (vy >= ty) & (vz < tz),
+                    f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} < {tz:.2f}",
+                )
+            return (vx >= tx) & (vy >= ty), f"{mx} >= {tx:.2f} & {my} >= {ty:.2f}"
+        if "Single Positive" in target_pop:
+            if vz is not None:
+                return (
+                    (vx >= tx) & (vy < ty) & (vz < tz),
+                    f"{mx} >= {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
+                )
+            return (vx >= tx) & (vy < ty), f"{mx} >= {tx:.2f} & {my} < {ty:.2f}"
+        if "Q2" in target_pop:
+            return (vx >= tx) & (vy >= ty), f"{mx} >= {tx:.2f} & {my} >= {ty:.2f}"
+        if "Q1" in target_pop:
+            return (vx < tx) & (vy >= ty), f"{mx} < {tx:.2f} & {my} >= {ty:.2f}"
+        if "Q4" in target_pop:
+            return (vx >= tx) & (vy < ty), f"{mx} >= {tx:.2f} & {my} < {ty:.2f}"
+        if "Q3" in target_pop:
+            return (vx < tx) & (vy < ty), f"{mx} < {tx:.2f} & {my} < {ty:.2f}"
+        if "(Negative)" in target_pop:
+            return (vx < tx), f"{mx} < {tx:.2f}"
+        return (vx >= tx), f"{mx} >= {tx:.2f}"
+
+    def _assign_df_label(
+        self, raw_df: pd.DataFrame, mask: np.ndarray, col: str, label: str
+    ) -> None:
+        if col not in raw_df.columns:
+            raw_df[col] = "Unassigned"
+        if raw_df[col].dtype.name == "category":
+            if label not in raw_df[col].cat.categories:
+                raw_df[col] = raw_df[col].cat.add_categories([label])
+        raw_df.loc[mask, col] = label
+
+    def _append_history_row(
+        self, label_name: str, match_count: int, pct: float, mx: str, my: str
+    ) -> None:
+        r_idx = self.table_history.rowCount()
+        self.table_history.insertRow(r_idx)
+        self.table_history.setItem(r_idx, 0, QTableWidgetItem(label_name))
+        self.table_history.setItem(r_idx, 1, QTableWidgetItem(f"{match_count:,}"))
+        self.table_history.setItem(r_idx, 2, QTableWidgetItem(f"{pct:.1f}%"))
+        self.table_history.setItem(r_idx, 3, QTableWidgetItem(f"{mx} / {my}"))
+
+    def _commit_single_gate(
+        self,
+        raw_df: pd.DataFrame,
+        mask: np.ndarray,
+        target_col: str,
+        label_name: str,
+        color: str,
+        markers_tuple: tuple[str, ...],
+        criteria: str,
+        parent_node: Optional[GatingHierarchyNode],
+        *,
+        defer_refresh: bool = False,
+    ) -> int:
+        cnt = int(np.count_nonzero(mask))
+        if cnt == 0:
+            return 0
+        self._assign_df_label(raw_df, mask, target_col, label_name)
+        if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+            p_node = parent_node or self.host_widget.hierarchy_root
+            GatingHierarchyNode(
+                name=label_name,
+                parent=p_node,
+                cell_mask=mask,
+                color=color,
+                markers=markers_tuple,
+                criteria_desc=criteria,
+                total_cells_count=cnt,
+            )
+        pct = (cnt / len(raw_df)) * 100.0
+        mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
+        my = markers_tuple[1] if len(markers_tuple) > 1 else ""
+        self._append_history_row(label_name, cnt, pct, mx, my)
+        self.gateApplied.emit(
+            {
+                "label": label_name,
+                "color": color,
+                "target_col": target_col,
+                "count": cnt,
+                "pct": pct,
+                "markers": markers_tuple,
+                "mask": mask,
+                "defer_refresh": defer_refresh,
+            }
+        )
+        return cnt
+
+    def _apply_subset_batch(
+        self,
+        raw_df: pd.DataFrame,
+        base_mask: np.ndarray,
+        subsets: list[tuple[str, np.ndarray, str, str]],
+        target_col: str,
+        markers_tuple: tuple[str, ...],
+        parent_node: Optional[GatingHierarchyNode],
+    ) -> int:
+        non_empty: list[tuple[str, np.ndarray, str, str, int]] = []
+        for lbl, s_mask, crit, col_hex in subsets:
+            eff_mask = base_mask & s_mask
+            cnt = int(np.count_nonzero(eff_mask))
+            if cnt > 0:
+                non_empty.append((lbl, eff_mask, crit, col_hex, cnt))
+        if not non_empty:
+            return 0
+
+        # Persist all labels and hierarchy nodes before triggering the final canvas refresh.
+        total_applied = 0
+        payloads: list[dict] = []
+        for lbl, eff_mask, crit, col_hex, cnt in non_empty:
+            self._assign_df_label(raw_df, eff_mask, target_col, lbl)
+            if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+                p_node = parent_node or self.host_widget.hierarchy_root
+                GatingHierarchyNode(
+                    name=lbl,
+                    parent=p_node,
+                    cell_mask=eff_mask,
+                    color=col_hex,
+                    markers=markers_tuple,
+                    criteria_desc=crit,
+                    total_cells_count=cnt,
+                )
+            pct = (cnt / len(raw_df)) * 100.0
+            mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
+            my = markers_tuple[1] if len(markers_tuple) > 1 else ""
+            self._append_history_row(lbl, cnt, pct, mx, my)
+            payloads.append(
+                {
+                    "label": lbl,
+                    "color": col_hex,
+                    "target_col": target_col,
+                    "count": cnt,
+                    "pct": pct,
+                    "markers": markers_tuple,
+                    "mask": eff_mask,
+                }
+            )
+            total_applied += cnt
+
+        last_idx = len(payloads) - 1
+        for idx, payload in enumerate(payloads):
+            payload["defer_refresh"] = idx < last_idx
+            self.gateApplied.emit(payload)
+        return total_applied
+
+    def _sync_history_table_from_tree(self) -> None:
+        self.table_history.setRowCount(0)
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
+            return
+        raw_df = self._get_raw_data()
+        total_n = len(raw_df) if raw_df is not None and not raw_df.empty else 0
+        for node in self.host_widget.hierarchy_root.get_all_nodes():
+            if node.parent is None:
+                continue
+            cnt = node.cell_count
+            pct = (cnt / total_n) * 100.0 if total_n > 0 else node.total_percentage
+            m_str = " / ".join(node.markers) if node.markers else "All"
+            r_idx = self.table_history.rowCount()
+            self.table_history.insertRow(r_idx)
+            self.table_history.setItem(r_idx, 0, QTableWidgetItem(node.name))
+            self.table_history.setItem(r_idx, 1, QTableWidgetItem(f"{cnt:,}"))
+            self.table_history.setItem(r_idx, 2, QTableWidgetItem(f"{pct:.1f}%"))
+            self.table_history.setItem(r_idx, 3, QTableWidgetItem(m_str))
+
     def _apply_gate(self):
         label_name = self.txt_phenotype_name.text().strip()
         mx = self.combo_x.currentText()
         my = self.combo_y.currentText()
+        mz = self.combo_z.currentText()
         if not label_name:
             label_name = f"{mx}+ {my}+"
 
@@ -1053,154 +1763,298 @@ class GatingStudioDialog(QDialog):
             QMessageBox.warning(self, "No Data", "No active cell dataframe available.")
             return
 
-        filtered_df = self._get_filtered_parent_data()
-        if filtered_df is None or filtered_df.empty:
-            QMessageBox.warning(self, "No Cells", "No cells in active parent population.")
-            return
-
         col_x = resolve_marker_col(raw_df, mx)
         col_y = resolve_marker_col(raw_df, my)
+        col_z = resolve_marker_col(raw_df, mz)
         if col_x is None:
-            QMessageBox.warning(self, "Missing Marker", f"Marker '{mx}' was not found in active data.")
+            QMessageBox.warning(
+                self, "Missing Marker", f"Marker '{mx}' was not found in active data."
+            )
             return
 
         vx = self._transform_vector(raw_df[col_x].to_numpy())
-        vy = self._transform_vector(raw_df[col_y].to_numpy()) if col_y is not None else np.zeros_like(vx)
+        vy = (
+            self._transform_vector(raw_df[col_y].to_numpy())
+            if col_y is not None
+            else np.zeros_like(vx)
+        )
+        vz = self._transform_vector(raw_df[col_z].to_numpy()) if col_z is not None else None
 
         tx = self.spin_tx.value()
         ty = self.spin_ty.value()
+        tz = self.spin_tz.value() if hasattr(self, "spin_tz") else 0.0
         target_pop = self.combo_target_pop.currentText()
 
-        if "Inside Polygon" in target_pop and self.polygon_vertices is not None and len(self.polygon_vertices) > 2:
-            path = MplPath(self.polygon_vertices)
-            pts = np.column_stack((vx, vy))
-            gate_mask = path.contains_points(pts)
-            criteria = "Polygon Gate"
-        elif "Q2" in target_pop:
-            gate_mask = (vx >= tx) & (vy >= ty)
-            criteria = f"{mx} >= {tx:.2f} & {my} >= {ty:.2f}"
-        elif "Q1" in target_pop:
-            gate_mask = (vx < tx) & (vy >= ty)
-            criteria = f"{mx} < {tx:.2f} & {my} >= {ty:.2f}"
-        elif "Q4" in target_pop:
-            gate_mask = (vx >= tx) & (vy < ty)
-            criteria = f"{mx} >= {tx:.2f} & {my} < {ty:.2f}"
-        elif "Q3" in target_pop:
-            gate_mask = (vx < tx) & (vy < ty)
-            criteria = f"{mx} < {tx:.2f} & {my} < {ty:.2f}"
-        else:
-            gate_mask = (vx >= tx)
-            criteria = f"{mx} >= {tx:.2f}"
+        parent_node = self._resolve_parent_node()
 
-        parent_name = self.combo_parent_pop.currentText().strip()
-        parent_node = None
-        if self.host_widget and hasattr(self.host_widget, 'hierarchy_root'):
-            parent_node = self.host_widget.hierarchy_root.find_node(parent_name)
+        base_mask = self._scope_row_mask(raw_df)
+        if (
+            parent_node is not None
+            and parent_node.cell_mask is not None
+            and len(parent_node.cell_mask) == len(raw_df)
+        ):
+            base_mask = base_mask & parent_node.cell_mask
 
-        if parent_node and parent_node.cell_mask is not None:
-            final_mask = parent_node.cell_mask & gate_mask
-        else:
-            final_mask = gate_mask
-
-        # Filter by sample scope if Selected or Active
-        final_mask = final_mask & self._scope_row_mask(raw_df)
-
-        match_count = int(final_mask.sum())
-        if match_count == 0:
-            if hasattr(self, 'lbl_apply_feedback'):
-                self.lbl_apply_feedback.setText("No cells matched this gating cutoff.")
-                self.lbl_apply_feedback.setStyleSheet("color: #E57373; font-weight: bold; font-size: 11px;")
+        if not np.any(base_mask):
+            QMessageBox.warning(self, "No Cells", "No cells in active parent population.")
             return
 
-        target_col = self.combo_col.currentText().strip() or "CellType"
+        raw_target_col = self.combo_col.currentText().strip()
+        if raw_target_col and raw_target_col.lower() not in _PROTECTED_GT_COLS:
+            target_col = raw_target_col
+        elif "Manual_Gate" in raw_df.columns:
+            target_col = "Manual_Gate"
+        elif "Verified_CellType" in raw_df.columns:
+            target_col = "Verified_CellType"
+        else:
+            target_col = "Manual_Gate"
+        if target_col != raw_target_col:
+            self.combo_col.blockSignals(True)
+            if self.combo_col.findText(target_col) == -1:
+                self.combo_col.addItem(target_col)
+            self.combo_col.setCurrentText(target_col)
+            self.combo_col.blockSignals(False)
 
-        if self.host_widget and hasattr(self.host_widget, 'hierarchy_root'):
-            p_node = parent_node or self.host_widget.hierarchy_root
-            _child_node = GatingHierarchyNode(
-                name=label_name,
-                parent=p_node,
-                cell_mask=final_mask,
-                color=self.selected_color,
-                markers=(mx, my),
-                criteria_desc=criteria,
-                total_cells_count=match_count
+        if "All 4 Subsets" in target_pop and col_y is not None:
+            quads = [
+                (
+                    f"{mx}+ {my}+",
+                    (vx >= tx) & (vy >= ty),
+                    f"{mx} >= {tx:.2f} & {my} >= {ty:.2f}",
+                    CONFIDENCE_HIGH_COLOR,
+                ),
+                (
+                    f"{mx}- {my}+",
+                    (vx < tx) & (vy >= ty),
+                    f"{mx} < {tx:.2f} & {my} >= {ty:.2f}",
+                    COLOR_INFO,
+                ),
+                (
+                    f"{mx}- {my}-",
+                    (vx < tx) & (vy < ty),
+                    f"{mx} < {tx:.2f} & {my} < {ty:.2f}",
+                    COLOR_MUTED,
+                ),
+                (
+                    f"{mx}+ {my}-",
+                    (vx >= tx) & (vy < ty),
+                    f"{mx} >= {tx:.2f} & {my} < {ty:.2f}",
+                    COLOR_WARNING,
+                ),
+            ]
+            total_applied = self._apply_subset_batch(
+                raw_df, base_mask, quads, target_col, (mx, my), parent_node
             )
+            if total_applied == 0:
+                if hasattr(self, "lbl_apply_feedback"):
+                    self.lbl_apply_feedback.setText("No cells matched this gating cutoff.")
+                    self.lbl_apply_feedback.setStyleSheet(
+                        f"color: {COLOR_DANGER}; font-weight: bold; font-size: 11px;"
+                    )
+                return
+            self._invalidate_caches()
             self._refresh_parent_combo()
             self._refresh_hierarchy_tree_view()
-            if hasattr(self.host_widget, '_refresh_dock_hierarchy_tree'):
+            if self.host_widget and hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
                 self.host_widget._refresh_dock_hierarchy_tree()
+            if hasattr(self, "lbl_apply_feedback"):
+                self.lbl_apply_feedback.setText(
+                    f"Applied all 4 subsets ({total_applied:,} cells) -> '{target_col}'"
+                )
+                self.lbl_apply_feedback.setStyleSheet(
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+                )
+            self._render_plot()
+            return
 
-        if target_col not in raw_df.columns:
-            raw_df[target_col] = "Unassigned"
-        if raw_df[target_col].dtype.name == 'category':
-            if label_name not in raw_df[target_col].cat.categories:
-                raw_df[target_col] = raw_df[target_col].cat.add_categories([label_name])
-        raw_df.loc[final_mask, target_col] = label_name
+        if "All 8 Subsets" in target_pop and col_y is not None and vz is not None:
+            octants = [
+                (
+                    f"{mx}+ {my}+ {mz}+",
+                    (vx >= tx) & (vy >= ty) & (vz >= tz),
+                    f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} >= {tz:.2f}",
+                    CONFIDENCE_HIGH_COLOR,
+                ),
+                (
+                    f"{mx}+ {my}+ {mz}-",
+                    (vx >= tx) & (vy >= ty) & (vz < tz),
+                    f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} < {tz:.2f}",
+                    COLOR_INFO,
+                ),
+                (
+                    f"{mx}+ {my}- {mz}+",
+                    (vx >= tx) & (vy < ty) & (vz >= tz),
+                    f"{mx} >= {tx:.2f} & {my} < {ty:.2f} & {mz} >= {tz:.2f}",
+                    COLOR_WARNING,
+                ),
+                (
+                    f"{mx}+ {my}- {mz}-",
+                    (vx >= tx) & (vy < ty) & (vz < tz),
+                    f"{mx} >= {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
+                    "#FF6D00",
+                ),
+                (
+                    f"{mx}- {my}+ {mz}+",
+                    (vx < tx) & (vy >= ty) & (vz >= tz),
+                    f"{mx} < {tx:.2f} & {my} >= {ty:.2f} & {mz} >= {tz:.2f}",
+                    "#D500F9",
+                ),
+                (
+                    f"{mx}- {my}+ {mz}-",
+                    (vx < tx) & (vy >= ty) & (vz < tz),
+                    f"{mx} < {tx:.2f} & {my} >= {ty:.2f} & {mz} < {tz:.2f}",
+                    "#66BB6A",
+                ),
+                (
+                    f"{mx}- {my}- {mz}+",
+                    (vx < tx) & (vy < ty) & (vz >= tz),
+                    f"{mx} < {tx:.2f} & {my} < {ty:.2f} & {mz} >= {tz:.2f}",
+                    "#FF0055",
+                ),
+                (
+                    f"{mx}- {my}- {mz}-",
+                    (vx < tx) & (vy < ty) & (vz < tz),
+                    f"{mx} < {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
+                    COLOR_MUTED,
+                ),
+            ]
+            total_applied = self._apply_subset_batch(
+                raw_df, base_mask, octants, target_col, (mx, my, mz), parent_node
+            )
+            if total_applied == 0:
+                if hasattr(self, "lbl_apply_feedback"):
+                    self.lbl_apply_feedback.setText("No cells matched this gating cutoff.")
+                    self.lbl_apply_feedback.setStyleSheet(
+                        f"color: {COLOR_DANGER}; font-weight: bold; font-size: 11px;"
+                    )
+                return
+            self._invalidate_caches()
+            self._refresh_parent_combo()
+            self._refresh_hierarchy_tree_view()
+            if self.host_widget and hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
+                self.host_widget._refresh_dock_hierarchy_tree()
+            if hasattr(self, "lbl_apply_feedback"):
+                self.lbl_apply_feedback.setText(
+                    f"Applied all 8 subsets ({total_applied:,} cells) -> '{target_col}'"
+                )
+                self.lbl_apply_feedback.setStyleSheet(
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+                )
+            self._render_plot()
+            return
+
+        if ("Inside Shape" in target_pop or "Inside Polygon" in target_pop) and (
+            self.polygon_vertices is None or len(self.polygon_vertices) <= 2
+        ):
+            if hasattr(self, "lbl_apply_feedback"):
+                self.lbl_apply_feedback.setText("Draw a polygon or box shape gate first.")
+                self.lbl_apply_feedback.setStyleSheet(
+                    f"color: {COLOR_DANGER}; font-weight: bold; font-size: 11px;"
+                )
+            return
+
+        gate_mask, criteria = self._compute_gate_mask_and_criteria(
+            vx, vy, vz, mx, my, mz, tx, ty, tz, target_pop
+        )
+        final_mask = base_mask & gate_mask
+        mode = self.combo_mode.currentText()
+        if mode.startswith("1D"):
+            markers_tuple: tuple[str, ...] = (mx,)
+        elif mode.startswith("3D"):
+            markers_tuple = (mx, my, mz)
+        else:
+            markers_tuple = (mx, my)
+        match_count = self._commit_single_gate(
+            raw_df,
+            final_mask,
+            target_col,
+            label_name,
+            self.selected_color,
+            markers_tuple,
+            criteria,
+            parent_node,
+        )
+        if match_count == 0:
+            if hasattr(self, "lbl_apply_feedback"):
+                self.lbl_apply_feedback.setText("No cells matched this gating cutoff.")
+                self.lbl_apply_feedback.setStyleSheet(
+                    f"color: {COLOR_DANGER}; font-weight: bold; font-size: 11px;"
+                )
+            return
+
+        self._invalidate_caches()
+        self._refresh_parent_combo()
+        self._refresh_hierarchy_tree_view()
+        if self.host_widget and hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
+            self.host_widget._refresh_dock_hierarchy_tree()
 
         pct = (match_count / len(raw_df)) * 100.0
-        r_idx = self.table_history.rowCount()
-        self.table_history.insertRow(r_idx)
-        self.table_history.setItem(r_idx, 0, QTableWidgetItem(label_name))
-        self.table_history.setItem(r_idx, 1, QTableWidgetItem(f"{match_count:,}"))
-        self.table_history.setItem(r_idx, 2, QTableWidgetItem(f"{pct:.1f}%"))
-        self.table_history.setItem(r_idx, 3, QTableWidgetItem(f"{mx} / {my}"))
-
-        gate_info = {
-            'label': label_name,
-            'color': self.selected_color,
-            'target_col': target_col,
-            'count': match_count,
-            'pct': pct,
-            'markers': (mx, my),
-            'mask': final_mask,
-        }
-        self.gateApplied.emit(gate_info)
         iris_log(
             "IRIS-Phenotyper",
             "Manual Gating",
-            f"Applied studio gate '{label_name}' ({mx}/{my}) to {match_count:,} cells -> '{target_col}'.",
+            f"Applied studio gate '{label_name}' ({mx}/{my}) to "
+            f"{match_count:,} cells -> '{target_col}'.",
         )
 
-        if hasattr(self, 'lbl_apply_feedback'):
-            self.lbl_apply_feedback.setText(f"Gate applied: {match_count:,} cells ({pct:.1f}% of cohort) -> '{label_name}'")
-            self.lbl_apply_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
-        self.lbl_status.setText(f"Gate '{label_name}' applied. Continue gating child subsets or adjust cutoffs.")
-        self.lbl_status.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+        if hasattr(self, "lbl_apply_feedback"):
+            self.lbl_apply_feedback.setText(
+                f"Gate applied: {match_count:,} cells ({pct:.1f}% of cohort) -> '{label_name}'"
+            )
+            self.lbl_apply_feedback.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+            )
+        self.lbl_status.setText(
+            f"Gate '{label_name}' applied. Continue gating child subsets or adjust cutoffs."
+        )
+        self.lbl_status.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+        )
         self._render_plot()
 
     def _get_active_sample(self) -> Optional[str]:
-        if self.host_widget and hasattr(self.host_widget, '_get_active_sample'):
+        if self.host_widget and hasattr(self.host_widget, "_get_active_sample"):
             return self.host_widget._get_active_sample()
         return None
 
     def _refresh_parent_combo(self):
-        if not self.host_widget or not hasattr(self.host_widget, 'hierarchy_root'):
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
             return
-        curr = self.combo_parent_pop.currentText()
+        curr_key = self.combo_parent_pop.currentData() or self.combo_parent_pop.currentText()
         self.combo_parent_pop.blockSignals(True)
         self.combo_parent_pop.clear()
 
         all_nodes = self.host_widget.hierarchy_root.get_all_nodes()
         for node in all_nodes:
-            self.combo_parent_pop.addItem(node.name)
+            path_str = node.get_path_string()
+            self.combo_parent_pop.addItem(path_str, path_str)
 
-        idx = self.combo_parent_pop.findText(curr)
+        idx = self.combo_parent_pop.findData(curr_key)
+        if idx < 0:
+            idx = self.combo_parent_pop.findText(str(curr_key))
         self.combo_parent_pop.setCurrentIndex(idx if idx >= 0 else 0)
         self.combo_parent_pop.blockSignals(False)
 
     def _refresh_hierarchy_tree_view(self):
         self.tree_hierarchy.clear()
-        if not self.host_widget or not hasattr(self.host_widget, 'hierarchy_root'):
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
             return
 
         def add_tree_item(parent_item, node: GatingHierarchyNode):
-            item = QTreeWidgetItem(parent_item) if parent_item else QTreeWidgetItem(self.tree_hierarchy)
+            item = (
+                QTreeWidgetItem(parent_item)
+                if parent_item
+                else QTreeWidgetItem(self.tree_hierarchy)
+            )
+            swatch = COLOR_MUTED if node.parent is None else (node.color or "#00E5FF")
+            item.setIcon(0, _make_swatch_icon(swatch))
             item.setText(0, node.name)
             item.setText(1, f"{node.cell_count:,}")
             item.setText(2, f"{node.parent_percentage:.1f}%")
             item.setText(3, f"{node.total_percentage:.1f}%")
             item.setText(4, ", ".join(node.markers) if node.markers else "All")
-            item.setData(0, Qt.UserRole, node.name)
+            item.setText(5, node.criteria_desc or ("All Cells" if node.parent is None else "-"))
+            item.setData(0, Qt.UserRole, node.get_path_string())
+            item.setData(0, Qt.UserRole + 1, node)
             item.setExpanded(True)
             for child in node.children:
                 add_tree_item(item, child)
@@ -1208,105 +2062,181 @@ class GatingStudioDialog(QDialog):
         add_tree_item(None, self.host_widget.hierarchy_root)
 
     def _on_tree_item_double_clicked(self, item: QTreeWidgetItem, col: int):
-        node_name = item.data(0, Qt.UserRole)
-        idx = self.combo_parent_pop.findText(node_name)
+        node_key = item.data(0, Qt.UserRole)
+        idx = self.combo_parent_pop.findData(node_key)
+        if idx < 0:
+            idx = self.combo_parent_pop.findText(str(node_key or item.text(0)))
         if idx >= 0:
             self.combo_parent_pop.setCurrentIndex(idx)
             self.tabs.setCurrentIndex(0)
+            self._invalidate_caches()
             self._render_plot()
 
     def _gate_on_tree_selection(self):
         selected = self.tree_hierarchy.selectedItems()
         if not selected:
-            QMessageBox.information(self, "Selection Required", "Please select a population from the hierarchy tree.")
+            QMessageBox.information(
+                self, "Selection Required", "Please select a population from the hierarchy tree."
+            )
             return
         self._on_tree_item_double_clicked(selected[0], 0)
 
     def _apply_entire_hierarchy(self):
-        if not self.host_widget or not hasattr(self.host_widget, 'hierarchy_root'):
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
             return
         raw_df = self._get_raw_data()
         if raw_df is None or raw_df.empty:
             return
 
-        target_col = self.combo_col.currentText().strip() or "CellType"
+        raw_target_col = self.combo_col.currentText().strip()
+        if raw_target_col and raw_target_col.lower() not in _PROTECTED_GT_COLS:
+            target_col = raw_target_col
+        elif "Manual_Gate" in raw_df.columns:
+            target_col = "Manual_Gate"
+        elif "Verified_CellType" in raw_df.columns:
+            target_col = "Verified_CellType"
+        else:
+            target_col = "Manual_Gate"
         if target_col not in raw_df.columns:
             raw_df[target_col] = "Unassigned"
 
+        ctx = getattr(self.host_widget, "ctx", None)
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        color_svc = getattr(ctx, "color_svc", None) if ctx is not None else None
+        multi_svc = getattr(ctx, "multi_sample_svc", None) if ctx is not None else None
+
         nodes = self.host_widget.hierarchy_root.get_all_nodes()
-        classified_cnt = 0
         for node in nodes:
             if node.parent is not None and node.cell_mask is not None:
-                raw_df.loc[node.cell_mask, target_col] = node.name
-                classified_cnt += int(node.cell_mask.sum())
-                if self.host_widget.ctx and hasattr(self.host_widget.ctx, 'legend_widget') and self.host_widget.ctx.legend_widget:
-                    self.host_widget.ctx.legend_widget.add_ref_ct_row(None, node.name, node.color)
+                self._assign_df_label(raw_df, node.cell_mask, target_col, node.name)
+                if (
+                    state is not None
+                    and hasattr(state, "celltype_colors")
+                    and isinstance(state.celltype_colors, dict)
+                ):
+                    state.celltype_colors[node.name] = node.color
+                    state.celltype_colors[node.name.lower()] = node.color
+                if (
+                    color_svc is not None
+                    and hasattr(color_svc, "celltype_colors")
+                    and isinstance(color_svc.celltype_colors, dict)
+                ):
+                    color_svc.celltype_colors[node.name] = node.color
+                    color_svc.celltype_colors[node.name.lower()] = node.color
+                if (
+                    multi_svc is None
+                    and ctx is not None
+                    and hasattr(ctx, "legend_widget")
+                    and ctx.legend_widget
+                ):
+                    ctx.legend_widget.add_ref_ct_row(None, node.name, node.color)
 
-        if self.host_widget.ctx and hasattr(self.host_widget.ctx, 'multi_sample_svc') and self.host_widget.ctx.multi_sample_svc:
+        if multi_svc is not None:
+            self.host_widget._updating_canvas = True
             try:
-                self.host_widget.ctx.multi_sample_svc.update_phenotypes_on_canvas()
+                multi_svc.update_phenotypes_on_canvas()
             except Exception:
                 pass
+            finally:
+                self.host_widget._updating_canvas = False
 
-        QMessageBox.information(self, "Hierarchy Applied", f"Successfully applied {len(nodes)-1} hierarchical gates to column '{target_col}'.")
+        QMessageBox.information(
+            self,
+            "Hierarchy Synced",
+            f"Successfully synced {len(nodes) - 1} hierarchical gates to column '{target_col}'.",
+        )
 
     def _delete_selected_tree_gate(self):
         selected = self.tree_hierarchy.selectedItems()
         if not selected:
             return
-        name = selected[0].data(0, Qt.UserRole)
-        if name == "Root (All Cells)":
+        item = selected[0]
+        path_or_name = item.data(0, Qt.UserRole)
+        node_ref = item.data(0, Qt.UserRole + 1)
+        if path_or_name == "Root (All Cells)" or (
+            isinstance(node_ref, GatingHierarchyNode) and node_ref.parent is None
+        ):
             QMessageBox.warning(self, "Cannot Delete", "The Root population cannot be deleted.")
             return
-        if self.host_widget and hasattr(self.host_widget, 'hierarchy_root'):
-            node = self.host_widget.hierarchy_root.find_node(name)
-            if node and node.parent:
+        if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+            node = (
+                node_ref
+                if isinstance(node_ref, GatingHierarchyNode) and node_ref.parent is not None
+                else self.host_widget.hierarchy_root.find_node(str(path_or_name or item.text(0)))
+            )
+            if node and node.parent and node in node.parent.children:
                 node.parent.children.remove(node)
+                node.parent = None
+                self._invalidate_caches()
                 self._refresh_parent_combo()
                 self._refresh_hierarchy_tree_view()
+                self._sync_history_table_from_tree()
+                if hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
+                    self.host_widget._refresh_dock_hierarchy_tree()
                 self._render_plot()
 
     def _export_hierarchy_csv(self):
-        if not self.host_widget or not hasattr(self.host_widget, 'hierarchy_root'):
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export Gating Hierarchy", "gating_hierarchy.csv", "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Gating Hierarchy", "gating_hierarchy.csv", "CSV (*.csv)"
+        )
         if not path:
             return
         nodes = self.host_widget.hierarchy_root.get_all_nodes()
         rows = []
         for n in nodes:
-            rows.append({
-                'Population': n.name,
-                'Parent': n.parent.name if n.parent else "None",
-                'Path': n.get_path_string(),
-                'Cells': n.cell_count,
-                'Pct_Parent': f"{n.parent_percentage:.2f}%",
-                'Pct_Total': f"{n.total_percentage:.2f}%",
-                'Markers': ", ".join(n.markers),
-                'Criteria': n.criteria_desc
-            })
-        pd.DataFrame(rows).to_csv(path, index=False)
+            rows.append(
+                {
+                    "Population": n.name,
+                    "Parent": n.parent.name if n.parent else "None",
+                    "Path": n.get_path_string(),
+                    "Cells": n.cell_count,
+                    "Pct_Parent": f"{n.parent_percentage:.2f}%",
+                    "Pct_Total": f"{n.total_percentage:.2f}%",
+                    "Markers": ", ".join(n.markers),
+                    "Criteria": n.criteria_desc,
+                }
+            )
+        pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8")
         QMessageBox.information(self, "Export Complete", f"Exported hierarchy to {Path(path).name}")
 
     def _clear_applied_gates(self):
         self.table_history.setRowCount(0)
-        self.lbl_status.setText("Gating history reset.")
+        if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+            for child in list(self.host_widget.hierarchy_root.children):
+                child.parent = None
+            self.host_widget.hierarchy_root.children.clear()
+            self._invalidate_caches()
+            self._refresh_parent_combo()
+            self.combo_parent_pop.setCurrentIndex(0)
+            self._refresh_hierarchy_tree_view()
+            if hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
+                self.host_widget._refresh_dock_hierarchy_tree()
+            self._render_plot()
+        self.lbl_status.setText("Gating hierarchy reset to Root.")
 
     def _export_gates_csv(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Applied Gates", "gated_populations.csv", "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Applied Gates", "gated_populations.csv", "CSV (*.csv)"
+        )
         if not path:
             return
         rows = []
         for r in range(self.table_history.rowCount()):
-            rows.append({
-                'Gate_Name': self.table_history.item(r, 0).text(),
-                'Cells': self.table_history.item(r, 1).text(),
-                'Percentage': self.table_history.item(r, 2).text(),
-                'Markers': self.table_history.item(r, 3).text(),
-            })
+            rows.append(
+                {
+                    "Gate_Name": self.table_history.item(r, 0).text(),
+                    "Cells": self.table_history.item(r, 1).text(),
+                    "Percentage": self.table_history.item(r, 2).text(),
+                    "Markers": self.table_history.item(r, 3).text(),
+                }
+            )
         if rows:
-            pd.DataFrame(rows).to_csv(path, index=False)
-            QMessageBox.information(self, "Export Complete", f"Exported {len(rows)} gates to {Path(path).name}")
+            pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8")
+            QMessageBox.information(
+                self, "Export Complete", f"Exported {len(rows)} gates to {Path(path).name}"
+            )
 
     def _on_impact_sample_selected(self, sample_name: str) -> None:
         ctx = getattr(self.host_widget, "ctx", None) if self.host_widget else None
@@ -1336,42 +2266,57 @@ class GatingStudioDialog(QDialog):
 
         mx = self.combo_x.currentText()
         my = self.combo_y.currentText()
+        mz = self.combo_z.currentText()
         col_x = resolve_marker_col(raw_df, mx)
         col_y = resolve_marker_col(raw_df, my)
+        col_z = resolve_marker_col(raw_df, mz)
         if col_x is None:
             return
 
         vx = self._transform_vector(raw_df[col_x].to_numpy())
-        vy = self._transform_vector(raw_df[col_y].to_numpy()) if col_y is not None else np.zeros_like(vx)
+        vy = (
+            self._transform_vector(raw_df[col_y].to_numpy())
+            if col_y is not None
+            else np.zeros_like(vx)
+        )
+        vz = self._transform_vector(raw_df[col_z].to_numpy()) if col_z is not None else None
         tx = self.spin_tx.value()
         ty = self.spin_ty.value()
+        tz = self.spin_tz.value() if hasattr(self, "spin_tz") else 0.0
         target_pop = self.combo_target_pop.currentText()
 
-        if "Inside Polygon" in target_pop and self.polygon_vertices is not None and len(self.polygon_vertices) > 2:
-            path = MplPath(self.polygon_vertices)
-            pts = np.column_stack((vx, vy))
-            mask = path.contains_points(pts)
-        elif "Q2" in target_pop:
-            mask = (vx >= tx) & (vy >= ty)
-        elif "Q1" in target_pop:
-            mask = (vx < tx) & (vy >= ty)
-        elif "Q4" in target_pop:
-            mask = (vx >= tx) & (vy < ty)
-        elif "Q3" in target_pop:
-            mask = (vx < tx) & (vy < ty)
+        mask, _ = self._compute_gate_mask_and_criteria(
+            vx, vy, vz, mx, my, mz, tx, ty, tz, target_pop
+        )
+
+        parent_node = self._resolve_parent_node()
+        has_child_parent = (
+            parent_node is not None
+            and parent_node.parent is not None
+            and parent_node.cell_mask is not None
+            and len(parent_node.cell_mask) == len(raw_df)
+        )
+        if has_child_parent:
+            p_mask = np.asarray(parent_node.cell_mask, dtype=bool)
+            df_impact = raw_df.loc[p_mask]
+            mask_impact = (mask & p_mask)[p_mask]
+            parent_lbl = parent_node.get_path_string()
         else:
-            mask = (vx >= tx)
+            df_impact = raw_df
+            mask_impact = mask
+            parent_lbl = None
 
         gate_lbl = self.txt_phenotype_name.text().strip() or target_pop
         sel_samples = self.host_widget._get_selected_samples() if self.host_widget else []
         act_sample = self.host_widget._get_active_sample() if self.host_widget else None
 
         self.impact_dialog.update_distribution(
-            df=raw_df,
-            positive_mask=mask,
+            df=df_impact,
+            positive_mask=mask_impact,
             gate_label=gate_lbl,
             mx=mx,
             my=my,
             selected_samples=sel_samples,
-            active_sample=act_sample
+            active_sample=act_sample,
+            parent_label=parent_lbl,
         )

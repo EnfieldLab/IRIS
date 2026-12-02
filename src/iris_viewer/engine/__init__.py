@@ -1,8 +1,7 @@
-"""
-IRIS-Viewer Computational Engines
+"""Computational segmentation, QC, feature extraction, and geometry engines.
 
-Segmentation pipelines, multi-model disagreement QC, feature extraction,
-spatial geometry, and cellular neighborhood clustering.
+- Pipeline orchestration, backends, disagreement QC, and artifact QC
+- Feature extraction, tissue boundary geometry, and mask curation
 """
 from __future__ import annotations
 
@@ -18,7 +17,6 @@ from .geometry import (
     ensure_spatial_coordinates,
     recompute_area_from_vertices,
 )
-from .neighborhood import identify_cellular_neighborhoods
 from .pipeline import (
     PipelineService,
     SegmentationSequence,
@@ -39,5 +37,4 @@ __all__ = [
     "compute_tissue_boundary_mask",
     "recompute_area_from_vertices",
     "ensure_spatial_coordinates",
-    "identify_cellular_neighborhoods",
 ]

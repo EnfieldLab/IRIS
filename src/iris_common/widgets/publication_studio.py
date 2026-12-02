@@ -1,10 +1,9 @@
-"""
-IRIS Figure Studio and Source Data Exporter.
+"""IRIS Figure Studio styling, export, and Source Data Excel utilities.
 
-Provides reusable publication-grade Matplotlib styling, collision-free
-significance bracket rendering, Illustrator-compatible vector/raster export,
-high-DPI clipboard rendering, multi-sheet Source Data Excel export, and Qt
-widgets for interactive customization across IRIS modules.
+- ``PlotStyleConfig`` & ``THEME_PRESETS``: theme, font fallback, palette, tick rotation, and physical sizing
+- ``apply_plot_style`` & ``draw_significance_brackets``: axes styling, heatmap/scatter colormaps, and stacked significance brackets
+- ``export_publication_figure`` & ``export_source_data_excel``: TrueType PDF/SVG/EPS/TIFF/PNG and formatted ``.xlsx`` export
+- ``PublicationStyleSidebar``, ``PublicationPlotStudioDialog``, & ``TabbedPublicationStudioDialog``: interactive Qt Figure Studios
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import io
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
@@ -22,6 +21,7 @@ import matplotlib
 import matplotlib.axes
 import matplotlib.category as mcategory
 import matplotlib.colors as mcolors
+import matplotlib.font_manager as mfont_manager
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import numpy as np
@@ -29,8 +29,6 @@ import openpyxl
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtGui import QColor, QImage
 from qtpy.QtWidgets import (
@@ -69,10 +67,16 @@ except ImportError:
     except ImportError:
         NavigationToolbar = None
 
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from iris_common.logging import iris_log
 from iris_common.widgets.theme import (
     BUTTON_CTA,
     BUTTON_STUDIO,
+    COLOR_MUTED,
     DIALOG_DARK_THEME,
+    configure_independent_window,
     configure_tab_widget,
     create_section_card,
     style_section_header,
@@ -251,7 +255,7 @@ THEME_PRESETS: Dict[str, Dict[str, Any]] = {
         "grid_mode": "None",
         "grid_linestyle": "-",
         "grid_alpha": 0.35,
-        "font_family": "Helvetica",
+        "font_family": "Arial",
         "is_dark": False,
     },
     "Minimal Grid": {
@@ -291,7 +295,7 @@ class PlotStyleConfig:
     stat_size: float = 9.0
     bold_title: bool = True
     bold_labels: bool = False
-    tick_rotation: int = 0
+    tick_rotation: Optional[int] = None
     title: str = ""
     xlabel: str = ""
     ylabel: str = ""
@@ -321,6 +325,9 @@ class PlotStyleConfig:
             self.palette_name = _LEGACY_PALETTE_ALIASES[self.palette_name]
         if not self.cmap_name:
             self.cmap_name = "Auto"
+        if self.tick_rotation is not None:
+            rot = int(self.tick_rotation)
+            self.tick_rotation = None if rot < 0 else rot
 
     @property
     def size_inches(self) -> Tuple[float, float]:
@@ -334,6 +341,26 @@ class PlotStyleConfig:
     def to_dict(self) -> Dict[str, Any]:
         """Serialize configuration fields into a plain dictionary."""
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> PlotStyleConfig:
+        """Reconstruct a ``PlotStyleConfig`` from a serialized dictionary."""
+        valid_fields = {f.name for f in fields(cls)}
+        kwargs: Dict[str, Any] = {}
+        for k, v in (data or {}).items():
+            if k not in valid_fields:
+                continue
+            if k == "tick_rotation":
+                if v is None or (isinstance(v, str) and v.strip().lower() in ("", "auto", "none")):
+                    kwargs[k] = None
+                else:
+                    rot = int(v)
+                    kwargs[k] = None if rot < 0 else rot
+            elif k in ("custom_labels", "custom_colors"):
+                kwargs[k] = dict(v) if isinstance(v, dict) else {}
+            else:
+                kwargs[k] = v
+        return cls(**kwargs)
 
     @classmethod
     def from_theme(cls, theme: str, **overrides: Any) -> PlotStyleConfig:
@@ -386,22 +413,56 @@ def resolve_category_colors(
     return resolved
 
 
+def _is_font_available(family: str) -> bool:
+    """Return True if *family* resolves in Matplotlib without default fallback."""
+    try:
+        mfont_manager.findfont(
+            mfont_manager.FontProperties(family=family),
+            fallback_to_default=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_font_chain(requested: str) -> Tuple[str, List[str]]:
+    """Resolve *requested* font family to an installed font and fallback chain."""
+    req = str(requested or "Arial").strip() or "Arial"
+    if req == "Times New Roman":
+        candidates = ["Times New Roman", "Liberation Serif", "DejaVu Serif"]
+        default_fallback = "DejaVu Serif"
+    elif req == "Helvetica":
+        candidates = ["Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"]
+        default_fallback = "DejaVu Sans"
+    elif req == "Arial":
+        candidates = ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"]
+        default_fallback = "DejaVu Sans"
+    else:
+        candidates = [req, "Arial", "Liberation Sans", "DejaVu Sans"]
+        default_fallback = "DejaVu Sans"
+
+    available = [c for c in dict.fromkeys(candidates) if _is_font_available(c)]
+    if not available:
+        available = [default_fallback]
+    elif default_fallback not in available:
+        available.append(default_fallback)
+    return available[0], available
+
+
 def _build_rc_params(config: PlotStyleConfig) -> Dict[str, Any]:
     """Build Matplotlib rcParams context dictionary for Illustrator-safe export."""
-    sans_list = [config.font_family]
-    if "DejaVu Sans" not in sans_list:
-        sans_list.append("DejaVu Sans")
+    effective_font, fallback_chain = _resolve_font_chain(config.font_family)
     rc_params: Dict[str, Any] = {
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
         "svg.fonttype": "none",
-        "font.sans-serif": sans_list,
     }
-    if config.font_family == "Times New Roman":
+    if config.font_family == "Times New Roman" or effective_font.endswith("Serif"):
         rc_params["font.family"] = "serif"
-        rc_params["font.serif"] = ["Times New Roman", "DejaVu Serif"]
+        rc_params["font.serif"] = fallback_chain
     else:
         rc_params["font.family"] = "sans-serif"
+        rc_params["font.sans-serif"] = fallback_chain
     return rc_params
 
 
@@ -686,6 +747,37 @@ def _apply_quadmesh_cmap(
             _update_heatmap_text_contrast(txt, val, coll.cmap, coll.norm)
 
 
+def _apply_pathcollection_cmap(
+    coll: Any,
+    cmap_obj: Any,
+) -> None:
+    """Apply *cmap_obj* to a scalar-mapped PathCollection (bubble/dot scatter) and refresh colorbar."""
+    raw_arr = coll.get_array()
+    if raw_arr is None:
+        return
+    arr = np.asarray(raw_arr)
+    if arr.size == 0 or (arr.ndim >= 2 and arr.shape[-1] in (3, 4)):
+        return
+    if arr.dtype.kind not in ("f", "i", "u"):
+        return
+
+    if not hasattr(coll, "_iris_orig_cmap"):
+        setattr(coll, "_iris_orig_cmap", coll.get_cmap())
+    coll.set_cmap(cmap_obj)
+    if coll.norm is not None and (coll.norm.vmin is None or coll.norm.vmax is None):
+        if np.ma.isMaskedArray(raw_arr):
+            flat = np.ma.filled(np.ma.asarray(raw_arr, dtype=float), np.nan).ravel()
+        else:
+            flat = np.asarray(raw_arr, dtype=float).ravel()
+        finite_vals = flat[np.isfinite(flat)]
+        if finite_vals.size > 0:
+            coll.norm.autoscale_None(finite_vals)
+    coll.changed()
+    cbar = getattr(coll, "colorbar", None)
+    if cbar is not None:
+        cbar.update_normal(coll)
+
+
 def _apply_heatmap_colormap(axis: matplotlib.axes.Axes, config: PlotStyleConfig) -> None:
     """Apply configured heatmap colormap (or restore original on Auto) for *axis*."""
     cmap_name = str(getattr(config, "cmap_name", "Auto") or "Auto")
@@ -693,7 +785,7 @@ def _apply_heatmap_colormap(axis: matplotlib.axes.Axes, config: PlotStyleConfig)
         for im in getattr(axis, "images", []):
             _restore_original_heatmap_artist(axis, im)
         for coll in getattr(axis, "collections", []):
-            if coll.__class__.__name__ == "QuadMesh":
+            if coll.__class__.__name__ in ("QuadMesh", "PathCollection"):
                 _restore_original_heatmap_artist(axis, coll)
         return
 
@@ -704,8 +796,11 @@ def _apply_heatmap_colormap(axis: matplotlib.axes.Axes, config: PlotStyleConfig)
     for im in getattr(axis, "images", []):
         _apply_axes_image_cmap(axis, im, cmap_obj)
     for coll in getattr(axis, "collections", []):
-        if coll.__class__.__name__ == "QuadMesh" and coll.get_array() is not None:
+        cls_name = coll.__class__.__name__
+        if cls_name == "QuadMesh" and coll.get_array() is not None:
             _apply_quadmesh_cmap(axis, coll, cmap_obj)
+        elif cls_name == "PathCollection" and coll.get_array() is not None:
+            _apply_pathcollection_cmap(coll, cmap_obj)
 
 
 def _apply_axis_style(
@@ -714,6 +809,7 @@ def _apply_axis_style(
     preset: Dict[str, Any],
 ) -> None:
     """Apply theme, typography, spines, grid, labels, and legend to one Axes."""
+    effective_font, _ = _resolve_font_chain(config.font_family)
     axis.set_facecolor(preset["axes_facecolor"])
     axis.patch.set_alpha(0.0 if config.transparent else 1.0)
 
@@ -738,24 +834,27 @@ def _apply_axis_style(
         labelsize=float(config.tick_size),
         width=max(0.5, spine_lw),
     )
-    axis.tick_params(axis="x", labelrotation=int(config.tick_rotation))
+    if config.tick_rotation is not None:
+        axis.tick_params(axis="x", labelrotation=int(config.tick_rotation))
 
     orig_xtick_labels = _sync_axis_formatter_labels(axis.xaxis, config.custom_labels)
     _sync_axis_formatter_labels(axis.yaxis, config.custom_labels)
 
     for lbl in axis.get_xticklabels():
-        lbl.set_fontfamily(config.font_family)
+        lbl.set_fontfamily(effective_font)
         lbl.set_fontsize(float(config.tick_size))
         lbl.set_color(preset["tick_color"])
-        lbl.set_rotation(int(config.tick_rotation))
-        if 0 < int(config.tick_rotation) < 90:
-            lbl.set_horizontalalignment("right")
-            lbl.set_rotation_mode("anchor")
-        else:
-            lbl.set_horizontalalignment("center")
+        if config.tick_rotation is not None:
+            rot = int(config.tick_rotation)
+            lbl.set_rotation(rot)
+            if 0 < rot < 90:
+                lbl.set_horizontalalignment("right")
+                lbl.set_rotation_mode("anchor")
+            else:
+                lbl.set_horizontalalignment("center")
 
     for lbl in axis.get_yticklabels():
-        lbl.set_fontfamily(config.font_family)
+        lbl.set_fontfamily(effective_font)
         lbl.set_fontsize(float(config.tick_size))
         lbl.set_color(preset["tick_color"])
 
@@ -767,13 +866,13 @@ def _apply_axis_style(
             config.title,
             fontsize=float(config.title_size),
             fontweight=title_weight,
-            fontfamily=config.font_family,
+            fontfamily=effective_font,
             color=preset["text_color"],
         )
     else:
         axis.title.set_fontsize(float(config.title_size))
         axis.title.set_fontweight(title_weight)
-        axis.title.set_fontfamily(config.font_family)
+        axis.title.set_fontfamily(effective_font)
         axis.title.set_color(preset["text_color"])
 
     if config.xlabel:
@@ -781,13 +880,13 @@ def _apply_axis_style(
             config.xlabel,
             fontsize=float(config.label_size),
             fontweight=label_weight,
-            fontfamily=config.font_family,
+            fontfamily=effective_font,
             color=preset["text_color"],
         )
     else:
         axis.xaxis.label.set_fontsize(float(config.label_size))
         axis.xaxis.label.set_fontweight(label_weight)
-        axis.xaxis.label.set_fontfamily(config.font_family)
+        axis.xaxis.label.set_fontfamily(effective_font)
         axis.xaxis.label.set_color(preset["text_color"])
 
     if config.ylabel:
@@ -795,13 +894,13 @@ def _apply_axis_style(
             config.ylabel,
             fontsize=float(config.label_size),
             fontweight=label_weight,
-            fontfamily=config.font_family,
+            fontfamily=effective_font,
             color=preset["text_color"],
         )
     else:
         axis.yaxis.label.set_fontsize(float(config.label_size))
         axis.yaxis.label.set_fontweight(label_weight)
-        axis.yaxis.label.set_fontfamily(config.font_family)
+        axis.yaxis.label.set_fontfamily(effective_font)
         axis.yaxis.label.set_color(preset["text_color"])
 
     axis.set_axisbelow(True)
@@ -823,7 +922,7 @@ def _apply_axis_style(
             line.set_linewidth(max(0.8, spine_lw))
 
     for txt in axis.texts:
-        txt.set_fontfamily(config.font_family)
+        txt.set_fontfamily(effective_font)
         if getattr(txt, "_iris_bracket_text", False):
             txt.set_color(preset["bracket_color"])
             txt.set_fontsize(float(config.stat_size))
@@ -838,7 +937,7 @@ def _apply_axis_style(
         leg_title = leg.get_title()
         if leg_title is not None:
             leg_title.set_fontsize(float(config.legend_size))
-            leg_title.set_fontfamily(config.font_family)
+            leg_title.set_fontfamily(effective_font)
             leg_title.set_fontweight(label_weight)
             leg_title.set_color(preset["text_color"])
 
@@ -848,7 +947,7 @@ def _apply_axis_style(
         for idx, txt in enumerate(leg.get_texts()):
             orig_lbl = _apply_custom_label_text(txt, config.custom_labels)
             txt.set_fontsize(float(config.legend_size))
-            txt.set_fontfamily(config.font_family)
+            txt.set_fontfamily(effective_font)
             txt.set_color(preset["text_color"])
             if orig_lbl in config.custom_colors and idx < len(handles):
                 handle = handles[idx]
@@ -1021,13 +1120,9 @@ def draw_significance_brackets(
     hide_ns: Optional[bool] = None,
     p_display_mode: Optional[PDisplayModeType] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Draw collision-free stacked significance brackets above compared groups.
-
-    Supports pairwise comparisons as tuples `(group_a, group_b, p_val[, q_val])`,
-    dicts, or a DataFrame, and updates the y-axis upper limit for clean headroom.
-    """
+    """Draw collision-free stacked significance brackets above compared groups."""
     cfg = config or PlotStyleConfig()
+    effective_font, _ = _resolve_font_chain(cfg.font_family)
     effective_hide_ns = cfg.hide_ns if hide_ns is None else bool(hide_ns)
     effective_mode = cfg.p_display_mode if p_display_mode is None else p_display_mode
 
@@ -1141,7 +1236,7 @@ def draw_significance_brackets(
             ha="center",
             va="bottom",
             fontsize=float(cfg.stat_size),
-            fontfamily=cfg.font_family,
+            fontfamily=effective_font,
             color=bracket_color,
         )
         setattr(text_artist, "_iris_bracket_text", True)
@@ -1177,13 +1272,7 @@ def export_publication_figure(
     bbox_inches: Optional[str] = "tight",
     pad_inches: float = 0.06,
 ) -> Path:
-    """
-    Export *figure* at publication dimensions with embedded editable fonts.
-
-    Temporarily applies TrueType/editable SVG rcParams and target physical inches
-    `(width_mm / 25.4, height_mm / 25.4)`, writes `.pdf`, `.svg`, `.eps`, `.tiff`
-    (LZW compression), or `.png`, and restores original figure size and DPI.
-    """
+    """Export *figure* at calibrated physical size (``mm`` -> inches) with editable fonts."""
     cfg = config or PlotStyleConfig()
     out_path = Path(filepath)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1216,6 +1305,11 @@ def export_publication_figure(
         figure.set_size_inches(target_w, target_h, forward=False)
         figure.set_dpi(int(cfg.dpi))
         with matplotlib.rc_context(rc_params):
+            if figure.axes and not figure.get_constrained_layout():
+                try:
+                    figure.tight_layout()
+                except Exception:
+                    pass
             save_kwargs: Dict[str, Any] = {
                 "format": fmt,
                 "dpi": int(cfg.dpi),
@@ -1239,6 +1333,11 @@ def export_publication_figure(
     finally:
         figure.set_size_inches(orig_size[0], orig_size[1], forward=False)
         figure.set_dpi(orig_dpi)
+        if figure.axes and not figure.get_constrained_layout():
+            try:
+                figure.tight_layout()
+            except Exception:
+                pass
 
     return out_path
 
@@ -1287,6 +1386,11 @@ def render_figure_to_png_bytes(
             figure.set_size_inches(w_in, h_in, forward=False)
         figure.set_dpi(target_dpi)
         with matplotlib.rc_context(rc_params):
+            if config is not None and figure.axes and not figure.get_constrained_layout():
+                try:
+                    figure.tight_layout()
+                except Exception:
+                    pass
             save_kwargs: Dict[str, Any] = {
                 "format": "png",
                 "dpi": target_dpi,
@@ -1300,6 +1404,11 @@ def render_figure_to_png_bytes(
     finally:
         figure.set_size_inches(orig_size[0], orig_size[1], forward=False)
         figure.set_dpi(orig_dpi)
+        if config is not None and figure.axes and not figure.get_constrained_layout():
+            try:
+                figure.tight_layout()
+            except Exception:
+                pass
 
     return buf.getvalue()
 
@@ -1457,55 +1566,115 @@ def export_source_data_excel(
     *,
     include_empty_sheets: bool = False,
 ) -> Path:
-    """
-    Write a multi-sheet Source Data workbook (.xlsx) via openpyxl.
-
-    Sheets written:
-    - `Summary_Data` (always)
-    - `Sample_Replicates` (when `replicates_df` is provided or `include_empty_sheets=True`)
-    - `Statistical_Tests` (when `stats_df` is provided or `include_empty_sheets=True`)
-    - `Figure_Parameters` (always)
-    """
+    """Write a multi-sheet Source Data ``.xlsx`` workbook (Summary, Replicates, Stats, Parameters)."""
     out_path = Path(filepath)
     if out_path.suffix.lower() != ".xlsx":
         out_path = out_path.with_suffix(".xlsx")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wb = openpyxl.Workbook()
-    ws_summary = wb.active
-    ws_summary.title = "Summary_Data"
-    _write_dataframe_sheet(ws_summary, summary_df, "No summary data available.")
+    try:
+        ws_summary = wb.active
+        ws_summary.title = "Summary_Data"
+        _write_dataframe_sheet(ws_summary, summary_df, "No summary data available.")
 
-    if replicates_df is not None or include_empty_sheets:
-        ws_rep = wb.create_sheet("Sample_Replicates")
-        _write_dataframe_sheet(ws_rep, replicates_df, "No replicate-level data provided.")
+        if replicates_df is not None or include_empty_sheets:
+            ws_rep = wb.create_sheet("Sample_Replicates")
+            _write_dataframe_sheet(ws_rep, replicates_df, "No replicate-level data provided.")
 
-    if stats_df is not None or include_empty_sheets:
-        ws_stats = wb.create_sheet("Statistical_Tests")
-        _write_dataframe_sheet(ws_stats, stats_df, "No statistical test results provided.")
+        if stats_df is not None or include_empty_sheets:
+            ws_stats = wb.create_sheet("Statistical_Tests")
+            _write_dataframe_sheet(ws_stats, stats_df, "No statistical test results provided.")
 
-    ws_meta = wb.create_sheet("Figure_Parameters")
-    meta_df = _build_metadata_dataframe(metadata)
-    _write_dataframe_sheet(ws_meta, meta_df, "No figure parameters recorded.")
+        ws_meta = wb.create_sheet("Figure_Parameters")
+        meta_df = _build_metadata_dataframe(metadata)
+        _write_dataframe_sheet(ws_meta, meta_df, "No figure parameters recorded.")
 
-    wb.save(str(out_path))
+        wb.save(str(out_path))
+    finally:
+        wb.close()
     return out_path
 
 
-class PublicationStyleSidebar(QWidget):
-    """
-    Reusable sidebar widget for interactive publication figure styling and export.
+def populate_table_widget(
+    table: QTableWidget,
+    df: Optional[pd.DataFrame],
+    empty_note: str = "No data available.",
+) -> None:
+    """Populate a ``QTableWidget`` from a DataFrame with clean numeric formatting."""
+    table.clear()
+    if df is None or df.empty:
+        table.setRowCount(1)
+        table.setColumnCount(1)
+        table.setHorizontalHeaderLabels(["Status"])
+        table.setItem(0, 0, QTableWidgetItem(empty_note))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        return
 
-    Signals
-    -------
-    styleChanged : Signal(PlotStyleConfig)
-        Emitted whenever any visual or export styling option changes.
-    exportFigureRequested : Signal()
-        Emitted when the user requests exporting the figure.
-    exportSourceDataRequested : Signal()
-        Emitted when the user requests exporting Source Data (.xlsx).
-    copyClipboardRequested : Signal()
-        Emitted when the user requests copying the figure to clipboard.
+    work = df.copy()
+    if not isinstance(work.index, pd.RangeIndex) or work.index.name is not None:
+        idx_name = str(work.index.name) if work.index.name is not None else "Index"
+        if idx_name not in work.columns:
+            work = work.reset_index().rename(columns={"index": idx_name})
+
+    table.setRowCount(len(work))
+    table.setColumnCount(len(work.columns))
+    table.setHorizontalHeaderLabels([str(c) for c in work.columns])
+
+    for r_idx, row_vals in enumerate(work.itertuples(index=False, name=None)):
+        for c_idx, val in enumerate(row_vals):
+            if val is None or (
+                isinstance(val, (float, np.floating)) and not np.isfinite(float(val))
+            ):
+                text = ""
+            elif isinstance(val, (bool, np.bool_)):
+                text = str(bool(val))
+            elif isinstance(val, (int, np.integer)):
+                text = f"{int(val)}"
+            elif isinstance(val, (float, np.floating)):
+                text = f"{float(val):.4g}"
+            else:
+                text = str(val)
+            table.setItem(r_idx, c_idx, QTableWidgetItem(text))
+
+    header = table.horizontalHeader()
+    mode = QHeaderView.Stretch if len(work.columns) <= 6 else QHeaderView.Interactive
+    header.setSectionResizeMode(mode)
+
+
+def append_excel_sheets(
+    xlsx_path: Path,
+    extra_sheets: Dict[str, Optional[pd.DataFrame]],
+) -> Path:
+    """Append additional formatted DataFrame worksheets to a Source Data ``.xlsx`` file."""
+    valid_sheets = {
+        name: df for name, df in extra_sheets.items() if df is not None and not df.empty
+    }
+    if not valid_sheets:
+        return xlsx_path
+
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        for sheet_name, df in valid_sheets.items():
+            clean_name = sheet_name[:31]
+            if clean_name in wb.sheetnames:
+                del wb[clean_name]
+            ws = wb.create_sheet(clean_name)
+            _write_dataframe_sheet(ws, df, f"No {clean_name} data available.")
+        wb.save(str(xlsx_path))
+    finally:
+        wb.close()
+    return xlsx_path
+
+
+class PublicationStyleSidebar(QWidget):
+    """Reusable sidebar widget for interactive publication figure styling and export.
+
+    Signals:
+        styleChanged: Emitted with ``PlotStyleConfig`` when any style option changes.
+        exportFigureRequested: Emitted when the user requests exporting the figure.
+        exportSourceDataRequested: Emitted when the user requests Source Data (``.xlsx``).
+        copyClipboardRequested: Emitted when the user requests copying to clipboard.
     """
 
     styleChanged = Signal(PlotStyleConfig)
@@ -1610,9 +1779,11 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("", self.chk_bold_labels)
 
         self.spin_tick_rotation = QSpinBox()
-        self.spin_tick_rotation.setRange(0, 90)
+        self.spin_tick_rotation.setRange(-1, 90)
         self.spin_tick_rotation.setSingleStep(15)
+        self.spin_tick_rotation.setSpecialValueText("Auto")
         self.spin_tick_rotation.setSuffix(" deg")
+        self.spin_tick_rotation.setValue(-1)
         self.spin_tick_rotation.valueChanged.connect(self._on_control_changed)
         form.addRow("X-Tick Angle:", self.spin_tick_rotation)
 
@@ -1843,6 +2014,8 @@ class PublicationStyleSidebar(QWidget):
             if txt and txt != cat:
                 custom_labels[cat] = txt
 
+        rot_raw = int(self.spin_tick_rotation.value())
+        tick_rotation: Optional[int] = None if rot_raw < 0 else rot_raw
         return PlotStyleConfig(
             theme=self.combo_theme.currentText(),  # type: ignore[arg-type]
             font_family=self.combo_font.currentText(),
@@ -1853,7 +2026,7 @@ class PublicationStyleSidebar(QWidget):
             stat_size=float(self.spin_stat_size.value()),
             bold_title=self.chk_bold_title.isChecked(),
             bold_labels=self.chk_bold_labels.isChecked(),
-            tick_rotation=int(self.spin_tick_rotation.value()),
+            tick_rotation=tick_rotation,
             title=self.edit_title.text().strip(),
             xlabel=self.edit_xlabel.text().strip(),
             ylabel=self.edit_ylabel.text().strip(),
@@ -1904,7 +2077,9 @@ class PublicationStyleSidebar(QWidget):
             self.spin_stat_size.setValue(float(cfg.stat_size))
             self.chk_bold_title.setChecked(bool(cfg.bold_title))
             self.chk_bold_labels.setChecked(bool(cfg.bold_labels))
-            self.spin_tick_rotation.setValue(int(cfg.tick_rotation))
+            self.spin_tick_rotation.setValue(
+                -1 if cfg.tick_rotation is None else int(cfg.tick_rotation)
+            )
             self.edit_title.setText(cfg.title)
             self.edit_xlabel.setText(cfg.xlabel)
             self.edit_ylabel.setText(cfg.ylabel)
@@ -2016,7 +2191,7 @@ class PublicationStyleSidebar(QWidget):
     @staticmethod
     def _style_swatch_button(button: QPushButton, hex_color: str) -> None:
         button.setStyleSheet(
-            f"background-color: {hex_color}; border: 1px solid #888888; border-radius: 3px;"
+            f"background-color: {hex_color}; border: 1px solid {COLOR_MUTED}; border-radius: 3px;"
         )
 
     def _pick_category_color(self, category: str) -> None:
@@ -2066,11 +2241,31 @@ class PublicationStyleSidebar(QWidget):
         self._emit_style_changed()
 
 
+def _create_studio_toolbar(canvas: FigureCanvas, parent: QWidget) -> Optional[Any]:
+    """Create a Matplotlib NavigationToolbar with its native Save action hidden."""
+    if NavigationToolbar is None:
+        return None
+    toolbar = NavigationToolbar(canvas, parent)
+    toolbar.setStyleSheet(
+        "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
+        "spacing: 4px; padding: 2px; } "
+        "QToolButton { background-color: transparent; border: 1px solid transparent; "
+        "border-radius: 3px; padding: 3px; } "
+        "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
+    )
+    save_act = getattr(toolbar, "_actions", {}).get("save_figure")
+    if save_act is not None:
+        save_act.setVisible(False)
+    for act in toolbar.actions():
+        txt = act.text().strip().lower()
+        tip = act.toolTip().strip().lower()
+        if txt == "save" or "save the figure" in tip:
+            act.setVisible(False)
+    return toolbar
+
+
 class PublicationPlotStudioDialog(QDialog):
-    """
-    Standalone publication figure studio window combining Matplotlib canvas,
-    NavigationToolbar2QT, PublicationStyleSidebar, and optional stats table tab.
-    """
+    """Standalone publication figure studio window with sidebar and optional stats tab."""
 
     def __init__(
         self,
@@ -2089,7 +2284,7 @@ class PublicationPlotStudioDialog(QDialog):
         self.setWindowTitle(title)
         self.resize(1280, 820)
         self.setMinimumSize(900, 560)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
 
         self.plot_fn = plot_fn
         self.summary_df = summary_df
@@ -2130,16 +2325,8 @@ class PublicationPlotStudioDialog(QDialog):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        self.toolbar = None
-        if NavigationToolbar is not None:
-            self.toolbar = NavigationToolbar(self.canvas, preview_tab)
-            self.toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
-                "spacing: 4px; padding: 2px; } "
-                "QToolButton { background-color: transparent; border: 1px solid transparent; "
-                "border-radius: 3px; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
-            )
+        self.toolbar = _create_studio_toolbar(self.canvas, preview_tab)
+        if self.toolbar is not None:
             preview_layout.addWidget(self.toolbar)
 
         preview_layout.addWidget(self.canvas, 1)
@@ -2375,6 +2562,268 @@ class PublicationPlotStudioDialog(QDialog):
             return None
 
 
+class TabbedPublicationStudioDialog(QDialog):
+    """Reusable multi-tab Figure Studio window with live ``PublicationStyleSidebar``."""
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        categories: Optional[Sequence[str]] = None,
+        config: Optional[PlotStyleConfig] = None,
+        log_submodule: str = "Figure Studio",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(1320, 840)
+        self.setMinimumSize(940, 580)
+        configure_independent_window(self)
+        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
+
+        self._log_submodule: str = log_submodule
+        self.config: PlotStyleConfig = config.copy() if config is not None else PlotStyleConfig()
+        self._categories: List[str] = list(categories or [])
+        self._plot_tabs: Dict[int, Dict[str, Any]] = {}
+        self._summary_df: pd.DataFrame = pd.DataFrame()
+        self._replicates_df: Optional[pd.DataFrame] = None
+        self._stats_df: Optional[pd.DataFrame] = None
+        self._metadata: Dict[str, Any] = {}
+        self._extra_excel_sheets: Dict[str, Optional[pd.DataFrame]] = {}
+
+        self._build_shell()
+
+    def _build_shell(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.tabs = QTabWidget()
+        configure_tab_widget(self.tabs)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.splitter.addWidget(self.tabs)
+
+        self.sidebar = PublicationStyleSidebar(
+            config=self.config,
+            categories=self._categories,
+            parent=self,
+        )
+        self.sidebar.setMinimumWidth(310)
+        self.sidebar.styleChanged.connect(self._on_style_changed)
+        self.sidebar.copyClipboardRequested.connect(self.copy_to_clipboard)
+        self.sidebar.exportFigureRequested.connect(self.export_figure)
+        self.sidebar.exportSourceDataRequested.connect(self.export_source_data)
+        self.splitter.addWidget(self.sidebar)
+
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        root.addWidget(self.splitter, 1)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #9AA4B2; font-size: 11px; padding: 2px 4px;")
+        root.addWidget(self.lbl_status)
+
+    def add_plot_tab(
+        self,
+        title: str,
+        render_fn: Callable[[Figure, PlotStyleConfig], Optional[Sequence[matplotlib.axes.Axes]]],
+        header_widget: Optional[QWidget] = None,
+    ) -> int:
+        """Create a Matplotlib plot tab managed by the Figure Style Sidebar."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        if header_widget is not None:
+            layout.addWidget(header_widget)
+
+        fig = Figure(figsize=self.config.size_inches, dpi=100)
+        canonical_theme = _LEGACY_THEME_ALIASES.get(self.config.theme, self.config.theme)
+        preset = THEME_PRESETS.get(canonical_theme, THEME_PRESETS["IRIS Dark"])
+        fig.patch.set_facecolor(preset["figure_facecolor"])
+
+        canvas = FigureCanvas(fig)
+        canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        toolbar = _create_studio_toolbar(canvas, tab)
+        if toolbar is not None:
+            layout.addWidget(toolbar)
+
+        layout.addWidget(canvas, 1)
+        idx = self.tabs.addTab(tab, title)
+        self._plot_tabs[idx] = {
+            "figure": fig,
+            "canvas": canvas,
+            "render_fn": render_fn,
+        }
+        return idx
+
+    def add_table_tab(self, title: str, widget: QWidget) -> int:
+        """Append a table/inspection tab to the studio window."""
+        return self.tabs.addTab(widget, title)
+
+    def set_export_payload(
+        self,
+        *,
+        summary_df: pd.DataFrame,
+        replicates_df: Optional[pd.DataFrame] = None,
+        stats_df: Optional[pd.DataFrame] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        extra_sheets: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
+        categories: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Update Source Data workbook tables and sidebar categories."""
+        self._summary_df = summary_df
+        self._replicates_df = replicates_df
+        self._stats_df = stats_df
+        self._metadata = dict(metadata or {})
+        self._extra_excel_sheets = dict(extra_sheets or {})
+        if categories is not None:
+            self._categories = list(dict.fromkeys(str(c) for c in categories))
+            self.sidebar.set_categories(self._categories)
+
+    def active_figure(self) -> Figure:
+        """Return the active tab's Matplotlib ``Figure`` (or first plot tab's figure)."""
+        idx = self.tabs.currentIndex()
+        if idx in self._plot_tabs:
+            return self._plot_tabs[idx]["figure"]
+        if self._plot_tabs:
+            first_idx = min(self._plot_tabs.keys())
+            return self._plot_tabs[first_idx]["figure"]
+        return Figure()
+
+    def _render_tab_index(self, idx: int) -> None:
+        info = self._plot_tabs.get(idx)
+        if info is None:
+            return
+        fig: Figure = info["figure"]
+        canvas: FigureCanvas = info["canvas"]
+        render_fn = info["render_fn"]
+
+        fig.clear()
+        styled_axes = render_fn(fig, self.config)
+        apply_plot_style(
+            fig,
+            styled_axes if styled_axes is not None else fig.axes,
+            self.config,
+        )
+        if fig.axes and not fig.get_constrained_layout():
+            try:
+                fig.tight_layout()
+            except Exception:
+                pass
+        canvas.draw_idle()
+
+    def render_all_tabs(self) -> None:
+        """Re-render all figure tabs with the current ``PlotStyleConfig``."""
+        for idx in sorted(self._plot_tabs.keys()):
+            self._render_tab_index(idx)
+        self.lbl_status.setText(
+            f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm | "
+            f"{self.config.dpi} DPI | Theme: {self.config.theme} | "
+            f"Palette: {self.config.palette_name}"
+        )
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx in self._plot_tabs:
+            self._render_tab_index(idx)
+
+    def _on_style_changed(self, new_config: PlotStyleConfig) -> None:
+        self.config = new_config.copy()
+        self.render_all_tabs()
+
+    def copy_to_clipboard(self) -> bool:
+        """Copy the active styled figure to the system clipboard."""
+        ok = copy_figure_to_clipboard(
+            self.active_figure(),
+            config=self.config,
+            dpi=self.config.dpi,
+        )
+        if ok:
+            self.lbl_status.setText(f"Copied figure to clipboard at {self.config.dpi} DPI.")
+        else:
+            self.lbl_status.setText("Clipboard unavailable in headless environment.")
+        return ok
+
+    def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
+        """Export the active styled figure directly to *filepath*."""
+        out = export_publication_figure(self.active_figure(), filepath, self.config)
+        self.lbl_status.setText(f"Exported figure to {out.name}.")
+        iris_log("IRIS-Analyzer", self._log_submodule, f"Exported figure to {out}.", flush=True)
+        return out
+
+    def export_figure(self) -> Optional[Path]:
+        """Prompt user for a path and export the active styled figure."""
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Figure",
+            "iris_figure.pdf",
+            "Vector PDF (*.pdf);;Scalable Vector Graphics (*.svg);;"
+            "Encapsulated PostScript (*.eps);;LZW TIFF (*.tiff *.tif);;PNG (*.png)",
+        )
+        if not filepath:
+            return None
+        try:
+            out = self.export_figure_to_path(filepath)
+            QMessageBox.information(self, "Export Complete", f"Figure saved to {out.name}.")
+            return out
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export figure: {exc}")
+            return None
+
+    def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
+        """Export multi-sheet Source Data workbook directly to *filepath*."""
+        meta = dict(self._metadata)
+        meta.update({f"style.{k}": v for k, v in self.config.to_dict().items()})
+        out = export_source_data_excel(
+            filepath,
+            summary_df=self._summary_df,
+            replicates_df=self._replicates_df,
+            stats_df=self._stats_df,
+            metadata=meta,
+            include_empty_sheets=True,
+        )
+        append_excel_sheets(out, self._extra_excel_sheets)
+        self.lbl_status.setText(f"Exported Source Data workbook to {out.name}.")
+        iris_log(
+            "IRIS-Analyzer",
+            self._log_submodule,
+            f"Exported source data workbook to {out}.",
+            flush=True,
+        )
+        return out
+
+    def export_source_data(self) -> Optional[Path]:
+        """Prompt user for a path and export Source Data Excel workbook."""
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Source Data (.xlsx)",
+            "iris_source_data.xlsx",
+            "Excel Workbook (*.xlsx)",
+        )
+        if not filepath:
+            return None
+        try:
+            out = self.export_source_data_to_path(filepath)
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Source Data workbook saved to {out.name}.",
+            )
+            return out
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export Source Data: {exc}")
+            return None
+
+    def closeEvent(self, event: Any) -> None:
+        """Clear matplotlib figures cleanly on close."""
+        for info in self._plot_tabs.values():
+            info["figure"].clear()
+        super().closeEvent(event)
+
+
 FigureStudioDialog = PublicationPlotStudioDialog
 FigureStyleSidebar = PublicationStyleSidebar
 
@@ -2395,6 +2844,8 @@ __all__ = [
     "SIZE_PRESETS",
     "STUDIO_DARK_STYLESHEET",
     "THEME_PRESETS",
+    "TabbedPublicationStudioDialog",
+    "append_excel_sheets",
     "apply_plot_style",
     "copy_figure_to_clipboard",
     "draw_significance_brackets",
@@ -2402,6 +2853,7 @@ __all__ = [
     "export_source_data_excel",
     "format_significance_label",
     "get_palette_colors",
+    "populate_table_widget",
     "render_figure_to_png_bytes",
     "resolve_category_colors",
 ]

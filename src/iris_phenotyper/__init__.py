@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper
-===============
+"""IRIS Phenotyper.
+
 Unified package for single-cell phenotyping methods, standardized prediction
 contracts, and benchmark evaluation utilities.
 """
@@ -15,12 +14,20 @@ from .evaluation import EvaluationResult, evaluate_predictions, format_benchmark
 if TYPE_CHECKING:
     from .astir import ASTIRPhenotyper
     from .cellsighter import CellSighterPhenotyper
+    from .clustering import (
+        build_jaccard_connectivities,
+        build_knn_indices_and_distances,
+        build_umap_connectivities,
+        run_leiden,
+        run_minibatch_kmeans,
+        run_phenograph,
+    )
     from .hitl_ensemble import HITLEnsemblePhenotyper
     from .maps import MAPSPhenotyper
     from .nimbus import NimbusPhenotyper
     from .stellar import STELLARPhenotyper
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 
 _LAZY_ADAPTER_SUBPACKAGES = {
     "MAPSPhenotyper": "iris_phenotyper.maps",
@@ -31,10 +38,21 @@ _LAZY_ADAPTER_SUBPACKAGES = {
     "HITLEnsemblePhenotyper": "iris_phenotyper.hitl_ensemble",
 }
 
+_LAZY_CLUSTERING_EXPORTS = {
+    "build_jaccard_connectivities": "iris_phenotyper.clustering",
+    "build_knn_indices_and_distances": "iris_phenotyper.clustering",
+    "build_umap_connectivities": "iris_phenotyper.clustering",
+    "run_leiden": "iris_phenotyper.clustering",
+    "run_minibatch_kmeans": "iris_phenotyper.clustering",
+    "run_phenograph": "iris_phenotyper.clustering",
+}
+
 
 def __getattr__(name: str) -> Any:
-    if name in _LAZY_ADAPTER_SUBPACKAGES:
-        module = importlib.import_module(_LAZY_ADAPTER_SUBPACKAGES[name])
+    """Lazily resolve phenotyper adapters and clustering helpers on attribute access."""
+    target_module = _LAZY_ADAPTER_SUBPACKAGES.get(name) or _LAZY_CLUSTERING_EXPORTS.get(name)
+    if target_module is not None:
+        module = importlib.import_module(target_module)
         value = getattr(module, name)
         globals()[name] = value
         return value
@@ -42,6 +60,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """Return sorted public and module attributes including lazy exports."""
     return sorted(set(globals()) | set(__all__))
 
 
@@ -58,4 +77,10 @@ __all__ = [
     "ASTIRPhenotyper",
     "NimbusPhenotyper",
     "HITLEnsemblePhenotyper",
+    "build_jaccard_connectivities",
+    "build_knn_indices_and_distances",
+    "build_umap_connectivities",
+    "run_leiden",
+    "run_minibatch_kmeans",
+    "run_phenograph",
 ]

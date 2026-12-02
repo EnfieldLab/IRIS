@@ -1,13 +1,7 @@
-"""
-IRIS-Viewer Headless Mask Curation & Adjudication Engine
-========================================================
+"""Multi-model mask curation and peer-consensus adjudication engine.
 
-Pure NumPy/SciPy/scikit-image engine for building a unified ``Final Curated Mask``
-from multi-model segmentation results via:
-- Peer-consensus auto-adjudication across >= 3 models
-- Selective splicing of a chosen model into disputed hotspot items, bounding boxes,
-  or freehand/rectangular ROI polygons
-- Strict 1-to-1 nuclear/cytoplasm ID pairing (N_nuc == N_cyto)
+- Builds ``Final Curated Mask`` via >= 3 model consensus and ROI/hotspot splicing
+- Preserves 1-to-1 nuclear/cytoplasm ID pairing across curated cells
 """
 from __future__ import annotations
 

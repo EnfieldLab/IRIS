@@ -1,15 +1,9 @@
-"""
-CellSighter Single-Cell Phenotyping Pipeline
-============================================
-Faithful PyTorch implementation of CellSighter (Amitay et al., Nature Communications
-2023, DOI: 10.1038/s41467-023-40066-7; KerenLab/CellSighter).
+"""CellSighter Single-Cell Phenotyping Pipeline.
 
-CellSighter classifies individual cells directly from multiplexed tissue images and
-instance segmentation masks by extracting multi-channel spatial crops around each
-cell centroid, appending two binary mask channels (all cells in microenvironment and
-target cell mask), applying channel-wise normalization and spatial/noise
-augmentations, and training an ensemble of ResNet50 CNNs whose softmax predictions
-are averaged at inference time.
+PyTorch implementation of CellSighter (Amitay et al., Nature Communications 2023):
+- Extracts multi-channel centroid image crops plus neighborhood and target binary masks.
+- Applies channel-wise normalization (quantile, anscombe, none) and spatial/noise augmentations.
+- Trains a ResNet50 CNN ensemble and averages softmax probabilities at inference time.
 """
 from __future__ import annotations
 
@@ -30,8 +24,8 @@ import scipy.ndimage as ndimage
 
 from iris_common.logging import iris_log
 
-# Guard against macOS dual-libomp initialization crashes when PyPI torch and conda libs coexist.
-if sys.platform == "darwin":
+# Guard against macOS/Windows dual-OpenMP crashes when PyPI torch and conda libs coexist.
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 

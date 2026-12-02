@@ -1,11 +1,4 @@
-"""
-iris_viewer.app.services.color_service
-=======================================
-Handles loading user-supplied colour mapping files and applying them
-to marker channel layers and cell-type phenotype layers on the canvas.
-
-Separated from ``MultiSampleService`` to keep each module focused.
-"""
+"""Color mapping service for marker channels and cell-type phenotype layers."""
 from __future__ import annotations
 
 import types
@@ -24,21 +17,10 @@ from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
 
 
 class ColorService:
-    """
-    Loads CSV/XLSX colour maps and applies them to the napari canvas and Legend.
-    Provides centralized colour resolution for marker channels and cell-type phenotypes.
+    """Centralized CSV/XLSX color resolution for canvas layers and Legend.
 
-    Parameters
-    ----------
-    ctx :
-        Application context namespace exposing ``viewer``, ``state``,
-        ``control_widget``, and ``legend_widget``.
-    default_colors :
-        Mutable dict mapping marker names to default hex colours (optional;
-        defaults to a copy of ``DEFAULT_MARKER_COLORS``).
-    celltype_colors :
-        Mutable dict mapping cell-type names (lowercase) to hex colours
-        (optional; defaults to an empty dict).
+    - Loads channel and cell-type color palettes from tables
+    - Updates canvas layers, Legend swatches, and persisted state in place
     """
 
     def __init__(
@@ -117,11 +99,7 @@ class ColorService:
     # Channel / Marker colours
 
     def load_channel_colors(self, filepath: str, show_dialog: bool = True) -> None:
-        """
-        Load a marker → colour mapping from *filepath* (CSV or XLSX).
-        Matching legend rows and canvas layers are updated in place,
-        and settings are persisted to state for multi-sample viewing.
-        """
+        """Load a marker color map from *filepath* and update layers and Legend."""
         ctx = self.ctx
         try:
             import re
@@ -214,11 +192,7 @@ class ColorService:
     # Cell-type colours
 
     def load_celltype_colors(self, filepath: str, show_dialog: bool = True) -> None:
-        """
-        Load a cell-type → colour mapping from *filepath* (CSV or XLSX).
-        Matching legend rows and canvas layers are updated in place,
-        and settings are persisted to state for multi-sample viewing.
-        """
+        """Load a cell-type color map from *filepath* and update layers and Legend."""
         ctx = self.ctx
         try:
             import re

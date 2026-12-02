@@ -20,6 +20,7 @@ from iris_analyzer.density import (
     compute_cell_density,
     compute_polygon_area_and_filter,
     generate_concave_hull_polygon,
+    generate_concave_hull_region,
     generate_intensity_tissue_polygons,
 )
 from iris_analyzer.proportion import (
@@ -28,9 +29,9 @@ from iris_analyzer.proportion import (
     compute_sample_diversity,
 )
 from iris_analyzer.widgets.density_widget import (
+    AREA_MODE_CHOICES,
     CellDensityStudioDialog,
     CellDensityWidget,
-    SampleGroupAssignmentDialog,
 )
 from iris_analyzer.widgets.proportion_widget import (
     CellProportionStudioDialog,
@@ -55,6 +56,7 @@ class _DummyShapesLayer:
         self.data = list(data)
         self.name = name
         self.kwargs = kwargs
+        self.scale = kwargs.get("scale", (1.0, 1.0))
         self.mode = "pan_zoom"
         self.events = SimpleNamespace(data=_DummySignal())
 
@@ -339,28 +341,58 @@ def test_headless_imports_without_napari_or_qt():
 
 
 def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
-    """Test CellDensityWidget ROI tools, viewer shapes sync, Studio tabs, and PDF/XLSX export."""
-    df, group_map = _make_cohort_cells_df()
-    # Include numpy-backed Image/Labels layers to ensure viewer sync never fails on ndarray.data
+    """Test CellDensityWidget modes, TMA bounds/scale sync, Studio tabs, and PDF/XLSX export."""
+    df, _group_map = _make_cohort_cells_df()
+    # Include numpy-backed Image/Labels layers plus TMA Bounds layer
     image_layer = SimpleNamespace(name="DAPI", data=np.zeros((140, 140), dtype=np.float32))
     labels_layer = SimpleNamespace(name="Nuclei", data=np.ones((140, 140), dtype=np.int32))
-    viewer = _DummyViewer(initial_layers=[image_layer, labels_layer])
+    bounds_layer = SimpleNamespace(
+        name="Bounds - Resp_1",
+        data=[np.array([[0.0, 0.0], [0.0, 120.0], [120.0, 120.0], [120.0, 0.0]])],
+        scale=(0.5, 0.5),
+        translate=(25.0, 40.0),
+        metadata={"layer_type": "bounds", "sample_name": "Resp_1"},
+    )
+    viewer = _DummyViewer(initial_layers=[image_layer, labels_layer, bounds_layer])
     ring_img = np.zeros((1, 140, 140), dtype=np.float32)
     yy, xx = np.ogrid[:140, :140]
     r2 = (yy - 70) ** 2 + (xx - 70) ** 2
     ring_img[0, (r2 <= 50 ** 2) & (r2 > 18 ** 2)] = 200.0
     ctx = SimpleNamespace(
         viewer=viewer,
-        state=SimpleNamespace(raw_image=ring_img, current_sample_name="Resp_1"),
+        state=SimpleNamespace(
+            raw_image=ring_img,
+            current_sample_name="Resp_1",
+            markers=["DAPI", "CD8"],
+            scale_factor=0.5,
+            scale_calibrated=True,
+        ),
     )
 
     widget = CellDensityWidget()
-    widget.set_data(df, celltype_col="cell_type", scale_factor=0.5, ctx=ctx)
-    widget.set_group_map(group_map)
+    widget.set_data(
+        df,
+        markers=["DAPI", "CD8"],
+        celltype_col="cell_type",
+        scale_factor=0.5,
+        ctx=ctx,
+        scale_calibrated=True,
+    )
 
-    # Viewer shapes drawing + live events.data sync
+    assert [widget.combo_area_mode.itemText(i) for i in range(widget.combo_area_mode.count())] == list(
+        AREA_MODE_CHOICES
+    )
+    assert [widget.combo_channel.itemText(i) for i in range(widget.combo_channel.count())] == [
+        "DAPI",
+        "CD8",
+    ]
+    assert not hasattr(widget, "btn_assign_groups")
+    assert not hasattr(widget, "set_group_map")
+
+    # Viewer shapes drawing + live events.data sync + scale propagation
     incl_layer = widget.draw_inclusion_polygon()
     assert incl_layer.mode == "add_polygon"
+    assert incl_layer.kwargs.get("scale") == (0.5, 0.5)
     excl_layer = widget.draw_exclusion_hole()
     assert excl_layer.mode == "add_polygon"
     incl_layer.data = [np.array([[0.0, 0.0], [0.0, 100.0], [100.0, 100.0], [100.0, 0.0]])]
@@ -369,6 +401,11 @@ def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     excl_layer.events.data.emit()
     assert len(widget.rois) == 1
     assert len(widget.rois[0].exclusion_polygons) == 1
+
+    # Updating scale updates ROI shapes layer .scale attribute
+    widget.set_scale_calibration(0.25, True)
+    assert getattr(incl_layer, "scale", None) == (0.25, 0.25)
+    widget.set_scale_calibration(0.5, True)
 
     # Auto concave hull, auto intensity mask, JSON import, and clear
     hull_rois = widget.run_auto_concave_hull()
@@ -395,15 +432,19 @@ def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     )
     loaded = widget.import_regions_from_path(json_path)
     assert len(loaded) == 1
+    # Pushing imported ROI onto canvas applies Bounds - Resp_1 world translation
+    assert len(incl_layer.data) == 1
+    assert np.min(incl_layer.data[0][:, 0]) > 0.0
     widget.clear_rois()
 
     res = widget.compute_density()
-    assert res is not None and not res.stats_df.empty
+    assert res is not None and res.stats_df.empty
     assert widget.btn_popout.text() == "⤢ Pop-up Window"
 
     dlg = widget.open_popup_window()
     assert isinstance(dlg, CellDensityStudioDialog)
     assert bool(dlg.windowFlags() & Qt.Window) is True
+    assert dlg.tabs.count() == 4
     qapp.processEvents()
 
     # Switch tabs, test focus selector, re-style via sidebar, export PDF & Excel Source Data
@@ -423,19 +464,19 @@ def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     assert dlg.copy_to_clipboard() is True
 
     wb = openpyxl.load_workbook(xlsx_out)
-    expected_sheets = {
-        "Summary_Data",
-        "Sample_Replicates",
-        "Statistical_Tests",
-        "Figure_Parameters",
-        "ROI_Areas",
-    }
-    assert expected_sheets.issubset(set(wb.sheetnames))
+    try:
+        expected_sheets = {
+            "Summary_Data",
+            "Sample_Replicates",
+            "Figure_Parameters",
+            "ROI_Areas",
+        }
+        assert expected_sheets.issubset(set(wb.sheetnames))
+        assert wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
+    finally:
+        wb.close()
 
-    grp_dlg = SampleGroupAssignmentDialog(["Resp_1", "NonResp_1"])
-    grp_dlg._infer_from_prefix()
-    assert grp_dlg.get_group_map() == {"Resp_1": "Resp", "NonResp_1": "NonResp"}
-    grp_dlg.close()
+    assert widget.btn_import_json.text() == "Import JSON"
 
     dlg.close()
     widget.close()
@@ -443,8 +484,8 @@ def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
 
 
 def test_proportion_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
-    """Test CellProportionWidget modes, Studio tabs, and vector PDF/XLSX export."""
-    df, group_map = _make_cohort_cells_df()
+    """Test CellProportionWidget modes, auto ROI sync, Studio tabs, and vector PDF/XLSX export."""
+    df, _group_map = _make_cohort_cells_df()
     prop_viewer = _DummyViewer(
         initial_layers=[
             SimpleNamespace(name="DAPI", data=np.zeros((80, 80), dtype=np.float32)),
@@ -465,9 +506,12 @@ def test_proportion_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     )
 
     widget = CellProportionWidget()
+    assert not hasattr(widget, "btn_assign_groups")
+    assert not hasattr(widget, "btn_import_rois")
+    assert not hasattr(widget, "set_group_map")
+
     widget.set_data(df, celltype_col="cell_type", scale_factor=0.5, ctx=prop_ctx_with_images)
     widget.set_data(df, celltype_col="cell_type", scale_factor=0.5, ctx=roi_ctx)
-    widget.set_group_map(group_map)
 
     # Test Parent Lineage Subset mode
     widget.combo_denominator.setCurrentText("Parent Lineage Subset")
@@ -477,41 +521,49 @@ def test_proportion_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     assert res_parent.denominator_mode == "parent_lineage"
     assert set(res_parent.cell_types) == {"CD4_T", "CD8_T"}
 
-    # Test ROI Compartments mode synced from ctx.density_rois
+    # Test ROI Compartments mode auto-synced from ctx.density_rois
     widget.combo_denominator.setCurrentText("ROI Compartments")
     res_roi = widget.compute_proportions()
     assert res_roi is not None and res_roi.denominator_mode == "roi_compartment"
 
-    # Switch back to All Cells & preview modes
+    # Switch back to All Cells
     widget.combo_denominator.setCurrentText("All Cells")
     res_all = widget.compute_proportions()
-    assert res_all is not None and not res_all.stats_df.empty
-    for mode_label in ("Stacked Composition %", "Grouped Box + Replicates", "Ecological Diversity"):
-        widget.combo_preview_mode.setCurrentText(mode_label)
-        qapp.processEvents()
+    assert res_all is not None and res_all.stats_df.empty
 
     assert widget.btn_popout.text() == "⤢ Pop-up Window"
     dlg = widget.open_popup_window()
     assert isinstance(dlg, CellProportionStudioDialog)
     assert bool(dlg.windowFlags() & Qt.Window) is True
+    assert dlg.tabs.count() == 5
     qapp.processEvents()
 
-    # Render all tabs, cycle statistics table views, and re-style
+    # Render all tabs, cycle table views, check nats diversity label, and re-style
     for tab_idx in range(dlg.tabs.count()):
         dlg.tabs.setCurrentIndex(tab_idx)
         qapp.processEvents()
 
-    for view_label in (
-        "Cell-Type Proportion Statistics",
+    assert [dlg.combo_stat_view.itemText(i) for i in range(dlg.combo_stat_view.count())] == [
+        "Cell-Type Proportion Summary",
         "Sample Diversity Metrics",
-        "Diversity Group Statistics",
         "CLR Matrix",
+        "Sample Replicates",
+    ]
+    for view_label in (
+        "Cell-Type Proportion Summary",
+        "Sample Diversity Metrics",
+        "CLR Matrix",
+        "Sample Replicates",
     ):
         dlg.combo_stat_view.setCurrentText(view_label)
         qapp.processEvents()
 
+    dlg.tabs.setCurrentIndex(3)
+    qapp.processEvents()
+    div_fig = dlg.active_figure()
+    assert any("nats" in ax.get_ylabel().lower() for ax in div_fig.axes)
+
     dlg.tabs.setCurrentIndex(0)
-    dlg.combo_stack_mode.setCurrentText("Per Cohort Group")
     dlg.sidebar.combo_theme.setCurrentText("Classic White")
     qapp.processEvents()
 
@@ -526,15 +578,102 @@ def test_proportion_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):
     assert dlg.copy_to_clipboard() is True
 
     wb = openpyxl.load_workbook(xlsx_out)
-    assert {
-        "Summary_Data",
-        "Sample_Replicates",
-        "Statistical_Tests",
-        "Figure_Parameters",
-        "Diversity_Metrics",
-        "CLR_Matrix",
-    }.issubset(set(wb.sheetnames))
+    try:
+        assert {
+            "Summary_Data",
+            "Sample_Replicates",
+            "Figure_Parameters",
+            "Diversity_Metrics",
+            "CLR_Matrix",
+        }.issubset(set(wb.sheetnames))
+        assert wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
+    finally:
+        wb.close()
 
     dlg.close()
     widget.close()
     qapp.processEvents()
+
+
+def test_round22_density_proportion_geometry_and_nan_edge_cases():
+    """Verify intersects_xy perimeter retention, MultiPolygon/hole hulls, <3 NaN, denom=0 NaN."""
+    outer = np.array([[0.0, 0.0], [0.0, 100.0], [100.0, 100.0], [100.0, 0.0]])
+    hole = np.array([[30.0, 30.0], [30.0, 70.0], [70.0, 70.0], [70.0, 30.0]])
+    df_pts = pd.DataFrame(
+        {
+            "Image": ["S1"] * 5,
+            "ObjectNumber": [1, 2, 3, 4, 5],
+            "Pos_Y": [0.0, 100.0, 30.0, 50.0, 110.0],
+            "Pos_X": [50.0, 50.0, 50.0, 50.0, 50.0],
+            "cell_type": ["T", "T", "T", "T", "T"],
+        }
+    )
+    kept, _, _ = compute_polygon_area_and_filter(df_pts, [outer], [hole], sample_name="S1")
+    # Rows 1, 2 (outer boundary), and 3 (hole boundary, not strictly contained in hole) retained;
+    # Row 4 (strictly inside hole) and Row 5 (outside) excluded
+    assert kept["ObjectNumber"].tolist() == [1, 2, 3]
+
+    # ROISpec explicit microns_per_pixel=1.0 is honored even when scale_factor=0.5
+    roi_explicit_one = ROISpec(
+        name="ExplicitOne",
+        sample="S1",
+        inclusion_polygons=[outer],
+        microns_per_pixel=1.0,
+    )
+    den_explicit = compute_cell_density(
+        df_pts.iloc[:2], rois=[roi_explicit_one], scale_factor=0.5, unit="um2"
+    )
+    assert float(den_explicit.roi_areas_df["Area_um2"].iloc[0]) == pytest.approx(10000.0)
+
+    # Concave hull region preserves interior hole on hollow annulus
+    rng = np.random.default_rng(19)
+    angles = rng.uniform(0.0, 2.0 * np.pi, 320)
+    radii = rng.uniform(45.0, 80.0, 320)
+    ring_pts = np.column_stack([100.0 + radii * np.sin(angles), 100.0 + radii * np.cos(angles)])
+    incl_hulls, excl_hulls = generate_concave_hull_region(ring_pts, alpha_ratio=0.2)
+    assert len(incl_hulls) >= 1
+    assert len(excl_hulls) >= 1
+
+    # < 3 cells without explicit ROI yields NaN density and is excluded from summary_df
+    tiny_df = pd.DataFrame(
+        {
+            "Image": ["Tiny_S1", "Tiny_S1"],
+            "ObjectNumber": [1, 2],
+            "Pos_Y": [10.0, 20.0],
+            "Pos_X": [10.0, 20.0],
+            "cell_type": ["Tumor", "Tumor"],
+        }
+    )
+    tiny_den = compute_cell_density(tiny_df)
+    assert np.all(np.isnan(tiny_den.replicates_df["Density"].to_numpy(dtype=float)))
+    assert tiny_den.summary_df.empty
+
+    # Empty ROI compartment (denom == 0) yields NaN proportion/percentage/CLR
+    empty_roi = ROISpec(
+        name="EmptyROI",
+        sample="Tiny_S1",
+        inclusion_polygons=[np.array([[500.0, 500.0], [500.0, 550.0], [550.0, 550.0], [550.0, 500.0]])],
+    )
+    prop_zero = compute_cell_proportions(
+        tiny_df, denominator_mode="roi_compartment", rois=[empty_roi]
+    )
+    assert np.all(np.isnan(prop_zero.replicates_df["proportion"].to_numpy(dtype=float)))
+    assert np.all(np.isnan(prop_zero.replicates_df["percentage"].to_numpy(dtype=float)))
+    assert np.all(np.isnan(prop_zero.replicates_df["clr"].to_numpy(dtype=float)))
+    assert prop_zero.summary_df.empty
+
+    # Zero total count diversity emits NaNs; richness == 1 retains pielou_J == 0.0
+    div_zero = compute_sample_diversity(
+        pd.DataFrame(
+            {
+                "Image": ["ZeroSample", "MonoSample"],
+                "cell_type": ["A", "A"],
+                "count": [0, 10],
+            }
+        )
+    ).set_index("Image")
+    assert np.isnan(div_zero.loc["ZeroSample", "shannon_H"])
+    assert np.isnan(div_zero.loc["ZeroSample", "pielou_J"])
+    assert np.isnan(div_zero.loc["ZeroSample", "simpson_1_minus_D"])
+    assert np.isnan(div_zero.loc["ZeroSample", "inverse_simpson"])
+    assert div_zero.loc["MonoSample", "pielou_J"] == pytest.approx(0.0)

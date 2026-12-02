@@ -1,14 +1,7 @@
-"""IRIS-Phenotyper ASTIR Backend.
+"""Viewer ASTIR Phenotyping Backend.
 
-ASTIR (Automated Single-cell Typing and Inference of States) uses Bayesian
-variational inference to model single-cell protein expression and assign
-calibrated posterior probabilities from a user-defined marker panel.
-
-Bridges cleanly to ``iris_phenotyper.astir.ASTIRPhenotyper`` when the external
-``astir`` package is unavailable, while preserving compatibility with official
-``astir`` when installed.
-
-Reference: Geuenich et al., Cell Systems 2021.
+- Runs Bayesian variational inference for marker-panel cell-type assignment (Geuenich et al., Cell Systems 2021).
+- Routes execution through ``iris_phenotyper.astir.ASTIRPhenotyper`` with optional upstream ``astir`` fallback.
 """
 from __future__ import annotations
 

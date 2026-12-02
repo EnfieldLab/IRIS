@@ -15,7 +15,6 @@ import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,7 +37,25 @@ from iris_common.widgets.publication_studio import (
     PlotStyleConfig,
     PublicationPlotStudioDialog,
 )
-from iris_common.widgets.theme import BUTTON_STUDIO, DIALOG_DARK_THEME, configure_tab_widget
+from iris_common.widgets.theme import (
+    BUTTON_PRIMARY,
+    BUTTON_SECONDARY,
+    BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_STUDIO_BORDER,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
+    DIALOG_DARK_THEME,
+    configure_independent_window,
+    configure_tab_widget,
+)
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
 
 try:
@@ -77,11 +94,18 @@ class PhenotyperDiagnosticDialog(QDialog):
         ctx: Any = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the Phenotyping Diagnostics dialog.
+
+        Args:
+            df: Optional single-cell feature DataFrame to inspect immediately.
+            ctx: Optional IRIS viewer context providing live state lookup.
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Phenotyping Diagnostics")
         self.resize(1180, 780)
         self.setMinimumSize(860, 560)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
 
         self.ctx = ctx
         self.df: Optional[pd.DataFrame] = df if df is not None else self._resolve_df_from_ctx()
@@ -110,7 +134,7 @@ class PhenotyperDiagnosticDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
         # Header Bar
@@ -119,11 +143,13 @@ class PhenotyperDiagnosticDialog(QDialog):
 
         self.lbl_overview = QLabel("Diagnostics: No cell data loaded.")
         self.lbl_overview.setStyleSheet(
-            "color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent;"
+            f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold; "
+            "background-color: transparent;"
         )
         hdr.addWidget(self.lbl_overview, 1)
 
         self.btn_refresh = QPushButton("Refresh Data")
+        self.btn_refresh.setStyleSheet(BUTTON_SECONDARY)
         self.btn_refresh.setMinimumHeight(28)
         self.btn_refresh.clicked.connect(lambda: self.refresh_data(None))
         hdr.addWidget(self.btn_refresh)
@@ -150,16 +176,16 @@ class PhenotyperDiagnosticDialog(QDialog):
         figsize: Tuple[float, float] = (8.5, 5.5),
     ) -> Tuple[Figure, FigureCanvas]:
         fig = Figure(figsize=figsize, dpi=100)
-        fig.patch.set_facecolor("#14161d")
+        fig.patch.set_facecolor(COLOR_WELL_BG)
         canvas = FigureCanvas(fig)
         canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         if NavigationToolbar is not None:
             toolbar = NavigationToolbar(canvas, self)
             toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
+                f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "
                 "QToolButton { background-color: transparent; border: none; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
+                f"QToolButton:hover {{ background-color: {COLOR_PRIMARY}; border: 1px solid {COLOR_STUDIO_BORDER}; }}"
             )
             parent_layout.addWidget(toolbar)
         parent_layout.addWidget(canvas, 1)
@@ -199,7 +225,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         self.lbl_conf_summary = QLabel("No confidence columns found yet.")
         self.lbl_conf_summary.setWordWrap(True)
         self.lbl_conf_summary.setStyleSheet(
-            "color: #4FC3F7; font-size: 12px; font-weight: bold; padding: 4px;"
+            f"color: {COLOR_INFO}; font-size: 12px; font-weight: bold; padding: 4px;"
         )
         lyt.addWidget(self.lbl_conf_summary)
 
@@ -231,7 +257,7 @@ class PhenotyperDiagnosticDialog(QDialog):
 
         self.lbl_nimbus_summary = QLabel("No *_nimbus_positivity columns found yet.")
         self.lbl_nimbus_summary.setStyleSheet(
-            "color: #81C784; font-size: 12px; font-weight: bold; padding: 4px;"
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 12px; font-weight: bold; padding: 4px;"
         )
         lyt.addWidget(self.lbl_nimbus_summary)
 
@@ -271,6 +297,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         ctrl.addWidget(self.combo_conc_display)
 
         self.btn_compute_conc = QPushButton("Compute Concordance")
+        self.btn_compute_conc.setStyleSheet(BUTTON_PRIMARY)
         self.btn_compute_conc.clicked.connect(self._render_concordance_tab)
         ctrl.addWidget(self.btn_compute_conc)
         ctrl.addStretch(1)
@@ -278,7 +305,7 @@ class PhenotyperDiagnosticDialog(QDialog):
 
         self.lbl_conc_metrics = QLabel("Select two categorical annotation columns to compare.")
         self.lbl_conc_metrics.setStyleSheet(
-            "color: #FFD54F; font-size: 12px; font-weight: bold; padding: 4px;"
+            f"color: {COLOR_WARNING}; font-size: 12px; font-weight: bold; padding: 4px;"
         )
         lyt.addWidget(self.lbl_conc_metrics)
 
@@ -390,7 +417,11 @@ class PhenotyperDiagnosticDialog(QDialog):
         combo.blockSignals(False)
 
     def refresh_data(self, df: Optional[pd.DataFrame] = None) -> None:
-        """Refresh column selectors and re-render all diagnostic tabs."""
+        """Refresh column selectors and re-render all diagnostic tabs.
+
+        Args:
+            df: Optional DataFrame to display; falls back to context state when omitted.
+        """
         if df is not None:
             self.df = df
         elif self.ctx is not None:
@@ -433,12 +464,12 @@ class PhenotyperDiagnosticDialog(QDialog):
     def _draw_empty(fig: Figure, canvas: FigureCanvas, msg: str) -> None:
         fig.clear()
         ax = fig.add_subplot(111)
-        ax.set_facecolor("#14161d")
-        ax.text(0.5, 0.5, msg, color="#999", ha="center", va="center", fontsize=12)
+        ax.set_facecolor(COLOR_WELL_BG)
+        ax.text(0.5, 0.5, msg, color=COLOR_MUTED, ha="center", va="center", fontsize=12)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
-            sp.set_color("#333")
+            sp.set_color(COLOR_CARD_BORDER)
         canvas.draw_idle()
 
     # Rendering: Tab 0 Confidence & Novelty
@@ -456,8 +487,8 @@ class PhenotyperDiagnosticDialog(QDialog):
         xlabel: Optional[str] = None,
         ylabel: Optional[str] = None,
     ) -> None:
-        bg = "#14161d" if is_dark else "#FFFFFF"
-        fg = "#E0E0E0" if is_dark else "#111111"
+        bg = COLOR_WELL_BG if is_dark else "#FFFFFF"
+        fg = COLOR_TEXT_HEADER if is_dark else "#111111"
         fig.patch.set_facecolor(bg)
         ax = fig.add_subplot(111)
         ax.set_facecolor(bg)
@@ -471,16 +502,16 @@ class PhenotyperDiagnosticDialog(QDialog):
                     known_vals,
                     bins=bin_edges,
                     alpha=0.75,
-                    color="#42A5F5",
-                    edgecolor="#14161d" if is_dark else "#FFFFFF",
+                    color=COLOR_INFO,
+                    edgecolor=bg,
                     label=f"Known ({known_vals.size:,})",
                 )
             ax.hist(
                 novel_vals,
                 bins=bin_edges,
                 alpha=0.80,
-                color="#FF7043",
-                edgecolor="#14161d" if is_dark else "#FFFFFF",
+                color=COLOR_DANGER,
+                edgecolor=bg,
                 label=f"Novel ({novel_vals.size:,})",
             )
             ax.legend(frameon=False, labelcolor=fg)
@@ -489,11 +520,11 @@ class PhenotyperDiagnosticDialog(QDialog):
                 vals,
                 bins=bin_edges,
                 alpha=0.85,
-                color="#42A5F5",
-                edgecolor="#14161d" if is_dark else "#FFFFFF",
+                color=COLOR_INFO,
+                edgecolor=bg,
             )
 
-        ax.axvline(0.50, color="#FFD54F", linestyle="--", linewidth=1.4, label="Threshold 0.50")
+        ax.axvline(0.50, color=COLOR_WARNING, linestyle="--", linewidth=1.4, label="Threshold 0.50")
         ax.set_xlim(0.0, 1.0)
         ax.set_title(title or f"Confidence Distribution: {conf_col}", color=fg, fontweight="bold")
         ax.set_xlabel(xlabel or f"{conf_col} Score", color=fg)
@@ -502,7 +533,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         for sp in ("left", "bottom"):
-            ax.spines[sp].set_color("#555" if is_dark else "#222")
+            ax.spines[sp].set_color(COLOR_CARD_BORDER if is_dark else "#222222")
 
     def _render_confidence_tab(self) -> None:
         conf_col = self.combo_conf_col.currentText().strip()
@@ -614,8 +645,8 @@ class PhenotyperDiagnosticDialog(QDialog):
         is_dark: bool = True,
         tick_rotation: int = 40,
     ) -> None:
-        bg = "#14161d" if is_dark else "#FFFFFF"
-        fg = "#E0E0E0" if is_dark else "#111111"
+        bg = COLOR_WELL_BG if is_dark else "#FFFFFF"
+        fg = COLOR_TEXT_HEADER if is_dark else "#111111"
         fig.patch.set_facecolor(bg)
         ax = fig.add_subplot(111)
         ax.set_facecolor(bg)
@@ -658,7 +689,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         ax.set_xlabel(xlabel, color=fg)
         ax.set_ylabel(ylabel, color=fg)
         for sp in ax.spines.values():
-            sp.set_color("#444" if is_dark else "#222")
+            sp.set_color(COLOR_CARD_BORDER if is_dark else "#222222")
 
     def _render_nimbus_tab(self) -> None:
         mat = self._compute_nimbus_matrix()
@@ -696,7 +727,16 @@ class PhenotyperDiagnosticDialog(QDialog):
     # Rendering: Tab 2 Method Concordance Matrix
 
     def compute_concordance(self, col_a: str, col_b: str) -> Dict[str, Any]:
-        """Compute confusion matrix, Accuracy, Agreement Rate, and Cohen's Kappa."""
+        """Compute confusion matrix, Accuracy, Agreement Rate, and Cohen's Kappa.
+
+        Args:
+            col_a: Row-axis annotation column name.
+            col_b: Column-axis annotation column name.
+
+        Returns:
+            Dictionary containing cell counts, agreement metrics, label list,
+            and raw/row-normalized confusion matrices.
+        """
         if self.df is None or self.df.empty:
             raise ValueError("No DataFrame loaded.")
         if col_a not in self.df.columns or col_b not in self.df.columns:
@@ -848,7 +888,11 @@ class PhenotyperDiagnosticDialog(QDialog):
         return THEME_PRESETS.get(canonical, THEME_PRESETS["IRIS Dark"])
 
     def open_publication_studio(self) -> Optional[PublicationPlotStudioDialog]:
-        """Launch Figure Studio for the active diagnostic tab."""
+        """Launch Figure Studio for the active diagnostic tab.
+
+        Returns:
+            Opened ``PublicationPlotStudioDialog`` instance, or ``None`` if no data.
+        """
         tab_idx = self.tabs.currentIndex()
         plot_fn: Optional[Callable[[Figure, PlotStyleConfig], Any]] = None
         summary_df: Optional[pd.DataFrame] = None
@@ -1027,6 +1071,11 @@ class PhenotyperDiagnosticDialog(QDialog):
     open_figure_studio = open_publication_studio
 
     def closeEvent(self, event: Any) -> None:
+        """Close any attached Figure Studio dialog before closing diagnostics.
+
+        Args:
+            event: Qt close event instance.
+        """
         if self.studio_dialog is not None:
             try:
                 self.studio_dialog.close()

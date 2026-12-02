@@ -1,8 +1,6 @@
-"""
-IRIS Panel Configuration Dialog
-Direct adaptation of IRIS/widgets/config_dialogs.py for mapping
-multiplex image channel indices to biological marker labels.
-"""
+"""Panel configuration dialog for mapping multiplex channel indices to marker labels."""
+from __future__ import annotations
+
 import pandas as pd
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -19,14 +17,18 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from iris_common.widgets.theme import BUTTON_CTA, BUTTON_PRIMARY, DIALOG_DARK_THEME
+from iris_viewer.widgets.styles import (
+    BUTTON_CTA,
+    BUTTON_PRIMARY,
+    BUTTON_SECONDARY,
+    DIALOG_DARK_THEME,
+    SECTION_SUBTITLE_STYLE,
+)
 
 
 class ViewerPanelConfigDialog(QDialog):
-    """
-    Dialog to map multiplexed image channel indices to custom biological markers
-    manually or automatically via design sheet layout matrices.
-    """
+    """Dialog to map multiplexed image channel indices to biological marker labels."""
+
     def __init__(self, num_channels: int, parent=None):
         super().__init__(parent)
         self.num_channels = num_channels
@@ -41,11 +43,15 @@ class ViewerPanelConfigDialog(QDialog):
 
     def _init_ui(self):
         layout = QVBoxLayout()
+        layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(12)
 
-        info_lbl = QLabel(f"Detected Dimension: {self.num_channels} Channels.\n"
-                          "Assign marker labels manually or upload a channel-to-marker mapping spreadsheet.")
-        info_lbl.setStyleSheet("color: #AAA; font-style: italic; font-weight: normal;")
+        info_lbl = QLabel(
+            f"Detected Dimension: {self.num_channels} Channels.\n"
+            "Assign marker labels manually or upload a channel-to-marker mapping spreadsheet."
+        )
+        info_lbl.setStyleSheet(SECTION_SUBTITLE_STYLE)
+        info_lbl.setWordWrap(True)
         layout.addWidget(info_lbl)
 
         io_row = QHBoxLayout()
@@ -75,10 +81,15 @@ class ViewerPanelConfigDialog(QDialog):
         layout.addWidget(self.table)
 
         btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(self.btn_cancel)
+
         self.btn_confirm = QPushButton("Confirm Channel to Marker Mapping")
         self.btn_confirm.setStyleSheet(BUTTON_CTA)
         self.btn_confirm.clicked.connect(self._validate_and_accept)
-        btn_row.addStretch()
         btn_row.addWidget(self.btn_confirm)
         layout.addLayout(btn_row)
 

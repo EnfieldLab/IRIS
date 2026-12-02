@@ -1,9 +1,7 @@
-"""
-Stage 2: Core-Grouped Model Training, Search & Temperature Calibration
-======================================================================
-Multi-family model construction (XGBoost, CatBoost, LightGBM, Random Forest),
-leak-free resampling, 3-paradigm hyperparameter search (Grid, Random, Optuna TPE),
-5-fold core-grouped outer CV, 1-parameter temperature calibration, and checkpoint IO.
+"""Stage 2: Core-Grouped Model Training, Search & Temperature Calibration.
+
+- Builds multi-family tabular learners (XGBoost, CatBoost, LightGBM, Random Forest) with leak-free resampling.
+- Runs Grid, Random, or Optuna TPE hyperparameter search across 5-fold core-grouped CV with temperature calibration.
 """
 from __future__ import annotations
 
@@ -22,7 +20,13 @@ import pandas as pd
 from scipy.optimize import minimize_scalar
 from scipy.special import softmax
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
-from sklearn.metrics import balanced_accuracy_score, f1_score, log_loss, make_scorer
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    log_loss,
+    make_scorer,
+)
 from sklearn.model_selection import (
     ShuffleSplit,
     StratifiedGroupKFold,
@@ -33,6 +37,7 @@ from sklearn.model_selection import (
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
 from .config import (
+    ARCSINH_COFACTOR,
     BASE_DEFAULTS_MAP,
     CLASS_WEIGHT_POWER,
     DEFAULT_PROTEIN_MARKERS,
@@ -54,8 +59,17 @@ from .config import (
     HITLEnsembleConfig,
 )
 from .evaluation import compute_all_metrics, evaluate_against_manual_gating
-from .schema_bridge import detect_available_markers
-from .stage1_seeds import build_leakfree_outer_cv_splits
+from .schema_bridge import (
+    detect_available_markers,
+    load_prior_marker_info,
+    save_prior_marker_info,
+)
+from .stage1_seeds import (
+    build_leakfree_outer_cv_splits,
+    compute_prior_derived_features,
+    fit_prior_calibrator,
+    is_derived_prior_feature,
+)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -91,6 +105,8 @@ class Stage2Result:
     train_summary: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     val_predictions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     oof_predictions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    cal_thresh_df: Optional[pd.DataFrame] = None
+    prior: Optional[pd.DataFrame] = None
 
 
 def _as_1d_int(preds: Any) -> np.ndarray:
@@ -101,25 +117,130 @@ def _as_1d_int(preds: Any) -> np.ndarray:
     return arr.ravel().astype(int)
 
 
+def ensure_derived_features(
+    df: pd.DataFrame,
+    feature_names: Sequence[str],
+    *,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+) -> pd.DataFrame:
+    """Ensure any ``raw::*`` and ``prior_*`` derived columns in ``feature_names`` exist.
+
+    Args:
+        df: Single-cell DataFrame to augment when derived columns are missing.
+        feature_names: Ordered feature names required for model training or inference.
+        prior: Optional prior matrix needed to compute missing ``prior_*`` features.
+        cal_thresh_df: Optional Stage 1 per-marker calibration thresholds table.
+        cofactor: Arcsinh transformation cofactor for prior similarity scoring.
+
+    Returns:
+        Input DataFrame unchanged when no derived columns are missing, or a copy
+        with required ``raw::*`` and ``prior_*`` columns attached.
+    """
+    req_feats = [str(f) for f in feature_names]
+    raw_req = [f for f in req_feats if f.startswith("raw::") and f not in df.columns]
+    prior_req = [f for f in req_feats if is_derived_prior_feature(f)]
+    missing_prior = [f for f in prior_req if f not in df.columns]
+    if not raw_req and not missing_prior:
+        return df
+
+    out = df.copy()
+    if raw_req:
+        raw_cols: Dict[str, np.ndarray] = {}
+        for rf in raw_req:
+            m = rf[5:]
+            if m not in out.columns:
+                raise ValueError(f"Cannot derive {rf!r}: base marker {m!r} not in DataFrame.")
+            vals = pd.to_numeric(out[m], errors="coerce").fillna(0.0).clip(lower=0.0)
+            raw_cols[rf] = vals.to_numpy(dtype=float)
+        attrs_keep = dict(out.attrs)
+        out = pd.concat([out, pd.DataFrame(raw_cols, index=out.index)], axis=1)
+        out.attrs = attrs_keep
+
+    if not missing_prior:
+        return out
+
+    derived, _ = compute_prior_derived_features(
+        out,
+        prior,
+        cal_thresh_df,
+        cofactor=cofactor,
+    )
+    still_missing = [f for f in prior_req if f not in derived]
+    if still_missing:
+        raise ValueError(
+            "Cannot derive requested prior features "
+            f"{still_missing} without valid prior and cal_thresh_df."
+        )
+
+    new_cols = {f: derived[f] for f in prior_req}
+    keep_cols = [c for c in out.columns if c not in new_cols]
+    add_df = pd.DataFrame(new_cols, index=out.index)
+    res = pd.concat([out[keep_cols], add_df], axis=1)
+    res.attrs = dict(out.attrs)
+    return res
+
+
 def prepare_features(
     df: pd.DataFrame,
     include_morphology: bool = INCLUDE_MORPHOLOGY,
     markers: Optional[Sequence[str]] = None,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    include_prior_features: bool = False,
+    cofactor: float = ARCSINH_COFACTOR,
 ) -> Tuple[pd.DataFrame, List[str]]:
-    """Build ordered model feature matrix (protein markers + optional morphology)."""
+    """Build ordered model feature matrix (markers + optional raw:: + morphology + prior).
+
+    Args:
+        df: Single-cell DataFrame containing protein markers and metadata.
+        include_morphology: Whether to append morphological features present in ``df``.
+        markers: Optional ordered protein marker subset; inferred when omitted.
+        prior: Optional prior marker matrix for prior-derived features.
+        cal_thresh_df: Optional Stage 1 per-marker calibration threshold table.
+        include_prior_features: Whether to compute and append prior-derived features.
+        cofactor: Arcsinh cofactor used during prior feature computation.
+
+    Returns:
+        Tuple ``(X_df, feature_cols)`` with ordered columns matching ``feature_cols``.
+    """
     if markers is None:
         canon = [m for m in DEFAULT_PROTEIN_MARKERS if m in df.columns]
-        marker_list = canon if canon else detect_available_markers(df)
+        if canon:
+            marker_list = canon
+        else:
+            marker_list = [
+                m
+                for m in detect_available_markers(df)
+                if not str(m).startswith("raw::") and not is_derived_prior_feature(m)
+            ]
     else:
         marker_list = [str(m) for m in markers]
 
+    raw_cols = [f"raw::{m}" for m in marker_list if f"raw::{m}" in df.columns]
     morph_cols = (
         [m for m in MORPHOLOGICAL_FEATURES if m in df.columns]
         if include_morphology
         else []
     )
-    feature_cols = list(marker_list) + morph_cols
-    return df[feature_cols].copy(), feature_cols
+    base_cols = list(marker_list) + raw_cols + morph_cols
+    if not include_prior_features:
+        return df[base_cols].copy(), base_cols
+
+    derived, derived_cols = compute_prior_derived_features(
+        df,
+        prior,
+        cal_thresh_df,
+        cofactor=cofactor,
+    )
+    if not derived_cols:
+        return df[base_cols].copy(), base_cols
+
+    feature_cols = base_cols + derived_cols
+    X_base = df[base_cols].copy()
+    X_derived = pd.DataFrame({c: derived[c] for c in derived_cols}, index=df.index)
+    return pd.concat([X_base, X_derived], axis=1), feature_cols
 
 
 def encode_labels(
@@ -451,11 +572,17 @@ def fit_with_strategy(
     y_val: Optional[np.ndarray] = None,
     sample_weight: Optional[np.ndarray] = None,
     early_stopping_rounds: Optional[int] = EARLY_STOPPING_ROUNDS,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
 ) -> Tuple[Any, Optional[int]]:
     """Fit ``model`` on ``(X_tr, y_tr)`` with fold-local weights and optional early stopping."""
     if strategy == "class_weight":
         sw_fit, sw_val = compute_sample_weights_for_fit(
-            y_tr, y_val=y_val, base_sample_weight=sample_weight
+            y_tr,
+            y_val=y_val,
+            base_sample_weight=sample_weight,
+            power=class_weight_power,
+            max_weight=max_class_weight,
         )
         X_fit, y_fit = X_tr, y_tr
     elif strategy in ("none", "balanced_subsample"):
@@ -488,20 +615,31 @@ def fit_with_strategy(
     elif family == "xgboost":
         model.set_params(early_stopping_rounds=None)
         model.fit(X_fit, y_fit, sample_weight=sw_fit, verbose=False)
-    elif use_es and family == "lightgbm":
+    elif family == "lightgbm":
         import lightgbm as lgb
 
-        model.fit(
-            X_fit,
-            y_fit,
-            sample_weight=sw_fit,
-            eval_X=X_val,
-            eval_y=y_val,
-            eval_sample_weight=([sw_val] if sw_val is not None else None),
-            callbacks=[lgb.early_stopping(early_stopping_rounds, min_delta=1e-4, verbose=False)],
-        )
-        if getattr(model, "best_iteration_", None):
-            best_iter = int(model.best_iteration_)
+        X_fit_lgb = X_fit.to_numpy(dtype=float) if isinstance(X_fit, pd.DataFrame) else X_fit
+        if use_es:
+            X_val_lgb = X_val.to_numpy(dtype=float) if isinstance(X_val, pd.DataFrame) else X_val
+            model.fit(
+                X_fit_lgb,
+                y_fit,
+                sample_weight=sw_fit,
+                eval_X=X_val_lgb,
+                eval_y=y_val,
+                eval_sample_weight=([sw_val] if sw_val is not None else None),
+                callbacks=[
+                    lgb.early_stopping(early_stopping_rounds, min_delta=1e-4, verbose=False)
+                ],
+            )
+            if getattr(model, "best_iteration_", None):
+                best_iter = int(model.best_iteration_)
+        else:
+            model.fit(
+                X_fit_lgb,
+                y_fit,
+                **({"sample_weight": sw_fit} if sw_fit is not None else {}),
+            )
     elif family == "catboost":
         import catboost as cb
 
@@ -534,7 +672,20 @@ def build_model(
     random_state: int = RANDOM_STATE,
     n_jobs: int = N_JOBS,
 ) -> Any:
-    """Construct an unfitted estimator for any of the 4 HITL ensemble model families."""
+    """Construct an unfitted estimator for any of the 4 HITL ensemble model families.
+
+    Args:
+        model_name: Model family key (``"xgboost"``, ``"catboost"``, ``"lightgbm"``,
+            or ``"random_forest"``).
+        params: Hyperparameter dictionary overriding model family defaults.
+        strategy: Class-imbalance handling strategy identifier.
+        n_classes: Number of target cell-type classes.
+        random_state: Deterministic random seed forwarded to the estimator.
+        n_jobs: Thread parallelism factor for supported estimators.
+
+    Returns:
+        Unfitted classifier instance ready for ``fit()``.
+    """
     p = dict(params)
     if model_name == "xgboost":
         import xgboost as xgb
@@ -627,6 +778,8 @@ def cross_validate_with_resampling(
     use_early_stopping: bool = True,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
     trial: Any = None,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
 ) -> Dict[str, Any]:
     """Core-grouped CV applying resampling/weights strictly inside each training fold."""
     y_arr = np.asarray(y, dtype=int)
@@ -640,12 +793,17 @@ def cross_validate_with_resampling(
         folds = list(eff_cv.split(X, y_arr, groups))
         # Fall back to StratifiedKFold if any grouped fold loses a training class
         if any(len(np.unique(y_arr[tr_idx])) < n_total_classes for tr_idx, _ in folds):
-            fallback_cv = get_cv_splitter(groups=None, y=y_arr)
+            fallback_cv = get_cv_splitter(
+                groups=None,
+                y=y_arr,
+                n_splits=getattr(eff_cv, "n_splits", N_CV_FOLDS),
+                random_state=getattr(eff_cv, "random_state", RANDOM_STATE),
+            )
             folds = list(fallback_cv.split(X, y_arr))
     else:
         folds = list(eff_cv.split(X, y_arr))
 
-    val_ba, val_f1, val_wf1, tr_ba, reg_scores, best_iters = [], [], [], [], [], []
+    val_accs, val_ba, val_f1, val_wf1, tr_ba, reg_scores, best_iters = [], [], [], [], [], [], []
     for fold_idx, (tr_idx, val_idx) in enumerate(folds):
         X_tr, X_val = X.iloc[tr_idx], X.iloc[val_idx]
         y_tr, y_val = y_arr[tr_idx], y_arr[val_idx]
@@ -662,6 +820,8 @@ def cross_validate_with_resampling(
             y_val=y_val,
             sample_weight=sw_base,
             early_stopping_rounds=es_rounds,
+            class_weight_power=class_weight_power,
+            max_class_weight=max_class_weight,
         )
         if bi is not None:
             best_iters.append(bi)
@@ -669,13 +829,15 @@ def cross_validate_with_resampling(
         y_val_pred = _as_1d_int(mdl.predict(X_val))
         y_tr_pred = _as_1d_int(mdl.predict(X_tr))
 
+        val_acc = float(accuracy_score(y_val, y_val_pred))
         v_ba = float(balanced_accuracy_score(y_val, y_val_pred))
         v_f1 = float(f1_score(y_val, y_val_pred, average="macro", zero_division=0))
         v_wf1 = float(f1_score(y_val, y_val_pred, average="weighted", zero_division=0))
         t_ba = float(balanced_accuracy_score(y_tr, y_tr_pred))
         gap_pen = 1.5 * max(0.0, (t_ba - v_ba) - 0.015)
-        reg = 0.5 * v_ba + 0.5 * v_f1 - gap_pen
+        reg = 0.35 * val_acc + 0.35 * v_f1 + 0.30 * v_ba - gap_pen
 
+        val_accs.append(val_acc)
         val_ba.append(v_ba)
         val_f1.append(v_f1)
         val_wf1.append(v_wf1)
@@ -690,6 +852,7 @@ def cross_validate_with_resampling(
                 raise optuna.TrialPruned()
 
     return {
+        "test_accuracy": np.array(val_accs),
         "test_balanced_accuracy": np.array(val_ba),
         "test_macro_f1": np.array(val_f1),
         "test_weighted_f1": np.array(val_wf1),
@@ -795,6 +958,10 @@ def _eval_candidate(
     resampling: str,
     use_early_stopping: bool,
     trial: Any = None,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
+    cv: Any = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> Dict[str, Any]:
     res = cross_validate_with_resampling(
         lambda: build_model_fn(params),
@@ -802,8 +969,12 @@ def _eval_candidate(
         y,
         groups=groups,
         resampling=resampling,
+        cv=cv,
         use_early_stopping=use_early_stopping,
+        early_stopping_rounds=early_stopping_rounds,
         trial=trial,
+        class_weight_power=class_weight_power,
+        max_class_weight=max_class_weight,
     )
     return {
         "reg_score": float(res["reg_score"].mean()),
@@ -824,6 +995,10 @@ def run_grid_search(
     groups: Optional[Sequence[Any]],
     resampling: str,
     use_early_stopping: bool = True,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
+    cv: Any = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> Dict[str, Any]:
     """Deterministic Grid Search over key structural hyperparameters."""
     t0 = time.time()
@@ -832,7 +1007,19 @@ def run_grid_search(
     best_record: Optional[Dict[str, Any]] = None
     best_params: Optional[Dict[str, Any]] = None
     for params in combos:
-        rec = _eval_candidate(build_model_fn, params, X, y, groups, resampling, use_early_stopping)
+        rec = _eval_candidate(
+            build_model_fn,
+            params,
+            X,
+            y,
+            groups,
+            resampling,
+            use_early_stopping,
+            class_weight_power=class_weight_power,
+            max_class_weight=max_class_weight,
+            cv=cv,
+            early_stopping_rounds=early_stopping_rounds,
+        )
         if best_record is None or rec["reg_score"] > best_record["reg_score"]:
             best_record, best_params = rec, dict(params)
     elapsed = round(time.time() - t0, 1)
@@ -856,6 +1043,10 @@ def run_random_search(
     n_iter: int = RANDOM_SEARCH_N_ITER,
     use_early_stopping: bool = True,
     random_state: int = RANDOM_STATE,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
+    cv: Any = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> Dict[str, Any]:
     """Randomized Search over continuous/discrete parameter distributions."""
     t0 = time.time()
@@ -864,7 +1055,19 @@ def run_random_search(
     best_params: Optional[Dict[str, Any]] = None
     for _ in range(max(1, int(n_iter))):
         params = sample_params_fn(rng)
-        rec = _eval_candidate(build_model_fn, params, X, y, groups, resampling, use_early_stopping)
+        rec = _eval_candidate(
+            build_model_fn,
+            params,
+            X,
+            y,
+            groups,
+            resampling,
+            use_early_stopping,
+            class_weight_power=class_weight_power,
+            max_class_weight=max_class_weight,
+            cv=cv,
+            early_stopping_rounds=early_stopping_rounds,
+        )
         if best_record is None or rec["reg_score"] > best_record["reg_score"]:
             best_record, best_params = rec, dict(params)
     elapsed = round(time.time() - t0, 1)
@@ -891,6 +1094,10 @@ def run_bayesian_search(
     study_name: str = "optuna_bo",
     random_state: int = RANDOM_STATE,
     callbacks: Optional[Sequence[Callable[[Any, Any], None]]] = None,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
+    cv: Any = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> Dict[str, Any]:
     """Bayesian Optimization (Optuna TPE + MedianPruner) with warm-start seed trial."""
     import optuna
@@ -907,6 +1114,7 @@ def run_bayesian_search(
         study.enqueue_trial(dict(seed_params))
 
     def objective(trial: Any) -> float:
+        """Evaluate one Optuna hyperparameter trial using regularized core-grouped CV."""
         params = suggest_params_fn(trial)
         rec = _eval_candidate(
             build_model_fn,
@@ -917,6 +1125,10 @@ def run_bayesian_search(
             resampling,
             use_early_stopping,
             trial=trial,
+            class_weight_power=class_weight_power,
+            max_class_weight=max_class_weight,
+            cv=cv,
+            early_stopping_rounds=early_stopping_rounds,
         )
         trial.set_user_attr("metrics", rec)
         return float(rec["reg_score"])
@@ -965,22 +1177,22 @@ def get_optuna_suggest_fn(model_name: str) -> Callable[[Any], Dict[str, Any]]:
     """Return the canonical Optuna parameter suggestion function for ``model_name``."""
     if model_name == "xgboost":
         return lambda trial: {
-            "max_depth": trial.suggest_int("max_depth", 3, 6),
-            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.15, log=True),
-            "min_child_weight": trial.suggest_int("min_child_weight", 6, 25),
-            "subsample": trial.suggest_float("subsample", 0.65, 0.90),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 0.90),
-            "gamma": trial.suggest_float("gamma", 0.1, 2.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 0.01, 5.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1.0, 10.0, log=True),
+            "max_depth": trial.suggest_int("max_depth", 3, 8),
+            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.18, log=True),
+            "min_child_weight": trial.suggest_int("min_child_weight", 3, 20),
+            "subsample": trial.suggest_float("subsample", 0.65, 0.95),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 0.95),
+            "gamma": trial.suggest_float("gamma", 0.0, 1.5),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 5.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 0.5, 10.0, log=True),
         }
     if model_name == "catboost":
         return lambda trial: {
-            "depth": trial.suggest_int("depth", 4, 6),
-            "learning_rate": trial.suggest_float("learning_rate", 0.04, 0.16, log=True),
-            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 2.0, 15.0, log=True),
-            "bagging_temperature": trial.suggest_float("bagging_temperature", 0.2, 2.5),
-            "random_strength": trial.suggest_float("random_strength", 0.5, 3.0),
+            "depth": trial.suggest_int("depth", 4, 8),
+            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.18, log=True),
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 15.0, log=True),
+            "bagging_temperature": trial.suggest_float("bagging_temperature", 0.1, 2.5),
+            "random_strength": trial.suggest_float("random_strength", 0.2, 3.0),
         }
     if model_name == "lightgbm":
         return lambda trial: {
@@ -1090,6 +1302,7 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
         return np.log(np.clip(p_smooth, 1e-12, 1.0))
 
     def fit(self, X_cal: Any, y_cal: np.ndarray) -> "TemperatureCalibrator":
+        """Fit temperature scalar ``T`` minimizing NLL on calibration holdout data."""
         y_arr = np.asarray(y_cal, dtype=int)
         if X_cal is None or len(X_cal) == 0:
             base_classes = getattr(self.base_model, "classes_", None)
@@ -1117,9 +1330,11 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
         return self
 
     def predict_proba(self, X: Any) -> np.ndarray:
+        """Return temperature-scaled multiclass probabilities."""
         return softmax(self._smoothed_log_probs(X) / self.temperature_, axis=1)
 
     def predict(self, X: Any) -> np.ndarray:
+        """Return argmax calibrated class indices."""
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
 
 
@@ -1167,10 +1382,28 @@ def run_leakfree_outer_cv(
     include_morphology: bool = INCLUDE_MORPHOLOGY,
     markers: Optional[Sequence[str]] = None,
     *,
+    prior: Optional[pd.DataFrame] = None,
     config: Optional[HITLEnsembleConfig] = None,
     fold_callback: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Evaluate ``model_name`` across leak-free outer core-grouped splits."""
+    """Evaluate ``model_name`` across leak-free outer core-grouped splits.
+
+    Args:
+        model_name: Model family identifier to evaluate.
+        best_params: Tuned estimator hyperparameters.
+        best_strategy: Resampling or weighting strategy applied during training.
+        outer_splits: Sequence of precomputed Stage 1 outer core-grouped fold dicts.
+        class_names: Ordered class names encoded by the training labels.
+        prior_classes: Ordered prior cell-type list used for evaluation summaries.
+        include_morphology: Whether morphological columns are included in ``X``.
+        markers: Optional ordered protein marker subset.
+        prior: Optional prior matrix for prior-derived feature computation.
+        config: Optional ``HITLEnsembleConfig`` instance.
+        fold_callback: Optional progress callback called as ``(fold_idx, n_splits)``.
+
+    Returns:
+        Dictionary with per-fold summary table, out-of-fold metrics, and predictions.
+    """
     cfg = config or HITLEnsembleConfig()
     use_es = model_name != "random_forest"
     fold_rows: List[Dict[str, Any]] = []
@@ -1193,11 +1426,35 @@ def run_leakfree_outer_cv(
         if len(tr_classes) < len(class_names) or not te_classes.issubset(tr_classes):
             continue
 
-        X_tr, _ = prepare_features(hc_tr, include_morphology=include_morphology, markers=markers)
+        sp_cal = sp.get("calibrator")
+        sp_cal_df = sp_cal.get("calibration_df") if isinstance(sp_cal, Mapping) else None
+        use_prior_feats = (
+            bool(getattr(cfg, "include_prior_features", True))
+            and (prior is not None)
+            and (sp_cal_df is not None)
+        )
+
+        X_tr, _ = prepare_features(
+            hc_tr,
+            include_morphology=include_morphology,
+            markers=markers,
+            prior=prior,
+            cal_thresh_df=sp_cal_df,
+            include_prior_features=use_prior_feats,
+            cofactor=cfg.arcsinh_cofactor,
+        )
         y_tr, le, _ = encode_labels(hc_tr["hc_label"], class_order=class_names)
         g_tr = hc_tr[GROUP_COL].to_numpy() if GROUP_COL in hc_tr.columns else None
 
-        X_te, _ = prepare_features(hc_te, include_morphology=include_morphology, markers=markers)
+        X_te, _ = prepare_features(
+            hc_te,
+            include_morphology=include_morphology,
+            markers=markers,
+            prior=prior,
+            cal_thresh_df=sp_cal_df,
+            include_prior_features=use_prior_feats,
+            cofactor=cfg.arcsinh_cofactor,
+        )
         y_te, _, _ = encode_labels(hc_te["hc_label"], class_order=class_names)
 
         X_sub, X_cal, y_sub, y_cal, _, _ = split_subtrain_calibration(
@@ -1219,6 +1476,8 @@ def run_leakfree_outer_cv(
             X_val=X_cal,
             y_val=y_cal,
             early_stopping_rounds=(cfg.early_stopping_rounds if use_es else None),
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
         )
         cal_mdl = calibrate_model(mdl, X_cal, y_cal)
 
@@ -1235,7 +1494,13 @@ def run_leakfree_outer_cv(
         f_met, _ = compute_all_metrics(y_te, y_pred, y_prob, class_names, model_name=model_name)
 
         X_core, _ = prepare_features(
-            df_te_cores, include_morphology=include_morphology, markers=markers
+            df_te_cores,
+            include_morphology=include_morphology,
+            markers=markers,
+            prior=prior,
+            cal_thresh_df=sp_cal_df,
+            include_prior_features=use_prior_feats,
+            cofactor=cfg.arcsinh_cofactor,
         )
         core_preds = le.inverse_transform(cal_mdl.predict(X_core))
         core_pred_s = pd.Series(core_preds, index=df_te_cores.index)
@@ -1335,6 +1600,84 @@ def run_leakfree_outer_cv(
     }
 
 
+class _KeyProbeTrial:
+    """Minimal Optuna-trial probe to discover suggested parameter names."""
+
+    def suggest_int(self, name: str, low: int, high: int, **_kwargs: Any) -> int:
+        """Return lower bound for integer parameter key probing."""
+        _ = name, high
+        return low
+
+    def suggest_float(self, name: str, low: float, high: float, **_kwargs: Any) -> float:
+        """Return lower bound for float parameter key probing."""
+        _ = name, high
+        return low
+
+    def suggest_categorical(self, name: str, choices: Sequence[Any]) -> Any:
+        """Return first choice for categorical parameter key probing."""
+        _ = name
+        return choices[0]
+
+
+def _stratified_hpo_subsample(
+    X: pd.DataFrame,
+    y: np.ndarray,
+    groups: Optional[np.ndarray],
+    max_rows: int = 12000,
+    random_state: int = RANDOM_STATE,
+) -> Tuple[pd.DataFrame, np.ndarray, Optional[np.ndarray]]:
+    """Draw deterministic stratified subsample <= max_rows preserving rare classes."""
+    n_total = len(X)
+    if n_total <= max_rows:
+        return X, y, groups
+
+    rng = np.random.RandomState(random_state)
+    y_arr = np.asarray(y, dtype=int)
+    classes, counts = np.unique(y_arr, return_counts=True)
+    n_cls = max(len(classes), 1)
+    floor_per_cls = max(1, min(300, max_rows // n_cls))
+
+    take_map: Dict[int, int] = {
+        int(c): int(min(cnt, floor_per_cls)) for c, cnt in zip(classes, counts)
+    }
+    rem = max_rows - sum(take_map.values())
+    if rem > 0:
+        excess = {int(c): int(cnt) - take_map[int(c)] for c, cnt in zip(classes, counts)}
+        tot_excess = sum(v for v in excess.values() if v > 0)
+        if tot_excess > 0:
+            for c in classes:
+                ci = int(c)
+                if excess[ci] > 0:
+                    add_n = min(excess[ci], int((rem * excess[ci]) // tot_excess))
+                    take_map[ci] += add_n
+            leftover = max_rows - sum(take_map.values())
+            if leftover > 0:
+                order_c = sorted(
+                    [int(c) for c in classes if take_map[int(c)] < int(counts[classes == c][0])],
+                    key=lambda c: -int(counts[classes == c][0]),
+                )
+                for ci in order_c:
+                    if leftover <= 0:
+                        break
+                    cap = int(counts[classes == ci][0]) - take_map[ci]
+                    bump = min(cap, leftover)
+                    take_map[ci] += bump
+                    leftover -= bump
+
+    chosen: List[np.ndarray] = []
+    for c in classes:
+        ci = int(c)
+        pos = np.flatnonzero(y_arr == ci)
+        k = take_map[ci]
+        if k >= len(pos):
+            chosen.append(pos)
+        else:
+            chosen.append(rng.choice(pos, size=k, replace=False))
+    sel_pos = np.sort(np.concatenate(chosen))
+    g_sub = np.asarray(groups)[sel_pos] if groups is not None else None
+    return X.iloc[sel_pos].reset_index(drop=True), y_arr[sel_pos], g_sub
+
+
 def _select_hyperparams_for_model(
     model_name: str,
     mode: str,
@@ -1364,8 +1707,22 @@ def _select_hyperparams_for_model(
             "Runtime (s)": 0.0,
         }
 
+    X_hpo, y_hpo, g_hpo = _stratified_hpo_subsample(
+        X_sel, y_sel, g_sel, max_rows=12000, random_state=cfg.random_state
+    )
+    search_cv = get_cv_splitter(
+        groups=g_hpo, y=y_hpo, n_splits=3, random_state=cfg.random_state
+    )
+    search_es = min(int(cfg.early_stopping_rounds), 30)
+
     def build_for_search(params: Mapping[str, Any]) -> Any:
+        """Instantiate an estimator configured with capped search boosting rounds."""
         merged = {**base_defaults, **params}
+        if model_name in ("xgboost", "lightgbm"):
+            merged["n_estimators"] = min(int(merged.get("n_estimators", 400)), 400)
+        elif model_name == "catboost":
+            merged["iterations"] = min(int(merged.get("iterations", 400)), 400)
+            merged.setdefault("border_count", 128)
         return build_model(
             model_name,
             merged,
@@ -1376,41 +1733,56 @@ def _select_hyperparams_for_model(
         )
 
     if mode == "optuna":
+        suggest_fn = get_optuna_suggest_fn(model_name)
+        suggested_keys = set(suggest_fn(_KeyProbeTrial()).keys())
+        seed_params = {k: v for k, v in base_defaults.items() if k in suggested_keys}
         rec = run_bayesian_search(
             build_for_search,
-            get_optuna_suggest_fn(model_name),
-            X_sel,
-            y_sel,
-            g_sel,
+            suggest_fn,
+            X_hpo,
+            y_hpo,
+            g_hpo,
             resampling=strategy,
             n_trials=cfg.optuna_n_trials,
-            seed_params=base_defaults,
+            seed_params=seed_params,
             use_early_stopping=use_es,
             study_name=f"{model_name}_opt",
             random_state=cfg.random_state,
             callbacks=optuna_callbacks,
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
+            cv=search_cv,
+            early_stopping_rounds=search_es,
         )
     elif mode == "random_search":
         rec = run_random_search(
             build_for_search,
             get_random_sample_fn(model_name),
-            X_sel,
-            y_sel,
-            g_sel,
+            X_hpo,
+            y_hpo,
+            g_hpo,
             resampling=strategy,
             n_iter=cfg.random_search_n_iter,
             use_early_stopping=use_es,
             random_state=cfg.random_state,
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
+            cv=search_cv,
+            early_stopping_rounds=search_es,
         )
     elif mode == "grid_search":
         rec = run_grid_search(
             build_for_search,
             get_default_param_grid(model_name),
-            X_sel,
-            y_sel,
-            g_sel,
+            X_hpo,
+            y_hpo,
+            g_hpo,
             resampling=strategy,
             use_early_stopping=use_es,
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
+            cv=search_cv,
+            early_stopping_rounds=search_es,
         )
     else:
         raise ValueError(
@@ -1437,8 +1809,27 @@ def train_stage2_models(
     run_outer_cv: bool = True,
     config: Optional[HITLEnsembleConfig] = None,
     progress_callback: Optional[Callable[[str, str, float], None]] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
 ) -> Stage2Result:
-    """Train, optionally optimize/outer-CV, and temperature-calibrate all selected base models."""
+    """Train, optionally optimize/outer-CV, and temperature-calibrate selected base models.
+
+    Args:
+        hc_df: High-confidence Stage 1 seed DataFrame containing ``hc_label``.
+        prior: Optional lineage marker prior DataFrame.
+        df_full: Optional full cohort DataFrame used to construct outer CV splits.
+        outer_splits: Optional precomputed core-grouped outer CV split dictionaries.
+        markers: Optional explicit sequence of phenotyping markers.
+        model_names: Subset of ensemble member names to train (defaults to config).
+        mode: Search mode (``"fast_preset"``, ``"optuna"``, ``"random_search"``, or
+            ``"grid_search"``).
+        run_outer_cv: Whether to run leak-free core-grouped outer cross-validation.
+        config: Optional ``HITLEnsembleConfig`` instance.
+        progress_callback: Optional callback invoked as ``(model_name, stage, fraction)``.
+        cal_thresh_df: Optional Stage 1 per-marker threshold calibration DataFrame.
+
+    Returns:
+        Populated ``Stage2Result`` with calibrated models, encoders, features, and metrics.
+    """
     cfg = config or HITLEnsembleConfig()
     if mode not in ("fast_preset", "optuna", "random_search", "grid_search"):
         raise ValueError(
@@ -1456,7 +1847,15 @@ def train_stage2_models(
         pheno_markers = [str(m) for m in prior.columns if str(m) in hc_valid.columns]
     else:
         canon = [m for m in DEFAULT_PROTEIN_MARKERS if m in hc_valid.columns]
-        pheno_markers = canon if canon else detect_available_markers(hc_valid)
+        pheno_markers = (
+            canon
+            if canon
+            else [
+                m
+                for m in detect_available_markers(hc_valid)
+                if not str(m).startswith("raw::") and not is_derived_prior_feature(m)
+            ]
+        )
 
     selected_models = list(model_names or cfg.model_names or MODEL_NAMES)
     for m in selected_models:
@@ -1470,8 +1869,28 @@ def train_stage2_models(
     else:
         class_order = list(ORDERED_CELL_TYPES)
 
+    use_prior_feats = bool(getattr(cfg, "include_prior_features", True)) and (prior is not None)
+    eff_cal_thresh_df = cal_thresh_df
+    if eff_cal_thresh_df is None and use_prior_feats and prior is not None:
+        cal_src = df_full if (df_full is not None and len(df_full) > 0) else hc_valid
+        if all(str(m) in cal_src.columns for m in prior.columns):
+            cal_ref = fit_prior_calibrator(
+                cal_src,
+                prior,
+                cofactor=cfg.arcsinh_cofactor,
+                spillover_q=cfg.spillover_quantile,
+                random_state=cfg.random_state,
+            )
+            eff_cal_thresh_df = cal_ref["calibration_df"]
+
     X_all, feature_names = prepare_features(
-        hc_valid, include_morphology=cfg.include_morphology, markers=pheno_markers
+        hc_valid,
+        include_morphology=cfg.include_morphology,
+        markers=pheno_markers,
+        prior=prior,
+        cal_thresh_df=eff_cal_thresh_df,
+        include_prior_features=use_prior_feats,
+        cofactor=cfg.arcsinh_cofactor,
     )
     y_all, label_encoder, class_names = encode_labels(
         hc_valid["hc_label"], class_order=class_order
@@ -1494,8 +1913,20 @@ def train_stage2_models(
     if outer_splits and len(outer_splits) > 0 and len(outer_splits[0]["hc_train_df"]) > 0:
         sel_df = outer_splits[0]["hc_train_df"].reset_index(drop=True)
         if set(sel_df["hc_label"].astype(str).unique()) == set(class_names):
+            sp_cal = outer_splits[0].get("calibrator")
+            sel_cal_df = (
+                sp_cal.get("calibration_df")
+                if isinstance(sp_cal, Mapping)
+                else eff_cal_thresh_df
+            )
             X_sel, _ = prepare_features(
-                sel_df, include_morphology=cfg.include_morphology, markers=pheno_markers
+                sel_df,
+                include_morphology=cfg.include_morphology,
+                markers=pheno_markers,
+                prior=prior,
+                cal_thresh_df=sel_cal_df,
+                include_prior_features=use_prior_feats,
+                cofactor=cfg.arcsinh_cofactor,
             )
             y_sel, _, _ = encode_labels(sel_df["hc_label"], class_order=class_names)
             g_sel = sel_df[GROUP_COL].to_numpy() if GROUP_COL in sel_df.columns else None
@@ -1569,10 +2000,17 @@ def train_stage2_models(
         )
         search_rows.append(search_row)
 
+        final_params = dict(best_params)
+        if mname == "xgboost":
+            final_params["n_estimators"] = max(int(final_params.get("n_estimators", 1000)), 1000)
+        elif mname == "catboost":
+            final_params["iterations"] = max(int(final_params.get("iterations", 900)), 900)
+        final_es = max(int(cfg.early_stopping_rounds), 50)
+
         use_es = mname != "random_forest"
         final_raw = build_model(
             mname,
-            best_params,
+            final_params,
             strategy=cfg.imbalance_strategy,
             n_classes=len(class_names),
             random_state=cfg.random_state,
@@ -1585,7 +2023,9 @@ def train_stage2_models(
             strategy=cfg.imbalance_strategy,
             X_val=X_cal,
             y_val=y_cal,
-            early_stopping_rounds=(cfg.early_stopping_rounds if use_es else None),
+            early_stopping_rounds=(final_es if use_es else None),
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
         )
         if progress_callback is not None:
             progress_callback(mname, "Calibrating", base + 0.60 * span)
@@ -1632,13 +2072,14 @@ def train_stage2_models(
 
             oof_res = run_leakfree_outer_cv(
                 mname,
-                best_params,
+                final_params,
                 cfg.imbalance_strategy,
                 outer_splits,
                 class_names,
                 prior_classes,
                 include_morphology=cfg.include_morphology,
                 markers=pheno_markers,
+                prior=prior,
                 config=cfg,
                 fold_callback=fold_cb,
             )
@@ -1691,18 +2132,19 @@ def train_stage2_models(
         raw_models_out[mname] = final_raw
         encoders_out[mname] = label_encoder
         feats_out[mname] = list(feature_names)
-        best_params_map[mname] = best_params
+        best_params_map[mname] = final_params
         best_strategies[mname] = cfg.imbalance_strategy
         model_qualities[mname] = quality
         temperatures[mname] = temp_val
         train_summary[mname] = {
             "model_name": mname,
             "best_strategy": cfg.imbalance_strategy,
-            "best_params": best_params,
+            "best_params": final_params,
             "include_morphology": cfg.include_morphology,
             "search_method": search_row["Search Method"],
             "best_iter": best_iter,
             "temperature": temp_val,
+            "model_quality": quality,
             "oof_gated_lineage_concordance": float(
                 oof_metrics.get("oof_gated_lineage_concordance", float("nan"))
             ),
@@ -1740,11 +2182,21 @@ def train_stage2_models(
         train_summary=train_summary,
         val_predictions=val_predictions,
         oof_predictions=oof_predictions,
+        cal_thresh_df=(eff_cal_thresh_df.copy() if eff_cal_thresh_df is not None else None),
+        prior=(prior.copy() if prior is not None else None),
     )
 
 
 def save_model_bundle(stage2_res: Stage2Result, save_dir: Union[str, Path]) -> Path:
-    """Persist trained Stage 2 models, encoders, feature lists, and metadata to ``save_dir``."""
+    """Persist trained Stage 2 models, encoders, feature lists, and metadata to ``save_dir``.
+
+    Args:
+        stage2_res: Fitted ``Stage2Result`` bundle returned by training or active learning.
+        save_dir: Destination directory created if absent.
+
+    Returns:
+        Resolved output directory ``Path``.
+    """
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1767,6 +2219,10 @@ def save_model_bundle(stage2_res: Stage2Result, save_dir: Union[str, Path]) -> P
 
     if not stage2_res.metrics_df.empty:
         stage2_res.metrics_df.to_csv(out_dir / "stage2_metrics.csv", index=False)
+    if stage2_res.cal_thresh_df is not None and not stage2_res.cal_thresh_df.empty:
+        stage2_res.cal_thresh_df.to_csv(out_dir / "cal_thresh_df.csv", index=False)
+    if stage2_res.prior is not None and not stage2_res.prior.empty:
+        save_prior_marker_info(stage2_res.prior, out_dir / "prior_matrix.csv")
 
     return out_dir
 
@@ -1775,7 +2231,15 @@ def load_model_bundle(
     load_dir: Union[str, Path],
     model_names: Optional[Sequence[str]] = None,
 ) -> Stage2Result:
-    """Load a saved Stage 2 model bundle (compatible with legacy ``model_utils`` pickles)."""
+    """Load a saved Stage 2 model bundle (compatible with legacy ``model_utils`` pickles).
+
+    Args:
+        load_dir: Directory containing saved ``*_model.joblib`` artifacts.
+        model_names: Optional subset of model family names to load.
+
+    Returns:
+        Reconstructed ``Stage2Result`` ready for Stage 3 inference.
+    """
     src_dir = Path(load_dir)
     if not src_dir.exists():
         raise FileNotFoundError(f"Model directory not found: {src_dir}")
@@ -1824,7 +2288,13 @@ def load_model_bundle(
             temperatures[mname] = temp_val
 
             unk_lin = bp.get("oof_unknown_lineage_concordance")
-            quality = float(unk_lin) if (unk_lin is not None and not np.isnan(unk_lin)) else 1.0
+            saved_q = bp.get("model_quality")
+            if unk_lin is not None and not np.isnan(unk_lin):
+                quality = float(unk_lin)
+            elif saved_q is not None and not np.isnan(saved_q):
+                quality = float(saved_q)
+            else:
+                quality = 1.0
             model_qualities[mname] = quality
             train_summary[mname] = dict(bp)
 
@@ -1851,11 +2321,19 @@ def load_model_bundle(
     ref_classes = list(encoders_out[ref_name].classes_)
     ref_feats = list(feats_out[ref_name])
     morph_set = set(MORPHOLOGICAL_FEATURES)
-    pheno_markers = [f for f in ref_feats if f not in morph_set]
+    pheno_markers = [
+        f
+        for f in ref_feats
+        if f not in morph_set and not str(f).startswith("raw::") and not is_derived_prior_feature(f)
+    ]
     include_morphology = any(f in morph_set for f in ref_feats)
 
     metrics_csv = src_dir / "stage2_metrics.csv"
     metrics_df = pd.read_csv(metrics_csv) if metrics_csv.exists() else pd.DataFrame(metric_rows)
+    cal_csv = src_dir / "cal_thresh_df.csv"
+    cal_thresh_df = pd.read_csv(cal_csv) if cal_csv.exists() else None
+    prior_csv = src_dir / "prior_matrix.csv"
+    prior_df = load_prior_marker_info(prior_csv) if prior_csv.exists() else None
 
     return Stage2Result(
         models=models_out,
@@ -1877,6 +2355,8 @@ def load_model_bundle(
         mode="loaded",
         temperatures=temperatures,
         train_summary=train_summary,
+        cal_thresh_df=cal_thresh_df,
+        prior=prior_df,
     )
 
 
@@ -1893,6 +2373,7 @@ __all__ = [
     "compute_sample_weights_for_fit",
     "cross_validate_with_resampling",
     "encode_labels",
+    "ensure_derived_features",
     "extract_feature_importances",
     "find_best_resampling",
     "fit_with_strategy",

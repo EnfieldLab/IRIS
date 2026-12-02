@@ -1,17 +1,9 @@
-"""
-IRIS-Viewer Multi-Sample Comparison Widget
+"""Multi-sample TMA and immunofluorescence comparison dock widget.
 
-A dock panel for loading, selecting, and aligning multiple TMA cores (or tissue
-sections) onto the napari canvas simultaneously.
-
-Signals
--------
-addSamplesTriggered(list[str]) :
-    Emitted when the user clicks "Add Selected Samples to Canvas".
-clearCanvasTriggered() :
-    Emitted when the user clicks "Clear Canvas".
-masterFileTriggered(str) :
-    Emitted with the annotation file path when the user loads an xlsx/csv.
+Signals:
+    addSamplesTriggered(list[str]): Emitted when "Add Selected Samples to Canvas"
+        is clicked.
+    clearCanvasTriggered(): Emitted when "Clear Canvas" is clicked.
 """
 from __future__ import annotations
 
@@ -43,16 +35,10 @@ from iris_viewer.widgets.styles import (
 
 
 class MultiSampleComparisonWidget(QWidget):
-    """
-    Dock widget for multi-sample TMA / IF comparison.
+    """Dock widget for multi-sample TMA and immunofluorescence comparison.
 
-    Features
-    --------
-    - Scrollable sample checklist (populated from ``update_sample_list``)
-    - Select All / None toggle
-    - "Add Selected Samples to Canvas" → ``addSamplesTriggered``
-    - "Clear Canvas"                   → ``clearCanvasTriggered``
-    - Grid gap spinner for canvas layout
+    Provides a scrollable sample checklist populated by ``update_sample_list``,
+    Select All toggle, canvas add/clear controls, and grid gap configuration.
     """
 
     addSamplesTriggered  = Signal(list)
@@ -137,13 +123,6 @@ class MultiSampleComparisonWidget(QWidget):
         layout.addWidget(info)
 
         self._main_layout.addWidget(box)
-
-    # Internals
-
-    def _add_sep(self, layout: QVBoxLayout) -> None:
-        pass
-
-
 
     def _on_select_all_toggled(self, checked: bool) -> None:
         self.list_samples.blockSignals(True)

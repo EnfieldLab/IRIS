@@ -1,25 +1,17 @@
-"""
-STELLAR Paper Reproduction Script
-=================================
-Reproduces the key benchmarks from Brbic et al., Nature Methods 2022
-("Annotation of spatially resolved single-cell data with STELLAR",
-DOI: 10.1038/s41592-022-01651-8) using the Dryad CODEX datasets
-(DOI: 10.5061/dryad.g4f4qrfrc):
+"""STELLAR Paper Reproduction Script.
 
-1. Cross-tissue transfer + novel cell-type discovery:
-   Tonsil -> Barrett's Esophagus (``BE_Tonsil_l3_dryad.csv``)
-2. HuBMAP healthy intestine intra-donor cross-region transfer:
-   B004 Colon regions 1-3 -> region 4 (``B004_training_dryad.csv``)
-3. HuBMAP cross-donor transfer + marker expression profile concordance:
-   B004 Colon -> unannotated B005 Colon (``B0056_unnanotated_dryad.csv``)
-4. Exact numerical equivalence check between pure-PyTorch ``PureSAGEConv`` and
-   PyTorch Geometric ``SAGEConv`` (when ``torch_geometric`` is available).
+Reproduces Brbic et al. (Nature Methods 2022, DOI: 10.1038/s41592-022-01651-8) on Dryad CODEX datasets:
+- Cross-tissue transfer + novel population discovery (Tonsil -> Barrett's Esophagus).
+- Intra-donor cross-region transfer (B004 Colon regions 1-3 -> region 4).
+- Cross-donor transfer + marker expression profile concordance (B004 -> B005 Colon).
+- Numerical equivalence check between ``PureSAGEConv`` and PyG ``SAGEConv``.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -43,7 +35,16 @@ from iris_phenotyper.stellar.pipeline import (
     is_pyg_available,
 )
 
-DEFAULT_BENCHMARK_DIR = Path("/Users/wwu/Documents/IRIS_Benchmarks/stellar")
+
+def _default_benchmark_dir() -> Path:
+    """Resolve the STELLAR benchmark root via env var or sibling IRIS_Benchmarks."""
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "stellar"
+    return Path(__file__).resolve().parents[4] / "IRIS_Benchmarks" / "stellar"
+
+
+DEFAULT_BENCHMARK_DIR = _default_benchmark_dir()
 DEFAULT_DATA_SUBDIR = "doi_10_5061_dryad_g4f4qrfrc__v20220719"
 
 EXPECTED_FILES: Dict[str, Dict[str, Any]] = {
@@ -589,7 +590,7 @@ def run_stellar_paper_reproduction(
         )
         return out
 
-    # 1. Tonsil -> Barrett's Esophagus (Cross-Tissue Novel Cell Discovery)
+    # Tonsil -> Barrett's Esophagus (Cross-Tissue Novel Cell Discovery)
     tonsil_summary, tonsil_ev, tonsil_ct = run_tonsil_to_be_benchmark(
         data_dir / "BE_Tonsil_l3_dryad.csv",
         sample_rate=sample_rate,
@@ -617,7 +618,7 @@ def run_stellar_paper_reproduction(
     )
     (results_dir / "tonsil_be_report.md").write_text(tonsil_md, encoding="utf-8")
 
-    # 2. HuBMAP B004 Colon Intra-Donor Cross-Region Holdout
+    # HuBMAP B004 Colon Intra-Donor Cross-Region Holdout
     b004_summary, b004_ev = run_hubmap_b004_region_benchmark(
         data_dir / "B004_training_dryad.csv",
         tissue="CL",
@@ -641,7 +642,7 @@ def run_stellar_paper_reproduction(
     )
     (results_dir / "hubmap_b004_region_holdout_report.md").write_text(b004_md, encoding="utf-8")
 
-    # 3. HuBMAP Cross-Donor Unannotated Transfer (B004 CL -> B005 CL)
+    # HuBMAP Cross-Donor Unannotated Transfer (B004 CL -> B005 CL)
     b005_summary, b005_conc_df = run_hubmap_cross_donor_transfer(
         data_dir / "B004_training_dryad.csv",
         data_dir / "B0056_unnanotated_dryad.csv",
@@ -672,6 +673,7 @@ def run_stellar_paper_reproduction(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entrypoint for reproducing STELLAR benchmarks on Dryad CODEX data."""
     parser = argparse.ArgumentParser(description="Reproduce STELLAR benchmarks on Dryad CODEX data")
     parser.add_argument(
         "--benchmark-dir",

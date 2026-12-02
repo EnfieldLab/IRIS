@@ -1,8 +1,7 @@
-"""
-IRIS-Viewer Image Service
-Handles image directory discovery, sample loading, multi-channel display,
-companion mask auto-loading, channel-colour CSV loading, and scale updates.
-All methods receive a shared ``ctx`` namespace from the controller.
+"""Image discovery, single-sample loading, channel colors, and scale sync service.
+
+- Discovers image stacks and saved masks via ``loaders`` and ``mask_store``
+- Loads multi-channel stacks and companion masks into viewer state and legend
 """
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.color_service import ColorService
-from iris_viewer.engine.pipeline import _count_labels
+from iris_viewer.engine.pipeline import _count_labels, _has_positive_labels
 from iris_viewer.io.loaders import (
     discover_image_files,
     load_existing_mask,
@@ -70,13 +69,10 @@ def _load_sample_masks_safe(
 
 
 class ImageService:
-    """
-    Responsible for all image-related operations:
-    directory discovery, sample selection, multi-channel layer creation,
-    existing-mask loading, channel-colour CSV import, and scale management.
+    """Single-sample image discovery, display, mask loading, and scale coordinator.
 
-    Uses a shared ``ctx`` namespace so that every state field and widget
-    reference is accessed from a single, authoritative location.
+    - Discovers image directories and streams Dask stacks into viewer layers
+    - Loads saved pipeline/companion masks, colors, and scale calibrations
     """
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
@@ -408,10 +404,6 @@ class ImageService:
             "ImageLoader",
             f"Loaded sample '{sample_name}' ({n_channels} ch, {w}x{h}).",
         )
-        ctx.control_widget.update_dashboard(
-            image_dims=f"{w} × {h}",
-            num_channels=str(n_channels),
-        )
 
         if ctx.state.master_df is not None and hasattr(ctx, "multi_sample_svc"):
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
@@ -472,6 +464,8 @@ class ImageService:
             return layer
 
         if mask_data.ndim == 3:
+            has_ch0 = _has_positive_labels(mask_data[0])
+            has_ch1 = mask_data.shape[0] > 1 and _has_positive_labels(mask_data[1])
             for ch in range(mask_data.shape[0]):
                 if ch == 0:
                     lname = "Nuclear Segmentation"
@@ -483,14 +477,19 @@ class ImageService:
                     lname = f"Segmentation Ch{ch}"
                     opac = 0.5
                 lyr = _add_labels(mask_data[ch], lname, opacity=opac)
-                if ch > 0:
+                if ch == 0 and not has_ch0 and has_ch1:
+                    lyr.visible = False
+                elif ch == 1 and not has_ch0 and has_ch1:
+                    lyr.visible = True
+                elif ch > 0:
                     lyr.visible = False
             ctx.state.segmentation_results["Loaded"] = {
                 'nuclear': mask_data[0],
                 'cytoplasm': mask_data[1] if mask_data.shape[0] > 1 else None,
             }
-            ctx.state.current_mask = mask_data[0]
-            ctx.state.masks_map[sample_name] = mask_data[0]
+            primary = mask_data[1] if (not has_ch0 and has_ch1) else mask_data[0]
+            ctx.state.current_mask = primary
+            ctx.state.masks_map[sample_name] = primary
         else:
             _add_labels(mask_data, "Nuclear Segmentation", opacity=0.8)
             ctx.state.segmentation_results["Loaded"] = {
@@ -498,12 +497,6 @@ class ImageService:
             }
             ctx.state.current_mask = mask_data
             ctx.state.masks_map[sample_name] = mask_data
-
-        n_cells = int(np.unique(mask_data).size) - 1
-        ctx.control_widget.update_dashboard(
-            seg_status="Loaded from file",
-            total_cells=f"{n_cells:,}",
-        )
 
     def _load_saved_pipelines_for_sample(
         self,
@@ -643,14 +636,19 @@ class ImageService:
                     nuc, _cyto = ctx.review_svc.set_active_mask_layers(active)
                 else:
                     nuc, _cyto = ctx.state.set_active_segmentation_method(active)
-                if nuc is not None:
-                    ctx.state.masks_map[sample_name] = nuc
+                primary = (
+                    nuc
+                    if _has_positive_labels(nuc)
+                    else (_cyto if _has_positive_labels(_cyto) else nuc)
+                )
+                if primary is not None:
+                    ctx.state.masks_map[sample_name] = primary
                 sp = getattr(ctx, "segmentation_panel", None)
                 if sp is not None and hasattr(sp, "sync_available_results"):
                     cell_counts = {
                         m: _count_labels(
                             ctx.state.segmentation_results[m].get("nuclear")
-                            if ctx.state.segmentation_results[m].get("nuclear") is not None
+                            if _has_positive_labels(ctx.state.segmentation_results[m].get("nuclear"))
                             else ctx.state.segmentation_results[m].get("cytoplasm")
                         )
                         for m in methods

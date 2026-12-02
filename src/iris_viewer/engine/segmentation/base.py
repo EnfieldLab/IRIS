@@ -1,13 +1,32 @@
+"""Abstract base class and mask reconciliation for cell segmentation backends.
+
+- Defines uniform backend contract implemented by Cellpose, StarDist, CellSAM, and InstanSeg
+- Reconciles 1-to-1 nuclear/cytoplasm IDs and watershed/distance expansion
 """
-Abstract base class for cell segmentation backends.
-All segmentation methods (Cellpose, StarDist, CellSAM, InstanSeg) implement this interface,
-ensuring a uniform contract for the segmentation pipeline and disagreement QC engine.
-"""
+from __future__ import annotations
+
+import importlib.util
 import json
+import sys
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
+
+
+def has_modules(*module_names: str) -> bool:
+    """Return True when every named module is importable without importing it."""
+    for mod_name in module_names:
+        if mod_name in sys.modules:
+            if sys.modules[mod_name] is None:
+                return False
+            continue
+        try:
+            if importlib.util.find_spec(mod_name) is None:
+                return False
+        except (ImportError, ModuleNotFoundError, ValueError):
+            return False
+    return True
 
 
 def reconcile_nuclear_and_cytoplasm_masks(
@@ -17,9 +36,8 @@ def reconcile_nuclear_and_cytoplasm_masks(
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Pair cytoplasm blobs 1-to-1 with enclosed nuclei, preserving nuclear IDs.
 
-    Anucleate cytoplasm blobs are discarded, multi-nucleate cytoplasm blobs are
-    split across their enclosed nuclei via distance-transform watershed, and
-    unmatched nuclei are protected from being overwritten by neighbor cytoplasm.
+    - Discards anucleate blobs and splits multi-nucleate blobs via watershed
+    - Returns uint32 ``(reconciled_nuclear_mask, reconciled_cytoplasm_mask)``
     """
     nuc_arr = np.asarray(nuclear_mask)
     if np.issubdtype(nuc_arr.dtype, np.floating):
@@ -130,13 +148,10 @@ def reconcile_nuclear_and_cytoplasm_masks(
 
 
 class SegmentationBackend(ABC):
-    """
-    Contract:
-        - name:                Human-readable method name for UI display
-        - supports_cytoplasm:  Whether this backend natively segments whole cells (cytoplasm)
-        - is_available():      Runtime check for installed dependencies
-        - segment():           Produces label masks from raw image data
-        - get_default_params(): Default parameter dictionary for UI population
+    """Abstract base class for segmentation backends.
+
+    - Subclasses define ``name``, ``supports_cytoplasm``, ``is_available()``,
+      ``get_default_params()``, and ``segment()``
     """
 
     name: str = "BaseBackend"
@@ -156,42 +171,14 @@ class SegmentationBackend(ABC):
         diameter: Optional[float],
         device: str,
         expand_radius: int = 0,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, Optional[np.ndarray]]:
-        """
-        Run segmentation on the input image.
-
-        Parameters
-        ----------
-        image : np.ndarray
-            Multi-channel image array of shape (C, H, W).
-        nuclear_channel : int
-            Index of the nuclear/DAPI channel.
-        membrane_channel : int or None
-            Index of the membrane/cytoplasm channel, if available.
-        diameter : float or None
-            Approximate cell diameter in pixels. None = auto-detect.
-        device : str
-            Compute device: 'cpu', 'cuda', or 'mps'.
-        expand_radius : int
-            For nuclear-only backends, optionally expand the nuclear mask
-            by this many pixels to approximate a cytoplasm mask.
-
-        Returns
-        -------
-        dict with keys:
-            'nuclear'    : np.ndarray (H, W) - integer label mask for nuclei
-            'cytoplasm'  : np.ndarray (H, W) or None - integer label mask for whole cells
-        """
+        """Run segmentation on *image* and return ``{'nuclear': mask, 'cytoplasm': mask|None}``."""
         ...
 
     @abstractmethod
     def get_default_params(self) -> Dict[str, Any]:
-        """
-        Returns a dictionary of default parameters for this backend.
-        Keys correspond to kwargs accepted by segment().
-        Used to populate UI fields.
-        """
+        """Return default parameter dictionary accepted by ``segment()`` for UI population."""
         ...
 
     def _preprocess_channel(
@@ -200,8 +187,10 @@ class SegmentationBackend(ABC):
         gaussian_sigma: float = 0.0,
         norm_pmin: Optional[float] = 1.0,
         norm_pmax: Optional[float] = 99.8,
+        *,
+        clip: bool = True,
     ) -> np.ndarray:
-        """Convert a 2D channel to float32, optionally smooth and percentile-normalize to [0, 1]."""
+        """Convert a 2D channel to float32, optionally smooth and percentile-normalize."""
         arr = np.asarray(channel, dtype=np.float32)
         if arr.size == 0:
             return arr
@@ -217,10 +206,18 @@ class SegmentationBackend(ABC):
             and float(norm_pmax) > float(norm_pmin)
         ):
             p_low, p_high = np.percentile(arr, [float(norm_pmin), float(norm_pmax)])
-            if p_high <= p_low:
-                arr = np.zeros_like(arr, dtype=np.float32)
+            if clip:
+                if p_high <= p_low:
+                    arr = np.zeros_like(arr, dtype=np.float32)
+                else:
+                    arr = np.clip((arr - p_low) / (p_high - p_low), 0.0, 1.0).astype(np.float32)
             else:
-                arr = np.clip((arr - p_low) / (p_high - p_low), 0.0, 1.0).astype(np.float32)
+                p_low_f = np.float32(p_low)
+                p_high_f = np.float32(p_high)
+                eps_f = np.float32(1e-20)
+                arr = ((arr - p_low_f) / (p_high_f - p_low_f + eps_f)).astype(
+                    np.float32, copy=False
+                )
 
         return arr
 
@@ -272,13 +269,7 @@ class SegmentationBackend(ABC):
         mode: str = "distance",
         membrane_image: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Expand labeled nuclei outward by `expand_radius` pixels via distance or watershed.
-
-        In ``"distance"`` mode, uses ``skimage.segmentation.expand_labels``.
-        In ``"watershed"`` mode, runs marker-controlled watershed on an inverted
-        smoothed ``membrane_image`` restricted to the expanded support mask
-        (falling back to ``"distance"`` if ``membrane_image`` is None).
-        """
+        """Expand nuclei outward by ``expand_radius`` px via distance or membrane watershed."""
         nuc = np.asarray(nuclear_mask)
         if expand_radius <= 0 or nuc.size == 0 or int(nuc.max()) == 0:
             return nuc.copy()

@@ -1,14 +1,8 @@
-"""
-MAPS Single-Cell Phenotyping Pipeline
-=====================================
-Faithful PyTorch implementation of MAPS (Machine learning for Analysis of
-Proteomics in Spatial biology; Shaban et al., Nature Communications 2024,
-DOI: 10.1038/s41467-023-44188-w).
+"""MAPS Single-Cell Phenotyping Pipeline.
 
-MAPS is a supervised feed-forward neural network (4-layer MLP with ReLU and
-Dropout followed by a linear classifier) trained with class-balanced weighted
-sampling and z-score standardization on single-cell marker expressions plus
-cell size/area.
+PyTorch implementation of MAPS (Shaban et al., Nature Communications 2024):
+- Implements a 4-layer feed-forward MLP (Linear -> ReLU -> Dropout) with linear head.
+- Trains with class-balanced weighted sampling and z-score marker + cell-size standardization.
 """
 from __future__ import annotations
 
@@ -28,8 +22,8 @@ from sklearn.model_selection import StratifiedShuffleSplit
 
 from iris_common.logging import iris_log
 
-# Guard against macOS dual-libomp crashes when PyPI torch and conda numpy/scipy coexist.
-if sys.platform == "darwin":
+# Guard against macOS/Windows dual-OpenMP crashes when PyPI torch and conda numpy/scipy coexist.
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -39,7 +33,7 @@ try:
     import torch.optim as optim
     from torch.utils.data import DataLoader, Dataset, SequentialSampler, WeightedRandomSampler
 
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         try:
             torch.set_num_threads(1)
         except RuntimeError:
@@ -76,15 +70,12 @@ def _require_torch() -> None:
 def resolve_device(device: str = "auto") -> "torch.device":
     """Resolve execution device across ``cpu``, ``cuda``, and Apple Silicon ``mps``.
 
-    Parameters
-    ----------
-    device:
-        Target device specification (``"auto"``, ``"cpu"``, ``"cuda"``, ``"cuda:0"``,
-        or ``"mps"``).
+    Args:
+        device: Target device specification (``"auto"``, ``"cpu"``, ``"cuda"``,
+            ``"cuda:0"``, or ``"mps"``).
 
-    Returns
-    -------
-    torch.device
+    Returns:
+        Resolved ``torch.device`` instance.
     """
     _require_torch()
     req = (device or "auto").strip().lower()
@@ -337,10 +328,14 @@ if _TORCH_AVAILABLE:
 else:  # pragma: no cover - fallback placeholders when torch is absent
 
     class MAPSMLP:  # type: ignore[no-redef]
+        """Placeholder raising an import error when PyTorch is unavailable."""
+
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             _require_torch()
 
     class MAPSTabularDataset:  # type: ignore[no-redef]
+        """Placeholder raising an import error when PyTorch is unavailable."""
+
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             _require_torch()
 
@@ -366,11 +361,12 @@ class MAPSTrainingConfig:
     verbose: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialize configuration fields to a plain dictionary."""
         return asdict(self)
 
 
 class MAPSTrainer:
-    """Faithful trainer and inference engine for MAPS MLP phenotyping."""
+    """Trainer and inference engine for MAPS MLP phenotyping."""
 
     def __init__(
         self,

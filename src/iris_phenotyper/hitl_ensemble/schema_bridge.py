@@ -1,6 +1,5 @@
-"""
-Schema Bridge & Cohort Ingestion
-================================
+"""Schema Bridge & Cohort Ingestion.
+
 Bridges IRIS feature-extraction tables, raw multiplexed single-cell tables,
 prior marker knowledge matrices, gating hierarchies, and external files into
 canonical HITL ensemble DataFrames.
@@ -85,6 +84,14 @@ _METADATA_COLS_LOWER: frozenset[str] = frozenset(
 _MORPH_COLS_LOWER: frozenset[str] = frozenset(
     {
         "area",
+        "dilated_area",
+        "annular_area",
+        "nuclear_area",
+        "cyto_area",
+        "dna_amount",
+        "integrated_dna",
+        "voron_x",
+        "voron_y",
         "sphericity",
         "elongation",
         "perimeter",
@@ -97,7 +104,6 @@ _MORPH_COLS_LOWER: frozenset[str] = frozenset(
         "equivalent_diameter_area",
         "cellsize",
         "cell_size",
-        "cyto_area",
         "nc_area_ratio",
         "circularity",
         "roundness",
@@ -197,6 +203,8 @@ def _is_non_marker_column(col: str) -> bool:
             "triage",
             "confidence",
             "nimbus_positivity",
+            "dna_amount",
+            "integrated_dna",
         )
     ):
         return True
@@ -664,6 +672,8 @@ def load_prior_marker_info(
 
     prior = prior.dropna(how="all")
     prior.index.name = "CellTypes"
+    if prior.index.has_duplicates:
+        prior = prior[~prior.index.duplicated(keep="last")].copy()
 
     if markers is not None:
         col_lower = {str(c).strip().lower(): str(c) for c in prior.columns}

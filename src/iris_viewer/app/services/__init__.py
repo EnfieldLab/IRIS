@@ -1,8 +1,7 @@
-"""
-IRIS-Viewer Application Services
+"""Application service coordinators for IRIS-Viewer.
 
-Coordinators for image I/O, cohort multi-sample loading, annotations, color palettes,
-boundary geometry, neighborhood analytics, batch execution, and interactive review curation.
+- Image I/O, cohort multi-sample loading, annotations, and color palettes
+- Boundary geometry, batch execution, mask curation, and interactive review
 """
 from __future__ import annotations
 
@@ -13,7 +12,6 @@ from .color_service import ColorService
 from .curation_service import CurationService
 from .image_service import ImageService
 from .multi_sample_service import MultiSampleService
-from .neighborhood_service import NeighborhoodService
 from .review_service import ReviewService
 
 __all__ = [
@@ -22,7 +20,6 @@ __all__ = [
     "AnnotationService",
     "ColorService",
     "BoundaryService",
-    "NeighborhoodService",
     "BatchService",
     "ReviewService",
     "CurationService",

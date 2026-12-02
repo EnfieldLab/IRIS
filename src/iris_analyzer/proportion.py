@@ -1,10 +1,8 @@
-"""
-IRIS Compositional Cell Proportion & Ecological Diversity Engine
-================================================================
-Headless-safe compositional analysis supporting total-cell, parent-lineage,
-and polygonal ROI-compartment denominators, centered log-ratio (CLR)
-transformation, Shannon/Simpson/Pielou diversity metrics, and sample-level
-cohort hypothesis testing.
+"""IRIS compositional cell proportion and ecological diversity engine.
+
+- ``compute_cell_proportions``: ``total``, ``parent_lineage``, and ``roi_compartment`` proportions plus CLR transform
+- ``compute_sample_diversity``: per-sample richness, Shannon H (nats), Pielou J, Simpson 1-D, and inverse Simpson
+- Sample-level cohort hypothesis testing with FDR adjustment across cell types and diversity metrics
 """
 from __future__ import annotations
 
@@ -60,16 +58,7 @@ def compute_sample_diversity(
     cell_type_col: str = "cell_type",
     count_col: str = "count",
 ) -> pd.DataFrame:
-    """Compute ecological diversity indices per sample from replicate counts.
-
-    Metrics computed per sample:
-    - ``richness``: count of cell types with ``count > 0``
-    - ``total_count``: sum of cells across cell types
-    - ``shannon_H``: Shannon entropy :math:`-\\sum p_i \\ln(p_i)`
-    - ``pielou_J``: Pielou evenness :math:`H / \\ln(S)` (0.0 when ``richness <= 1``)
-    - ``simpson_1_minus_D``: Gini-Simpson index :math:`1 - \\sum p_i^2`
-    - ``inverse_simpson``: inverse Simpson index :math:`1 / \\sum p_i^2`
-    """
+    """Compute per-sample richness, Shannon H (nats), Pielou J, Simpson 1-D, and inverse Simpson."""
     base_cols = [
         sample_col,
         "richness",
@@ -115,17 +104,17 @@ def compute_sample_diversity(
         richness = int(len(pos_counts))
 
         if total <= 0.0 or richness == 0:
-            shannon_h = 0.0
-            pielou_j = 0.0
-            simpson = 0.0
-            inv_simpson = 0.0
+            shannon_h = float(np.nan)
+            pielou_j = float(np.nan)
+            simpson = float(np.nan)
+            inv_simpson = float(np.nan)
         else:
             probs = pos_counts / total
             shannon_h = float(-np.sum(probs * np.log(probs)))
             pielou_j = float(shannon_h / np.log(richness)) if richness > 1 else 0.0
             dominance = float(np.sum(probs ** 2))
             simpson = float(1.0 - dominance)
-            inv_simpson = float(1.0 / dominance) if dominance > 0.0 else 0.0
+            inv_simpson = float(1.0 / dominance) if dominance > 0.0 else float(np.nan)
 
         row: Dict[str, Any] = {sample_col: sample_name}
         if has_group:
@@ -208,14 +197,11 @@ def compute_cell_proportions(
     p_adjust: str = "fdr_bh",
     pseudocount: float = 1e-4,
 ) -> ProportionResult:
-    """Compute per-sample or per-ROI cell-type proportions, CLR transform, diversity, and stats.
+    """Compute cell-type proportions, CLR transform, diversity, and cohort stats per unit.
 
-    Parameters
-    ----------
-    denominator_mode : str
-        - ``'total'``: denominator is all cells in each sample.
-        - ``'parent_lineage'``: restrict denominator and numerator to ``parent_subset``.
-        - ``'roi_compartment'``: compute compartment proportions inside each ``ROISpec``.
+    Args:
+        denominator_mode: ``'total'``, ``'parent_lineage'``, or ``'roi_compartment'``.
+        scale_factor: Micrometers per pixel (``um/px``) for ``ROISpec`` compartments.
     """
     mode_key = str(denominator_mode).strip().lower()
     if mode_key not in _DENOMINATOR_ALIASES:
@@ -254,8 +240,7 @@ def compute_cell_proportions(
                 "parent_subset must be a non-empty list when denominator_mode='parent_lineage'."
             )
         work_eval = work[work[ct_col].isin(set(subset_list))].copy()
-        present_types = sorted(work_eval[ct_col].unique().tolist())
-        cell_types = present_types if present_types else sorted(subset_list)
+        cell_types = sorted(subset_list)
     else:
         if subset_list:
             work_eval = work[work[ct_col].isin(set(subset_list))].copy()
@@ -275,7 +260,7 @@ def compute_cell_proportions(
     if mode == "roi_compartment":
         scale = float(scale_factor)
         for roi in rois or ():
-            roi_scale = roi.microns_per_pixel if roi.microns_per_pixel != 1.0 else scale
+            roi_scale = float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else scale
             target_sample = roi.sample
             if target_sample is None and len(all_samples) == 1:
                 target_sample = all_samples[0]
@@ -308,18 +293,18 @@ def compute_cell_proportions(
         denom = int(len(sub_df))
         counts_map = sub_df[ct_col].value_counts().to_dict() if denom > 0 else {}
         counts_vec = np.array([int(counts_map.get(ct, 0)) for ct in cell_types], dtype=float)
-        props_vec = (
-            counts_vec / float(denom)
-            if denom > 0
-            else np.zeros(len(cell_types), dtype=float)
-        )
-        pcts_vec = props_vec * 100.0
-
-        if len(cell_types) > 0:
-            log_p = np.log(props_vec + eps)
-            clr_vec = log_p - float(np.mean(log_p))
+        if denom > 0:
+            props_vec = counts_vec / float(denom)
+            pcts_vec = props_vec * 100.0
+            if len(cell_types) > 0:
+                log_p = np.log(props_vec + eps)
+                clr_vec = log_p - float(np.mean(log_p))
+            else:
+                clr_vec = np.empty(0, dtype=float)
         else:
-            clr_vec = np.empty(0, dtype=float)
+            props_vec = np.full(len(cell_types), np.nan, dtype=float)
+            pcts_vec = np.full(len(cell_types), np.nan, dtype=float)
+            clr_vec = np.full(len(cell_types), np.nan, dtype=float)
 
         clr_entry: Dict[str, Any] = {
             COL_SAMPLE: sample_name,
@@ -364,13 +349,25 @@ def compute_cell_proportions(
                 ]
                 if sub_rep.empty:
                     continue
-                sample_agg = sub_rep.groupby(COL_SAMPLE, observed=True)[
+                finite_rep = sub_rep[
+                    np.isfinite(
+                        pd.to_numeric(sub_rep["proportion"], errors="coerce").to_numpy(dtype=float)
+                    )
+                ]
+                if finite_rep.empty:
+                    continue
+                sample_agg = finite_rep.groupby(COL_SAMPLE, observed=True)[
                     ["proportion", "percentage", "clr"]
                 ].mean()
                 p_vals = sample_agg["proportion"].to_numpy(dtype=float)
+                p_vals = p_vals[np.isfinite(p_vals)]
                 pct_vals = sample_agg["percentage"].to_numpy(dtype=float)
+                pct_vals = pct_vals[np.isfinite(pct_vals)]
                 clr_vals = sample_agg["clr"].to_numpy(dtype=float)
+                clr_vals = clr_vals[np.isfinite(clr_vals)]
                 n_samples = int(len(p_vals))
+                if n_samples == 0:
+                    continue
                 sd_p = float(np.std(p_vals, ddof=1)) if n_samples > 1 else 0.0
                 sem_p = sd_p / float(np.sqrt(n_samples)) if n_samples > 0 else 0.0
                 sd_pct = float(np.std(pct_vals, ddof=1)) if n_samples > 1 else 0.0
@@ -380,8 +377,8 @@ def compute_cell_proportions(
                         "Group": grp,
                         "cell_type": ct,
                         "N_Samples": n_samples,
-                        "N_Units": int(len(sub_rep)),
-                        "Total_Count": int(sub_rep["count"].sum()),
+                        "N_Units": int(len(finite_rep)),
+                        "Total_Count": int(finite_rep["count"].sum()),
                         "Mean_Proportion": float(np.mean(p_vals)),
                         "SD_Proportion": sd_p,
                         "SEM_Proportion": sem_p,

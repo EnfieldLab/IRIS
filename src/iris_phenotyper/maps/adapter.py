@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Adapter for MAPS
-================================
+"""IRIS Phenotyper Adapter for MAPS.
+
 Wraps ``MAPSTrainer`` behind ``PhenotyperMethodBase`` and emits canonical
 ``PhenotypingPredictionResult`` objects.
 """
@@ -67,6 +66,18 @@ _NON_FEATURE_COLS_LOWER: frozenset[str] = frozenset(
         "orientation",
         "extent",
         "equivalent_diameter_area",
+        "dilated_area",
+        "annular_area",
+        "nuclear_area",
+        "cyto_area",
+        "dna_amount",
+        "integrated_dna",
+        "voron_x",
+        "voron_y",
+        "circularity",
+        "sphericity",
+        "elongation",
+        "roundness",
     }
 )
 
@@ -327,22 +338,18 @@ class MAPSPhenotyper(PhenotyperMethodBase):
     ) -> "MAPSPhenotyper":
         """Fit the MAPS MLP classifier on a single-cell feature DataFrame.
 
-        Parameters
-        ----------
-        features:
-            Training cell table with marker expression columns and optional cell size.
-        labels:
-            Target cell-type labels aligned with ``features``. If omitted, reads
-            ``label_col`` (or ``"cell_type"`` / ``"cell_label"``) from ``features``.
-        valid_features:
-            Optional explicit validation cell table. If omitted, performs a
-            stratified validation split controlled by ``val_fraction``.
-        valid_labels:
-            Optional validation labels corresponding to ``valid_features``.
-        feature_cols:
-            Optional explicit ordered list of feature columns.
-        class_names:
-            Optional explicit ordered list of class names.
+        Args:
+            features: Training cell table with marker expression columns and optional cell size.
+            labels: Target cell-type labels aligned with ``features``. If omitted, reads
+                ``label_col`` (or ``"cell_type"`` / ``"cell_label"``) from ``features``.
+            valid_features: Optional explicit validation cell table. If omitted, performs a
+                stratified validation split controlled by ``val_fraction``.
+            valid_labels: Optional validation labels corresponding to ``valid_features``.
+            feature_cols: Optional explicit ordered list of feature columns.
+            class_names: Optional explicit ordered list of class names.
+
+        Returns:
+            Fitted ``MAPSPhenotyper`` instance.
         """
         if features.empty:
             raise ValueError("Cannot fit MAPSPhenotyper on an empty DataFrame.")

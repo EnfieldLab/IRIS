@@ -1,8 +1,6 @@
-"""
-STELLAR Spatial Single-Cell Phenotyping Package
-===============================================
-Provides the faithful STELLAR GraphSAGE + adaptive-margin + novel-discovery
-pipeline and IRIS :class:`PhenotyperMethodBase` adapter.
+"""STELLAR Spatial Single-Cell Phenotyping Package.
+
+- Exposes ``STELLARPipeline``, spatial graph construction, and ``STELLARPhenotyper``.
 """
 from __future__ import annotations
 

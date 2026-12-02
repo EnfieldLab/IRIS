@@ -1,10 +1,7 @@
-"""
-Stage 4: Active Learning Graduation & Iterative Retraining
-==========================================================
-Integrates expert human reviews (``HUMAN_VERIFIED`` and ``VERIFIED_UNASSIGNED``),
-computes pairwise boundary-tie and sub-threshold graduation decay support,
-retrains and recalibrates ensemble base models without catastrophic forgetting,
-and updates cohort AnnData state.
+"""Stage 4: Active Learning Graduation & Iterative Retraining.
+
+- Integrates human reviews (``HUMAN_VERIFIED`` and ``VERIFIED_UNASSIGNED``) with boundary-tie graduation decay.
+- Retrains and recalibrates ensemble base learners and updates cohort AnnData state.
 """
 from __future__ import annotations
 
@@ -17,6 +14,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial import cKDTree
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import ShuffleSplit, StratifiedGroupKFold, StratifiedShuffleSplit
@@ -28,12 +26,17 @@ from .config import (
     DEFAULT_PROTEIN_MARKERS,
     GROUP_COL,
     IMBALANCE_STRATEGY,
+    MORPHOLOGICAL_FEATURES,
     N_CV_FOLDS,
     RANDOM_STATE,
     HITLEnsembleConfig,
 )
 from .schema_bridge import detect_available_markers
-from .stage1_seeds import apply_prior_calibrator, compute_prior_similarity_scores
+from .stage1_seeds import (
+    apply_prior_calibrator,
+    compute_prior_similarity_scores,
+    is_derived_prior_feature,
+)
 from .stage2_models import (
     Stage2Result,
     TemperatureCalibrator,
@@ -45,6 +48,7 @@ from .stage2_models import (
     fit_with_strategy,
     prepare_features,
     save_model_bundle,
+    split_subtrain_calibration,
 )
 from .stage3_ensemble import (
     Stage3Result,
@@ -359,7 +363,9 @@ def initialize_review_table(
         rev_prev = prev_working.drop_duplicates(subset=["cell_id"], keep="last").set_index(
             "cell_id"
         )
-        rev_mask_prev = rev_prev["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"
+        rev_mask_prev = (
+            rev_prev["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"
+        )
         rev_prev = rev_prev[rev_mask_prev]
         if not rev_prev.empty:
             cid_to_idx = {cid: idx for idx, cid in zip(out.index, out["cell_id"].tolist())}
@@ -470,7 +476,13 @@ def _resolve_cluster_markers(
     def_cols = [m for m in DEFAULT_PROTEIN_MARKERS if m in df_working.columns]
     if def_cols:
         return def_cols
-    return [str(m) for m in detect_available_markers(df_working) if str(m) in df_working.columns]
+    return [
+        str(m)
+        for m in detect_available_markers(df_working)
+        if str(m) in df_working.columns
+        and not str(m).startswith("raw::")
+        and not is_derived_prior_feature(m)
+    ]
 
 
 def _compute_marker_z_matrix(
@@ -622,33 +634,15 @@ def _cluster_expression_bucket(
     groups: Optional[List[np.ndarray]] = None
     if n_cells >= 16 and target_limit is None:
         try:
-            import igraph as _igraph  # noqa: F401
-            import scanpy as sc
+            from iris_phenotyper.clustering import run_leiden
 
             k_nn = min(15, max(4, int(round(np.sqrt(n_cells)))))
-            adata_tmp = sc.AnnData(x_lat.astype(np.float32))
-            sc.pp.neighbors(
-                adata_tmp,
+            lbl_codes = run_leiden(
+                x_lat.astype(np.float32),
                 n_neighbors=k_nn,
-                use_rep="X",
+                resolution=float(resolution),
                 random_state=int(random_state),
             )
-            try:
-                sc.tl.leiden(
-                    adata_tmp,
-                    resolution=float(resolution),
-                    random_state=int(random_state),
-                    flavor="igraph",
-                    n_iterations=2,
-                    directed=False,
-                )
-            except TypeError:
-                sc.tl.leiden(
-                    adata_tmp,
-                    resolution=float(resolution),
-                    random_state=int(random_state),
-                )
-            lbl_codes = adata_tmp.obs["leiden"].astype(str).to_numpy()
             groups = [np.flatnonzero(lbl_codes == c) for c in np.unique(lbl_codes)]
         except Exception:
             groups = None
@@ -1750,9 +1744,12 @@ def compute_al_graduation_support(
 
             Z = cal_res["Z"]
             tau_z = cal_dict["tau_z"]
+            scale_z = cal_dict["scale_z"]
+            pos_m_by_ct: Dict[Any, List[str]] = {}
             pos_ok_map: Dict[Any, np.ndarray] = {}
             for ct in prior.index:
                 pos_m = [m for m in p_markers if prior.loc[ct, m] == 1]
+                pos_m_by_ct[ct] = pos_m
                 if pos_m:
                     pos_ok_map[ct] = (
                         Z[pos_m].to_numpy() >= np.array([tau_z[m] for m in pos_m])[None, :]
@@ -1774,8 +1771,15 @@ def compute_al_graduation_support(
                 if hlabel in prior_set and hlabel not in (p1, p2):
                     alt_key = frozenset({p1, hlabel})
                     pair_counts[alt_key] = pair_counts.get(alt_key, 0.0) + 0.5
-                if hlabel in prior_set and not bool(pos_ok_df.loc[cid, hlabel]):
-                    dim_class_counts[hlabel] = dim_class_counts.get(hlabel, 0) + 1
+                if hlabel in prior_set:
+                    pos_m_h = pos_m_by_ct[hlabel]
+                    is_dim = not bool(pos_ok_df.loc[cid, hlabel]) or (
+                        len(pos_m_h) == 1
+                        and float(Z.loc[cid, pos_m_h[0]])
+                        < float(tau_z[pos_m_h[0]]) + 0.80 * float(scale_z[pos_m_h[0]])
+                    )
+                    if is_dim:
+                        dim_class_counts[hlabel] = dim_class_counts.get(hlabel, 0) + 1
 
     return {
         "pair_counts": pair_counts,
@@ -1812,6 +1816,48 @@ def split_active_learning_subtrain_cal(
         seed_mask = np.ones(len(merged_df), dtype=bool)
     seed_pos = np.flatnonzero(seed_mask)
     human_pos = np.flatnonzero(~seed_mask)
+
+    if len(human_pos) >= 100 and len(y_arr) >= 4:
+        unique_g = len(np.unique(g_arr))
+        if group_col in merged_df.columns and unique_g >= 2:
+            n_sp = min(7, unique_g)
+            sgkf_al = StratifiedGroupKFold(
+                n_splits=n_sp, shuffle=True, random_state=random_state + 1
+            )
+            tot_cnt = np.bincount(y_arr, minlength=n_classes)
+            present_m = tot_cnt > 0
+            best_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
+            best_sc = (-1, -1, -1.0, -1.0)
+            for cand_sub, cand_cal in sgkf_al.split(X_exp, y_arr, groups=g_arr):
+                sub_cnt = np.bincount(y_arr[cand_sub], minlength=n_classes)
+                cal_cnt = np.bincount(y_arr[cand_cal], minlength=n_classes)
+                n_sub_c = int((sub_cnt > 0).sum())
+                n_cal_c = int((cal_cnt > 0).sum())
+                min_sf = float(np.min(sub_cnt[present_m] / tot_cnt[present_m]))
+                min_cf = float(np.min(cal_cnt[present_m] / tot_cnt[present_m]))
+                sc_tuple = (
+                    int(n_sub_c == n_classes),
+                    int(n_cal_c == n_classes),
+                    min_sf,
+                    min_cf,
+                )
+                if sc_tuple > best_sc:
+                    best_sc = sc_tuple
+                    best_pair = (np.sort(cand_sub), np.sort(cand_cal))
+            if best_pair is not None and best_sc[0] == 1:
+                return best_pair
+
+        X_sub, X_cal, _, _, _, _ = split_subtrain_calibration(
+            X_exp.reset_index(drop=True),
+            y_arr,
+            g_arr if group_col in merged_df.columns else None,
+            n_classes=n_classes,
+            random_state=random_state,
+        )
+        return (
+            np.sort(X_sub.index.to_numpy(dtype=int)),
+            np.sort(X_cal.index.to_numpy(dtype=int)),
+        )
 
     if len(seed_pos) > 0:
         y_seed = y_arr[seed_pos]
@@ -1870,15 +1916,31 @@ def split_active_learning_subtrain_cal(
         seed_sub_classes = set(y_arr[seed_sub_pos].tolist())
         seed_cal_classes = set(y_arr[seed_cal_pos].tolist())
         both_seed_classes = seed_sub_classes & seed_cal_classes
+        seed_cal_groups = set(g_arr[seed_cal_pos].tolist()) if len(seed_cal_pos) > 0 else set()
 
         rng = np.random.RandomState(random_state + 2)
         y_human = y_arr[human_pos]
         for cls in sorted(np.unique(y_human)):
             cls_pos = human_pos[y_human == cls]
+            count = len(cls_pos)
             if cls in both_seed_classes:
-                sub_list.extend(cls_pos.tolist())
+                if count >= 15:
+                    in_cal_grp = (
+                        np.isin(g_arr[cls_pos], list(seed_cal_groups))
+                        if seed_cal_groups
+                        else np.zeros(count, dtype=bool)
+                    )
+                    if int(in_cal_grp.sum()) >= 2 and int((~in_cal_grp).sum()) >= 5:
+                        cal_list.extend(cls_pos[in_cal_grp].tolist())
+                        sub_list.extend(cls_pos[~in_cal_grp].tolist())
+                    else:
+                        n_cal = min(count - 5, max(2, int(round(0.2 * count))))
+                        perm = rng.permutation(cls_pos)
+                        cal_list.extend(perm[:n_cal].tolist())
+                        sub_list.extend(perm[n_cal:].tolist())
+                else:
+                    sub_list.extend(cls_pos.tolist())
             else:
-                count = len(cls_pos)
                 if count >= 2:
                     n_cal = min(count - 1, max(1, int(round(0.2 * count))))
                     perm = rng.permutation(cls_pos)
@@ -1912,6 +1974,7 @@ def _prepare_al_corpus(
     ver_unass_ids: Set[int],
     feature_cols: Sequence[str],
     cfg: HITLEnsembleConfig,
+    marker_cols: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Merge Stage 1 seeds with human-verified biological and Unassigned samples."""
     meta_candidates = (
@@ -1923,8 +1986,34 @@ def _prepare_al_corpus(
         "label_source",
         "sample_weight",
     )
+    base_feature_cols = [
+        str(c)
+        for c in feature_cols
+        if not is_derived_prior_feature(c)
+        and (
+            not str(c).startswith("raw::")
+            or (str(c) in base_corpus_df.columns and str(c) in full_eb_df.columns)
+        )
+    ]
+    resolved_markers = [
+        str(m)
+        for m in (
+            marker_cols
+            if marker_cols is not None
+            else [
+                c
+                for c in base_feature_cols
+                if c not in MORPHOLOGICAL_FEATURES and not str(c).startswith("raw::")
+            ]
+        )
+        if str(m) in base_corpus_df.columns
+        and str(m) in full_eb_df.columns
+        and not str(m).startswith("raw::")
+    ]
+    raw_feats = list(dict.fromkeys([*base_feature_cols, *resolved_markers]))
+
     keep_meta = [c for c in meta_candidates if c in base_corpus_df.columns]
-    base_clean = base_corpus_df[list(dict.fromkeys([*keep_meta, *feature_cols]))].copy()
+    base_clean = base_corpus_df[list(dict.fromkeys([*keep_meta, *raw_feats]))].copy()
     if "label_source" not in base_clean.columns:
         base_clean["label_source"] = "stage1_seed"
     if "sample_weight" not in base_clean.columns:
@@ -1932,28 +2021,186 @@ def _prepare_al_corpus(
 
     if 0 < len(ver_unass_ids) < cfg.min_unassigned_class_samples:
         base_clean = base_clean[~base_clean["cell_id"].isin(ver_unass_ids)]
+    base_clean = base_clean.reset_index(drop=True)
 
     full_meta = [c for c in ("cell_id", GROUP_COL, "voron_x", "voron_y") if c in full_eb_df.columns]
-    cols_needed = list(dict.fromkeys([*full_meta, *feature_cols]))
+    cols_needed = list(dict.fromkeys([*full_meta, *raw_feats]))
     add_frames: List[pd.DataFrame] = []
 
+    hv: Optional[pd.DataFrame] = None
     if ver_human_map:
         hv = full_eb_df[full_eb_df["cell_id"].isin(ver_human_map.keys())][cols_needed].copy()
         hv["hc_label"] = hv["cell_id"].map(ver_human_map)
         hv["label_source"] = "human_verified"
         hv["sample_weight"] = float(cfg.human_verified_sample_weight)
+        if len(ver_human_map) >= 100 and len(hv) > 0:
+            hv_counts = Counter(hv["hc_label"].astype(str).tolist())
+            hv_boost = (
+                hv["hc_label"]
+                .astype(str)
+                .map(
+                    lambda lbl: (
+                        min(1.5, (100.0 / max(hv_counts.get(lbl, 100), 1)) ** 0.25)
+                        if hv_counts.get(lbl, 100) < 100
+                        else 1.0
+                    )
+                )
+                .to_numpy(dtype=float)
+            )
+            hv["sample_weight"] = hv["sample_weight"].to_numpy(dtype=float) * hv_boost
         add_frames.append(hv)
+
+    seed_concord_map: Optional[pd.Series] = None
+    if len(ver_human_map) >= 30 and hv is not None and len(hv) >= 5 and resolved_markers:
+        seed_mask = (
+            (base_clean["label_source"].astype(str) == "stage1_seed")
+            & base_clean["hc_label"].notna()
+        )
+        if "cell_id" in base_clean.columns:
+            reviewed_ids = set(ver_human_map.keys()) | set(ver_unass_ids)
+            seed_mask &= ~base_clean["cell_id"].isin(reviewed_ids)
+        if seed_mask.any():
+            eff_cofactor = max(float(cfg.arcsinh_cofactor), 1e-6)
+            ref_frames = [hv[resolved_markers]]
+            ref_lbl_parts = [hv["hc_label"].astype(str).to_numpy()]
+            if len(ver_unass_ids) >= cfg.min_unassigned_class_samples:
+                ua_ref = full_eb_df[full_eb_df["cell_id"].isin(ver_unass_ids)][resolved_markers]
+                if len(ua_ref) > 0:
+                    ref_frames.append(ua_ref)
+                    ref_lbl_parts.append(np.full(len(ua_ref), "__UNASSIGNED__", dtype=object))
+
+            ref_mat = pd.concat(ref_frames, ignore_index=True)[resolved_markers].to_numpy(
+                dtype=float
+            )
+            ref_arc = np.arcsinh(np.clip(ref_mat, 0.0, None) / eff_cofactor)
+            # Standardize marker axes so dim subtype markers (e.g. PD-1) carry equal kNN weight.
+            ref_scale = np.maximum(np.std(ref_arc, axis=0), 0.25)
+            ref_scaled = ref_arc / ref_scale
+
+            seed_pos = np.flatnonzero(seed_mask.to_numpy())
+            seed_sub = base_clean.iloc[seed_pos]
+            seed_arc = np.arcsinh(
+                np.clip(seed_sub[resolved_markers].to_numpy(dtype=float), 0.0, None)
+                / eff_cofactor
+            )
+            seed_scaled = seed_arc / ref_scale
+
+            k_nbr = min(7 if len(ver_human_map) >= 100 else 5, len(ref_scaled))
+            agree_thresh = max(4, k_nbr - 2) if k_nbr >= 5 else k_nbr
+            _, nbr_idx = cKDTree(ref_scaled).query(seed_scaled, k=k_nbr)
+            nbr_idx = np.asarray(nbr_idx, dtype=int).reshape(len(seed_sub), k_nbr)
+
+            ref_lbls = np.concatenate(ref_lbl_parts)
+            seed_lbls = seed_sub["hc_label"].astype(str).to_numpy()
+            uniq_lbls = sorted(set(ref_lbls.tolist()) | set(seed_lbls.tolist()))
+            lbl_to_int = {lbl: idx for idx, lbl in enumerate(uniq_lbls)}
+            ref_codes = np.array([lbl_to_int[lbl] for lbl in ref_lbls], dtype=int)
+            seed_codes = np.array([lbl_to_int[lbl] for lbl in seed_lbls], dtype=int)
+            nbr_codes = ref_codes[nbr_idx]
+            same_cnt = (nbr_codes == seed_codes[:, None]).sum(axis=1)
+
+            # Because agree_thresh > k_nbr / 2, any strict majority class equals the row median.
+            nbr_sorted = np.sort(nbr_codes, axis=1)
+            mid_codes = nbr_sorted[:, k_nbr // 2]
+            has_consensus = (nbr_sorted == mid_codes[:, None]).sum(axis=1) >= agree_thresh
+            prune_sub = has_consensus & (mid_codes != seed_codes)
+
+            if len(ver_human_map) >= 100:
+                human_counts = Counter(str(lbl) for lbl in ver_human_map.values())
+                mature_cls = np.array(
+                    [human_counts.get(lbl, 0) >= 15 for lbl in seed_lbls], dtype=bool
+                )
+                prune_sub |= mature_cls & (same_cnt < 2)
+
+            keep_sub = ~prune_sub
+            seed_concord_map = pd.Series(
+                0.25 + 0.75 * (same_cnt[keep_sub] / float(max(k_nbr, 1))),
+                index=seed_sub.index[keep_sub],
+                dtype=float,
+            )
+            if np.any(prune_sub):
+                keep_mask = np.ones(len(base_clean), dtype=bool)
+                keep_mask[seed_pos[prune_sub]] = False
+                base_clean = base_clean.iloc[keep_mask].copy()
+
+    if ver_human_map:
+        human_counts = Counter(str(lbl) for lbl in ver_human_map.values())
+        seed_wt_mask = (
+            (base_clean["label_source"].astype(str) == "stage1_seed")
+            & base_clean["hc_label"].notna()
+        )
+        if seed_wt_mask.any():
+            seed_lbl_ser = base_clean.loc[seed_wt_mask, "hc_label"].astype(str)
+            seed_cls_counts = Counter(seed_lbl_ser.tolist())
+            mature_al = len(ver_human_map) >= 100
+            hv_wt_unit = float(cfg.human_verified_sample_weight)
+
+            def _seed_decay(lbl: str) -> float:
+                nh = human_counts.get(lbl, 0)
+                decay_w = max(0.20, 1.0 / (1.0 + 0.02 * nh))
+                if mature_al:
+                    eff_nh = max(nh, 8)
+                    cap = max(
+                        0.05,
+                        (0.30 * hv_wt_unit * eff_nh) / max(seed_cls_counts.get(lbl, 1), 1),
+                    )
+                    decay_w = min(decay_w, cap)
+                return decay_w
+
+            decay = seed_lbl_ser.map(_seed_decay).to_numpy(dtype=float)
+            if seed_concord_map is not None:
+                concord = (
+                    seed_concord_map.reindex(base_clean.index[seed_wt_mask])
+                    .fillna(1.0)
+                    .to_numpy(dtype=float)
+                )
+                decay = decay * concord
+            base_clean.loc[seed_wt_mask, "sample_weight"] = (
+                base_clean.loc[seed_wt_mask, "sample_weight"].to_numpy(dtype=float) * decay
+            )
 
     if len(ver_unass_ids) >= cfg.min_unassigned_class_samples:
         ua = full_eb_df[full_eb_df["cell_id"].isin(ver_unass_ids)][cols_needed].copy()
         ua["hc_label"] = "Unassigned"
         ua["label_source"] = "human_verified_unassigned"
         ua["sample_weight"] = float(cfg.human_verified_sample_weight)
+        # Prevent massive Unassigned review pools from dominating X_sub and X_cal early stopping.
+        max_ua = 2000
+        if len(ua) > max_ua and len(ver_human_map) >= 100:
+            if "cell_id" in ua.columns:
+                ua = ua.sort_values("cell_id", kind="mergesort")
+            rng_ua = np.random.RandomState(int(cfg.random_state))
+            keep_ua = np.sort(rng_ua.choice(len(ua), size=max_ua, replace=False))
+            ua = ua.iloc[keep_ua].copy()
+            ua["sample_weight"] = float(cfg.human_verified_sample_weight) * 0.25
         add_frames.append(ua)
 
     merged = pd.concat([base_clean] + add_frames, ignore_index=True)
     merged = merged.drop_duplicates(subset=["cell_id"], keep="last").reset_index(drop=True)
     return merged
+
+
+def _adapt_al_model_params(
+    model_name: str,
+    params: Mapping[str, Any],
+    n_sub: int,
+    min_sub_cnt: int,
+) -> Dict[str, Any]:
+    """Adapt Stage 2 template params so large AL corpora with rare verified classes fit cleanly."""
+    adapted = dict(params)
+    if n_sub < 1000 or min_sub_cnt >= 150:
+        return adapted
+    if model_name == "xgboost":
+        mcw_cap = max(4, min(8, int(min_sub_cnt) // 12))
+        adapted["min_child_weight"] = min(int(adapted.get("min_child_weight", 8)), mcw_cap)
+        adapted["colsample_bytree"] = max(float(adapted.get("colsample_bytree", 0.80)), 0.80)
+        adapted["learning_rate"] = min(float(adapted.get("learning_rate", 0.08)), 0.09)
+        adapted["max_depth"] = min(max(int(adapted.get("max_depth", 5)), 4), 6)
+    elif model_name == "catboost":
+        adapted["depth"] = min(max(int(adapted.get("depth", 6)), 5), 6)
+        adapted["l2_leaf_reg"] = max(float(adapted.get("l2_leaf_reg", 5.0)), 4.5)
+        adapted["learning_rate"] = min(float(adapted.get("learning_rate", 0.08)), 0.09)
+    return adapted
 
 
 def run_active_learning_round(
@@ -1987,11 +2234,18 @@ def run_active_learning_round(
     if progress_callback is not None:
         progress_callback("Active Learning", "Preparing corpus", 0.02)
 
+    eff_cal_thresh = (
+        cal_thresh_df
+        if cal_thresh_df is not None
+        else getattr(stage2_template, "cal_thresh_df", None)
+    )
+    eff_prior = prior if prior is not None else getattr(stage2_template, "prior", None)
+
     al_support = compute_al_graduation_support(
         reviewed_df,
         full_eb_df,
-        cal_thresh_df,
-        prior,
+        eff_cal_thresh,
+        eff_prior,
         cofactor=cfg.arcsinh_cofactor,
         conflict_thresh=cfg.conflict_violation_threshold,
     )
@@ -2006,16 +2260,22 @@ def run_active_learning_round(
         ver_unass_ids,
         feature_cols,
         cfg,
+        marker_cols=stage2_template.phenotyping_markers,
     )
 
     base_classes = set(base_corpus_df["hc_label"].dropna().astype(str).unique())
     merged_classes = set(merged["hc_label"].dropna().astype(str).unique())
     new_classes = sorted(merged_classes - base_classes)
 
+    use_prior_feats = any(is_derived_prior_feature(f) for f in feature_cols)
     X_exp, feat_names = prepare_features(
         merged,
         include_morphology=stage2_template.include_morphology,
         markers=stage2_template.phenotyping_markers,
+        prior=eff_prior,
+        cal_thresh_df=eff_cal_thresh,
+        include_prior_features=use_prior_feats,
+        cofactor=cfg.arcsinh_cofactor,
     )
     y_exp, le_new, cls_new = encode_labels(
         merged["hc_label"], class_order=stage2_template.class_names
@@ -2041,11 +2301,16 @@ def run_active_learning_round(
     retrained_raw: Dict[str, Any] = {}
     retrained_les: Dict[str, Any] = {}
     retrained_feats: Dict[str, List[str]] = {}
+    retrained_params: Dict[str, Dict[str, Any]] = {}
     temps: Dict[str, float] = {}
     importances_map: Dict[str, np.ndarray] = {}
     train_summary: Dict[str, Dict[str, Any]] = {}
     val_predictions: Dict[str, Dict[str, Any]] = {}
     metric_rows: List[Dict[str, Any]] = []
+
+    sub_counts = np.bincount(y_sub, minlength=len(cls_new))
+    present_sub = sub_counts[sub_counts > 0]
+    min_sub_cnt = int(present_sub.min()) if len(present_sub) > 0 else len(y_sub)
 
     total_models = max(len(selected), 1)
     for m_idx, mname in enumerate(selected):
@@ -2054,9 +2319,20 @@ def run_active_learning_round(
         if progress_callback is not None:
             progress_callback(mname, "Retraining", base_prog + 0.15 * span_prog)
 
-        params = dict(stage2_template.best_params_map.get(mname, {}))
+        params = _adapt_al_model_params(
+            mname,
+            stage2_template.best_params_map.get(mname, {}),
+            len(y_sub),
+            min_sub_cnt,
+        )
         strat = stage2_template.best_strategies.get(mname, IMBALANCE_STRATEGY)
         use_es = (mname != "random_forest") and len(X_cal) > 0
+        if mname == "xgboost":
+            params["n_estimators"] = max(int(params.get("n_estimators", 0)), 1000)
+        elif mname == "catboost":
+            params["iterations"] = max(int(params.get("iterations", 0)), 900)
+        final_es = max(int(cfg.early_stopping_rounds), 50) if use_es else None
+        retrained_params[mname] = params
         mdl = build_model(
             mname,
             params,
@@ -2073,7 +2349,9 @@ def run_active_learning_round(
             X_val=(X_cal if len(X_cal) > 0 else None),
             y_val=(y_cal if len(y_cal) > 0 else None),
             sample_weight=sw_sub,
-            early_stopping_rounds=(cfg.early_stopping_rounds if use_es else None),
+            early_stopping_rounds=final_es,
+            class_weight_power=cfg.class_weight_power,
+            max_class_weight=cfg.max_class_weight,
         )
         if progress_callback is not None:
             progress_callback(mname, "Calibrating", base_prog + 0.65 * span_prog)
@@ -2147,7 +2425,7 @@ def run_active_learning_round(
         raw_models=retrained_raw,
         label_encoders=retrained_les,
         feature_names_map=retrained_feats,
-        best_params_map={m: dict(stage2_template.best_params_map.get(m, {})) for m in selected},
+        best_params_map={m: dict(retrained_params.get(m, {})) for m in selected},
         best_strategies={
             m: stage2_template.best_strategies.get(m, IMBALANCE_STRATEGY) for m in selected
         },
@@ -2165,6 +2443,8 @@ def run_active_learning_round(
         temperatures=temps,
         train_summary=train_summary,
         val_predictions=val_predictions,
+        cal_thresh_df=(eff_cal_thresh.copy() if eff_cal_thresh is not None else None),
+        prior=(eff_prior.copy() if eff_prior is not None else None),
     )
 
     if progress_callback is not None:
@@ -2173,8 +2453,8 @@ def run_active_learning_round(
     stage3_res = run_stage3_ensemble(
         full_eb_df,
         updated_stage2,
-        cal_thresh_df=cal_thresh_df,
-        prior=prior,
+        cal_thresh_df=eff_cal_thresh,
+        prior=eff_prior,
         scores_df=scores_df,
         model_names=selected,
         config=cfg,

@@ -1,9 +1,9 @@
-"""StarDist Segmentation Backend."""
+"""StarDist 2D star-convex polygon nuclear segmentation backend."""
+from __future__ import annotations
+
 import gc
-import importlib.util
 import inspect
 import os
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -12,44 +12,39 @@ import numpy as np
 
 from iris_common.logging import iris_log
 
-from .base import SegmentationBackend
-
-
-def _has_modules(*names: str) -> bool:
-    for mod_name in names:
-        if mod_name in sys.modules:
-            if sys.modules[mod_name] is None:
-                return False
-            continue
-        try:
-            if importlib.util.find_spec(mod_name) is None:
-                return False
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return False
-    return True
+from .base import SegmentationBackend, has_modules
 
 
 class StardistBackend(SegmentationBackend):
+    """StarDist 2D star-convex polygon nuclear segmentation backend.
+
+    - Runs pretrained or local ``StarDist2D`` models on a single nuclear plane
+    - Supports optional distance or membrane-guided watershed cytoplasm expansion
+    """
+
     name = "StarDist"
     supports_cytoplasm = False
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._cached_model = None
         self._cached_model_name = None
 
     def is_available(self) -> bool:
-        return _has_modules("stardist", "tensorflow")
+        """Return True when ``stardist`` and ``tensorflow`` are importable."""
+        return has_modules("stardist", "tensorflow")
 
     def get_default_params(self) -> Dict[str, Any]:
+        """Return default StarDist parameters for UI and pipeline steps."""
         return {
             "model_name": "2D_versatile_fluo",
             "prob_thresh": 0.5,
             "nms_thresh": 0.4,
-            "use_model_default_thresholds": False,
+            "use_model_default_thresholds": True,
             "scale": 1.0,
             "sparse": True,
             "n_tiles_grid": 0,
             "normalize_input": True,
+            "pre_normalize_clip": False,
             "norm_pmin": 1.0,
             "norm_pmax": 99.8,
             "gaussian_sigma": 0.0,
@@ -68,8 +63,13 @@ class StardistBackend(SegmentationBackend):
         diameter: Optional[float] = None,
         device: str = "cpu",
         expand_radius: int = 0,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, Optional[np.ndarray]]:
+        """Segment nuclei from ``nuclear_channel`` and optionally expand to cytoplasm.
+
+        - Extracts and normalizes ``nuclear_channel`` for ``StarDist2D.predict_instances``
+        - Expands nuclei via distance transform or watershed when ``expand_radius > 0``
+        """
         from stardist.models import StarDist2D
 
         model_name_raw = str(kwargs.get("model_name") or "2D_versatile_fluo").strip()
@@ -77,17 +77,24 @@ class StardistBackend(SegmentationBackend):
         is_local_dir = os.path.isdir(expanded_dir)
         cache_key = expanded_dir if is_local_dir else model_name_raw
 
-        use_defaults = bool(kwargs.get("use_model_default_thresholds", False))
+        if "use_model_default_thresholds" in kwargs:
+            use_defaults = bool(kwargs["use_model_default_thresholds"])
+        else:
+            use_defaults = (
+                kwargs.get("prob_thresh") is None and kwargs.get("nms_thresh") is None
+            )
         raw_prob = kwargs.get("prob_thresh", 0.5)
         raw_nms = kwargs.get("nms_thresh", 0.4)
         prob_thresh = None if (use_defaults or raw_prob is None) else float(raw_prob)
         nms_thresh = None if (use_defaults or raw_nms is None) else float(raw_nms)
         raw_scale = kwargs.get("scale", None)
-        scale = float(raw_scale) if (raw_scale is not None and float(raw_scale) > 0) else None
+        scale_val = float(raw_scale) if raw_scale is not None else 0.0
+        scale = scale_val if (scale_val > 0.0 and abs(scale_val - 1.0) >= 1e-6) else None
         sparse = bool(kwargs.get("sparse", True))
         n_tiles_grid = int(kwargs.get("n_tiles_grid", 0) or 0)
 
         do_normalize = bool(kwargs.get("normalize_input", True))
+        pre_normalize_clip = bool(kwargs.get("pre_normalize_clip", False))
         pmin = kwargs.get("norm_pmin", 1.0)
         pmax = kwargs.get("norm_pmax", 99.8)
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
@@ -126,9 +133,23 @@ class StardistBackend(SegmentationBackend):
                 gaussian_sigma=gaussian_sigma,
                 norm_pmin=pmin if do_normalize else None,
                 norm_pmax=pmax if do_normalize else None,
+                clip=pre_normalize_clip,
             ),
             dtype=np.float32,
         )
+
+        model_cfg = getattr(self._cached_model, "config", None)
+        n_chan_in = (
+            int(getattr(model_cfg, "n_channel_in", 1) or 1)
+            if model_cfg is not None
+            else 1
+        )
+        if n_chan_in > 1 and nuc_img.ndim == 2:
+            raise ValueError(
+                f"StarDist model '{model_name_raw}' requires {n_chan_in} input channels "
+                f"but received a single 2D nuclear plane. Choose a single-channel "
+                f"nuclear model such as '2D_versatile_fluo'."
+            )
 
         h, w = nuc_img.shape
         if n_tiles_grid > 0:
@@ -142,6 +163,7 @@ class StardistBackend(SegmentationBackend):
             "n_tiles": n_tiles,
             "sparse": sparse,
             "scale": scale,
+            "show_tile_progress": False,
         }
         predict_kw.update(extra_kw)
 

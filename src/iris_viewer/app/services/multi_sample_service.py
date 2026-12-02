@@ -1,21 +1,7 @@
-"""
-iris_viewer.app.services.multi_sample_service
-=============================================
-Orchestrates loading of TMA cores / tissue sections onto the napari canvas.
+"""Multi-sample canvas loading, TMA grid alignment, and phenotype overlay service.
 
-Responsibilities
-----------------
-- Loading image + mask + annotations for multiple samples
-- TMA grid auto-alignment using the ``_rxcx_`` sample-name convention
-- Bounding-box construction and per-sample layer synchronisation
-- Cell-type phenotype overlay rendering via ``IrisPhenotypeMapper``
-- Tissue boundary save / restore
-
-Annotation loading is handled by :class:`AnnotationService`.
-Colour file loading is handled by :class:`ColorService`.
-All state mutations go through ``self.ctx`` (the shared ``SimpleNamespace``).
-Thread-safety: all napari calls happen on the Qt main thread;
-pixel-level I/O runs inside a ``thread_worker``.
+- Streams cohort samples asynchronously onto a spatially tiled canvas
+- Syncs phenotype overlays, legend rows, centroids, and tissue boundaries
 """
 from __future__ import annotations
 
@@ -44,6 +30,7 @@ from iris_viewer.engine.artifact_qc import (
     normalize_qc_class_name,
 )
 from iris_viewer.engine.geometry import ensure_spatial_coordinates
+from iris_viewer.engine.pipeline import _has_positive_labels
 from iris_viewer.io.data_adapter import IrisPhenotypeMapper
 from iris_viewer.io.loaders import load_existing_mask, load_multichannel_tiff
 
@@ -167,43 +154,72 @@ def _merge_region_classes_into_ctx(
     return merged
 
 
+_SAMPLE_SUFFIX_RE = re.compile(
+    r"(?:_image|_mask)?(?:\.ome)?\.tiff?$|_(?:image|mask)$", re.IGNORECASE
+)
+_TMA_COORD_RE = re.compile(r"(?:^|[_\-\s])(r\d+c\d+)(?:$|[_\-\s])", re.IGNORECASE)
+
+
+def _clean_sample_identifier(value: Any) -> str:
+    """Normalize sample identifiers by stripping image/mask extensions."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    s = str(value).strip()
+    if s.lower() in {"", "nan", "none", "<na>"}:
+        return ""
+    return _SAMPLE_SUFFIX_RE.sub("", s).strip()
+
+
+def _sample_names_token_match(cand_clean: str, target_clean: str) -> bool:
+    """Match cleaned sample names on token or TMA ``rXcY`` boundaries (no r1c1->r1c10)."""
+    if not cand_clean or not target_clean:
+        return False
+    cand_low = cand_clean.lower()
+    tgt_low = target_clean.lower()
+    if cand_low == tgt_low:
+        return True
+
+    tgt_coord = _TMA_COORD_RE.search(tgt_low)
+    cand_coord = _TMA_COORD_RE.search(cand_low)
+    if tgt_coord is not None:
+        if cand_coord is None or cand_coord.group(1) != tgt_coord.group(1):
+            return False
+        tgt_prefix = tgt_low[: tgt_coord.start(1)].rstrip("_- ")
+        cand_prefix = cand_low[: cand_coord.start(1)].rstrip("_- ")
+        if tgt_prefix and cand_prefix:
+            return cand_prefix == tgt_prefix
+        return True
+    if cand_coord is not None:
+        return False
+
+    return bool(
+        re.search(rf"(?:^|[_\-\s]){re.escape(tgt_low)}(?:$|[_\-\s])", cand_low)
+        or re.search(rf"(?:^|[_\-\s]){re.escape(cand_low)}(?:$|[_\-\s])", tgt_low)
+    )
+
+
 def get_sample_sub_df(df: pd.DataFrame, sample_name: str) -> pd.DataFrame:
-    """Extract rows belonging to a sample with tiered name matching.
-
-    Args:
-        df: Input DataFrame containing an 'Image' or sample identifier column.
-        sample_name: Target sample name or filename to extract.
-
-    Returns:
-        Filtered DataFrame subset containing cells belonging to the specified sample.
-    """
+    """Extract rows belonging to *sample_name* using exact, clean, or token matching."""
     if df is None or df.empty:
         return pd.DataFrame()
     res = pd.DataFrame()
     if "Image" not in df.columns:
         res = df.copy()
     else:
-        # Exact match
-        m = df["Image"].astype(str) == str(sample_name)
+        raw_series = df["Image"].where(df["Image"].notna(), "").astype(str).str.strip()
+        m = raw_series == str(sample_name).strip()
         if m.any():
             res = df[m].copy()
         else:
-            # Stripped extension/suffix match
-            def _clean(s: str) -> str:
-                s = str(s).strip()
-                for ext in (".tiff", ".tif", "_image", "_mask"):
-                    if s.endswith(ext):
-                        s = s[:-len(ext)]
-                return s
-
-            target_clean = _clean(sample_name)
-            col_clean = df["Image"].astype(str).map(_clean)
-            m2 = col_clean == target_clean
+            target_clean = _clean_sample_identifier(sample_name)
+            col_clean = df["Image"].map(_clean_sample_identifier)
+            m2 = (col_clean == target_clean) & (col_clean != "")
             if m2.any():
                 res = df[m2].copy()
             else:
-                # Substring match fallback
-                m3 = col_clean.apply(lambda x: bool(x and target_clean and (x == target_clean or x in target_clean or target_clean in x)))
+                m3 = col_clean.map(
+                    lambda x: _sample_names_token_match(x, target_clean)
+                )
                 if m3.any():
                     res = df[m3].copy()
 
@@ -217,16 +233,10 @@ def get_sample_sub_df(df: pd.DataFrame, sample_name: str) -> pd.DataFrame:
 
 
 class MultiSampleService:
-    """
-    Manages multi-sample canvas operations for the IRIS-Viewer.
+    """Orchestrates multi-sample canvas loading, grid layout, and phenotype overlays.
 
-    Context requirements (ctx fields accessed)
-    -------------------------------------------
-    viewer, state, control_widget, legend_widget, comparison_widget
-    state.image_dir, state.file_map, state.markers
-    state.master_df, state.resolved_dfs, state.masks_map,
-    state.sample_layers_map, state.areas_map, state.current_mapped_df,
-    state.cytoplasm_mask, state.current_mask, state.persistent_settings
+    - Manages canvas layers, TMA ``_rxcx_`` alignment, and layer property sync
+    - Delegates annotation ingestion to ``AnnotationService`` and colors to ``ColorService``
     """
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
@@ -259,14 +269,8 @@ class MultiSampleService:
         """Load and normalise *file_path* (CSV/XLSX) into ``ctx.state.master_df``."""
         self._annotation_svc.load_annotation_file(file_path)
 
-        # Draw overlays for any samples that were already loaded on the canvas
-        self.update_phenotypes_on_canvas()
-
     def update_phenotypes_on_canvas(self) -> None:
-        """
-        Scans existing canvas samples and adds phenotype overlays if missing,
-        based on the currently loaded master_df and selected reference column.
-        """
+        """Refresh phenotype overlay layers across canvas samples from ``master_df``."""
         ctx = self.ctx
         if ctx.state.master_df is None or ctx.state.master_df.empty:
             return
@@ -274,10 +278,11 @@ class MultiSampleService:
         cw = getattr(ctx, "control_widget", None)
         ref_col = cw.combo_ref.currentText() if hasattr(cw, "combo_ref") else "cell_type"
         scale_val = cw.spin_scale.value() if hasattr(cw, "spin_scale") else 1.0
+        removed_pheno_names: set[str] = set()
 
         for sample_name, sample_layers in list(ctx.state.sample_layers_map.items()):
             mask = ctx.state.masks_map.get(sample_name)
-            if mask is None:
+            if not _has_positive_labels(mask):
                 continue
 
             sub_df = get_sample_sub_df(ctx.state.master_df, sample_name)
@@ -319,28 +324,18 @@ class MultiSampleService:
                     ctx.legend_widget.add_ref_row(pts, "Centroids", "#FFFFFF", layer_type="points")
                     self._added_master_legends.add("Centroids")
 
-            # Remove existing phenotype layers for this sample before adding new ones
-            base_markers = set(ctx.state.markers) if ctx.state.markers else set()
-            layers_to_remove = []
-            for l in list(sample_layers):
-                l_base = get_layer_base_name(l)
-                is_img = (isinstance(l, Image) if Image else False) or getattr(l, "__class__", type(l)).__name__ == 'Image'
-                if is_img and l_base not in base_markers:
-                    layers_to_remove.append(l)
-
+            # Remove only phenotype layers for this sample; defer shared legend cleanup
+            layers_to_remove = [
+                l for l in list(sample_layers) if get_layer_type(l) == "phenotype"
+            ]
             for l in layers_to_remove:
+                l_base = get_layer_base_name(l)
+                if l_base:
+                    removed_pheno_names.add(l_base)
                 if l in ctx.viewer.layers:
                     ctx.viewer.layers.remove(l)
                 if l in sample_layers:
                     sample_layers.remove(l)
-
-                l_base = get_layer_base_name(l)
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
-                    ctx.legend_widget.remove_row(l_base)
-                if hasattr(self, "_added_master_legends") and l_base in self._added_master_legends:
-                    self._added_master_legends.discard(l_base)
-                if hasattr(ctx, "added_legend_entries") and l_base in ctx.added_legend_entries:
-                    ctx.added_legend_entries.discard(l_base)
 
             # Check and add Cell Phenotypes via IrisPhenotypeMapper
             mapper = IrisPhenotypeMapper(mask, sub_df, target_col=ref_col)
@@ -398,6 +393,22 @@ class MultiSampleService:
             resolved_df = mapper.df.copy() if mapper is not None else sub_df.copy()
             resolved_df["Image"] = sample_name
             ctx.state.resolved_dfs[sample_name] = resolved_df
+
+        # Remove shared legend rows only if no remaining sample still renders that phenotype
+        if removed_pheno_names:
+            active_phenotypes = {
+                get_layer_base_name(l)
+                for layers in ctx.state.sample_layers_map.values()
+                for l in layers
+                if get_layer_type(l) == "phenotype"
+            }
+            for obs_name in sorted(removed_pheno_names - active_phenotypes):
+                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
+                    ctx.legend_widget.remove_row(obs_name)
+                if hasattr(self, "_added_master_legends"):
+                    self._added_master_legends.discard(obs_name)
+                if hasattr(ctx, "added_legend_entries"):
+                    ctx.added_legend_entries.discard(obs_name)
 
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
@@ -780,10 +791,18 @@ class MultiSampleService:
         chosen_name = self._select_active_pipeline_name(merged_pipelines, active_method)
         if chosen_name is not None:
             chosen = merged_pipelines[chosen_name]
-            if chosen.get("nuclear") is not None:
-                mask_channels.append(chosen["nuclear"])
-            if chosen.get("cytoplasm") is not None:
-                mask_channels.append(chosen["cytoplasm"])
+            nuc_c = chosen.get("nuclear")
+            cyto_c = chosen.get("cytoplasm")
+            has_nuc = _has_positive_labels(nuc_c)
+            has_cyto = _has_positive_labels(cyto_c)
+            if has_nuc:
+                mask_channels.append(nuc_c)
+                if has_cyto:
+                    mask_channels.append(cyto_c)
+            elif has_cyto:
+                mask_channels.append(cyto_c)
+            elif nuc_c is not None:
+                mask_channels.append(nuc_c)
 
         qc_bundle: Dict[str, Any] = {
             "annotated_mask": ann_mask,
@@ -879,12 +898,18 @@ class MultiSampleService:
 
         chosen = loaded_seg[chosen_name]
         mask_channels: list = []
-        if chosen.get("nuclear") is not None:
-            mask_channels.append(chosen["nuclear"])
-            if chosen.get("cytoplasm") is not None:
-                mask_channels.append(chosen["cytoplasm"])
-        elif chosen.get("cytoplasm") is not None:
-            mask_channels.append(chosen["cytoplasm"])
+        nuc_c = chosen.get("nuclear")
+        cyto_c = chosen.get("cytoplasm")
+        has_nuc = _has_positive_labels(nuc_c)
+        has_cyto = _has_positive_labels(cyto_c)
+        if has_nuc:
+            mask_channels.append(nuc_c)
+            if has_cyto:
+                mask_channels.append(cyto_c)
+        elif has_cyto:
+            mask_channels.append(cyto_c)
+        elif nuc_c is not None:
+            mask_channels.append(nuc_c)
 
         return mask_channels, loaded_seg
 
@@ -1020,12 +1045,12 @@ class MultiSampleService:
                 )
                 assert active_pipeline is not None
                 active_entry = saved_seg_dict[active_pipeline]
-                active_nuc = (
-                    active_entry.get("nuclear")
-                    if active_entry.get("nuclear") is not None
-                    else active_entry.get("cytoplasm")
-                )
-                active_cyto = active_entry.get("cytoplasm")
+                raw_nuc = active_entry.get("nuclear")
+                raw_cyto = active_entry.get("cytoplasm")
+                has_nuc = _has_positive_labels(raw_nuc)
+                has_cyto = _has_positive_labels(raw_cyto)
+                active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
+                active_cyto = raw_cyto if has_nuc else None
                 if active_nuc is not None:
                     sample_h, sample_w = active_nuc.shape[-2:]
                     ctx.state.masks_map[sample_name] = active_nuc
@@ -1550,12 +1575,7 @@ class MultiSampleService:
     def align_samples_on_canvas(
         self, sample_names: List[str], gap: Optional[int] = None
     ) -> None:
-        """
-        Parse _rxcx_ metadata from sample names and translate them onto
-        a proportionally spaced grid.
-
-        Samples whose names don't contain _rxcx_ are appended at the bottom.
-        """
+        """Translate samples onto a proportionally spaced TMA ``_rxcx_`` grid."""
         ctx = self.ctx
         if gap is None:
             gap = (

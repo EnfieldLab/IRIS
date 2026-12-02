@@ -1,10 +1,4 @@
-"""
-iris_viewer.widgets.segmentation_panel
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Unified Dockable Widget combining Segmentation Pipelines,
-Multi-Model Disagreement QC & Inspection, and Feature Extraction.
-"""
+"""Unified dockable segmentation, disagreement QC, and feature extraction panel."""
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence
@@ -31,19 +25,18 @@ from iris_viewer.widgets.segmentation_pipeline_builder import (
 )
 from iris_viewer.widgets.segmentation_studio_dialog import SegmentationStudioDialog
 from iris_viewer.widgets.styles import (
+    COLOR_INFO,
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SECTION_TITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
+    segmented_nav_button_style,
 )
 
 
 class SegmentationPanelWidget(QWidget):
-    """
-    Unified Dockable Widget combining Segmentation Pipelines,
-    Multi-Model Disagreement QC, and Feature Extraction.
-    """
+    """Dock widget combining Segmentation Pipelines, Disagreement QC, and Feature Extraction."""
 
     runSequence = Signal(dict)
     cancelSequence = Signal()
@@ -61,7 +54,7 @@ class SegmentationPanelWidget(QWidget):
     def _build_ui(self) -> None:
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(5, 5, 5, 5)
+        main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(6)
 
         # Top Configuration Box
@@ -95,7 +88,7 @@ class SegmentationPanelWidget(QWidget):
         ]
         for i, btn in enumerate(self.nav_buttons):
             btn.setCheckable(True)
-            btn.setMinimumHeight(26)
+            btn.setMinimumHeight(28)
             btn.clicked.connect(lambda _checked, idx=i: self._switch_sub_panel(idx))
             nav_row.addWidget(btn)
         self.btn_nav_pipelines.setChecked(True)
@@ -169,25 +162,11 @@ class SegmentationPanelWidget(QWidget):
 
     def _update_nav_styles(self, active_idx: int) -> None:
         for i, btn in enumerate(self.nav_buttons):
+            is_active = i == active_idx
             btn.blockSignals(True)
-            btn.setChecked(i == active_idx)
+            btn.setChecked(is_active)
             btn.blockSignals(False)
-            if i == active_idx:
-                btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #3A6A9A; color: white; font-weight: bold;
-                        border: 1px solid #5A8FCA; border-radius: 4px;
-                        padding: 5px; font-size: 11px;
-                    }
-                """)
-            else:
-                btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #262930; color: #AAA; font-weight: bold;
-                        border: 1px solid #444; border-radius: 4px; padding: 5px; font-size: 11px;
-                    }
-                    QPushButton:hover { background-color: #2D3748; color: #FFF; }
-                """)
+            btn.setStyleSheet(segmented_nav_button_style(is_active))
 
     def sync_available_results(
         self,
@@ -242,7 +221,8 @@ class SegmentationPanelWidget(QWidget):
         if text:
             self.lbl_studio_summary.setText(text)
             self.lbl_studio_summary.setStyleSheet(
-                "color: #44AAFF; font-size: 11px; font-weight: bold;"
+                f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold; "
+                "background-color: transparent;"
             )
 
     def stop_progress(self, summary_text: Optional[str] = None) -> None:
@@ -250,9 +230,7 @@ class SegmentationPanelWidget(QWidget):
         self.pipeline_builder.stop_progress()
         if summary_text is not None:
             self.lbl_studio_summary.setText(summary_text)
-        self.lbl_studio_summary.setStyleSheet(
-            "color: #888; font-size: 11px; font-style: italic;"
-        )
+        self.lbl_studio_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
 
     def set_running_state(self, is_running: bool) -> None:
         self.pipeline_builder.set_running_state(is_running)
@@ -261,15 +239,14 @@ class SegmentationPanelWidget(QWidget):
                 "Pipelines: Running... | Disagreements: Pending | Features: Idle"
             )
             self.lbl_studio_summary.setStyleSheet(
-                "color: #44AAFF; font-size: 11px; font-weight: bold;"
+                f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold; "
+                "background-color: transparent;"
             )
         else:
             self.lbl_studio_summary.setText(
                 "Pipelines: Ready | Disagreements: Ready | Features: Idle"
             )
-            self.lbl_studio_summary.setStyleSheet(
-                "color: #888; font-size: 11px; font-style: italic;"
-            )
+            self.lbl_studio_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
 
 
 # Alias for backward compatibility

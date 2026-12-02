@@ -165,6 +165,14 @@ from iris_viewer.widgets.styles import (
     BUTTON_DANGER,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_INFO,
+    COLOR_INPUT_BG,
+    COLOR_INPUT_BORDER,
+    COLOR_PRIMARY,
+    COLOR_TEXT_HEADER,
+    CONFIDENCE_HIGH_COLOR,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
@@ -194,8 +202,8 @@ def _class_btn_style(hex_color: str, active: bool) -> str:
             f"QPushButton:hover {{ background-color: #323D4F; }}"
         )
     return (
-        f"QPushButton {{ background-color: #262930; color: #D8DCE3; font-weight: bold; "
-        f"border: 1px solid #444B5A; border-radius: 4px; padding: 4px 8px; "
+        f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; font-weight: bold; "
+        f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; padding: 4px 8px; "
         f"text-align: left; font-size: 11px; }} "
         f"QPushButton:hover {{ border: 1px solid {hex_color}; color: #FFFFFF; }}"
     )
@@ -205,13 +213,13 @@ def _tool_btn_style(active: bool) -> str:
     """Return spaced QSS styling for Napari Shapes tool mode buttons."""
     if active:
         return (
-            "QPushButton { background-color: #3A6A9A; color: #FFFFFF; font-weight: bold; "
+            f"QPushButton {{ background-color: {COLOR_PRIMARY}; color: #FFFFFF; font-weight: bold; "
             "border: 1px solid #5B9BD5; border-radius: 4px; padding: 4px 8px; font-size: 11px; } "
             "QPushButton:hover { background-color: #457BB2; }"
         )
     return (
-        "QPushButton { background-color: #2A2E39; color: #D8DCE3; font-weight: bold; "
-        "border: 1px solid #4B5364; border-radius: 4px; padding: 4px 8px; font-size: 11px; } "
+        f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; font-weight: bold; "
+        f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 4px; padding: 4px 8px; font-size: 11px; }} "
         "QPushButton:hover { background-color: #343A48; color: #FFFFFF; }"
     )
 
@@ -287,7 +295,7 @@ class ArtifactQCPanelWidget(QWidget):
         self.content_widget = QWidget()
         self.content_widget.setMinimumWidth(0)
         self.main_layout = QVBoxLayout(self.content_widget)
-        self.main_layout.setContentsMargins(10, 10, 10, 10)
+        self.main_layout.setContentsMargins(0, 4, 0, 0)
         self.main_layout.setSpacing(10)
 
         self.scroll_area.setWidget(self.content_widget)
@@ -441,7 +449,7 @@ class ArtifactQCPanelWidget(QWidget):
         row_clf.addWidget(QLabel("Classifier:"))
         self.lbl_classifier_model = QLabel("Random Forest (Multi-Scale OOB)")
         self.lbl_classifier_model.setStyleSheet(
-            "color: #D8DCE3; font-weight: bold; font-size: 11px; "
+            f"color: {COLOR_TEXT_HEADER}; font-weight: bold; font-size: 11px; "
             "background-color: transparent;"
         )
         self.lbl_classifier_model.setWordWrap(True)
@@ -607,9 +615,7 @@ class ArtifactQCPanelWidget(QWidget):
 
         self.main_layout.addWidget(card)
 
-    # ------------------------------------------------------------------
     # Region class list construction & management
-    # ------------------------------------------------------------------
 
     def _clear_class_rows(self) -> None:
         while self.classes_list_layout.count():
@@ -677,7 +683,7 @@ class ArtifactQCPanelWidget(QWidget):
                 chk_excl.setMinimumWidth(0)
                 chk_excl.setChecked(bool(spec.is_excluded))
                 chk_excl.setStyleSheet(
-                    "QCheckBox { font-size: 11px; color: #D8DCE3; }"
+                    f"QCheckBox {{ font-size: 11px; color: {COLOR_TEXT_HEADER}; }}"
                 )
                 chk_excl.setToolTip(
                     f"Exclude '{spec.name}' regions from segmentation and viable tissue area"
@@ -869,9 +875,7 @@ class ArtifactQCPanelWidget(QWidget):
             self.regionClassesChanged.emit(self.get_region_classes())
         return True
 
-    # ------------------------------------------------------------------
     # Internal UI handlers
-    # ------------------------------------------------------------------
 
     def _on_class_clicked(self, cls_name: str) -> None:
         self._active_qc_class = cls_name
@@ -921,9 +925,7 @@ class ArtifactQCPanelWidget(QWidget):
         finally:
             self._syncing_prob = False
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
 
     def get_active_qc_class(self) -> str:
         return self._active_qc_class
@@ -1110,7 +1112,7 @@ class ArtifactQCPanelWidget(QWidget):
         self.lbl_classifier_status.setText(text)
         if trained:
             self.lbl_classifier_status.setStyleSheet(
-                "color: #44AA66; font-weight: bold; font-size: 11px; "
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
         else:
@@ -1121,7 +1123,7 @@ class ArtifactQCPanelWidget(QWidget):
         self.lbl_regions_summary.setText(text)
         if active:
             self.lbl_regions_summary.setStyleSheet(
-                "color: #34C759; font-weight: bold; font-size: 11px; "
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
         else:
@@ -1131,7 +1133,7 @@ class ArtifactQCPanelWidget(QWidget):
         self.lbl_exclusion_summary.setText(text)
         if active:
             self.lbl_exclusion_summary.setStyleSheet(
-                "color: #44AAFF; font-weight: bold; font-size: 11px; "
+                f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
         else:

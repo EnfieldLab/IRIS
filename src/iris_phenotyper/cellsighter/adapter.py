@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Adapter for CellSighter
-=======================================
+"""IRIS Phenotyper Adapter for CellSighter.
+
 Wraps ``CellSighterTrainer`` behind ``PhenotyperMethodBase`` for single-FOV,
 multi-FOV, and CellSighter-directory inputs, emitting validated
 ``PhenotypingPredictionResult`` instances.

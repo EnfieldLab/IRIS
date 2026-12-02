@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iris-viewer"
-version = "0.2.0"
+version = "1.0.0"
 description = "IRIS: Interactive Research viewer for Integrated Spatial-omics (Viewer, Phenotyper & Analyzer)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ authors = [
   {name = "Willie Wu"}
 ]
 dependencies = [
-    # Core
+    # Core & UI
     "napari[all]>=0.4.18",
     "numpy",
     "scipy",
@@ -25,40 +25,62 @@ dependencies = [
     "qtpy",
     "dask[array]",
     "openpyxl",
+    "pyyaml",
+    "Pillow",
+    "joblib",
+    "shapely>=2.0",
+    "networkx",
 
     # Phenotyping & single-cell analysis
     "anndata>=0.9",
     "scanpy>=1.9",
     "umap-learn>=0.5",
-    "pyqtgraph>=0.13",
+    "python-igraph",
+    "leidenalg",
 ]
 
 [project.optional-dependencies]
 # Segmentation Extras
-cellpose   = ["cellpose>=3.0"]
-stardist   = ["stardist", "csbdeep"]
-instanseg  = ["instanseg-torch", "torch>=2.0"]
+cellpose    = ["cellpose>=3.0"]
+stardist    = ["stardist", "csbdeep", "tensorflow; sys_platform != 'win32' or platform_machine != 'ARM64'"]
+instanseg   = ["instanseg-torch", "torch>=2.0"]
+# cellSAM is not published cleanly on PyPI; install from git when needed:
+#   pip install git+https://github.com/vanvalenlab/cellSAM.git
+cellsam     = ["torch>=2.0"]
 
 # Phenotyping & Spatial Extras
-astir      = ["astir", "torch>=2.0"]
-maps       = ["torch>=2.0"]
-stellar    = ["torch>=2.0", "torch-geometric"]
-nimbus     = ["nimbus-inference", "torch>=2.0"]
-spatial    = ["squidpy>=1.3", "scipy", "scikit-learn"]
+hitl        = ["xgboost>=2.0", "catboost>=1.2", "lightgbm>=4.0", "optuna>=3.4"]
+astir       = ["torch>=2.0"]
+maps        = ["torch>=2.0"]
+stellar     = ["torch>=2.0"]
+cellsighter = ["torch>=2.0", "torchvision", "opencv-python-headless"]
+nimbus      = ["torch>=2.0", "huggingface-hub", "requests"]
+spatial     = ["squidpy>=1.3"]
 
-# Master Extras
+# Master & Dev Extras
 all = [
     "cellpose>=3.0",
     "stardist",
     "csbdeep",
+    "tensorflow; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "instanseg-torch",
-    "astir",
+    "xgboost>=2.0",
+    "catboost>=1.2",
+    "lightgbm>=4.0",
+    "optuna>=3.4",
     "torch>=2.0",
-    "torch-geometric",
-    "nimbus-inference",
-    "squidpy>=1.3",
+    "torchvision",
+    "opencv-python-headless",
+    "huggingface-hub",
+    "requests",
 ]
-dev = ["pytest>=7.0", "pytest-qt>=4.0"]
+dev = [
+    "pytest>=7.0",
+    "pytest-qt>=4.0",
+    "mypy>=1.0",
+    "ruff>=0.4",
+    "coverage[toml]>=7.0",
+]
 
 [project.scripts]
 iris = "iris_viewer.main:main"

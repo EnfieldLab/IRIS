@@ -1,6 +1,4 @@
-"""
-IRIS-Viewer UI Components and Interactive Docks
-"""
+"""Interactive Qt dock widgets and canvas overlays for IRIS-Viewer."""
 from __future__ import annotations
 
 from .canvas_legend import CanvasLegendOverlay
@@ -11,7 +9,6 @@ from .image_control import ImageControlWidget
 from .legend import ViewerLegendWidget
 from .marker_expression import IrisMarkerExpressionWidget
 from .multi_sample import MultiSampleComparisonWidget
-from .neighborhood import IrisCellularNeighborhoodsWidget
 from .phenotyping_panel import (
     GatingStudioDialog,
     ManualGatingWidget,
@@ -29,7 +26,6 @@ __all__ = [
     "ImageControlWidget",
     "ViewerLegendWidget",
     "MultiSampleComparisonWidget",
-    "IrisCellularNeighborhoodsWidget",
     "IrisMarkerExpressionWidget",
     "DisagreementPanelWidget",
     "FeaturePanelWidget",

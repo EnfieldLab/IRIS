@@ -1,9 +1,7 @@
-"""
-IRIS-Viewer Saved Segmentation Mask & Region Annotation Store
-=============================================================
-Headless persistence, discovery, lazy loading, portable JSON/GeoJSON region
-annotation import/export, and batch summary CSV helpers for per-sample,
-per-pipeline segmentation and region masks stored on disk.
+"""Saved segmentation mask and region annotation store.
+
+- Persists, discovers, and lazily loads per-sample pipeline/region masks on disk
+- Imports/exports portable JSON/GeoJSON region annotations and batch summaries
 """
 from __future__ import annotations
 

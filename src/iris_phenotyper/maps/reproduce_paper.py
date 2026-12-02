@@ -1,28 +1,16 @@
-"""
-MAPS Paper Reproduction Script
-==============================
-Reproduces the cHL CODEX and cHL2 MIBI cell-type phenotyping benchmarks from
-Shaban et al., *Nature Communications* 2024
-(DOI: 10.1038/s41467-023-44188-w, repo: ``mahmoodlab/MAPS``).
+"""MAPS Paper Reproduction Script.
 
-This script:
-1. Reconstructs the exact 5-fold stratified splits of the 143,730-cell cHL CODEX
-   cohort from ``Source_Data.zip`` / ``cHL_CODEX_MAPS.csv`` and the exact 5-fold
-   patient leave-one-out splits of the 230,889-cell cHL2 MIBI cohort from
-   ``cHL_2_MIBI.zip``.
-2. Evaluates all official ``mahmoodlab/MAPS`` fold checkpoints on their exact
-   held-out test splits via ``MAPSPhenotyper`` + ``evaluate_predictions``.
-3. Trains fresh IRIS ``MAPSPhenotyper`` models from scratch on Fold 0 of both
-   ``cHL_CODEX`` and ``cHL2_MIBI`` and compares directly against the official
-   checkpoints and published Nature Communications Source Data metrics.
-4. Saves standardized JSON metrics, Markdown reports (``format_benchmark_report``),
-   and prediction CSVs to ``/Users/wwu/Documents/IRIS_Benchmarks/maps/results/``
-   and updates ``dataset_manifest.json`` if present.
+Reproduces Shaban et al. (*Nature Communications* 2024, DOI: 10.1038/s41467-023-44188-w):
+- Reconstructs exact 5-fold stratified splits on ``cHL_CODEX`` (143,730 cells) and LOO patient splits on ``cHL2_MIBI`` (230,889 cells).
+- Evaluates official ``mahmoodlab/MAPS`` checkpoints on held-out test splits via ``MAPSPhenotyper``.
+- Trains fresh ``MAPSPhenotyper`` models on Fold 0 of both cohorts and compares against published metrics.
+- Exports standardized JSON metrics, Markdown reports, and prediction CSVs to ``<benchmark_dir>/results/``.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -39,7 +27,16 @@ from iris_phenotyper.evaluation import (
 )
 from iris_phenotyper.maps import MAPSPhenotyper
 
-DEFAULT_BENCHMARK_DIR = Path("/Users/wwu/Documents/IRIS_Benchmarks/maps")
+
+def _default_benchmark_dir() -> Path:
+    """Resolve the MAPS benchmark root via env var or sibling IRIS_Benchmarks."""
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "maps"
+    return Path(__file__).resolve().parents[4] / "IRIS_Benchmarks" / "maps"
+
+
+DEFAULT_BENCHMARK_DIR = _default_benchmark_dir()
 
 CHL_CODEX_CLASS_NAMES: List[str] = [
     "B",
@@ -586,7 +583,19 @@ def run_reproduction(
     device: str = "auto",
     skip_train: bool = False,
 ) -> Dict[str, Any]:
-    """Run full MAPS reproduction pipeline and write metrics, report, and CSV outputs."""
+    """Run full MAPS reproduction pipeline and write metrics, report, and CSV outputs.
+
+    Args:
+        benchmark_dir: Benchmark root containing data, checkpoints, and results folders.
+        max_epochs: Maximum training epochs for fresh IRIS Fold-0 runs.
+        min_epochs: Minimum epochs before early stopping activates.
+        patience: Early-stopping patience on validation F1.
+        device: Target compute device (``"auto"``, ``"cpu"``, ``"cuda"``, or ``"mps"``).
+        skip_train: If True, evaluate only existing checkpoints without fresh Fold-0 training.
+
+    Returns:
+        Dictionary of evaluated metrics across CODEX and MIBI benchmarks.
+    """
     results_dir = benchmark_dir / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     paper_metrics = _load_published_paper_metrics(benchmark_dir)
@@ -594,7 +603,7 @@ def run_reproduction(
     all_sections: List[str] = []
     datasets_out: Dict[str, Any] = {}
 
-    # 1. cHL CODEX (143,730 cells, 16 classes, 50 features)
+    # cHL CODEX (143,730 cells, 16 classes, 50 features)
     codex_df, codex_feats = _load_chl_codex_full_table(benchmark_dir)
     codex_folds = _reconstruct_chl_codex_folds(codex_df, codex_feats)
     codex_y_str = np.asarray(
@@ -626,7 +635,7 @@ def run_reproduction(
     if tutorial_eval is not None:
         codex_payload["official_tutorial_checkpoint_valid"] = tutorial_eval.to_json_dict()
 
-    # 2. cHL2 MIBI (230,889 cells across 6 FOVs / 192,795 test cells, 12 classes, 47 features)
+    # cHL2 MIBI (230,889 cells across 6 FOVs / 192,795 test cells, 12 classes, 47 features)
     chl2_loaded = _load_chl2_mibi_full_table(benchmark_dir)
     if chl2_loaded is not None:
         chl2_df, chl2_feats, non_ctrl_imgs = chl2_loaded
@@ -703,6 +712,7 @@ def run_reproduction(
 
 
 def main() -> None:
+    """CLI entrypoint for reproducing mahmoodlab/MAPS CODEX and MIBI benchmarks."""
     parser = argparse.ArgumentParser(
         description="Reproduce mahmoodlab/MAPS cHL CODEX and cHL2 MIBI benchmarks."
     )
@@ -710,7 +720,10 @@ def main() -> None:
         "--benchmark-dir",
         type=Path,
         default=DEFAULT_BENCHMARK_DIR,
-        help="Path to /Users/wwu/Documents/IRIS_Benchmarks/maps",
+        help=(
+            "Path to MAPS benchmark directory "
+            "(defaults to IRIS_BENCHMARKS_DIR/maps or sibling IRIS_Benchmarks/maps)."
+        ),
     )
     parser.add_argument("--max-epochs", type=int, default=160)
     parser.add_argument("--min-epochs", type=int, default=80)

@@ -1,10 +1,9 @@
-"""
-IRIS Cell Proportion & Ecological Diversity Dock Widget & Figure Studio Dialog
-===========================================================================
-Interactive compositional cell-type proportion quantification (All Cells,
-Parent Lineage Subset, and ROI Compartments), cohort group comparisons,
-centered log-ratio (CLR) dot-plots, Shannon/Simpson diversity analysis, and
-figure/workbook export.
+"""IRIS Cell Proportion and Ecological Diversity Dock Widget and Figure Studio Dialog.
+
+- Compositional cell-type proportions (All Cells, Parent Lineage Subset, ROI Compartments)
+- Automatic ROI compartment sync from Density widget, context, and TMA Viewer shapes
+- Stacked proportions, distribution boxplots, CLR dot-plot, and nats-labeled diversity plots
+- Shared phenotype color syncing across dock preview and multi-tab Figure Studio
 """
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ from matplotlib.figure import Figure
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QComboBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -40,23 +38,21 @@ from qtpy.QtWidgets import (
 from iris_analyzer.density import ROISpec
 from iris_analyzer.proportion import ProportionResult, compute_cell_proportions
 from iris_analyzer.widgets.density_widget import (
-    STAT_TEST_CHOICES,
-    SampleGroupAssignmentDialog,
-    TabbedPublicationStudioDialog,
-    extract_viewer_roi_polygons,
+    _apply_auto_xtick_thinning,
+    build_styled_plot_config,
+    extract_viewer_rois_by_sample,
     filter_rois_for_samples,
-    normalize_sample_key,
-    populate_table_widget,
+    resolve_ctx_celltype_colors,
     resolve_scoped_samples,
-    stat_test_code_from_label,
 )
 from iris_common.logging import iris_log
-from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe, find_sample_column
+from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
+    TabbedPublicationStudioDialog,
     apply_plot_style,
-    draw_significance_brackets,
+    populate_table_widget,
     resolve_category_colors,
 )
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
@@ -64,6 +60,7 @@ from iris_common.widgets.theme import (
     BUTTON_CTA,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
+    configure_independent_window,
     create_section_card,
     style_section_header,
 )
@@ -74,10 +71,9 @@ DENOMINATOR_MODE_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("ROI Compartments", "roi_compartment"),
 )
 
-PREVIEW_PLOT_MODES: Tuple[str, ...] = (
-    "Stacked Composition %",
-    "Grouped Box + Replicates",
-    "Ecological Diversity",
+DIVERSITY_VIEW_CHOICES: Tuple[str, ...] = (
+    "Shannon (H, nats) & Simpson (1 - D)",
+    "Pielou Evenness (J, nats ratio) & Inv. Simpson",
 )
 
 
@@ -94,13 +90,13 @@ def _draw_box_with_replicates(
     *,
     ylabel: str,
     title: str,
-    stats_df: Optional[pd.DataFrame] = None,
     ylim_zero: bool = True,
     seed: int = 21,
 ) -> None:
-    """Draw boxplots with overlaid biological replicate scatter points and stat brackets."""
-    if not grouped_values or all(len(v) == 0 for _, v in grouped_values):
-        ax.text(0.5, 0.5, "No data available.", ha="center", va="center")
+    """Draw boxplots with overlaid biological replicate scatter points."""
+    clean_items = [(lbl, vals[np.isfinite(vals)]) for lbl, vals in grouped_values]
+    if not clean_items or all(len(v) == 0 for _, v in clean_items):
+        ax.text(0.5, 0.5, "No finite data available.", ha="center", va="center")
         ax.set_xticks([])
         ax.set_yticks([])
         return
@@ -109,12 +105,12 @@ def _draw_box_with_replicates(
     edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
     rng = np.random.default_rng(seed)
 
-    positions = list(range(len(grouped_values)))
-    arrays = [vals if len(vals) > 0 else np.array([0.0]) for _, vals in grouped_values]
+    positions = list(range(len(clean_items)))
+    arrays = [vals if len(vals) > 0 else np.array([0.0]) for _, vals in clean_items]
     bp = ax.boxplot(
         arrays,
         positions=positions,
-        widths=0.5,
+        widths=0.52,
         patch_artist=True,
         showfliers=False,
         medianprops={"color": edge_col, "linewidth": 1.4},
@@ -123,47 +119,36 @@ def _draw_box_with_replicates(
         boxprops={"linewidth": 1.0},
     )
 
-    x_positions: Dict[str, float] = {}
-    y_maxes: Dict[str, float] = {}
-    for idx, ((grp, vals), box_patch) in enumerate(zip(grouped_values, bp["boxes"])):
-        col = colors.get(grp, "#3A6A9A")
+    y_maxes: List[float] = []
+    min_vals: List[float] = []
+    for idx, ((cat, vals), box_patch) in enumerate(zip(clean_items, bp["boxes"])):
+        col = colors.get(cat, "#3A6A9A")
         box_patch.set_facecolor(col)
         box_patch.set_alpha(0.55)
         box_patch.set_edgecolor(edge_col)
-        x_positions[grp] = float(idx)
         if len(vals) > 0:
-            jitter = rng.uniform(-0.13, 0.13, size=len(vals)) if len(vals) > 1 else np.zeros(1)
+            jitter = rng.uniform(-0.14, 0.14, size=len(vals)) if len(vals) > 1 else np.zeros(1)
             ax.scatter(
                 np.full(len(vals), float(idx)) + jitter,
                 vals,
                 color=col,
                 edgecolor=edge_col,
-                linewidth=0.85,
-                s=34,
+                linewidth=0.8,
+                s=26,
                 zorder=4,
-                label=grp,
             )
-            y_maxes[grp] = float(np.max(vals))
-        else:
-            y_maxes[grp] = 0.0
+            y_maxes.append(float(np.max(vals)))
+            min_vals.append(float(np.min(vals)))
 
-    ax.set_xticks(positions)
-    ax.set_xticklabels([grp for grp, _ in grouped_values])
+    labels = [cat for cat, _ in clean_items]
+    _apply_auto_xtick_thinning(ax, labels, config, max_ticks=25, target_ticks=20)
     ax.set_ylabel(ylabel)
     ax.set_title(title)
 
-    max_y = max(y_maxes.values()) if y_maxes else 1.0
-    min_y = min(float(np.min(v)) for _, v in grouped_values if len(v) > 0)
+    max_y = max(y_maxes) if y_maxes else 1.0
+    min_y = min(min_vals) if min_vals else 0.0
     low = 0.0 if ylim_zero else min(0.0, min_y * 1.1)
-    ax.set_ylim(low, max(max_y * 1.18, 1e-6))
-
-    if stats_df is not None and not stats_df.empty:
-        valid_pairs = stats_df[
-            stats_df["group1"].astype(str).isin(x_positions)
-            & stats_df["group2"].astype(str).isin(x_positions)
-        ]
-        if not valid_pairs.empty:
-            draw_significance_brackets(ax, valid_pairs, x_positions, y_maxes, config=config)
+    ax.set_ylim(low, max(max_y * 1.15, 1e-6))
 
 
 def _draw_stacked_composition(
@@ -171,9 +156,9 @@ def _draw_stacked_composition(
     result: ProportionResult,
     config: PlotStyleConfig,
     *,
-    by_group: bool = False,
+    compact: bool = False,
 ) -> None:
-    """Render 100% stacked compositional bar chart per sample or per cohort group."""
+    """Render 100% stacked compositional bar chart per sample or ROI."""
     rep = result.replicates_df
     if rep.empty or not result.cell_types:
         ax.text(0.5, 0.5, "No compositional data available.", ha="center", va="center")
@@ -181,113 +166,117 @@ def _draw_stacked_composition(
         ax.set_yticks([])
         return
 
-    if by_group:
-        pivot = (
-            rep.groupby(["Group", "cell_type"], observed=True)["percentage"]
-            .mean()
-            .unstack(fill_value=0.0)
+    has_multi_rois = "ROI" in rep.columns and rep["ROI"].nunique() > 1
+    unit_col = "_UnitLabel"
+    work = rep.copy()
+    work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce")
+    work = work[np.isfinite(work["percentage"].to_numpy(dtype=float))]
+    if work.empty:
+        ax.text(0.5, 0.5, "No finite compositional data available.", ha="center", va="center")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        return
+
+    work[unit_col] = (
+        work[COL_SAMPLE].astype(str) + " | " + work["ROI"].astype(str)
+        if has_multi_rois
+        else work[COL_SAMPLE].astype(str)
+    )
+    ordered_units = list(dict.fromkeys(work[unit_col].tolist()))
+    pivot = (
+        work.pivot_table(
+            index=unit_col,
+            columns="cell_type",
+            values="percentage",
+            aggfunc="mean",
+            fill_value=0.0,
         )
-        # Re-normalize mean percentages so stacked bars sum cleanly to 100%
-        row_sums = pivot.sum(axis=1).replace(0.0, 1.0)
-        pivot = pivot.div(row_sums, axis=0) * 100.0
-        x_labels = [str(idx) for idx in pivot.index]
-        title = "Mean Cell-Type Composition by Cohort"
-    else:
-        has_multi_rois = rep["ROI"].nunique() > 1
-        unit_col = "_UnitLabel"
-        work = rep.copy()
-        work[unit_col] = (
-            work[COL_SAMPLE].astype(str) + " | " + work["ROI"].astype(str)
-            if has_multi_rois
-            else work[COL_SAMPLE].astype(str)
-        )
-        order_df = work[[unit_col, "Group"]].drop_duplicates()
-        ordered_units = order_df.sort_values(["Group", unit_col])[unit_col].tolist()
-        pivot = (
-            work.pivot_table(
-                index=unit_col,
-                columns="cell_type",
-                values="percentage",
-                aggfunc="mean",
-                fill_value=0.0,
-            )
-            .reindex(ordered_units)
-        )
-        x_labels = ordered_units
-        title = "Cell-Type Composition per Sample"
+        .reindex(ordered_units)
+        .fillna(0.0)
+    )
+    x_labels = ordered_units
 
     colors = resolve_category_colors(result.cell_types, config)
     preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
-    edge_col = "#1F232B" if preset["is_dark"] else "#FFFFFF"
+    n_bars = len(x_labels)
+    if n_bars > 25:
+        edge_col = "none"
+        lw = 0.0
+    else:
+        edge_col = "#1F232B" if preset["is_dark"] else "#FFFFFF"
+        lw = 0.5
 
-    x = np.arange(len(x_labels), dtype=float)
-    bottom = np.zeros(len(x_labels), dtype=float)
+    x = np.arange(n_bars, dtype=float)
+    bottom = np.zeros(n_bars, dtype=float)
     for ct in result.cell_types:
         vals = (
             pivot[ct].to_numpy(dtype=float)
             if ct in pivot.columns
-            else np.zeros(len(x_labels), dtype=float)
+            else np.zeros(n_bars, dtype=float)
         )
         ax.bar(
             x,
             vals,
             bottom=bottom,
-            width=0.72,
+            width=0.74,
             color=colors[ct],
             edgecolor=edge_col,
-            linewidth=0.5,
+            linewidth=lw,
             label=ct,
         )
         bottom += vals
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(
-        x_labels,
-        rotation=35 if len(x_labels) > 4 else 0,
-        ha="right" if len(x_labels) > 4 else "center",
-    )
+    _apply_auto_xtick_thinning(ax, x_labels, config, max_ticks=25, target_ticks=20)
     ax.set_ylim(0.0, 105.0)
     ax.set_ylabel("Proportion (% of Denominator)")
-    ax.set_title(title)
-    ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", frameon=True)
+    ax.set_title("Cell-Type Composition per Sample")
+    n_col = 2 if len(result.cell_types) > 12 else 1
+    leg_kwargs: Dict[str, Any] = {
+        "bbox_to_anchor": (1.02, 1.0),
+        "loc": "upper left",
+        "frameon": True,
+        "ncol": n_col,
+    }
+    if compact:
+        leg_kwargs["fontsize"] = 7
+    ax.legend(**leg_kwargs)
 
 
 class CellProportionStudioDialog(TabbedPublicationStudioDialog):
-    """Multi-tab Figure Studio for proportions, CLR dot-plots, and diversity."""
+    """Multi-tab Figure Studio for proportions, CLR dot-plots, and diversity.
+
+    - Tab 0: Stacked Proportions (Per Sample, auto-thinned >25 ticks, ncol=2 legend when >12 types)
+    - Tab 1: Cell-Type Proportion Distribution (boxplots + sample replicate dots)
+    - Tab 2: Compositional Dot-Plot / CLR (per-sample size and CLR coloring)
+    - Tab 3: Shannon & Simpson Diversity (clarified nats units, auto-thinned >25 ticks)
+    - Tab 4: Summary & Diversity Table
+    """
 
     def __init__(
         self,
         result: ProportionResult,
         *,
         config: Optional[PlotStyleConfig] = None,
+        ctx: Any = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        self._ctx: Any = ctx
+        styled_cfg = build_styled_plot_config(ctx, result.cell_types, config=config)
         super().__init__(
             "Cell Proportions \u2014 Figure Studio",
             categories=result.cell_types,
-            config=config,
+            config=styled_cfg,
             log_submodule="Cell Proportion",
             parent=parent,
         )
+        configure_independent_window(self)
         self.result: ProportionResult = result
 
-        # Tab 0: Stacked Proportions
-        tab0_header = QWidget()
-        h0_layout = QHBoxLayout(tab0_header)
-        h0_layout.setContentsMargins(0, 0, 0, 0)
-        h0_layout.addWidget(QLabel("Grouping:"))
-        self.combo_stack_mode = QComboBox()
-        self.combo_stack_mode.addItems(["Per Sample", "Per Cohort Group"])
-        self.combo_stack_mode.currentTextChanged.connect(lambda _: self._render_tab_index(0))
-        h0_layout.addWidget(self.combo_stack_mode)
-        h0_layout.addStretch(1)
         self.add_plot_tab(
             "Stacked Proportions",
             self._plot_stacked_proportions,
-            header_widget=tab0_header,
         )
 
-        # Tab 1: Grouped Comparison + Significance
         tab1_header = QWidget()
         h1_layout = QHBoxLayout(tab1_header)
         h1_layout.setContentsMargins(0, 0, 0, 0)
@@ -297,24 +286,31 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         h1_layout.addWidget(self.combo_box_focus)
         h1_layout.addStretch(1)
         self.add_plot_tab(
-            "Grouped Comparison + Significance",
-            self._plot_grouped_comparison,
+            "Cell-Type Proportion Distribution",
+            self._plot_proportion_distribution,
             header_widget=tab1_header,
         )
 
-        # Tab 2: Compositional Dot-Plot / CLR
         self.add_plot_tab(
             "Compositional Dot-Plot / CLR",
             self._plot_clr_dotplot,
         )
 
-        # Tab 3: Shannon & Simpson Diversity
+        tab3_header = QWidget()
+        h3_layout = QHBoxLayout(tab3_header)
+        h3_layout.setContentsMargins(0, 0, 0, 0)
+        h3_layout.addWidget(QLabel("Metrics:"))
+        self.combo_div_metrics = QComboBox()
+        self.combo_div_metrics.addItems(list(DIVERSITY_VIEW_CHOICES))
+        self.combo_div_metrics.currentIndexChanged.connect(lambda _: self._render_tab_index(3))
+        h3_layout.addWidget(self.combo_div_metrics)
+        h3_layout.addStretch(1)
         self.add_plot_tab(
             "Shannon & Simpson Diversity",
             self._plot_diversity,
+            header_widget=tab3_header,
         )
 
-        # Tab 4: Statistics Table
         tab4_widget = QWidget()
         t4_layout = QVBoxLayout(tab4_widget)
         t4_layout.setContentsMargins(6, 6, 6, 6)
@@ -323,13 +319,13 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         self.combo_stat_view = QComboBox()
         self.combo_stat_view.addItems(
             [
-                "Cell-Type Proportion Statistics",
+                "Cell-Type Proportion Summary",
                 "Sample Diversity Metrics",
-                "Diversity Group Statistics",
                 "CLR Matrix",
+                "Sample Replicates",
             ]
         )
-        self.combo_stat_view.currentTextChanged.connect(self._refresh_stats_table_view)
+        self.combo_stat_view.currentTextChanged.connect(self._refresh_table_view)
         t4_hdr.addWidget(self.combo_stat_view)
         t4_hdr.addStretch(1)
         t4_layout.addLayout(t4_hdr)
@@ -338,13 +334,21 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         self.table_stats.setAlternatingRowColors(True)
         self.table_stats.setEditTriggers(QTableWidget.NoEditTriggers)
         t4_layout.addWidget(self.table_stats, 1)
-        self.add_table_tab("Statistics Table", tab4_widget)
+        self.add_table_tab("Summary & Diversity Table", tab4_widget)
 
         self.update_data(result)
 
-    def update_data(self, result: ProportionResult) -> None:
-        """Refresh all proportion tabs, tables, and Source Data workbook payload."""
+    def update_data(self, result: ProportionResult, *, ctx: Any = None) -> None:
+        """Refresh all proportion tabs, phenotype colors, tables, and Source Data payload."""
+        if ctx is not None:
+            self._ctx = ctx
         self.result = result
+
+        ctx_colors = resolve_ctx_celltype_colors(self._ctx, result.cell_types)
+        if ctx_colors:
+            merged = dict(ctx_colors)
+            merged.update(self.config.custom_colors)
+            self.config.custom_colors = merged
 
         prev_focus = self.combo_box_focus.currentText()
         self.combo_box_focus.blockSignals(True)
@@ -355,12 +359,12 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
             self.combo_box_focus.setCurrentText(prev_focus)
         self.combo_box_focus.blockSignals(False)
 
-        self._refresh_stats_table_view()
+        self._refresh_table_view()
 
         self.set_export_payload(
             summary_df=result.summary_df,
             replicates_df=result.replicates_df,
-            stats_df=result.stats_df,
+            stats_df=None,
             metadata=result.metadata,
             extra_sheets={
                 "Diversity_Metrics": result.diversity_df,
@@ -370,7 +374,7 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         )
         self.render_all_tabs()
 
-    def _refresh_stats_table_view(self) -> None:
+    def _refresh_table_view(self) -> None:
         view = self.combo_stat_view.currentText()
         if view == "Sample Diversity Metrics":
             populate_table_widget(
@@ -378,24 +382,23 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
                 self.result.diversity_df,
                 empty_note="No diversity metrics computed.",
             )
-        elif view == "Diversity Group Statistics":
-            div_stats = self.result.metadata.get("diversity_stats_df")
-            populate_table_widget(
-                self.table_stats,
-                div_stats if isinstance(div_stats, pd.DataFrame) else pd.DataFrame(),
-                empty_note="Assign >= 2 sample groups to compute diversity statistics.",
-            )
         elif view == "CLR Matrix":
             populate_table_widget(
                 self.table_stats,
                 self.result.clr_df,
                 empty_note="No CLR matrix available.",
             )
+        elif view == "Sample Replicates":
+            populate_table_widget(
+                self.table_stats,
+                self.result.replicates_df,
+                empty_note="No replicate-level proportion rows available.",
+            )
         else:
             populate_table_widget(
                 self.table_stats,
-                self.result.stats_df,
-                empty_note="Assign >= 2 sample groups to compute proportion statistics.",
+                self.result.summary_df,
+                empty_note="No proportion summary available.",
             )
 
     def _plot_stacked_proportions(
@@ -404,136 +407,73 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         cfg: PlotStyleConfig,
     ) -> List[matplotlib.axes.Axes]:
         ax = fig.add_subplot(111)
-        by_group = self.combo_stack_mode.currentText() == "Per Cohort Group"
-        _draw_stacked_composition(ax, self.result, cfg, by_group=by_group)
+        _draw_stacked_composition(ax, self.result, cfg, compact=False)
         return [ax]
 
-    def _plot_grouped_comparison(
+    def _plot_proportion_distribution(
         self,
         fig: Figure,
         cfg: PlotStyleConfig,
     ) -> List[matplotlib.axes.Axes]:
         ax = fig.add_subplot(111)
         rep = self.result.replicates_df
-        if rep.empty or not self.result.cell_types:
+        ctypes = list(self.result.cell_types)
+        if rep.empty or not ctypes:
             ax.text(0.5, 0.5, "No proportion data available.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
             return [ax]
 
-        focus = self.combo_box_focus.currentText() or "All Cell Types"
+        work = rep.copy()
+        work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce")
+        work = work[np.isfinite(work["percentage"].to_numpy(dtype=float))]
+        if work.empty:
+            ax.text(0.5, 0.5, "No finite proportion data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
         sample_df = (
-            rep.groupby(["Group", COL_SAMPLE, "cell_type"], observed=True, as_index=False)[
+            work.groupby([COL_SAMPLE, "cell_type"], observed=True, as_index=False)[
                 "percentage"
             ]
             .mean()
         )
-        groups = list(dict.fromkeys(sample_df["Group"].astype(str).tolist()))
-        group_colors = resolve_category_colors(groups, cfg)
+        colors = resolve_category_colors(ctypes, cfg)
+        focus = self.combo_box_focus.currentText() or "All Cell Types"
 
         if focus != "All Cell Types":
-            sub = sample_df[sample_df["cell_type"] == focus]
-            grouped_vals = [
-                (
-                    grp,
-                    sub.loc[sub["Group"].astype(str) == grp, "percentage"].to_numpy(dtype=float),
-                )
-                for grp in groups
-            ]
-            sub_stats = (
-                self.result.stats_df[self.result.stats_df["cell_type"] == focus]
-                if not self.result.stats_df.empty
-                else pd.DataFrame()
+            vals = sample_df.loc[sample_df["cell_type"] == focus, "percentage"].to_numpy(
+                dtype=float
             )
             _draw_box_with_replicates(
                 ax,
-                grouped_vals,
-                group_colors,
+                [(focus, vals)],
+                colors,
                 cfg,
                 ylabel="Cell Percentage (%)",
-                title=f"{focus} Proportion by Cohort ({self.result.denominator_mode})",
-                stats_df=sub_stats,
+                title=f"{focus} Proportion Distribution ({self.result.denominator_mode})",
                 ylim_zero=True,
             )
             return [ax]
 
-        ctypes = list(self.result.cell_types)
-        n_groups = max(len(groups), 1)
-        width = min(0.75 / n_groups, 0.32)
-        x_base = np.arange(len(ctypes), dtype=float)
-        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
-        edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
-        rng = np.random.default_rng(31)
-        cell_max_y = np.zeros(len(ctypes), dtype=float)
-
-        for g_idx, grp in enumerate(groups):
-            offset = (g_idx - (n_groups - 1) / 2.0) * width
-            pos = x_base + offset
-            arrays = []
-            for c_idx, ct in enumerate(ctypes):
-                vals = sample_df.loc[
-                    (sample_df["Group"].astype(str) == grp) & (sample_df["cell_type"] == ct),
-                    "percentage",
-                ].to_numpy(dtype=float)
-                arrays.append(vals if vals.size else np.array([0.0]))
-                if vals.size:
-                    jitter = rng.uniform(-width * 0.2, width * 0.2, size=vals.size)
-                    ax.scatter(
-                        np.full(vals.size, pos[c_idx]) + jitter,
-                        vals,
-                        color=group_colors[grp],
-                        edgecolor=edge_col,
-                        linewidth=0.7,
-                        s=18,
-                        zorder=4,
-                    )
-                    cell_max_y[c_idx] = max(cell_max_y[c_idx], float(np.max(vals)))
-
-            bp = ax.boxplot(
-                arrays,
-                positions=pos,
-                widths=width * 0.85,
-                patch_artist=True,
-                showfliers=False,
-                medianprops={"color": edge_col, "linewidth": 1.2},
-                whiskerprops={"color": edge_col, "linewidth": 0.9},
-                capprops={"color": edge_col, "linewidth": 0.9},
-                boxprops={"linewidth": 0.9},
+        grouped_vals = [
+            (
+                ct,
+                sample_df.loc[sample_df["cell_type"] == ct, "percentage"].to_numpy(dtype=float),
             )
-            for idx_b, patch in enumerate(bp["boxes"]):
-                patch.set_facecolor(group_colors[grp])
-                patch.set_alpha(0.55)
-                patch.set_edgecolor(edge_col)
-                if idx_b == 0:
-                    patch.set_label(grp)
-
-        y_top = float(np.max(cell_max_y)) if cell_max_y.size else 10.0
-        if not self.result.stats_df.empty:
-            for c_idx, ct in enumerate(ctypes):
-                ct_stats = self.result.stats_df[self.result.stats_df["cell_type"] == ct]
-                sig = ct_stats[ct_stats["significant"].astype(bool)]
-                if sig.empty:
-                    continue
-                lbl = str(sig.sort_values("q_value").iloc[0]["significance_label"])
-                if lbl and lbl != "ns":
-                    ax.text(
-                        x_base[c_idx],
-                        cell_max_y[c_idx] + max(y_top * 0.04, 1.5),
-                        lbl,
-                        ha="center",
-                        va="bottom",
-                        color=preset["bracket_color"],
-                        fontsize=float(cfg.stat_size),
-                        fontweight="bold",
-                    )
-
-        ax.set_xticks(x_base)
-        ax.set_xticklabels(ctypes, rotation=30 if len(ctypes) > 4 else 0, ha="right")
-        ax.set_ylabel("Proportion (%)")
-        ax.set_title(f"Cell-Type Proportions Across Cohorts ({self.result.denominator_mode})")
-        ax.set_ylim(0.0, max(y_top * 1.18, 5.0))
-        if len(groups) > 1 or groups != ["All"]:
-            ax.legend(loc="best", frameon=True)
+            for ct in ctypes
+        ]
+        _draw_box_with_replicates(
+            ax,
+            grouped_vals,
+            colors,
+            cfg,
+            ylabel="Proportion (%)",
+            title=f"Cell-Type Proportion Distribution ({self.result.denominator_mode})",
+            ylim_zero=True,
+            seed=31,
+        )
         return [ax]
 
     def _plot_clr_dotplot(
@@ -549,21 +489,39 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        use_groups = "Group" in rep.columns and rep["Group"].nunique() >= 2
-        row_col = "Group" if use_groups else COL_SAMPLE
+        work = rep.copy()
+        work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce")
+        work["clr"] = pd.to_numeric(work["clr"], errors="coerce")
+        work = work[
+            np.isfinite(work["percentage"].to_numpy(dtype=float))
+            & np.isfinite(work["clr"].to_numpy(dtype=float))
+        ]
+        if work.empty:
+            ax.text(0.5, 0.5, "No finite compositional CLR data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        has_multi_rois = "ROI" in work.columns and work["ROI"].nunique() > 1
+        unit_col = "_UnitLabel"
+        work[unit_col] = (
+            work[COL_SAMPLE].astype(str) + " | " + work["ROI"].astype(str)
+            if has_multi_rois
+            else work[COL_SAMPLE].astype(str)
+        )
         agg = (
-            rep.groupby([row_col, "cell_type"], observed=True, as_index=False)[
+            work.groupby([unit_col, "cell_type"], observed=True, as_index=False)[
                 ["percentage", "clr"]
             ]
             .mean()
         )
-        rows = list(dict.fromkeys(agg[row_col].astype(str).tolist()))
+        rows = list(dict.fromkeys(agg[unit_col].astype(str).tolist()))
         ctypes = list(self.result.cell_types)
         row_idx = {r: i for i, r in enumerate(rows)}
         col_idx = {c: j for j, c in enumerate(ctypes)}
 
         xs = np.array([col_idx[str(c)] for c in agg["cell_type"]], dtype=float)
-        ys = np.array([row_idx[str(r)] for r in agg[row_col]], dtype=float)
+        ys = np.array([row_idx[str(r)] for r in agg[unit_col]], dtype=float)
         pcts = agg["percentage"].to_numpy(dtype=float)
         clrs = agg["clr"].to_numpy(dtype=float)
 
@@ -573,43 +531,37 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
 
         preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
         edge_col = "#FFFFFF" if preset["is_dark"] else "#222222"
+        cmap_name = (
+            cfg.cmap_name
+            if getattr(cfg, "cmap_name", "Auto") not in ("", "Auto")
+            else "RdBu_r"
+        )
 
         sc = ax.scatter(
             xs,
             ys,
             s=sizes,
             c=clrs,
-            cmap="RdBu_r",
+            cmap=cmap_name,
             norm=norm,
             edgecolor=edge_col,
             linewidth=0.8,
             zorder=3,
         )
 
-        if use_groups and not self.result.stats_df.empty:
-            for c_i, ct in enumerate(ctypes):
-                ct_stats = self.result.stats_df[self.result.stats_df["cell_type"] == ct]
-                sig = ct_stats[ct_stats["significant"].astype(bool)]
-                if not sig.empty:
-                    lbl = str(sig.sort_values("q_value").iloc[0]["significance_label"])
-                    if lbl and lbl != "ns":
-                        ax.text(
-                            c_i,
-                            len(rows) - 0.35,
-                            lbl,
-                            ha="center",
-                            va="bottom",
-                            color=preset["bracket_color"],
-                            fontsize=float(cfg.stat_size),
-                            fontweight="bold",
-                        )
+        _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
+        n_rows = len(rows)
+        if n_rows > 30:
+            step = max(1, int(np.ceil(float(n_rows) / 25.0)))
+            y_idx = np.arange(0, n_rows, step, dtype=int)
+            ax.set_yticks(y_idx)
+            ax.set_yticklabels([rows[i] for i in y_idx])
+        else:
+            ax.set_yticks(range(n_rows))
+            ax.set_yticklabels(rows)
 
-        ax.set_xticks(range(len(ctypes)))
-        ax.set_xticklabels(ctypes, rotation=30 if len(ctypes) > 4 else 0, ha="right")
-        ax.set_yticks(range(len(rows)))
-        ax.set_yticklabels(rows)
         ax.set_xlim(-0.6, len(ctypes) - 0.4)
-        ax.set_ylim(-0.6, len(rows) - 0.1)
+        ax.set_ylim(-0.6, n_rows - 0.4)
         ax.set_title("Compositional Dot-Plot (Size = Mean %, Color = CLR)")
 
         cbar = fig.colorbar(sc, ax=ax, pad=0.03, fraction=0.04)
@@ -637,53 +589,95 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         ax1 = fig.add_subplot(121)
         ax2 = fig.add_subplot(122)
 
-        has_group = "Group" in div.columns
-        groups = (
-            list(dict.fromkeys(div["Group"].astype(str).tolist()))
-            if has_group
-            else ["All"]
-        )
-        colors = resolve_category_colors(groups, cfg)
+        sample_col = COL_SAMPLE if COL_SAMPLE in div.columns else div.columns[0]
+        samples = div[sample_col].astype(str).tolist()
+        n_samples = len(samples)
+        use_pielou = self.combo_div_metrics.currentIndex() == 1
 
-        div_stats = self.result.metadata.get("diversity_stats_df")
-        div_stats_df = div_stats if isinstance(div_stats, pd.DataFrame) else pd.DataFrame()
-
-        for ax_obj, metric, label_str, title_str in (
-            (ax1, "shannon_H", "Shannon Entropy (H)", "Shannon Diversity (H)"),
-            (ax2, "simpson_1_minus_D", "Simpson Index (1 - D)", "Simpson Diversity (1 - D)"),
-        ):
-            grouped_vals = [
+        if use_pielou:
+            specs = (
                 (
-                    grp,
-                    (
-                        div.loc[div["Group"].astype(str) == grp, metric].to_numpy(dtype=float)
-                        if has_group
-                        else div[metric].to_numpy(dtype=float)
-                    ),
+                    ax1,
+                    "pielou_J",
+                    "Pielou Evenness J' (H / ln S, nats)",
+                    "Pielou Evenness (J', nats ratio)",
+                ),
+                (
+                    ax2,
+                    "inverse_simpson",
+                    "Inverse Simpson (1 / D)",
+                    "Inverse Simpson Diversity",
+                ),
+            )
+        else:
+            specs = (
+                (
+                    ax1,
+                    "shannon_H",
+                    "Shannon Entropy H (nats)",
+                    "Shannon Diversity (H, nats)",
+                ),
+                (
+                    ax2,
+                    "simpson_1_minus_D",
+                    "Simpson Index (1 - D)",
+                    "Simpson Diversity (1 - D)",
+                ),
+            )
+
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        palette_cols = resolve_category_colors(["Metric_A", "Metric_B"], cfg)
+        bar_cols = [palette_cols["Metric_A"], palette_cols["Metric_B"]]
+        if n_samples > 25:
+            edge_col = "none"
+            lw = 0.0
+        else:
+            edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+            lw = 0.7
+
+        x = np.arange(n_samples, dtype=float)
+        for m_idx, (ax_obj, col_name, ylabel_str, title_str) in enumerate(specs):
+            raw_vals = pd.to_numeric(div[col_name], errors="coerce").to_numpy(dtype=float)
+            finite_mask = np.isfinite(raw_vals)
+            plot_vals = np.where(finite_mask, raw_vals, 0.0)
+            ax_obj.bar(
+                x,
+                plot_vals,
+                width=0.72,
+                color=bar_cols[m_idx],
+                edgecolor=edge_col,
+                linewidth=lw,
+                alpha=0.86,
+            )
+            if np.any(finite_mask):
+                mean_v = float(np.mean(raw_vals[finite_mask]))
+                ax_obj.axhline(
+                    mean_v,
+                    color=preset["bracket_color"],
+                    linestyle="--",
+                    linewidth=1.0,
+                    alpha=0.75,
+                    label=f"Mean ({mean_v:.3f})",
                 )
-                for grp in groups
-            ]
-            m_stats = (
-                div_stats_df[div_stats_df["metric"] == metric]
-                if not div_stats_df.empty and "metric" in div_stats_df.columns
-                else pd.DataFrame()
-            )
-            _draw_box_with_replicates(
-                ax_obj,
-                grouped_vals,
-                colors,
-                cfg,
-                ylabel=label_str,
-                title=title_str,
-                stats_df=m_stats,
-                ylim_zero=True,
-            )
+                y_max = max(float(np.max(raw_vals[finite_mask])) * 1.18, 1e-6)
+                ax_obj.legend(loc="upper right", frameon=True)
+            else:
+                y_max = 1.0
+            _apply_auto_xtick_thinning(ax_obj, samples, cfg, max_ticks=25, target_ticks=20)
+            ax_obj.set_ylabel(ylabel_str)
+            ax_obj.set_title(title_str)
+            ax_obj.set_ylim(0.0, y_max)
 
         return [ax1, ax2]
 
 
 class CellProportionWidget(QWidget):
-    """Dockable widget for compositional cell-type proportion and diversity analysis."""
+    """Dockable widget for compositional cell-type proportion and diversity analysis.
+
+    - Supports All Cells, Parent Lineage Subset, and ROI Compartments denominators
+    - Auto-syncs ROI compartments from ``ctx.density_rois``, Density widget, or Viewer shapes
+    - Renders stacked sample composition preview and opens 5-tab Figure Studio
+    """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -695,7 +689,6 @@ class CellProportionWidget(QWidget):
         self.scale_factor: float = 1.0
         self.ctx: Any = None
         self.rois: List[ROISpec] = []
-        self.group_map: Dict[str, str] = {}
         self.last_result: Optional[ProportionResult] = None
         self.popup_dialog: Optional[CellProportionStudioDialog] = None
         self._scope_mode: str = SCOPE_ALL
@@ -718,7 +711,6 @@ class CellProportionWidget(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(12)
 
-        # Denominator Configuration Box
         denom_box, denom_layout = create_section_card("Denominator & Compartment Scope")
 
         mode_form = QFormLayout()
@@ -729,7 +721,6 @@ class CellProportionWidget(QWidget):
         mode_form.addRow("Denominator Mode:", self.combo_denominator)
         denom_layout.addLayout(mode_form)
 
-        # Parent Lineage Subset Selector (shown for parent_lineage)
         self.parent_container = QWidget()
         self.parent_container.setObjectName("irisCardBody")
         self.parent_container.setStyleSheet(
@@ -757,7 +748,6 @@ class CellProportionWidget(QWidget):
         self.parent_container.setVisible(False)
         denom_layout.addWidget(self.parent_container)
 
-        # ROI Compartment Controls (shown for roi_compartment)
         self.roi_container = QWidget()
         self.roi_container.setObjectName("irisCardBody")
         self.roi_container.setStyleSheet(
@@ -765,64 +755,26 @@ class CellProportionWidget(QWidget):
         )
         r_layout = QVBoxLayout(self.roi_container)
         r_layout.setContentsMargins(0, 0, 0, 0)
-        r_layout.setSpacing(6)
-        r_btn_row = QHBoxLayout()
-        r_btn_row.setSpacing(8)
-        self.btn_sync_rois = QPushButton("Sync Viewer ROIs")
-        self.btn_sync_rois.setMinimumHeight(28)
-        self.btn_sync_rois.clicked.connect(self.sync_rois_from_context)
-        r_btn_row.addWidget(self.btn_sync_rois)
-        self.btn_import_rois = QPushButton("Import Regions JSON...")
-        self.btn_import_rois.setMinimumHeight(28)
-        self.btn_import_rois.clicked.connect(self._prompt_import_rois)
-        r_btn_row.addWidget(self.btn_import_rois)
-        r_layout.addLayout(r_btn_row)
-        self.lbl_roi_info = QLabel("Active Compartment ROIs: 0")
+        r_layout.setSpacing(4)
+        self.lbl_roi_info = QLabel("Active Compartment ROIs: 0 (auto-synced from Density / Viewer)")
         style_section_header(self.lbl_roi_info, subtitle=True)
+        self.lbl_roi_info.setWordWrap(True)
         r_layout.addWidget(self.lbl_roi_info)
         self.roi_container.setVisible(False)
         denom_layout.addWidget(self.roi_container)
-
-        layout.addWidget(denom_box)
-
-        # Cohort & Statistics Box
-        cfg_box, cfg_layout = create_section_card("Cohort, Statistics & Preview")
-        form = QFormLayout()
-        form.setSpacing(6)
-
-        grp_row = QHBoxLayout()
-        grp_row.setSpacing(8)
-        self.btn_assign_groups = QPushButton("Assign Cohort Groups...")
-        self.btn_assign_groups.setMinimumHeight(28)
-        self.btn_assign_groups.clicked.connect(self.open_group_assignment_dialog)
-        grp_row.addWidget(self.btn_assign_groups)
-        self.lbl_groups_status = QLabel("Ungrouped")
-        style_section_header(self.lbl_groups_status, subtitle=True)
-        grp_row.addWidget(self.lbl_groups_status, 1)
-        form.addRow("Cohorts:", grp_row)
-
-        self.combo_stat_test = QComboBox()
-        self.combo_stat_test.addItems([label for label, _ in STAT_TEST_CHOICES])
-        form.addRow("Statistical Test:", self.combo_stat_test)
-
-        self.combo_preview_mode = QComboBox()
-        self.combo_preview_mode.addItems(list(PREVIEW_PLOT_MODES))
-        self.combo_preview_mode.currentTextChanged.connect(lambda _: self._render_preview())
-        form.addRow("Preview Mode:", self.combo_preview_mode)
-        cfg_layout.addLayout(form)
 
         self.btn_compute = QPushButton("Compute Proportions")
         self.btn_compute.setStyleSheet(BUTTON_CTA)
         self.btn_compute.setMinimumHeight(28)
         self.btn_compute.clicked.connect(self.compute_proportions)
-        cfg_layout.addWidget(self.btn_compute)
-        layout.addWidget(cfg_box)
+        denom_layout.addWidget(self.btn_compute)
 
-        # Embedded Plot Preview Box
+        layout.addWidget(denom_box)
+
         plot_box, pb_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr = QHBoxLayout()
-        lbl_plot_title = QLabel("Cell-Type Composition")
+        lbl_plot_title = QLabel("Cell-Type Composition (%)")
         style_section_header(lbl_plot_title, subtitle=False)
         hdr.addWidget(lbl_plot_title)
         hdr.addStretch(1)
@@ -878,7 +830,9 @@ class CellProportionWidget(QWidget):
                 f"Active Compartment ROIs: {len(scoped)}/{len(self.rois)} in scope"
             )
         else:
-            self.lbl_roi_info.setText(f"Active Compartment ROIs: {len(self.rois)}")
+            self.lbl_roi_info.setText(
+                f"Active Compartment ROIs: {len(self.rois)} (auto-synced from Density / Viewer)"
+            )
 
     def set_data(
         self,
@@ -888,7 +842,7 @@ class CellProportionWidget(QWidget):
         scale_factor: float = 1.0,
         ctx: Any = None,
     ) -> None:
-        """Bind single-cell table, physical calibration scale, and optional viewer context."""
+        """Bind single-cell table, physical calibration scale, and viewer context."""
         if ctx is not None:
             self.ctx = ctx
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
@@ -951,58 +905,35 @@ class CellProportionWidget(QWidget):
         self._update_roi_info_label()
 
     def sync_rois_from_context(self) -> List[ROISpec]:
-        """Pull active ROIs from ``ctx.density_rois`` or napari Shapes layers."""
-        if self.ctx is None:
-            return list(self.rois)
-        shared = getattr(self.ctx, "density_rois", None)
+        """Auto-sync active ROIs from ``ctx.density_rois``, sibling Density widget, or Viewer."""
+        shared = getattr(self.ctx, "density_rois", None) if self.ctx is not None else None
         if shared:
             self.set_rois(list(shared))
             return list(self.rois)
-        viewer = getattr(self.ctx, "viewer", None)
-        if viewer is not None:
-            incl, excl = extract_viewer_roi_polygons(viewer)
-            if incl:
-                active_samples = self._active_scope_samples()
-                cur_sample = getattr(
-                    getattr(self.ctx, "state", None), "current_sample_name", None
-                )
-                target_sample: Optional[str] = None
-                if len(active_samples) == 1:
-                    if cur_sample and normalize_sample_key(cur_sample) == normalize_sample_key(
-                        active_samples[0]
-                    ):
-                        target_sample = active_samples[0]
-                    elif self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) or not cur_sample:
-                        target_sample = active_samples[0]
-                    else:
-                        target_sample = str(cur_sample)
-                elif cur_sample:
-                    if not active_samples or normalize_sample_key(cur_sample) in {
-                        normalize_sample_key(s) for s in active_samples
-                    }:
-                        target_sample = str(cur_sample)
-                self.set_rois(
-                    [
-                        ROISpec(
-                            name="Viewer Compartment",
-                            sample=target_sample,
-                            inclusion_polygons=incl,
-                            exclusion_polygons=excl,
-                            microns_per_pixel=self.scale_factor,
-                        )
-                    ]
-                )
-        return list(self.rois)
 
-    def _prompt_import_rois(self) -> None:
-        filepath, _ = QFileDialog.getOpenFileName(
-            self,
-            "Import ROI Compartments JSON",
-            "",
-            "JSON Files (*.json)",
-        )
-        if filepath:
-            self.import_rois_from_path(filepath)
+        parent = self.parent()
+        while parent is not None:
+            dw = getattr(parent, "density_widget", None)
+            if dw is not None and getattr(dw, "rois", None):
+                self.set_rois(list(dw.rois))
+                return list(self.rois)
+            parent = parent.parent() if callable(getattr(parent, "parent", None)) else None
+
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is not None:
+            cur_sample = getattr(
+                getattr(self.ctx, "state", None), "current_sample_name", None
+            )
+            rois = extract_viewer_rois_by_sample(
+                viewer,
+                default_scale=self.scale_factor,
+                active_samples=self._active_scope_samples(),
+                scope_mode=self._scope_mode,
+                current_sample=cur_sample,
+            )
+            if rois:
+                self.set_rois(rois)
+        return list(self.rois)
 
     def import_rois_from_path(self, filepath: Union[str, Path]) -> List[ROISpec]:
         """Load compartment ``ROISpec`` entries from a JSON file."""
@@ -1013,6 +944,8 @@ class CellProportionWidget(QWidget):
         for idx, item in enumerate(items or []):
             if not isinstance(item, dict):
                 continue
+            raw_mpp = item.get("microns_per_pixel")
+            mpp = float(raw_mpp) if raw_mpp is not None else None
             loaded.append(
                 ROISpec(
                     name=str(item.get("name", f"ROI_{idx + 1}")),
@@ -1023,49 +956,26 @@ class CellProportionWidget(QWidget):
                     exclusion_polygons=[
                         np.asarray(p, dtype=float) for p in item.get("exclusion_polygons", [])
                     ],
-                    microns_per_pixel=float(item.get("microns_per_pixel", self.scale_factor)),
+                    microns_per_pixel=mpp,
                 )
             )
         self.set_rois(loaded)
         return loaded
 
-    def set_group_map(self, group_map: Optional[Dict[str, str]]) -> None:
-        """Programmatically assign sample-to-cohort mappings."""
-        self.group_map = {str(k): str(v) for k, v in (group_map or {}).items() if str(v).strip()}
-        if self.group_map:
-            n_groups = len(set(self.group_map.values()))
-            self.lbl_groups_status.setText(
-                f"{len(self.group_map)} samples across {n_groups} groups"
-            )
-        else:
-            self.lbl_groups_status.setText("Ungrouped")
-
-    def open_group_assignment_dialog(self) -> Optional[Dict[str, str]]:
-        """Open sample-to-cohort assignment dialog and store resulting group map."""
-        samples: List[str] = []
-        if self.df is not None and not self.df.empty:
-            s_col = find_sample_column(self.df) or COL_SAMPLE
-            if s_col in self.df.columns:
-                samples = sorted(self.df[s_col].dropna().astype(str).unique().tolist())
-        dlg = SampleGroupAssignmentDialog(samples, self.group_map, parent=self)
-        if dlg.exec_():
-            self.set_group_map(dlg.get_group_map())
-            return dict(self.group_map)
-        return None
-
     def _on_denominator_changed(self, text: str) -> None:
         mode = denominator_mode_code_from_label(text)
         self.parent_container.setVisible(mode == "parent_lineage")
         self.roi_container.setVisible(mode == "roi_compartment")
+        if mode == "roi_compartment":
+            self.sync_rois_from_context()
 
     def compute_proportions(self) -> Optional[ProportionResult]:
-        """Compute cell proportions, CLR matrix, diversity, and cohort statistics."""
+        """Compute cell proportions, CLR matrix, and ecological diversity metrics."""
         if self.df is None or self.df.empty:
             self._render_preview()
             return None
 
         mode = denominator_mode_code_from_label(self.combo_denominator.currentText())
-        test_code = stat_test_code_from_label(self.combo_stat_test.currentText())
         parent_subset = self.get_parent_subset() if mode == "parent_lineage" else None
 
         if mode == "parent_lineage" and not parent_subset:
@@ -1078,14 +988,13 @@ class CellProportionWidget(QWidget):
 
         effective_rois: Optional[List[ROISpec]] = None
         if mode == "roi_compartment":
-            if not self.rois:
-                self.sync_rois_from_context()
+            self.sync_rois_from_context()
             effective_rois = self._filter_rois_for_scope(self.rois)
             if not effective_rois:
                 QMessageBox.warning(
                     self,
                     "ROIs Required",
-                    "Define or import ROI compartments matching the active sample scope.",
+                    "Define Tissue/ROI regions in the Density tab or Viewer matching the active scope.",
                 )
                 return None
 
@@ -1096,8 +1005,7 @@ class CellProportionWidget(QWidget):
             parent_subset=parent_subset,
             rois=effective_rois,
             scale_factor=self.scale_factor,
-            group_map=self.group_map if self.group_map else None,
-            stat_test=test_code,
+            group_map=None,
         )
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
         n_samples = int(self.last_result.metadata.get("n_samples", 0))
@@ -1105,20 +1013,20 @@ class CellProportionWidget(QWidget):
         iris_log(
             "IRIS-Analyzer",
             "Cell Proportion",
-            f"Computed proportions (mode={mode}, test={test_code}): "
+            f"Computed proportions (mode={mode}): "
             f"{n_samples} sample(s), {n_types} cell type(s), {n_cells:,} cells.",
             flush=True,
         )
         self._render_preview()
         if self.popup_dialog is not None and self.popup_dialog.isVisible():
-            self.popup_dialog.update_data(self.last_result)
+            self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
         return self.last_result
 
     def _render_preview(self) -> None:
         self.figure.clear()
-        cfg = PlotStyleConfig(theme="IRIS Dark")
+        ax = self.figure.add_subplot(111)
         if self.last_result is None or self.last_result.replicates_df.empty:
-            ax = self.figure.add_subplot(111)
+            cfg = PlotStyleConfig(theme="IRIS Dark")
             ax.set_facecolor("#14161d")
             ax.text(
                 0.5,
@@ -1135,87 +1043,13 @@ class CellProportionWidget(QWidget):
             self.canvas.draw_idle()
             return
 
-        mode = self.combo_preview_mode.currentText()
-        if mode == "Ecological Diversity":
-            ax = self.figure.add_subplot(111)
-            div = self.last_result.diversity_df
-            has_group = "Group" in div.columns
-            groups = (
-                list(dict.fromkeys(div["Group"].astype(str).tolist()))
-                if has_group
-                else ["All"]
-            )
-            colors = resolve_category_colors(groups, cfg)
-            grouped = [
-                (
-                    g,
-                    (
-                        div.loc[div["Group"].astype(str) == g, "shannon_H"].to_numpy(dtype=float)
-                        if has_group
-                        else div["shannon_H"].to_numpy(dtype=float)
-                    ),
-                )
-                for g in groups
-            ]
-            div_stats = self.last_result.metadata.get("diversity_stats_df")
-            m_stats = (
-                div_stats[div_stats["metric"] == "shannon_H"]
-                if isinstance(div_stats, pd.DataFrame) and not div_stats.empty
-                else pd.DataFrame()
-            )
-            _draw_box_with_replicates(
-                ax,
-                grouped,
-                colors,
-                cfg,
-                ylabel="Shannon Entropy (H)",
-                title="Sample Ecological Diversity",
-                stats_df=m_stats,
-            )
-            apply_plot_style(self.figure, [ax], cfg)
-        elif mode == "Grouped Box + Replicates":
-            ax = self.figure.add_subplot(111)
-            rep = self.last_result.replicates_df
-            top_ct = (
-                rep.groupby("cell_type", observed=True)["percentage"]
-                .mean()
-                .idxmax()
-            )
-            sub = rep[rep["cell_type"] == top_ct]
-            sample_agg = sub.groupby(["Group", COL_SAMPLE], observed=True, as_index=False)[
-                "percentage"
-            ].mean()
-            groups = list(dict.fromkeys(sample_agg["Group"].astype(str).tolist()))
-            colors = resolve_category_colors(groups, cfg)
-            grouped = [
-                (
-                    g,
-                    sample_agg.loc[sample_agg["Group"].astype(str) == g, "percentage"].to_numpy(
-                        dtype=float
-                    ),
-                )
-                for g in groups
-            ]
-            sub_stats = (
-                self.last_result.stats_df[self.last_result.stats_df["cell_type"] == top_ct]
-                if not self.last_result.stats_df.empty
-                else pd.DataFrame()
-            )
-            _draw_box_with_replicates(
-                ax,
-                grouped,
-                colors,
-                cfg,
-                ylabel=f"{top_ct} (%)",
-                title=f"Cohort Comparison: {top_ct}",
-                stats_df=sub_stats,
-            )
-            apply_plot_style(self.figure, [ax], cfg)
-        else:
-            ax = self.figure.add_subplot(111)
-            _draw_stacked_composition(ax, self.last_result, cfg, by_group=False)
-            apply_plot_style(self.figure, [ax], cfg)
-
+        cfg = build_styled_plot_config(
+            self.ctx,
+            self.last_result.cell_types,
+            theme="IRIS Dark",
+        )
+        _draw_stacked_composition(ax, self.last_result, cfg, compact=True)
+        apply_plot_style(self.figure, [ax], cfg)
         try:
             self.figure.tight_layout()
         except Exception:
@@ -1237,10 +1071,11 @@ class CellProportionWidget(QWidget):
         if self.popup_dialog is None:
             self.popup_dialog = CellProportionStudioDialog(
                 self.last_result,
+                ctx=self.ctx,
                 parent=self.window(),
             )
         else:
-            self.popup_dialog.update_data(self.last_result)
+            self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
 
         self.popup_dialog.show()
         self.popup_dialog.raise_()
@@ -1257,7 +1092,8 @@ class CellProportionWidget(QWidget):
 
 __all__ = [
     "DENOMINATOR_MODE_CHOICES",
-    "PREVIEW_PLOT_MODES",
+    "DIVERSITY_VIEW_CHOICES",
+    "denominator_mode_code_from_label",
     "CellProportionStudioDialog",
     "CellProportionWidget",
 ]

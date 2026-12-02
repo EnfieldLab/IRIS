@@ -1,15 +1,8 @@
-"""
-iris_viewer.widgets.phenotyping_panel
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""Re-exported single-cell phenotyping widgets, transforms, and gating utilities.
 
-Backward-compatible facade module.
-All phenotyping components have been modularized into the `iris_viewer.widgets.phenotyping` subpackage:
-  - thresholding: Mathematical transforms & automated Otsu/valley thresholding
-  - hierarchy: Hierarchical gating tree node representation
-  - sample_impact_dialog: Cohort-level sample impact and cross-core distribution analysis
-  - gating_studio_dialog: Interactive multi-dimensional gating studio dialog
-  - manual_gating: Dock subpanel widget for manual gating
-  - panel: Main PhenotyperPanelWidget coordinating gating, clustering, ASTIR, and MAPS
+- Mathematical transforms (`arcsinh_transform`, `log10_transform`) and automated thresholding
+- Hierarchical gating nodes (`GatingHierarchyNode`), `ManualGatingWidget`, and `GatingStudioDialog`
+- `SampleImpactDialog` and `PhenotyperPanelWidget` coordinating gating, clustering, and ML/DL phenotyping
 """
 
 from iris_viewer.widgets.phenotyping import (

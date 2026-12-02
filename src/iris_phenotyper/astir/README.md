@@ -19,8 +19,8 @@ Faithful PyTorch variational inference implementation and `PhenotyperMethodBase`
   - Probability-threshold gating (`threshold=0.7` or `0.5`) assigning low-confidence cells to `"Unknown"`.
   - Hierarchical lineage probability summation (`assign_celltype_hierarchy`), cell-type marker Welch/Student t-test diagnostics (`diagnostics_celltype`), and cell-state correlation diagnostics (`diagnostics_cellstate`).
 - **Dual Execution Engine**:
-  - `"iris"` (default when upstream `astir` is absent): PyTorch 2.x / NumPy 2.x compatible implementation running natively in `/Users/wwu/.conda/envs/iris`.
-  - `"official"`: delegates directly to upstream `camlab-bioml/astir` when installed (e.g., `/Users/wwu/.conda/envs/iris_astir`).
+  - `"iris"` (default when upstream `astir` is absent): PyTorch 2.x / NumPy 2.x compatible implementation running natively in the core `iris` conda environment.
+  - `"official"`: delegates directly to upstream `camlab-bioml/astir` when installed (e.g., `iris_astir` conda environment; set `IRIS_ASTIR_PYTHON` if invoking out-of-process).
 
 ## Usage
 
@@ -44,7 +44,7 @@ Dataset: `basel_22k_subset.h5ad` (22,717 cells x 38 markers, Jackson et al. 2020
 Run reproduction:
 
 ```bash
-/Users/wwu/.conda/envs/iris/bin/python -m iris_phenotyper.astir.reproduce_paper
+conda run -n iris python -m iris_phenotyper.astir.reproduce_paper
 ```
 
 Observed benchmark metrics (`threshold=0.7` / `0.5`, `max_epochs=1000`, `lr=2e-3`, `batch_size=227`, `n_init=5`, `n_init_epochs=3`):

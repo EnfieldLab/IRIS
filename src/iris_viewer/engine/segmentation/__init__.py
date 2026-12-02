@@ -1,4 +1,9 @@
-from .base import SegmentationBackend
+"""Segmentation backend registry and mask reconciliation exports."""
+from __future__ import annotations
+
+from typing import List
+
+from .base import SegmentationBackend, reconcile_nuclear_and_cytoplasm_masks
 from .cellpose_backend import CellposeBackend
 from .cellsam_backend import CellSAMBackend
 from .instanseg_backend import InstanSegBackend
@@ -14,6 +19,7 @@ AVAILABLE_BACKENDS = [
 
 __all__ = [
     "SegmentationBackend",
+    "reconcile_nuclear_and_cytoplasm_masks",
     "CellposeBackend",
     "CellSAMBackend",
     "InstanSegBackend",
@@ -23,14 +29,9 @@ __all__ = [
 ]
 
 
-def get_available_backends(only_available: bool = True):
-    """Return instantiated segmentation backends.
-
-    Args:
-        only_available: If True (default), include only backends whose runtime
-            dependencies are installed. If False, return all registered backends.
-    """
-    backends = [cls() for cls in AVAILABLE_BACKENDS]
+def get_available_backends(only_available: bool = True) -> List[SegmentationBackend]:
+    """Return instantiated ``SegmentationBackend`` instances (optionally filtering available)."""
+    backends: List[SegmentationBackend] = [cls() for cls in AVAILABLE_BACKENDS]
     if only_available:
         return [b for b in backends if b.is_available()]
     return backends

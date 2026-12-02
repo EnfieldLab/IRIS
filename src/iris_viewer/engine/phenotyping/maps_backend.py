@@ -1,13 +1,7 @@
-"""IRIS-Phenotyper MAPS Backend.
+"""Viewer MAPS Phenotyping Backend.
 
-MAPS (Machine learning for Analysis of Proteomics in Spatial biology; Shaban et al.,
-Nature Communications 2024, https://github.com/mahmoodlab/MAPS) is a supervised
-feed-forward neural network (4-layer MLP with ReLU and Dropout) trained with
-z-score feature standardization and class-balanced sampling.
-
-Bridges ``fit()`` and ``predict()`` to ``iris_phenotyper.maps.MAPSPhenotyper`` when
-trained on a reference column or backed by a ``.pt`` checkpoint, while preserving
-deterministic rule-based fallback when invoked untrained with only a ``CellTypePanel``.
+- Connects ``fit()`` and ``predict()`` to ``iris_phenotyper.maps.MAPSPhenotyper`` (4-layer MLP, Shaban et al., Nature Communications 2024).
+- Preserves deterministic marker-panel fallback when invoked untrained without a reference column or checkpoint.
 """
 from __future__ import annotations
 
@@ -24,17 +18,12 @@ from iris_viewer.engine.phenotyping.base import PhenotypeBackend
 class MAPSBackend(PhenotypeBackend):
     """Phenotyping backend bridging the mahmoodlab/MAPS feed-forward MLP pipeline.
 
-    Attributes
-    ----------
-    name : str
-        ``"MAPS"``
-    requires_training : bool
-        False — supports rule-based fallback without prior training, or MLP
-        training/checkpoint inference via ``MAPSPhenotyper``.
-    requires_raw_image : bool
-        False.
-    requires_spatial : bool
-        True.
+    Attributes:
+        name: ``"MAPS"``.
+        requires_training: False (supports rule-based fallback without prior
+            training, or MLP training/checkpoint inference via ``MAPSPhenotyper``).
+        requires_raw_image: False.
+        requires_spatial: True.
     """
 
     def __init__(self) -> None:

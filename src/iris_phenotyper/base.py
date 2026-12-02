@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Base Contract
-=============================
+"""IRIS Phenotyper Base Contract.
+
 Defines the canonical prediction result dataclass and abstract base class
 for all single-cell phenotyping methods in ``iris_phenotyper``.
 """
@@ -18,25 +17,17 @@ import pandas as pd
 class PhenotypingPredictionResult:
     """Standardized output returned by every ``PhenotyperMethodBase.predict()`` call.
 
-    Attributes
-    ----------
-    method_name:
-        Identifier of the phenotyping method (e.g., ``"MAPS"``, ``"STELLAR"``).
-    labels:
-        Predicted cell-type labels indexed by integer ``ObjectNumber``.
-    probabilities:
-        Optional per-class posterior/confidence matrix indexed by ``ObjectNumber``
-        with columns corresponding to cell-type names and values in ``[0, 1]``.
-    confidence:
-        Per-cell confidence or maximum posterior score indexed by ``ObjectNumber``.
-    is_novel:
-        Optional boolean Series indexed by ``ObjectNumber`` indicating novel
-        or out-of-distribution cell populations (e.g., STELLAR novel discovery).
-    marker_positivity:
-        Optional per-cell, per-marker positivity score table indexed by
-        ``ObjectNumber`` (e.g., Nimbus marker positivity probabilities).
-    metadata:
-        Free-form dictionary for run metadata (timings, checkpoint path, device, etc.).
+    Attributes:
+        method_name: Identifier of the phenotyping method (e.g., ``"MAPS"``, ``"STELLAR"``).
+        labels: Predicted cell-type labels indexed by integer ``ObjectNumber``.
+        probabilities: Optional per-class posterior/confidence matrix indexed by
+            ``ObjectNumber`` with columns corresponding to cell-type names and values in ``[0, 1]``.
+        confidence: Per-cell confidence or maximum posterior score indexed by ``ObjectNumber``.
+        is_novel: Optional boolean Series indexed by ``ObjectNumber`` indicating novel
+            or out-of-distribution cell populations (e.g., STELLAR novel discovery).
+        marker_positivity: Optional per-cell, per-marker positivity score table indexed by
+            ``ObjectNumber`` (e.g., Nimbus marker positivity probabilities).
+        metadata: Free-form dictionary for run metadata (timings, checkpoint path, device, etc.).
     """
 
     method_name: str

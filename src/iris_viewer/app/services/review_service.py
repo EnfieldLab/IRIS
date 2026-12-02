@@ -1,9 +1,7 @@
-"""
-IRIS-Viewer Review Service
-Handles multi-model disagreement overlay rendering ("Disagreement Heatmap" and
-"Disagreement Contours"), hotspot navigation with "Review BBox", multi-model
-isolation ("Active Disagreement Isolation"), category filtering, click-to-inspect,
-and two-model visibility flickering.
+"""Multi-model disagreement overlay and interactive hotspot review service.
+
+- Renders disagreement heatmaps, contours, and per-method isolation overlays
+- Coordinates hotspot navigation, filtering, click inspection, and flicker toggles
 """
 from __future__ import annotations
 
@@ -609,10 +607,6 @@ class ReviewService:
                 mean_iou=report.mean_iou,
                 category_counts=report.category_counts,
             )
-
-        cw = getattr(ctx, "control_widget", None)
-        if cw is not None and hasattr(cw, "update_dashboard"):
-            cw.update_dashboard(confidence=f"{report.mean_iou:.3f} (mean IoU)")
 
         viewer = getattr(ctx, "viewer", None)
         if viewer is not None:
@@ -1253,10 +1247,6 @@ class ReviewService:
                 dp._refresh_hotspot_curation_bar()
             if hasattr(dp, "curationStateChanged"):
                 dp.curationStateChanged.emit()
-
-        cw = getattr(ctx, "control_widget", None)
-        if cw is not None and hasattr(cw, "update_dashboard"):
-            cw.update_dashboard(total_cells=f"{n_cells:,}")
 
         sp = getattr(ctx, "segmentation_panel", None)
         if sp is not None and getattr(sp, "popup_dialog", None) is not None:

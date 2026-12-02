@@ -1,16 +1,8 @@
-"""
-STELLAR Core Training and Inference Pipeline
-============================================
-Faithful PyTorch implementation of STELLAR (SpaTial cELl LeARning) from
-Brbic et al., Nature Methods 2022 (``snap-stanford/stellar``).
+"""STELLAR Core Training and Inference Pipeline.
 
-Supports both:
-- Pure PyTorch backend (``PureSAGEConv`` + spatial KD-bisection partitioning),
-  numerically equivalent to PyTorch Geometric's ``SAGEConv`` while requiring no
-  external C++ PyG extensions.
-- Optional PyTorch Geometric backend (``torch_geometric.nn.SAGEConv`` +
-  ``ClusterData`` / ``ClusterLoader``) when ``torch_geometric`` and
-  ``torch_sparse`` / ``pyg_lib`` are installed.
+PyTorch implementation of STELLAR (Brbic et al., Nature Methods 2022):
+- Pure PyTorch backend (``PureSAGEConv`` + KD-bisection spatial partitioning) with no C++ PyG extension dependencies.
+- Optional PyTorch Geometric backend (``SAGEConv`` + ``ClusterData`` / ``ClusterLoader``) when installed.
 """
 from __future__ import annotations
 
@@ -28,15 +20,15 @@ from iris_common.logging import iris_log
 
 
 def _import_torch() -> Any:
-    """Import PyTorch safely on macOS environments with multiple OpenMP runtimes."""
-    if sys.platform == "darwin":
+    """Import PyTorch safely on macOS/Windows environments with multiple OpenMP runtimes."""
+    if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
     import torch
 
-    if sys.platform == "darwin" and not getattr(torch, "_iris_threads_configured", False):
+    if sys.platform in ("darwin", "win32") and not getattr(torch, "_iris_threads_configured", False):
         try:
-            # Avoid OpenMP thread-pool contention when dual libomp runtimes coexist on macOS.
+            # Avoid OpenMP thread-pool contention when dual OpenMP runtimes coexist.
             if int(torch.get_num_threads()) > 1 and "torch_geometric" not in sys.modules:
                 torch.set_num_threads(1)
         except Exception:
@@ -298,6 +290,7 @@ def _build_model_classes() -> Dict[str, Any]:
             self.weight.data.uniform_(-1, 1).renorm_(2, 1, 1e-5).mul_(1e5)
 
         def forward(self, x: Any) -> Any:
+            """Compute scaled cosine similarity logits against unit-norm class prototypes."""
             out = F.normalize(x, dim=1).mm(F.normalize(self.weight, dim=0))
             return self.scale * out
 
@@ -310,6 +303,7 @@ def _build_model_classes() -> Dict[str, Any]:
             self.lin_r = nn.Linear(in_channels, out_channels, bias=False)
 
         def forward(self, x: Any, edge_index: Any) -> Any:
+            """Aggregate incoming neighbor features by mean pooling with self-projection."""
             aggr = torch.zeros_like(x)
             if edge_index is not None and edge_index.numel() > 0:
                 src, dst = edge_index[0], edge_index[1]
@@ -345,6 +339,7 @@ def _build_model_classes() -> Dict[str, Any]:
             self.linear = NormedLinear(self.hidden_dim, int(num_cls), scale=margin_scale)
 
         def forward(self, data_or_x: Any, edge_index: Any = None) -> Tuple[Any, Any, Any]:
+            """Encode node features across spatial edges and return logits and hidden embeddings."""
             if edge_index is None and hasattr(data_or_x, "x") and hasattr(data_or_x, "edge_index"):
                 x = data_or_x.x
                 edge_idx = data_or_x.edge_index
@@ -367,6 +362,7 @@ def _build_model_classes() -> Dict[str, Any]:
             self.linear = NormedLinear(int(x_dim), int(num_cls), scale=margin_scale)
 
         def forward(self, data_or_x: Any, edge_index: Any = None) -> Tuple[Any, Any, Any]:
+            """Compute linear cosine logits directly from node features."""
             x = data_or_x.x if hasattr(data_or_x, "x") else data_or_x
             out = self.linear(x)
             return out, x, x
@@ -386,6 +382,7 @@ def _build_model_classes() -> Dict[str, Any]:
             self.weight = weight
 
         def forward(self, x: Any, target: Any) -> Any:
+            """Compute margin-penalized cross-entropy loss on class logits."""
             index = torch.zeros_like(x, dtype=torch.bool)
             index.scatter_(1, target.data.view(-1, 1), 1)
             x_m = x - self.m * self.s

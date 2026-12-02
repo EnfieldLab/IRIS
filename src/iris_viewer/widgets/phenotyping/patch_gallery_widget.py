@@ -78,8 +78,20 @@ from iris_common.widgets.theme import (
     BUTTON_DANGER,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_INPUT_BORDER,
+    COLOR_MUTED,
+    COLOR_STUDIO,
+    COLOR_STUDIO_BORDER,
+    COLOR_TEXT_HEADER,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     DIALOG_DARK_THEME,
     POPOUT_BUTTON_STYLE,
+    configure_independent_window,
     create_section_card,
     style_section_header,
 )
@@ -168,27 +180,9 @@ _ROLE_DISPLAY_TO_CANON: Dict[str, str] = {
     "Technical": "technical",
 }
 
-_COMPACT_BTN_SECONDARY = (
-    "QPushButton { background-color: #2D333F; color: #E0E0E0; font-weight: bold; "
-    "border: 1px solid #444C5C; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D4454; } "
-    "QPushButton:disabled { background-color: #2A3A4A; color: #777777; border-color: #3c4352; }"
-)
-_COMPACT_BTN_PRIMARY = (
-    "QPushButton { background-color: #3A6A9A; color: white; font-weight: bold; "
-    "border: none; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #4A7FBA; } "
-    "QPushButton:disabled { background-color: #2A3A4A; color: #777777; }"
-)
-_COMPACT_BTN_IRIS_GRID = (
-    "QPushButton { background-color: #2D5F8B; color: white; font-weight: bold; "
-    "border: 1px solid #4B82B5; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D75A8; } "
-    "QPushButton:disabled { background-color: #2A3A4A; color: #777777; border-color: #3c4352; }"
-)
 _CHANNELS_MENU_QSS = (
-    "QMenu { background-color: #1f232b; color: #E0E0E0; border: 1px solid #4B5364; "
-    "border-radius: 6px; padding: 6px; }"
+    f"QMenu {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; "
+    f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 6px; padding: 6px; }}"
 )
 
 
@@ -362,24 +356,26 @@ def _solid_swatch_qss(hex_color: str) -> str:
     fg = _contrast_text_for_hex(hex_color)
     return (
         f"QPushButton {{ background-color: {hex_color}; color: {fg}; font-weight: bold; "
-        "border: 1px solid #555e70; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
+        f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 4px; padding: 3px 8px; font-size: 11px; }} "
         "QPushButton:hover { border: 1px solid #FFFFFF; }"
     )
 
 
 def _channel_swatch_qss(hex_color: str) -> str:
+    """Return compact square channel color swatch button QSS."""
     return (
-        f"QPushButton {{ background-color: {hex_color}; border: 1px solid #555e70; "
+        f"QPushButton {{ background-color: {hex_color}; border: 1px solid {COLOR_INPUT_BORDER}; "
         "border-radius: 3px; padding: 0px; }"
     )
 
 
 def _channel_pill_qss(hex_color: str) -> str:
+    """Return checkable channel selector pill QSS with a left color accent."""
     return (
-        "QPushButton { background-color: #232832; color: #E0E0E0; text-align: left; "
-        f"border: 1px solid #3c4352; border-left: 3px solid {hex_color}; "
+        f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; text-align: left; "
+        f"border: 1px solid {COLOR_CARD_BORDER}; border-left: 3px solid {hex_color}; "
         "border-radius: 4px; padding: 2px 7px; font-size: 11px; } "
-        "QPushButton:checked { background-color: #2D3D52; color: #FFFFFF; "
+        f"QPushButton:checked {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; "
         f"border: 1px solid {hex_color}; border-left: 3px solid {hex_color}; }}"
     )
 
@@ -1193,44 +1189,6 @@ class DiskBackedFOVPatchProvider:
 
     @staticmethod
     def _pad_crop_2d(
-        arr_2d: np.ndarray,
-        side: int,
-        top_pad: int,
-        left_pad: int,
-        crop_h: int,
-        crop_w: int,
-    ) -> np.ndarray:
-        """Pad a 2D patch slice cleanly into a ``(side, side)`` buffer."""
-        if arr_2d.shape == (side, side) and top_pad == 0 and left_pad == 0:
-            return np.asarray(arr_2d)
-        padded = np.zeros((side, side), dtype=arr_2d.dtype)
-        y_end = min(side, top_pad + crop_h)
-        x_end = min(side, left_pad + crop_w)
-        padded[top_pad:y_end, left_pad:x_end] = arr_2d[: y_end - top_pad, : x_end - left_pad]
-        return padded
-
-    @staticmethod
-    def _pad_crop_2d(
-        sub_raw: Optional[np.ndarray],
-        side: int,
-        top_pad: int,
-        left_pad: int,
-        crop_h: int,
-        crop_w: int,
-    ) -> Optional[np.ndarray]:
-        """Zero-pad a sliced 2D mask crop to ``(side, side)`` preserving dtype."""
-        if sub_raw is None:
-            return None
-        if sub_raw.shape == (side, side) and top_pad == 0 and left_pad == 0:
-            return np.asarray(sub_raw)
-        out = np.zeros((side, side), dtype=sub_raw.dtype)
-        y_end = min(side, top_pad + crop_h)
-        x_end = min(side, left_pad + crop_w)
-        out[top_pad:y_end, left_pad:x_end] = sub_raw[: y_end - top_pad, : x_end - left_pad]
-        return out
-
-    @staticmethod
-    def _pad_crop_2d(
         sub_raw: Optional[np.ndarray],
         side: int,
         top_pad: int,
@@ -1507,17 +1465,17 @@ class _ChannelSelectorMenu(QMenu):
         quick_row.setSpacing(4)
 
         self.btn_top = QPushButton("Top Expressed")
-        self.btn_top.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_top.setStyleSheet(BUTTON_SECONDARY)
         self.btn_top.clicked.connect(self.topRequested.emit)
         quick_row.addWidget(self.btn_top)
 
         self.btn_all = QPushButton("All")
-        self.btn_all.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_all.setStyleSheet(BUTTON_SECONDARY)
         self.btn_all.clicked.connect(self.allRequested.emit)
         quick_row.addWidget(self.btn_all)
 
         self.btn_none = QPushButton("None")
-        self.btn_none.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_none.setStyleSheet(BUTTON_SECONDARY)
         self.btn_none.clicked.connect(self.noneRequested.emit)
         quick_row.addWidget(self.btn_none)
 
@@ -1641,7 +1599,8 @@ class _PatchTileCard(QFrame):
 
         self.lbl_header = QLabel("")
         self.lbl_header.setStyleSheet(
-            "color: #E0E0E0; font-size: 10.5px; font-weight: bold; background-color: transparent;"
+            f"color: {COLOR_TEXT_HEADER}; font-size: 10.5px; font-weight: bold; "
+            "background-color: transparent;"
         )
         self.lbl_header.setAlignment(Qt.AlignCenter)
         self.lbl_header.setWordWrap(False)
@@ -1652,7 +1611,8 @@ class _PatchTileCard(QFrame):
         self.lbl_image.setMinimumSize(64, 64)
         self.lbl_image.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.lbl_image.setStyleSheet(
-            "background-color: #11141a; color: #9AA4B2; border-radius: 4px; font-size: 10px;"
+            f"background-color: {COLOR_WELL_BG}; color: {COLOR_MUTED}; "
+            "border-radius: 4px; font-size: 10px;"
         )
         lyt.addWidget(self.lbl_image, 1)
 
@@ -1661,14 +1621,14 @@ class _PatchTileCard(QFrame):
     def set_selected(self, selected: bool) -> None:
         if selected:
             self.setStyleSheet(
-                "_PatchTileCard { background-color: #212c3c; border: 2px solid #00E5FF; "
+                f"_PatchTileCard {{ background-color: #212c3c; border: 2px solid {COLOR_INFO}; "
                 "border-radius: 6px; }"
             )
         else:
             self.setStyleSheet(
-                "_PatchTileCard { background-color: #1b1f27; border: 1px solid #3c4352; "
+                f"_PatchTileCard {{ background-color: #1b1f27; border: 1px solid {COLOR_CARD_BORDER}; "
                 "border-radius: 6px; } "
-                "_PatchTileCard:hover { border: 1px solid #5c7089; }"
+                f"_PatchTileCard:hover {{ border: 1px solid {COLOR_STUDIO_BORDER}; }}"
             )
 
     def mousePressEvent(self, event: Any) -> None:
@@ -1760,7 +1720,7 @@ class SpatialPatchGalleryWidget(QWidget):
         nav_row.addWidget(self.spin_radius)
 
         self.btn_prev = QPushButton("Prev")
-        self.btn_prev.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_prev.setStyleSheet(BUTTON_SECONDARY)
         self.btn_prev.clicked.connect(self._on_prev_page)
         nav_row.addWidget(self.btn_prev)
 
@@ -1769,7 +1729,7 @@ class SpatialPatchGalleryWidget(QWidget):
         nav_row.addWidget(self.lbl_page)
 
         self.btn_next = QPushButton("Next")
-        self.btn_next.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_next.setStyleSheet(BUTTON_SECONDARY)
         self.btn_next.clicked.connect(self._on_next_page)
         nav_row.addWidget(self.btn_next)
         ctrl_lyt.addLayout(nav_row)
@@ -1795,7 +1755,7 @@ class SpatialPatchGalleryWidget(QWidget):
         self._channels_menu.localContrastToggled.connect(self._on_display_option_changed)
 
         self.btn_channels_menu = QPushButton("Channels (0/0) \u25be")
-        self.btn_channels_menu.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_channels_menu.setStyleSheet(BUTTON_SECONDARY)
         self.btn_channels_menu.clicked.connect(
             lambda: self._channels_menu.popup_below(self.btn_channels_menu)
         )
@@ -1825,7 +1785,7 @@ class SpatialPatchGalleryWidget(QWidget):
         tools_flow.addWidget(self.btn_neighbor_color)
 
         self.btn_link_folder = QPushButton("Link Folder")
-        self.btn_link_folder.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_link_folder.setStyleSheet(BUTTON_SECONDARY)
         self.btn_link_folder.setToolTip(
             "Recursively index TIFF/OME-TIFF images and segmentation masks on disk"
         )
@@ -1834,14 +1794,14 @@ class SpatialPatchGalleryWidget(QWidget):
 
         self.btn_iris_grid = QPushButton("\u2922 IRIS Grid")
         self.btn_napari_grid = self.btn_iris_grid
-        self.btn_iris_grid.setStyleSheet(_COMPACT_BTN_IRIS_GRID)
+        self.btn_iris_grid.setStyleSheet(POPOUT_BUTTON_STYLE)
         self.btn_iris_grid.setEnabled(False)
         self.btn_iris_grid.setToolTip("Open interactive zoomable spatial patch mosaic window")
         self.btn_iris_grid.clicked.connect(lambda: self.open_in_iris_grid())
         tools_flow.addWidget(self.btn_iris_grid)
 
         self.btn_jump_canvas = QPushButton("Jump to Cell on IRIS Canvas")
-        self.btn_jump_canvas.setStyleSheet(_COMPACT_BTN_PRIMARY)
+        self.btn_jump_canvas.setStyleSheet(BUTTON_PRIMARY)
         self.btn_jump_canvas.setEnabled(False)
         self.btn_jump_canvas.clicked.connect(self._on_jump_clicked)
         tools_flow.addWidget(self.btn_jump_canvas)
@@ -1850,7 +1810,7 @@ class SpatialPatchGalleryWidget(QWidget):
 
         self.lbl_jump_status = QLabel("")
         self.lbl_jump_status.setStyleSheet(
-            "color: #9AA4B2; font-size: 11px; background-color: transparent;"
+            f"color: {COLOR_MUTED}; font-size: 11px; background-color: transparent;"
         )
         self.lbl_jump_status.setWordWrap(True)
         self.lbl_jump_status.setVisible(False)
@@ -1871,8 +1831,9 @@ class SpatialPatchGalleryWidget(QWidget):
         self.lbl_fallback.setAlignment(Qt.AlignCenter)
         self.lbl_fallback.setWordWrap(True)
         self.lbl_fallback.setStyleSheet(
-            "background-color: #14161d; color: #9AA4B2; border: 1px dashed #3c4352; "
-            "border-radius: 6px; padding: 24px; font-size: 11.5px;"
+            f"background-color: {COLOR_WELL_BG}; color: {COLOR_MUTED}; "
+            f"border: 1px dashed {COLOR_CARD_BORDER}; border-radius: 6px; "
+            "padding: 24px; font-size: 11.5px;"
         )
         self.gallery_vbox.addWidget(self.lbl_fallback)
 
@@ -1885,7 +1846,7 @@ class SpatialPatchGalleryWidget(QWidget):
         self.gallery_scroll.setWidget(self.gallery_content)
         root.addWidget(self.gallery_scroll, 1)
 
-    # ------------------------------------------------------------------ Public API
+    # Public API
 
     def set_adjudication_callbacks(
         self,
@@ -2100,7 +2061,7 @@ class SpatialPatchGalleryWidget(QWidget):
             self.lbl_jump_status.clear()
             self.lbl_jump_status.setVisible(False)
             return
-        color = "#81C784" if ok else "#EF9A9A"
+        color = CONFIDENCE_HIGH_COLOR if ok else COLOR_DANGER
         self.lbl_jump_status.setStyleSheet(
             f"color: {color}; font-size: 11px; font-weight: bold; background-color: transparent;"
         )
@@ -2136,7 +2097,7 @@ class SpatialPatchGalleryWidget(QWidget):
         _ = viewer
         return self.open_in_iris_grid() is not None
 
-    # ------------------------------------------------------------------ Internal helpers
+    # Internal helpers
 
     def _get_state(self) -> Any:
         if self.ctx is not None:
@@ -2763,13 +2724,18 @@ class ChannelRolesDialog(QDialog):
         auto_detect_fn: Optional[Callable[..., Dict[str, str]]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the Channel Roles Manager dialog.
+
+        Args:
+            channel_roles: Initial mapping from marker name to canonical role key.
+            auto_detect_fn: Optional callable returning auto-detected roles.
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Channel Roles Manager")
+        configure_independent_window(self)
         self.setWindowFlags(
-            self.windowFlags()
-            | Qt.Window
-            | Qt.WindowMinMaxButtonsHint
-            | Qt.WindowCloseButtonHint
+            self.windowFlags() | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
         )
         self.resize(680, 540)
         self.setMinimumSize(520, 420)
@@ -2801,7 +2767,7 @@ class ChannelRolesDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
         card_flt, flt_lyt = create_section_card(
@@ -2991,13 +2957,20 @@ class PriorMarkerMatrixDialog(QDialog):
         seed_gating_fn: Optional[Callable[[], Optional[pd.DataFrame]]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the Prior Marker Knowledge Matrix editor dialog.
+
+        Args:
+            prior_df: Initial phenotype-by-marker prior matrix DataFrame.
+            available_markers: Ordered marker names displayed as matrix columns.
+            auto_populate_fn: Optional callback generating heuristic prior rows.
+            seed_gating_fn: Optional callback seeding prior entries from Manual Gating.
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Prior Marker Knowledge Matrix Editor")
+        configure_independent_window(self)
         self.setWindowFlags(
-            self.windowFlags()
-            | Qt.Window
-            | Qt.WindowMinMaxButtonsHint
-            | Qt.WindowCloseButtonHint
+            self.windowFlags() | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
         )
         self.resize(1100, 700)
         self.setMinimumSize(780, 500)
@@ -3013,7 +2986,7 @@ class PriorMarkerMatrixDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
         ctrl_card, ctrl_lyt = create_section_card(
@@ -3180,20 +3153,23 @@ class QuantitativeProfileDialog(QDialog):
     """Resizable pop-up dialog rendering marker Z-score & vote profile with Figure Studio handoff."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
+        """Initialize the Quantitative Marker & Vote Profile dialog.
+
+        Args:
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Quantitative Marker & Vote Profile")
+        configure_independent_window(self)
         self.setWindowFlags(
-            self.windowFlags()
-            | Qt.Window
-            | Qt.WindowMinMaxButtonsHint
-            | Qt.WindowCloseButtonHint
+            self.windowFlags() | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
         )
         self.resize(940, 680)
         self.setMinimumSize(640, 480)
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(6)
 
         self.profile_widget = QuantitativeProfileWidget(parent=self)
@@ -3243,7 +3219,7 @@ class _MosaicGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.setBackgroundBrush(QBrush(QColor("#11141a")))
+        self.setBackgroundBrush(QBrush(QColor(COLOR_WELL_BG)))
         self.setFrameShape(QFrame.NoFrame)
         self._press_pos: Optional[QPoint] = None
 
@@ -3301,6 +3277,12 @@ class IRISGridDialog(QDialog):
         gallery: SpatialPatchGalleryWidget,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the IRIS Grid spatial patch mosaic dialog.
+
+        Args:
+            gallery: Backing ``SpatialPatchGalleryWidget`` providing cell rows and settings.
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self._gallery = gallery
         self._grid_rows: int = max(2, int(gallery._grid_rows))
@@ -3314,11 +3296,9 @@ class IRISGridDialog(QDialog):
         self._tile_has_fov: Dict[int, bool] = {}
 
         self.setWindowTitle("IRIS Grid - Spatial Patch Mosaic")
+        configure_independent_window(self)
         self.setWindowFlags(
-            self.windowFlags()
-            | Qt.Window
-            | Qt.WindowMinMaxButtonsHint
-            | Qt.WindowCloseButtonHint
+            self.windowFlags() | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
         )
         self.resize(1280, 860)
         self.setMinimumSize(820, 560)
@@ -3329,7 +3309,7 @@ class IRISGridDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 10)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(6)
 
         ctrl_card, ctrl_lyt = create_section_card(margins=(10, 6, 10, 6), spacing=5)
@@ -3356,7 +3336,7 @@ class IRISGridDialog(QDialog):
         row1.addWidget(self.spin_radius)
 
         self.btn_prev = QPushButton("Prev")
-        self.btn_prev.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_prev.setStyleSheet(BUTTON_SECONDARY)
         self.btn_prev.clicked.connect(self._on_prev_page)
         row1.addWidget(self.btn_prev)
 
@@ -3365,27 +3345,27 @@ class IRISGridDialog(QDialog):
         row1.addWidget(self.lbl_page)
 
         self.btn_next = QPushButton("Next")
-        self.btn_next.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_next.setStyleSheet(BUTTON_SECONDARY)
         self.btn_next.clicked.connect(self._on_next_page)
         row1.addWidget(self.btn_next)
 
         self.btn_fit_grid = QPushButton("Fit Grid")
-        self.btn_fit_grid.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_fit_grid.setStyleSheet(BUTTON_SECONDARY)
         self.btn_fit_grid.clicked.connect(self.fit_grid)
         row1.addWidget(self.btn_fit_grid)
 
         self.btn_zoom_reset = QPushButton("1:1")
-        self.btn_zoom_reset.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_zoom_reset.setStyleSheet(BUTTON_SECONDARY)
         self.btn_zoom_reset.clicked.connect(self.zoom_reset)
         row1.addWidget(self.btn_zoom_reset)
 
         self.btn_zoom_in = QPushButton("Zoom +")
-        self.btn_zoom_in.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_zoom_in.setStyleSheet(BUTTON_SECONDARY)
         self.btn_zoom_in.clicked.connect(self.zoom_in)
         row1.addWidget(self.btn_zoom_in)
 
         self.btn_zoom_out = QPushButton("Zoom -")
-        self.btn_zoom_out.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_zoom_out.setStyleSheet(BUTTON_SECONDARY)
         self.btn_zoom_out.clicked.connect(self.zoom_out)
         row1.addWidget(self.btn_zoom_out)
         ctrl_lyt.addLayout(row1)
@@ -3410,7 +3390,7 @@ class IRISGridDialog(QDialog):
         self._channels_menu.localContrastToggled.connect(self._on_local_contrast_toggled)
 
         self.btn_channels_menu = QPushButton("Channels (0/0) \u25be")
-        self.btn_channels_menu.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_channels_menu.setStyleSheet(BUTTON_SECONDARY)
         self.btn_channels_menu.clicked.connect(
             lambda: self._channels_menu.popup_below(self.btn_channels_menu)
         )
@@ -3435,12 +3415,12 @@ class IRISGridDialog(QDialog):
         row2.addWidget(self.btn_neighbor_color)
 
         self.btn_link_folder = QPushButton("Link Folder")
-        self.btn_link_folder.setStyleSheet(_COMPACT_BTN_SECONDARY)
+        self.btn_link_folder.setStyleSheet(BUTTON_SECONDARY)
         self.btn_link_folder.clicked.connect(self._gallery._on_link_folder_clicked)
         row2.addWidget(self.btn_link_folder)
 
         self.btn_jump_canvas = QPushButton("Jump to Cell on IRIS Canvas")
-        self.btn_jump_canvas.setStyleSheet(_COMPACT_BTN_PRIMARY)
+        self.btn_jump_canvas.setStyleSheet(BUTTON_PRIMARY)
         self.btn_jump_canvas.clicked.connect(self._gallery._on_jump_clicked)
         row2.addWidget(self.btn_jump_canvas)
 
@@ -3448,7 +3428,7 @@ class IRISGridDialog(QDialog):
 
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet(
-            "color: #9AA4B2; font-size: 11px; background-color: transparent;"
+            f"color: {COLOR_MUTED}; font-size: 11px; background-color: transparent;"
         )
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setVisible(False)
@@ -3508,43 +3488,55 @@ class IRISGridDialog(QDialog):
         root.addWidget(self.adjudication_bar)
         self.refresh_adjudication_bar()
 
-    # ------------------------------------------------------------------ Public View Controls
+    # Public View Controls
 
     def grid_dimensions(self) -> Tuple[int, int]:
+        """Return ``(rows, cols)`` of the current mosaic layout."""
         return (self._grid_rows, self._grid_cols)
 
     def rendered_patch_count(self) -> int:
+        """Return the number of rendered cell patch cards in the scene."""
         return len(self._tile_cards)
 
     def fit_grid(self) -> None:
+        """Fit the full mosaic scene rectangle cleanly inside the viewport."""
         rect = self.scene.sceneRect()
         if rect.isValid() and rect.width() > 0.0 and rect.height() > 0.0:
             self.view.resetTransform()
             self.view.fitInView(rect, Qt.KeepAspectRatio)
 
     def zoom_reset(self) -> None:
+        """Reset viewport zoom and pan transform to 1:1."""
         self.view.resetTransform()
 
     def zoom_in(self) -> None:
+        """Zoom the mosaic viewport in by 25%."""
         self.view.scale_by(1.25)
 
     def zoom_out(self) -> None:
+        """Zoom the mosaic viewport out by 20%."""
         self.view.scale_by(1.0 / 1.25)
 
     def set_status(self, msg: str, ok: bool = True) -> None:
+        """Display non-blocking status feedback, hiding the label when empty.
+
+        Args:
+            msg: Status message text.
+            ok: Whether the message denotes a successful operation.
+        """
         cleaned = str(msg or "").strip()
         if not cleaned:
             self.lbl_status.clear()
             self.lbl_status.setVisible(False)
             return
-        color = "#81C784" if ok else "#EF9A9A"
+        color = CONFIDENCE_HIGH_COLOR if ok else COLOR_DANGER
         self.lbl_status.setStyleSheet(
             f"color: {color}; font-size: 11px; font-weight: bold; background-color: transparent;"
         )
         self.lbl_status.setText(cleaned)
         self.lbl_status.setVisible(True)
 
-    # ------------------------------------------------------------------ Sync & Rendering
+    # Sync & Rendering
 
     def sync_from_gallery(self, *, fit_view: bool = False) -> None:
         """Synchronize grid, display controls, channels, selection, and mosaic scene from parent."""
@@ -3677,7 +3669,7 @@ class IRISGridDialog(QDialog):
 
             hdr_item = QGraphicsSimpleTextItem(hdr_elided, card)
             hdr_item.setFont(hdr_font)
-            hdr_item.setBrush(QBrush(QColor("#E0E0E0")))
+            hdr_item.setBrush(QBrush(QColor(COLOR_TEXT_HEADER)))
             hdr_item.setPos(7.0, 5.0)
             hdr_item.setData(0, g_idx)
 
@@ -3715,14 +3707,14 @@ class IRISGridDialog(QDialog):
                     float(self.TILE_PX),
                     card,
                 )
-                bg_box.setBrush(QBrush(QColor("#11141a")))
+                bg_box.setBrush(QBrush(QColor(COLOR_WELL_BG)))
                 bg_box.setPen(QPen(Qt.NoPen))
                 bg_box.setData(0, g_idx)
 
                 msg_item = QGraphicsTextItem(
                     f"FOV unavailable\n({sample_str})\nLink Folder to view", card
                 )
-                msg_item.setDefaultTextColor(QColor("#9AA4B2"))
+                msg_item.setDefaultTextColor(QColor(COLOR_MUTED))
                 msg_item.setTextWidth(float(self.TILE_PX - 16))
                 msg_item.setPos(float(self.CARD_PAD + 8), float(self.HEADER_H + self.TILE_PX * 0.34))
                 msg_item.setData(0, g_idx)
@@ -3810,8 +3802,8 @@ class IRISGridDialog(QDialog):
     def refresh_selection_ui(self) -> None:
         """Update mosaic tile selection highlights, canvas jump state, and adjudication bar."""
         selected_set = set(self._gallery._selected_global_indices)
-        sel_pen = QPen(QColor("#00E5FF"), 2.5)
-        unsel_pen = QPen(QColor("#3c4352"), 1.0)
+        sel_pen = QPen(QColor(COLOR_INFO), 2.5)
+        unsel_pen = QPen(QColor(COLOR_CARD_BORDER), 1.0)
         sel_brush = QBrush(QColor("#212c3c"))
         unsel_brush = QBrush(QColor("#1b1f27"))
 
@@ -3864,7 +3856,7 @@ class IRISGridDialog(QDialog):
         if cand and not self.combo_phenotype.hasFocus():
             self.combo_phenotype.setCurrentText(cand)
 
-    # ------------------------------------------------------------------ Interactive Handlers
+    # Interactive Handlers
 
     def _on_scene_tile_clicked(self, g_idx: int, modifiers: Any) -> None:
         self._gallery._apply_global_selection(g_idx, modifiers)

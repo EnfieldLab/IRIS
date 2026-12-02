@@ -1,24 +1,15 @@
-"""
-Nimbus Paper Reproduction Benchmark Script
-==========================================
-Reproduces Nimbus zero-shot marker positivity classification and downstream
-cell clustering on the Pan-Multiplex-Gold-Standard benchmark:
+"""Nimbus Paper Reproduction Benchmark Script.
 
-    Rumberger, J. L. et al., "Automated classification of cellular expression
-    in multiplexed imaging data with Nimbus", Nature Methods 22, 2161-2170
-    (2025), bioRxiv DOI: 10.1101/2024.06.02.597062.
-
-Evaluates pretrained ``V1.pt`` predictions against expert proofread ground
-truth (0 = negative, 1 = positive; 2/3 = ambiguous excluded as in paper
-``figure_4_.ipynb``) and computes overall, per-dataset, and per-marker
-AUROC, AUPRC, F1, precision, recall, specificity, and downstream cluster
-metrics.
+Reproduces Rumberger et al. (Nature Methods 2025) on Pan-Multiplex-Gold-Standard:
+- Evaluates pretrained ``V1.pt`` marker positivity against proofread ground truth (excluding ambiguous 2/3 labels).
+- Computes overall, per-dataset, and per-marker AUROC, AUPRC, F1, precision, recall, specificity, and cluster metrics.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -44,7 +35,15 @@ from iris_phenotyper.nimbus.pipeline import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BENCHMARK_ROOT = Path("/Users/wwu/Documents/IRIS_Benchmarks/nimbus")
+def _default_benchmark_root() -> Path:
+    """Resolve the Nimbus benchmark root via env var or sibling IRIS_Benchmarks."""
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "nimbus"
+    return Path(__file__).resolve().parents[4] / "IRIS_Benchmarks" / "nimbus"
+
+
+DEFAULT_BENCHMARK_ROOT = _default_benchmark_root()
 DEFAULT_DATA_DIR = DEFAULT_BENCHMARK_ROOT / "data" / "gold_standard_labelled"
 DEFAULT_RESULTS_DIR = DEFAULT_BENCHMARK_ROOT / "results"
 DEFAULT_CHECKPOINT = DEFAULT_BENCHMARK_ROOT / "checkpoints" / "V1.pt"
@@ -471,6 +470,7 @@ def run_benchmark(
 
 
 def main() -> None:
+    """CLI entrypoint for reproducing Nimbus on the Pan-Multiplex benchmark."""
     parser = argparse.ArgumentParser(description="Reproduce Nimbus on Pan-Multiplex-Gold-Standard")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)

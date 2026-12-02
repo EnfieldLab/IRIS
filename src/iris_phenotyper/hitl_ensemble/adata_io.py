@@ -1,6 +1,5 @@
-"""
-AnnData Cohort Storage & View Extraction
-========================================
+"""AnnData Cohort Storage & View Extraction.
+
 Panel-agnostic AnnData (``.h5ad``) cohort serialization, Stage 1 / Stage 3
 state updates, and flat DataFrame view extraction for HITL phenotyping.
 """

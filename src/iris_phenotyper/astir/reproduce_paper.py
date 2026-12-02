@@ -1,25 +1,17 @@
-"""
-ASTIR Paper Reproduction & Benchmark Evaluation
-==============================================
-Reproduces the CamLab ASTIR vignette and Basel IMC benchmark on
-``basel_22k_subset.h5ad`` using both the official ``camlab-bioml/astir``
-package (via ``iris_astir``) and IRIS's modernized PyTorch 2.x/NumPy 2.x
-``ASTIRPhenotyper``.
+"""ASTIR Paper Reproduction & Benchmark Evaluation.
 
-Evaluates:
-1. Official ``astir`` vs IRIS ``ASTIRPhenotyper`` concordance (F1, Cohen's kappa,
-   posterior probability Pearson r, and cell-type proportion agreement).
-2. Published ``Astir-Vignette`` notebook proportions on ``basel_22k_subset.h5ad``.
-3. Concordance against Jackson et al. (2020) ground-truth IMC annotations
-   from ``astir-manuscript`` (Zenodo ``10.5281/zenodo.5156034``).
-4. Posterior confidence calibration and canonical marker enrichment.
+Reproduces CamLab ASTIR vignette and Basel IMC benchmarks on ``basel_22k_subset.h5ad``:
+- Official ``camlab-bioml/astir`` vs IRIS ``ASTIRPhenotyper`` concordance (F1, Cohen's kappa, posterior correlation).
+- Published ``Astir-Vignette`` cell-type proportions on ``basel_22k_subset.h5ad``.
+- Concordance against Jackson et al. (2020) ground-truth IMC annotations (Zenodo ``10.5281/zenodo.5156034``).
+- Posterior confidence calibration and canonical marker enrichment.
 """
 from __future__ import annotations
 
 import os
 import sys
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -35,8 +27,17 @@ import pandas as pd
 import yaml
 from scipy import stats
 
-DEFAULT_BENCHMARK_DIR = Path("/Users/wwu/Documents/IRIS_Benchmarks/astir")
-DEFAULT_OFFICIAL_PYTHON = Path("/Users/wwu/.conda/envs/iris_astir/bin/python")
+
+def _default_benchmark_dir() -> Path:
+    """Resolve the ASTIR benchmark root via env var or sibling IRIS_Benchmarks."""
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "astir"
+    return Path(__file__).resolve().parents[4] / "IRIS_Benchmarks" / "astir"
+
+
+DEFAULT_BENCHMARK_DIR = _default_benchmark_dir()
+DEFAULT_OFFICIAL_PYTHON = Path(os.environ.get("IRIS_ASTIR_PYTHON", sys.executable))
 
 # Cell counts recorded in camlab-bioml/Astir-Vignette/astir_tutorial.ipynb (Cell 16, threshold=0.7)
 VIGNETTE_PUBLISHED_COUNTS_T07: Dict[str, int] = {
@@ -278,7 +279,21 @@ def run_reproduction(
     delta_loss: float = 1e-3,
     random_seed: int = 1234,
 ) -> Dict[str, Any]:
-    """Run full ASTIR reproduction on ``basel_22k_subset.h5ad`` and write artifacts."""
+    """Run full ASTIR reproduction on ``basel_22k_subset.h5ad`` and write artifacts.
+
+    Args:
+        benchmark_dir: Benchmark root containing ``data/`` and ``results/``.
+        official_python: Python executable used for the official ``astir`` reference.
+        max_epochs: Maximum variational-inference epochs.
+        learning_rate: Adam learning rate.
+        n_init: Number of random restarts for initialization.
+        n_init_epochs: Epochs per initialization restart.
+        delta_loss: Early-stopping loss convergence tolerance.
+        random_seed: Random seed for reproducible training and splits.
+
+    Returns:
+        Summary dictionary of concordance, vignette correlation, and evaluation metrics.
+    """
     import anndata
 
     from iris_phenotyper.astir.adapter import ASTIRPhenotyper
@@ -303,7 +318,7 @@ def run_reproduction(
     with marker_yaml.open("r", encoding="utf-8") as fh:
         marker_cfg = yaml.safe_load(fh)
 
-    # 1. Official camlab-bioml/astir reference run
+    # Official camlab-bioml/astir reference run
     official_probs, official_meta = _ensure_official_predictions(
         h5ad_path,
         marker_yaml,
@@ -317,7 +332,7 @@ def run_reproduction(
         random_seed=random_seed,
     )
 
-    # 2. IRIS ASTIRPhenotyper run (PyTorch 2.x / NumPy 2.x native VI)
+    # IRIS ASTIRPhenotyper run (PyTorch 2.x / NumPy 2.x native VI)
     model = ASTIRPhenotyper(
         marker_config=marker_yaml,
         max_epochs=max_epochs,
@@ -367,7 +382,7 @@ def run_reproduction(
     state_df = model.pipeline.get_cellstates()
     state_df.to_csv(results_dir / "basel_22k_cellstate_scores.csv")
 
-    # 3. Canonical marker enrichment & calibration
+    # Canonical marker enrichment & calibration
     x_arr = ad.X.toarray() if hasattr(ad.X, "toarray") else np.asarray(ad.X)
     expr_full = pd.DataFrame(x_arr, index=cell_ids, columns=list(ad.var_names))
     enrichment_df = _compute_marker_enrichment(
@@ -377,7 +392,7 @@ def run_reproduction(
     )
     enrichment_df.to_csv(results_dir / "basel_22k_marker_enrichment.csv", index=False)
 
-    # 4. Compare IRIS vs Official camlab-bioml/astir & Astir-Vignette
+    # Compare IRIS vs Official camlab-bioml/astir & Astir-Vignette
     iris_counts_t07 = {str(k): int(v) for k, v in res_t07.labels.value_counts().items()}
     iris_counts_t05 = {str(k): int(v) for k, v in res_t05.labels.value_counts().items()}
 
@@ -454,7 +469,7 @@ def run_reproduction(
     iris_vec = np.array([iris_counts_t07.get(c, 0) for c in all_cats], dtype=float)
     proportion_corr = float(np.corrcoef(vig_vec, iris_vec)[0, 1])
 
-    # 5. Ground-truth evaluation against Jackson et al. (2020)
+    # Ground-truth evaluation against Jackson et al. (2020)
     gt_results: Dict[str, Any] = {}
     calibration_bins: List[Dict[str, Any]] = []
     report_sections: List[str] = []
@@ -477,7 +492,7 @@ def run_reproduction(
         iris_coarse_t05 = pd.Series(res_t05.labels.to_numpy(dtype=str)).map(rev_coarse).fillna("Unclear")
         iris_lineage_t05 = pd.Series(res_t05.labels.to_numpy(dtype=str)).map(CLASS_LINEAGE_MAP).fillna("Unclear")
 
-        # 5a. Non-Unclear structural cell types (Epithelial/Stromal/Endothelial/Macrophage/Lymphocyte)
+        # Non-Unclear structural cell types (Epithelial/Stromal/Endothelial/Macrophage/Lymphocyte)
         valid_mask = gt_coarse.to_numpy(dtype=object) != "Unclear"
         assigned_mask_iris = valid_mask & (iris_coarse_t05.to_numpy(dtype=object) != "Unclear")
 
@@ -490,7 +505,7 @@ def run_reproduction(
             iris_coarse_t05.to_numpy(dtype=str)[assigned_mask_iris],
         )
 
-        # 5b. 4-class major lineage across all 22,717 cells (Tumor/Stroma/Immune/Vessel)
+        # 4-class major lineage across all 22,717 cells (Tumor/Stroma/Immune/Vessel)
         assigned_lineage_mask = iris_lineage_t05.to_numpy(dtype=object) != "Unclear"
         eval_lineage_all = evaluate_predictions(
             gt_class.to_numpy(dtype=str),
@@ -745,6 +760,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
+    """CLI entrypoint for reproducing ASTIR paper benchmarks."""
     args = _parse_args(argv)
     if args.official_only:
         h5ad = args.h5ad or (args.benchmark_dir / "data" / "basel_22k_subset.h5ad")

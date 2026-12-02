@@ -1,10 +1,8 @@
 """Canvas-native Napari patch-grid projection controller for HITL phenotyping.
 
-Projects paginated multi-cell mosaics (``Selected Cluster``) or single-cell multi-channel
-splits (``Marker Split``) directly onto the main IRIS Napari canvas while preserving raw
-unscaled intensities, two-way channel parameter sync with ``ViewerLegendWidget`` / Napari
-Layer Controls, ``CanvasLegendOverlay`` consistency, dual nuclear/cytoplasm contour styles,
-floating review HUD, click-to-paint outlier mode, and right-click tile context menus.
+- Projects paginated multi-cell mosaics or single-cell channel splits onto the main Napari canvas.
+- Syncs raw intensity contrast, colormaps, and contours bidirectionally with ``ViewerLegendWidget``.
+- Provides floating review HUD, outlier painting, and right-click cell inspection menus.
 """
 from __future__ import annotations
 
@@ -30,7 +28,22 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from iris_common.widgets.theme import DEFAULT_MARKER_COLORS
+from iris_common.widgets.theme import (
+    BUTTON_CTA,
+    BUTTON_DANGER,
+    BUTTON_SECONDARY,
+    BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_CTA,
+    COLOR_INPUT_BG,
+    COLOR_INPUT_BORDER,
+    COLOR_STUDIO,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    CONFIDENCE_HIGH_COLOR,
+    DEFAULT_MARKER_COLORS,
+)
 from iris_viewer.core.layers import get_layer_base_name, get_layer_sample_name, get_layer_type
 from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
     _extract_first_finite,
@@ -54,70 +67,47 @@ CONTOUR_LINE_STYLES: Tuple[str, ...] = ("Solid", "Dashed", "Dotted", "Hidden")
 _DEFAULT_VISIBLE_MARKERS = frozenset(
     {"DAPI", "HOECHST", "HOECHST33342", "CK", "PANCK", "ASMA", "SMA", "CD45"}
 )
-_PAINTED_FRAME_HEX = "#66BB6A"
+_PAINTED_FRAME_HEX = CONFIDENCE_HIGH_COLOR
 _ACTIVE_FRAME_HEX = "#FFFFFF"
-_MULTI_FRAME_HEX = "#FFD54F"
-_INACTIVE_FRAME_HEX = "#3c4352"
+_MULTI_FRAME_HEX = COLOR_WARNING
+_INACTIVE_FRAME_HEX = COLOR_CARD_BORDER
 _TOP2_TOKEN_RE = re.compile(r"([^()]+?)\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*(%?)\s*\)")
 _CLUSTER_ID_PREFIX_RE = re.compile(r"^(?:Bio|MC)-", re.IGNORECASE)
 
 _HUD_FRAME_QSS = (
     "QFrame#CanvasPatchReviewHUD { "
-    "background-color: rgba(20, 23, 30, 234); "
-    "border: 1px solid #4A5568; "
+    "background-color: rgba(20, 22, 29, 234); "
+    f"border: 1px solid {COLOR_CARD_BORDER}; "
     "border-radius: 8px; "
     "} "
     "QFrame#CanvasPatchReviewHUD QLabel { "
-    "color: #E8ECF2; font-size: 11px; font-weight: bold; "
+    f"color: {COLOR_TEXT_HEADER}; font-size: 11px; font-weight: bold; "
     "background-color: transparent; "
     "} "
     "QFrame#CanvasPatchReviewHUD QCheckBox { "
-    "color: #DCE3ED; font-size: 11px; spacing: 4px; "
+    f"color: {COLOR_TEXT_HEADER}; font-size: 11px; spacing: 4px; "
     "background-color: transparent; "
     "} "
     "QFrame#CanvasPatchReviewHUD QComboBox { "
-    "background-color: #262C38; color: #FFFFFF; "
-    "border: 1px solid #4B5566; border-radius: 4px; "
+    f"background-color: {COLOR_INPUT_BG}; color: #FFFFFF; "
+    f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 4px; "
     "padding: 2px 6px; font-size: 11px; min-height: 22px; "
     "}"
 )
-_HUD_BTN_QSS = (
-    "QPushButton { background-color: #2B3240; color: #E8ECF2; font-weight: bold; "
-    "border: 1px solid #454F61; border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3A4356; } "
-    "QPushButton:disabled { background-color: #222733; color: #707888; border-color: #323946; }"
-)
-_HUD_BTN_CTA_QSS = (
-    "QPushButton { background-color: #2E7D32; color: #FFFFFF; font-weight: bold; "
-    "border: 1px solid #43A047; border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #388E3C; } "
-    "QPushButton:disabled { background-color: #233326; color: #7C8D7E; border-color: #324635; }"
-)
-_HUD_BTN_PRIMARY_QSS = (
-    "QPushButton { background-color: #2D5F8B; color: #FFFFFF; font-weight: bold; "
-    "border: 1px solid #4B82B5; border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D75A8; } "
-    "QPushButton:disabled { background-color: #222C38; color: #758599; border-color: #313E4D; }"
-)
-_HUD_BTN_DANGER_QSS = (
-    "QPushButton { background-color: #8E2424; color: #FFFFFF; font-weight: bold; "
-    "border: 1px solid #C62828; border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #B71C1C; } "
-    "QPushButton:disabled { background-color: #382222; color: #9A7878; border-color: #4D2E2E; }"
-)
 _HUD_BTN_PAINT_QSS = (
-    "QPushButton { background-color: #2B3240; color: #DCE3ED; font-weight: bold; "
-    "border: 1px solid #454F61; border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3A4356; } "
-    "QPushButton:checked { background-color: #2E6B38; color: #FFFFFF; "
-    "border: 1px solid #66BB6A; }"
+    f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+    f"font-weight: bold; border: 1px solid {COLOR_CARD_BORDER}; "
+    "border-radius: 4px; padding: 5px 10px; font-size: 11px; } "
+    "QPushButton:hover { background-color: #343A48; color: #FFFFFF; } "
+    f"QPushButton:checked {{ background-color: {COLOR_CTA}; color: #FFFFFF; "
+    f"border: 1px solid {CONFIDENCE_HIGH_COLOR}; }}"
 )
 _CTX_MENU_QSS = (
-    "QMenu { background-color: #1F232B; color: #E8ECF2; border: 1px solid #4B5364; "
-    "border-radius: 6px; padding: 4px; font-size: 11px; } "
+    f"QMenu {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; "
+    f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 6px; padding: 4px; font-size: 11px; }} "
     "QMenu::item { padding: 5px 14px; border-radius: 4px; } "
-    "QMenu::item:selected { background-color: #2D5F8B; color: #FFFFFF; } "
-    "QMenu::separator { height: 1px; background-color: #3A4252; margin: 4px 8px; }"
+    f"QMenu::item:selected {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; }} "
+    f"QMenu::separator {{ height: 1px; background-color: {COLOR_CARD_BORDER}; margin: 4px 8px; }}"
 )
 
 
@@ -400,19 +390,19 @@ class CanvasPatchReviewHUD(QFrame):
         row1.addWidget(self.lbl_hud_target, 1)
 
         self.btn_hud_prev = QPushButton("< Prev")
-        self.btn_hud_prev.setStyleSheet(_HUD_BTN_QSS)
+        self.btn_hud_prev.setStyleSheet(BUTTON_SECONDARY)
         self.btn_hud_prev.setMinimumHeight(24)
         self.btn_hud_prev.clicked.connect(lambda: self.actionRequested.emit("prev", {}))
         row1.addWidget(self.btn_hud_prev)
 
         self.btn_hud_next = QPushButton("Next >")
-        self.btn_hud_next.setStyleSheet(_HUD_BTN_QSS)
+        self.btn_hud_next.setStyleSheet(BUTTON_SECONDARY)
         self.btn_hud_next.setMinimumHeight(24)
         self.btn_hud_next.clicked.connect(lambda: self.actionRequested.emit("next", {}))
         row1.addWidget(self.btn_hud_next)
 
         self.btn_hud_fit = QPushButton("Fit")
-        self.btn_hud_fit.setStyleSheet(_HUD_BTN_QSS)
+        self.btn_hud_fit.setStyleSheet(BUTTON_SECONDARY)
         self.btn_hud_fit.setMinimumHeight(24)
         self.btn_hud_fit.setToolTip("Fit canvas camera to current patch grid")
         self.btn_hud_fit.clicked.connect(lambda: self.actionRequested.emit("fit", {}))
@@ -426,7 +416,7 @@ class CanvasPatchReviewHUD(QFrame):
         row1.addWidget(self.chk_hud_auto_channels)
 
         self.btn_hud_focus_channels = QPushButton("Focus")
-        self.btn_hud_focus_channels.setStyleSheet(_HUD_BTN_PRIMARY_QSS)
+        self.btn_hud_focus_channels.setStyleSheet(BUTTON_STUDIO)
         self.btn_hud_focus_channels.setMinimumHeight(24)
         self.btn_hud_focus_channels.setToolTip("Show nuclear + cluster-defining channels")
         self.btn_hud_focus_channels.clicked.connect(
@@ -435,7 +425,7 @@ class CanvasPatchReviewHUD(QFrame):
         row1.addWidget(self.btn_hud_focus_channels)
 
         self.btn_hud_exit = QPushButton("Exit Grid")
-        self.btn_hud_exit.setStyleSheet(_HUD_BTN_DANGER_QSS)
+        self.btn_hud_exit.setStyleSheet(BUTTON_DANGER)
         self.btn_hud_exit.setMinimumHeight(24)
         self.btn_hud_exit.clicked.connect(lambda: self.actionRequested.emit("exit", {}))
         row1.addWidget(self.btn_hud_exit)
@@ -448,7 +438,7 @@ class CanvasPatchReviewHUD(QFrame):
         row2.setSpacing(4)
 
         self.btn_hud_accept = QPushButton("Accept")
-        self.btn_hud_accept.setStyleSheet(_HUD_BTN_CTA_QSS)
+        self.btn_hud_accept.setStyleSheet(BUTTON_CTA)
         self.btn_hud_accept.setMinimumHeight(24)
         self.btn_hud_accept.clicked.connect(
             lambda: self.actionRequested.emit("accept_cluster", {})
@@ -456,7 +446,7 @@ class CanvasPatchReviewHUD(QFrame):
         row2.addWidget(self.btn_hud_accept)
 
         self.btn_hud_runner_up = QPushButton("Runner-Up")
-        self.btn_hud_runner_up.setStyleSheet(_HUD_BTN_PRIMARY_QSS)
+        self.btn_hud_runner_up.setStyleSheet(BUTTON_STUDIO)
         self.btn_hud_runner_up.setMinimumHeight(24)
         self.btn_hud_runner_up.clicked.connect(
             lambda: self.actionRequested.emit("runner_up_cluster", {})
@@ -464,7 +454,7 @@ class CanvasPatchReviewHUD(QFrame):
         row2.addWidget(self.btn_hud_runner_up)
 
         self.btn_hud_unassigned = QPushButton("Unassigned")
-        self.btn_hud_unassigned.setStyleSheet(_HUD_BTN_DANGER_QSS)
+        self.btn_hud_unassigned.setStyleSheet(BUTTON_DANGER)
         self.btn_hud_unassigned.setMinimumHeight(24)
         self.btn_hud_unassigned.clicked.connect(
             lambda: self.actionRequested.emit("unassigned_cluster", {})
@@ -478,7 +468,7 @@ class CanvasPatchReviewHUD(QFrame):
         row2.addWidget(self.combo_hud_phenotype, 1)
 
         self.btn_hud_assign = QPushButton("Assign")
-        self.btn_hud_assign.setStyleSheet(_HUD_BTN_PRIMARY_QSS)
+        self.btn_hud_assign.setStyleSheet(BUTTON_STUDIO)
         self.btn_hud_assign.setMinimumHeight(24)
         self.btn_hud_assign.clicked.connect(self._on_assign_clicked)
         row2.addWidget(self.btn_hud_assign)
@@ -493,7 +483,7 @@ class CanvasPatchReviewHUD(QFrame):
         row2.addWidget(self.btn_hud_paint)
 
         self.btn_hud_retrain = QPushButton("Retrain (0)")
-        self.btn_hud_retrain.setStyleSheet(_HUD_BTN_QSS)
+        self.btn_hud_retrain.setStyleSheet(BUTTON_SECONDARY)
         self.btn_hud_retrain.setMinimumHeight(24)
         self.btn_hud_retrain.clicked.connect(lambda: self.actionRequested.emit("retrain", {}))
         row2.addWidget(self.btn_hud_retrain)
@@ -534,6 +524,15 @@ class CanvasPatchReviewHUD(QFrame):
             self.hide()
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
+        """Keep the HUD anchored over the Napari canvas across resize and show events.
+
+        Args:
+            watched: Monitored Qt object.
+            event: Dispatched Qt event.
+
+        Returns:
+            Result of ``QFrame.eventFilter(watched, event)``.
+        """
         if (
             watched is self._canvas_native
             and event is not None
@@ -825,7 +824,7 @@ class CanvasPatchGridController(QObject):
             self.provider = DiskBackedFOVPatchProvider(host_panel=host_panel)
         return self.provider
 
-    # ------------------------------------------------------------------ HUD & Review Actions
+    # HUD & Review Actions
 
     @staticmethod
     def _resolve_canvas_native(viewer: Any) -> Optional[QWidget]:
@@ -941,7 +940,7 @@ class CanvasPatchGridController(QObject):
             except RuntimeError:
                 self.hud = None
 
-    # ------------------------------------------------------------------ Tile Headers & Formatting
+    # Tile Headers & Formatting
 
     @staticmethod
     def _parse_top2_badge(row: Mapping[str, Any]) -> str:
@@ -1017,7 +1016,7 @@ class CanvasPatchGridController(QObject):
                 return f"{cluster_id}: {badge}"
         return badge
 
-    # ------------------------------------------------------------------ Live Contour Styling
+    # Live Contour Styling
 
     def _build_styled_contour_paths(self) -> Tuple[List[np.ndarray], List[np.ndarray]]:
         """Build styled target and neighbor path lists from raw compartment polylines."""
@@ -1159,7 +1158,7 @@ class CanvasPatchGridController(QObject):
             except Exception:
                 pass
 
-    # ------------------------------------------------------------------ Camera Fit
+    # Camera Fit
 
     def fit_to_grid(self) -> bool:
         """Center and zoom the Napari camera onto the projected patch mosaic."""
@@ -1214,7 +1213,7 @@ class CanvasPatchGridController(QObject):
         except Exception:
             return False
 
-    # ------------------------------------------------------------------ Snapshot & Restore
+    # Snapshot & Restore
 
     @staticmethod
     def _read_layer_params(lyr: Any, fallback_hex: str = "#FFFFFF") -> Dict[str, Any]:
@@ -1546,7 +1545,7 @@ class CanvasPatchGridController(QObject):
             elif hasattr(overlay, "_update_legend"):
                 overlay._update_legend()
 
-    # ------------------------------------------------------------------ Two-Way Channel Params API
+    # Two-Way Channel Params API
 
     def available_channels(self) -> List[str]:
         """Return ordered channel names currently registered on the patch grid."""
@@ -1962,7 +1961,7 @@ class CanvasPatchGridController(QObject):
             except Exception:
                 pass
 
-    # ------------------------------------------------------------------ Rendering Metadata
+    # Rendering Metadata
 
     def _resolve_marker_colormap_and_hex(
         self,
@@ -2116,7 +2115,7 @@ class CanvasPatchGridController(QObject):
                 out[m] = (0.0, 1.0)
         return out
 
-    # ------------------------------------------------------------------ Projection
+    # Projection
 
     def _resolve_markers_list(
         self,
@@ -2930,7 +2929,7 @@ class CanvasPatchGridController(QObject):
             except Exception:
                 return viewer.add_shapes(frame_rects, **common_kwargs)
 
-    # ------------------------------------------------------------------ Tile Selection
+    # Tile Selection
 
     def selected_tile_rows(self) -> List[Dict[str, Any]]:
         """Return shallow copies of row dicts for all currently selected tiles."""
@@ -3237,7 +3236,7 @@ class CanvasPatchGridController(QObject):
                 return self.select_tile_index(idx, toggle_multi=toggle_multi)
         return None
 
-    # ------------------------------------------------------------------ Exit
+    # Exit
 
     def exit_grid(self) -> bool:
         """Remove patch-grid layers and restore slide visibility while keeping synced channel params."""

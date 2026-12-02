@@ -1,11 +1,4 @@
-"""
-iris_viewer.widgets.segmentation_studio_dialog
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Interactive full-size QC window for inspecting multi-model segmentation
-disagreements, pairwise Dice/IoU matrices, zoomed hotspot patch contours,
-model flickering, active mask selection, and Figure Studio export.
-"""
+"""Interactive QC studio dialog for multi-model segmentation review and Figure Studio."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -45,10 +38,13 @@ from qtpy.QtWidgets import (
 from skimage.measure import find_contours
 
 from iris_common.widgets.theme import (
+    BUTTON_CTA,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_WELL_BG,
     DIALOG_DARK_THEME,
+    configure_independent_window,
     configure_tab_widget,
     create_section_card,
     style_section_header,
@@ -132,7 +128,7 @@ class SegmentationStudioDialog(QDialog):
 
         self.setWindowTitle("Segmentation Disagreement QC")
         self.resize(1380, 820)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         self._build_ui()
@@ -592,6 +588,9 @@ class SegmentationStudioDialog(QDialog):
         self.btn_draw_manual_cell.setMinimumHeight(28)
         self.btn_draw_manual_cell.setFocusPolicy(Qt.NoFocus)
         self.btn_draw_manual_cell.setAutoDefault(False)
+        self.btn_draw_manual_cell.setStyleSheet(
+            build_keep_button_stylesheet(MANUAL_CONTOUR_COLOR, active=False)
+        )
         self.btn_draw_manual_cell.setToolTip(
             "Draw manual cell contour(s) directly on the hotspot patch [D]"
         )
@@ -716,7 +715,7 @@ class SegmentationStudioDialog(QDialog):
         self.btn_extract_feat.clicked.connect(self._on_extract_features_clicked)
         f_btn_row.addWidget(self.btn_extract_feat)
         self.btn_export_feat = QPushButton("Export CSV")
-        self.btn_export_feat.setStyleSheet(BUTTON_PRIMARY)
+        self.btn_export_feat.setStyleSheet(BUTTON_CTA)
         self.btn_export_feat.clicked.connect(self._on_export_features_clicked)
         f_btn_row.addWidget(self.btn_export_feat)
         f_btn_row.addStretch(1)
@@ -823,7 +822,7 @@ class SegmentationStudioDialog(QDialog):
                 "QWidget { background-color: #1b1f27; border: 1px solid #4B5364; "
                 "border-radius: 4px; }"
                 if is_selected
-                else "QWidget { background-color: #1a1d24; border: 1px dashed #3c4352; "
+                else f"QWidget {{ background-color: {COLOR_WELL_BG}; border: 1px dashed #3c4352; "
                 "border-radius: 4px; }"
             )
             pl = QHBoxLayout(pill)

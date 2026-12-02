@@ -1,8 +1,7 @@
-"""
-IRIS-Viewer Feature Extraction Engine
+"""Single-cell morphological and multi-channel intensity feature extraction.
 
-Extracts per-cell morphological measurements and multi-channel fluorescence
-intensity statistics from segmented label masks and raw imaging stacks.
+- Extracts morphology via scikit-image ``regionprops_table``
+- Supports whole-cell, nuclear, cytoplasm, membrane, and N/C ratio compartments
 """
 from __future__ import annotations
 
@@ -13,6 +12,11 @@ import pandas as pd
 from skimage.measure import regionprops_table
 
 from iris_viewer.engine.artifact_qc import QC_ID_TO_CLASS
+
+
+def _has_positive_labels(mask: Optional[np.ndarray]) -> bool:
+    """Return True when *mask* contains at least one positive instance label."""
+    return mask is not None and bool(np.any(np.asarray(mask) > 0))
 
 MORPHOLOGY_FEATURES: Dict[str, str] = {
     "area": "Area (px²)",
@@ -182,25 +186,8 @@ def extract_cell_features(
 ) -> pd.DataFrame:
     """Extract single-cell morphology and multi-channel intensity statistics.
 
-    Args:
-        mask: (H, W) integer label mask of segmented nuclei/cells.
-        raw_image: Optional (C, H, W) multi-channel fluorescence imaging stack.
-        markers: List of channel names matching the C dimension of raw_image.
-        scale_factor: Physical resolution in micrometers per pixel (um/px).
-        selected_morphology: Subset of morphology metrics to compute.
-        selected_intensity: Subset of intensity metrics to compute.
-        cytoplasm_mask: Optional (H, W) integer label mask of whole cells.
-        compartments: Optional list from {"whole_cell", "nuclear", "cytoplasm",
-            "membrane", "nc_ratio"} requesting compartment-resolved features.
-        calibrated: Optional explicit calibration mode; when None, inferred from
-            ``scale_factor != 1.0``.
-        annotated_region_mask: Optional (H, W) integer region label mask matching
-            ``base_mask.shape`` for assigning ``Annotated_Region`` per cell.
-        region_id_to_name: Optional mapping of positive region IDs to class names.
-
-    Returns:
-        DataFrame containing one row per cell with spatial coordinates (Pos_X, Pos_Y),
-        object IDs (ObjectNumber), and requested feature columns.
+    - Promotes ``cytoplasm_mask`` to the primary mask when nuclear labels are empty
+    - Resolves requested compartments and computes un-infixed stats for base/whole_cell
     """
     raw_scale = float(scale_factor)
     is_cal = (raw_scale != 1.0) if calibrated is None else bool(calibrated)
@@ -208,11 +195,20 @@ def extract_cell_features(
     length_unit = "µm" if is_cal else "px"
     area_unit = "µm²" if is_cal else "px²"
 
-    if mask is None or np.max(mask) == 0:
+    has_nuc = _has_positive_labels(mask)
+    has_cyto_in = _has_positive_labels(cytoplasm_mask)
+    if not has_nuc and not has_cyto_in:
         empty_df = pd.DataFrame()
         empty_df.attrs["length_unit"] = length_unit
         empty_df.attrs["area_unit"] = area_unit
         return empty_df
+
+    if not has_nuc and has_cyto_in:
+        mask = np.asarray(cytoplasm_mask)
+        cytoplasm_mask = None
+        has_cyto = False
+    else:
+        has_cyto = has_cyto_in
 
     morph_keys = (
         list(MORPHOLOGY_FEATURES.keys())
@@ -225,17 +221,17 @@ def extract_cell_features(
         else [s for s in selected_intensity if s in INTENSITY_FEATURES]
     )
 
-    multi_compartment = cytoplasm_mask is not None or compartments is not None
-    if multi_compartment:
+    if compartments is not None:
+        active_compartments = set(compartments)
+        multi_compartment = len(active_compartments) > 0
+    else:
+        multi_compartment = cytoplasm_mask is not None
         active_compartments = (
             {"whole_cell", "nuclear", "cytoplasm", "membrane", "nc_ratio"}
-            if compartments is None
-            else set(compartments)
+            if multi_compartment
+            else set()
         )
-    else:
-        active_compartments = set()
 
-    has_cyto = cytoplasm_mask is not None and np.max(cytoplasm_mask) > 0
     whole_mask = np.where(cytoplasm_mask > 0, cytoplasm_mask, mask) if has_cyto else mask
     base_mask = (
         whole_mask
@@ -302,7 +298,9 @@ def extract_cell_features(
 
     # Per-channel intensity features
     if raw_image is not None and len(markers) > 0:
-        if len(intensity_stats) > 0:
+        if len(intensity_stats) > 0 and (
+            not multi_compartment or "whole_cell" in active_compartments
+        ):
             base_cols = _compute_compartment_intensities(
                 base_mask, raw_image, markers, intensity_stats, object_ids, infix=""
             )

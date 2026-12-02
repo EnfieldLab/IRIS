@@ -1,28 +1,9 @@
-"""
-Nimbus Inference & Downstream Clustering Pipeline
-=================================================
-Faithful reproduction of the Nimbus Residual U-Net marker-positivity classifier
-and downstream single-cell clustering pipeline:
+"""Nimbus Inference & Downstream Clustering Pipeline.
 
-Reference:
-    Rumberger, J. L. et al. "Automated classification of cellular expression in
-    multiplexed imaging data with Nimbus." Nature Methods 22, 2161-2170 (2025),
-    preprint bioRxiv DOI: 10.1101/2024.06.02.597062.
-    Upstream repository: https://github.com/angelolab/Nimbus-Inference
-
-Core algorithmic stages:
-1. Per-FOV foreground (> 0) quantile estimation (q = 0.999) averaged across
-   reference FOVs and normalized to [0, 1] (`prepare_normalization_dict`).
-2. 2-channel input construction: `[normalized_marker_image, binary_interior_mask]`
-   where inner segmentation boundaries are zeroed out (`find_boundaries(..., mode="inner")`)
-   to separate adjacent cells.
-3. Magnification scaling to the pretrained 10x model reference scale, optional
-   6-view test-time augmentation (4 rotations + 2 flips), and shift-equivariant
-   valid-padded tile-and-stitch inference for large FOVs.
-4. Per-cell probability aggregation via `regionprops_table` mean intensity over
-   each `ObjectNumber` instance mask in [0, 1].
-5. Downstream cell-type calling via marker-panel rules or two-stage prototype +
-   hierarchical consensus clustering on z-scored/capped positivity vectors.
+PyTorch Residual U-Net marker-positivity and clustering pipeline (Rumberger et al., Nature Methods 2025):
+- Estimates per-FOV foreground quantile normalization (q = 0.999) and builds 2-channel interior mask inputs.
+- Runs 10x scale-normalized tile-and-stitch inference with optional 6-view test-time augmentation.
+- Aggregates per-cell marker probabilities via ``regionprops_table`` and assigns types via panel rules or consensus clustering.
 """
 from __future__ import annotations
 
@@ -45,7 +26,7 @@ from typing import (
     Union,
 )
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -68,12 +49,29 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+def _build_default_cache_candidates() -> Tuple[Path, ...]:
+    """Return checkpoint search directories from env overrides, relative paths, and user cache."""
+    candidates: List[Path] = []
+    env_ckpt = os.environ.get("IRIS_NIMBUS_CHECKPOINT", "").strip()
+    if env_ckpt:
+        ckpt_p = Path(env_ckpt).expanduser()
+        candidates.append(ckpt_p if ckpt_p.is_dir() else ckpt_p.parent)
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser() / "nimbus" / "checkpoints")
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "iris" / "nimbus")
+    for parent in Path(__file__).resolve().parents[:5]:
+        candidates.append(parent / "IRIS_Benchmarks" / "nimbus" / "checkpoints")
+    candidates.append(Path.home() / ".cache" / "iris" / "nimbus")
+    return tuple(candidates)
+
+
 DEFAULT_HF_REPO: str = "JLrumberger/Nimbus-Inference"
 DEFAULT_HF_CHECKPOINT: str = "V1.pt"
-_DEFAULT_CACHE_CANDIDATES: Tuple[Path, ...] = (
-    Path("/Users/wwu/Documents/IRIS_Benchmarks/nimbus/checkpoints"),
-    Path.home() / ".cache" / "iris" / "nimbus",
-)
+_DEFAULT_CACHE_CANDIDATES: Tuple[Path, ...] = _build_default_cache_candidates()
 
 _UNET_CACHE: Optional[Dict[str, Any]] = None
 
@@ -88,9 +86,7 @@ def is_upstream_available() -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
-# Residual U-Net Architecture (exact parameter match to nimbus_inference.unet)
-# ---------------------------------------------------------------------------
+# Residual U-Net architecture matching nimbus_inference.unet
 
 
 def _get_filter_count(layer_idx: int, filters_root: int) -> int:
@@ -98,13 +94,13 @@ def _get_filter_count(layer_idx: int, filters_root: int) -> int:
 
 
 def _import_torch() -> Any:
-    """Import PyTorch with macOS OpenMP collision guards enabled."""
-    if sys.platform == "darwin":
+    """Import PyTorch with macOS/Windows OpenMP collision guards enabled."""
+    if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
     import torch
 
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         torch.set_num_threads(1)
     return torch
 
@@ -132,6 +128,7 @@ def _get_unet_classes() -> Dict[str, Any]:
             self.mode = mode
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Apply configured spatial padding unless mode is ``"valid"``."""
             if self.mode == "valid":
                 return x
             return F.pad(x, self.padding, mode=self.mode)
@@ -213,6 +210,7 @@ def _get_unet_classes() -> Dict[str, Any]:
             self.bn_2 = nn.BatchNorm2d(filters)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Run two padded convolution-BN-activation blocks with residual skip addition."""
             skip = self.conv2d_0(x)
             x = self.padding_layer(skip)
             x = self.conv2d_1(x)
@@ -257,12 +255,14 @@ def _get_unet_classes() -> Dict[str, Any]:
             self.activation_1 = getattr(nn, activation)()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Upsample decoder feature maps via transposed convolution and activation."""
             return self.activation_1(self.upconv(x))
 
     class CropConcatBlock(nn.Module):
         """Center-crops contracting-path feature map and concatenates with decoder features."""
 
         def forward(self, x: torch.Tensor, down_layer: torch.Tensor) -> torch.Tensor:
+            """Center-crop ``down_layer`` and concatenate along channel dimension."""
             x1_shape = down_layer.shape
             x2_shape = x.shape
             height_diff = abs(x1_shape[2] - x2_shape[2]) // 2
@@ -343,6 +343,7 @@ def _get_unet_classes() -> Dict[str, Any]:
                 self.to(memory_format=torch.channels_last)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Predict per-pixel foreground positivity probabilities in ``[0, 1]``."""
             contracting_outputs: List[torch.Tensor] = []
             for layer in self.contracting_layers:
                 x = layer(x)
@@ -376,9 +377,7 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# Preprocessing, Binary Mask Construction & Normalization
-# ---------------------------------------------------------------------------
+# Preprocessing, binary mask construction & normalization
 
 
 def _handle_qupath_segmentation_map(instance_mask: np.ndarray) -> np.ndarray:
@@ -552,9 +551,7 @@ def _resize_2d(arr: np.ndarray, out_hw: Tuple[int, int], nearest: bool = False) 
         return resized.astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Checkpoint Discovery & Model Loading
-# ---------------------------------------------------------------------------
+# Checkpoint discovery & model loading
 
 
 def _select_device(device: str = "auto") -> "torch.device":
@@ -617,7 +614,7 @@ def resolve_nimbus_checkpoint(
         )
 
     target_dir = (
-        Path(cache_dir).expanduser() if cache_dir is not None else _DEFAULT_CACHE_CANDIDATES[1]
+        Path(cache_dir).expanduser() if cache_dir is not None else _DEFAULT_CACHE_CANDIDATES[-1]
     )
     target_dir.mkdir(parents=True, exist_ok=True)
     filename = DEFAULT_HF_CHECKPOINT if ckpt_str == "latest" else ckpt_str
@@ -682,9 +679,7 @@ def load_nimbus_model(
     return model, torch_device, ckpt_path
 
 
-# ---------------------------------------------------------------------------
-# Single-Shot & Tile-and-Stitch Inference with TTA
-# ---------------------------------------------------------------------------
+# Single-shot & tile-and-stitch inference with TTA
 
 
 def _tile_input(
@@ -875,9 +870,7 @@ def predict_channel_map(
     return np.clip(prob_map, 0.0, 1.0).astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Cell-Level Positivity Aggregation & Downstream Clustering
-# ---------------------------------------------------------------------------
+# Cell-level positivity aggregation & downstream clustering
 
 
 def aggregate_cell_positivity(
@@ -1059,7 +1052,7 @@ def cluster_positivity_profiles(
     z = np.where(std > 1e-8, (mat - mean) / np.where(std > 1e-8, std, 1.0), 0.0)
     z = np.clip(z, -float(z_cap), float(z_cap))
 
-    # Stage 1: SOM-style prototype quantization
+    # SOM-style prototype quantization
     n_proto = min(int(som_grid[0]) * int(som_grid[1]), n_cells)
     if n_cells > 50 and n_proto >= 4 and n_proto < n_cells:
         km = MiniBatchKMeans(n_clusters=n_proto, random_state=random_state, n_init="auto")
@@ -1130,9 +1123,7 @@ def cluster_positivity_profiles(
     return labels, probs_df, confidence
 
 
-# ---------------------------------------------------------------------------
-# End-to-End Pipeline Runners
-# ---------------------------------------------------------------------------
+# End-to-end pipeline runners
 
 
 @dataclass

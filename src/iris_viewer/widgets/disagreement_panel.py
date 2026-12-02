@@ -1,9 +1,8 @@
-"""
-IRIS-Viewer Multi-Model Disagreement Panel Widget
-=================================================
-Manages active mask selection, per-method QC selection & color key, multi-model
-disagreement computation, category filtering, hotspot navigation, model
-flickering, and KPI metrics.
+"""Multi-model segmentation disagreement QC and hotspot curation panel widget.
+
+Manages active mask selection, per-method QC selection and color key,
+multi-model disagreement computation, category filtering, hotspot navigation,
+model flickering, manual contour curation, and KPI metrics.
 """
 from __future__ import annotations
 
@@ -54,6 +53,7 @@ from iris_viewer.widgets.styles import (
     BUTTON_CTA,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
+    COLOR_INFO,
     CONFIDENCE_HIGH_COLOR,
     CONFIDENCE_LOW_COLOR,
     CONFIDENCE_MEDIUM_COLOR,
@@ -355,11 +355,15 @@ def build_keep_button_stylesheet(
     bg = f"rgba({r}, {g}, {b}, 30)" if not is_no_cell else "#2D2327"
     bg_hover = f"rgba({r}, {g}, {b}, 58)" if not is_no_cell else "#3D2B31"
     border = qc.name() if not is_no_cell else "#8B3A3A"
+    checked_bg = f"rgba({r}, {g}, {b}, 88)" if not is_no_cell else "rgba(204, 68, 68, 95)"
+    checked_border = qc.name() if not is_no_cell else "#FF6B6B"
     return (
         f"QPushButton {{ background-color: {bg}; color: #F0F2F5; "
         f"border: 1px solid {border}; border-radius: 4px; "
         "padding: 5px 8px; font-weight: bold; font-size: 11px; } "
         f"QPushButton:hover {{ background-color: {bg_hover}; }} "
+        f"QPushButton:checked {{ background-color: {checked_bg}; color: #FFFFFF; "
+        f"border: 2px solid {checked_border}; }} "
         "QPushButton:disabled { background-color: #2A3A4A; color: #777777; "
         "border-color: #3c4352; }"
     )
@@ -1038,7 +1042,7 @@ class DisagreementPanelWidget(QWidget):
 
         self.content_widget = QWidget()
         self.main_layout = QVBoxLayout()
-        self.main_layout.setContentsMargins(10, 10, 10, 10)
+        self.main_layout.setContentsMargins(0, 4, 0, 0)
         self.main_layout.setSpacing(10)
         self.content_widget.setLayout(self.main_layout)
 
@@ -1370,6 +1374,9 @@ class DisagreementPanelWidget(QWidget):
         self.btn_draw_manual_cell.setCheckable(True)
         self.btn_draw_manual_cell.setMinimumHeight(26)
         self.btn_draw_manual_cell.setFocusPolicy(Qt.NoFocus)
+        self.btn_draw_manual_cell.setStyleSheet(
+            build_keep_button_stylesheet(MANUAL_CONTOUR_COLOR, active=False)
+        )
         self.btn_draw_manual_cell.setToolTip(
             "Draw manual cell contour(s) directly on the hotspot preview [D]"
         )
@@ -2016,13 +2023,13 @@ class DisagreementPanelWidget(QWidget):
         if is_computing:
             self.lbl_compute_status.setText("Computing Model Disagreements...")
             self.lbl_compute_status.setStyleSheet(
-                "color: #44AAFF; font-weight: bold; font-size: 11px; "
+                f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
         else:
             self.lbl_compute_status.setText("Disagreement QC Ready")
             self.lbl_compute_status.setStyleSheet(
-                "color: #44AA66; font-weight: bold; font-size: 11px; "
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
 

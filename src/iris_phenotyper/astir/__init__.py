@@ -1,15 +1,13 @@
-"""
-IRIS Phenotyper ASTIR Subpackage
-================================
-Faithful PyTorch variational inference implementation and ``PhenotyperMethodBase``
-adapter for ASTIR (Geuenich et al., Cell Systems 2021).
+"""IRIS Phenotyper ASTIR subpackage.
+
+PyTorch variational inference and ``PhenotyperMethodBase`` adapter for ASTIR (Geuenich et al., Cell Systems 2021).
 """
 from __future__ import annotations
 
 import os
 import sys
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 

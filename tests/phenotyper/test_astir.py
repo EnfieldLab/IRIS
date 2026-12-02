@@ -1,6 +1,5 @@
 """
 Unit & Integration Tests for iris_phenotyper.astir
-==================================================
 Covers marker schema normalization (YAML, dict, CellTypePanel), arcsinh
 preprocessing, Bayesian variational inference for cell types & cell states,
 Unknown gating, hierarchy aggregation, diagnostics, and PhenotyperMethodBase

@@ -1,8 +1,8 @@
-"""
-IRIS-Suite Shared Types
-=======================
-Dataclasses and typed aliases shared across ``iris_common``, ``iris_viewer``,
-``iris_phenotyper``, and ``iris_analyzer``.
+"""IRIS shared domain dataclasses and coordinate types.
+
+- ``MarkerPanel``: channel ordering, nuclear index, and case-insensitive marker lookup
+- ``CellTypeRule`` / ``CellTypePanel``: ASTIR and CELESTA marker-to-phenotype mapping builders
+- ``BoundingBox``: integer ``(min_row, min_col, max_row, max_col)`` bounds with clamped padding
 """
 from __future__ import annotations
 
@@ -13,17 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 @dataclass
 class MarkerPanel:
-    """Describes the channel layout of a multiplexed imaging experiment.
-
-    Attributes
-    ----------
-    markers : list[str]
-        Ordered list of marker names corresponding to image channels (C axis).
-    panel_file : Path or None
-        Source CSV/Excel file the panel was loaded from (for audit trail).
-    nuclear_channel : int
-        Index of the nuclear/DAPI channel (default: 0).
-    """
+    """Channel layout and nuclear index metadata for a multiplexed imaging experiment."""
 
     markers: List[str] = field(default_factory=list)
     panel_file: Optional[Path] = None
@@ -49,19 +39,7 @@ class MarkerPanel:
 
 @dataclass
 class CellTypeRule:
-    """Single rule entry for the ASTIR / CELESTA marker-to-type mapping.
-
-    Attributes
-    ----------
-    cell_type : str
-        Human-readable cell type label (e.g. ``'T cell'``, ``'Macrophage'``).
-    markers_positive : list[str]
-        Markers expected to be HIGH for this type.
-    markers_negative : list[str]
-        Markers expected to be LOW for this type (used by CELESTA anchor table).
-    parent : str or None
-        Parent type in the CELESTA hierarchy (e.g. ``'T cell'`` parent=``'Lymphocyte'``).
-    """
+    """Single rule entry mapping positive/negative markers and parent type for a cell phenotype."""
 
     cell_type: str
     markers_positive: List[str] = field(default_factory=list)

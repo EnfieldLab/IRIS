@@ -1,8 +1,7 @@
-"""
-IRIS-Viewer Geometry Engine
+"""Tissue boundary segmentation, convex hull extraction, and polygonal area computation.
 
-Algorithms for tissue boundary segmentation, convex hull extraction,
-and polygonal area computation.
+- Validates/normalizes ``Pos_X`` and ``Pos_Y`` coordinates
+- Computes convex-hull boundary masks, Shoelace edits, and artifact-viable areas
 """
 from __future__ import annotations
 
@@ -15,22 +14,7 @@ from skimage.draw import polygon
 
 
 def ensure_spatial_coordinates(df: pd.DataFrame) -> Tuple[str, str]:
-    """Validate and ensure canonical 'Pos_X' and 'Pos_Y' spatial coordinates exist on df.
-
-    Adheres strictly to the IRIS canonical spatial column naming standard ('Pos_X', 'Pos_Y').
-    If alternative coordinate columns exist in the DataFrame (e.g. 'Centroid_X'/'Centroid_Y',
-    'x'/'y', or case variants), they are mapped to 'Pos_X' and 'Pos_Y' in place so that
-    all downstream analytics, overlays, and exports use 'Pos_X' and 'Pos_Y'.
-
-    Args:
-        df: Input DataFrame containing spatial cell coordinates.
-
-    Returns:
-        Tuple[str, str]: ('Pos_X', 'Pos_Y')
-
-    Raises:
-        ValueError: If neither ('Pos_X', 'Pos_Y') nor acceptable alternatives are present.
-    """
+    """Ensure canonical ``'Pos_X'`` and ``'Pos_Y'`` columns exist on *df*, returning both names."""
     if "Pos_X" in df.columns and "Pos_Y" in df.columns:
         return "Pos_X", "Pos_Y"
 
@@ -54,24 +38,7 @@ def compute_tissue_boundary_mask(
     scale_factor: float = 1.0,
     calibrated: bool | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, str]:
-    """Compute a 2D convex hull around cell coordinates to delineate tissue boundaries.
-
-    Args:
-        df: Table containing spatial cell coordinates (Pos_Y, Pos_X or similar).
-        mask_shape: (height, width) of the target mask canvas.
-        scale_factor: Physical resolution in micrometers per pixel (µm/px).
-        calibrated: Explicit calibration mode; when None, inferred from ``scale_factor != 1.0``.
-
-    Returns:
-        Tuple of:
-            - hull_vertices: (N, 2) array of hull vertex coordinates in (Y, X) order.
-            - tissue_mask: (H, W) uint8 binary rasterized polygon mask.
-            - area_value: Calculated tissue area (physical µm² if calibrated, else px²).
-            - area_text: Formatted human-readable area string with units.
-
-    Raises:
-        ValueError: If fewer than 3 spatial coordinates are present in df.
-    """
+    """Compute a 2D convex-hull tissue mask, returning ``(vertices, mask, area, area_text)``."""
     if len(df) < 3:
         raise ValueError("Convex hull generation requires at least 3 cell coordinates.")
 
@@ -121,20 +88,7 @@ def recompute_area_from_vertices(
     scale_factor: float = 1.0,
     calibrated: bool | None = None,
 ) -> Tuple[float, str]:
-    """Recalculate geometric area when polygon boundary vertices are interactively edited.
-
-    Uses the Shoelace formula for O(N) evaluation, bypassing full-canvas rasterization
-    to prevent memory spikes and UI lag on gigapixel images.
-
-    Args:
-        vertices: (N, 2) array of vertex coordinates in (Y, X) order.
-        mask_shape: (height, width) of the target mask canvas.
-        scale_factor: Physical resolution in micrometers per pixel (µm/px).
-        calibrated: Explicit calibration mode; when None, inferred from ``scale_factor != 1.0``.
-
-    Returns:
-        Tuple of (area_value, area_text).
-    """
+    """Recalculate boundary area via O(N) Shoelace evaluation, returning ``(area, text)``."""
     if vertices is None or len(vertices) < 3:
         return 0.0, "--"
 

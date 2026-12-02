@@ -1,10 +1,14 @@
-"""Pipeline Service for Segmentation Sequences."""
+"""Pipeline Service for segmentation sequences.
+
+- Runs nuclear, whole-cell, sequential cytoplasm, and dilation steps
+- Executes asynchronously in worker threads or synchronously for batch and ROI
+"""
 from __future__ import annotations
 
 import os
 import sys
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -47,6 +51,11 @@ def _count_labels(mask: Optional[np.ndarray]) -> int:
     if mask is None or mask.size == 0:
         return 0
     return int((np.unique(mask) > 0).sum())
+
+
+def _has_positive_labels(mask: Optional[np.ndarray]) -> bool:
+    """Return True when *mask* contains at least one positive instance label."""
+    return mask is not None and bool(np.any(np.asarray(mask) > 0))
 
 
 def _normalize_exclusion_mask(
@@ -132,6 +141,11 @@ def _prepare_nuclear_inputs(
     nuc_c = int(kw.get("nuclear_channel", 0))
     kw.pop("membrane_channels", None)
     kw["membrane_channel"] = None
+    if (
+        kw.get("target") in (None, "", "auto")
+        and str(kw.get("model_name", "")).strip() == "fluorescence_nuclei_and_cells"
+    ):
+        kw["target"] = "nuclei"
     nuc_plane = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
     kw["nuclear_channel"] = 0
     return nuc_plane[np.newaxis, ...], kw
@@ -470,7 +484,7 @@ def iter_execute_sequence(
                     yield ("error", group_name, step_idx, step.method_name, err)
                     continue
 
-                if global_nuc is None:
+                if not _has_positive_labels(global_nuc):
                     err = "Cannot run sequential cytoplasm without a base nuclear mask!"
                     log_error(
                         "IRIS-Viewer",
@@ -516,7 +530,7 @@ def iter_execute_sequence(
                 yield ("step", group_name, step_idx, step.method_name, res_step)
 
             elif step.rule in _DILATION_RULES:
-                if global_nuc is None:
+                if not _has_positive_labels(global_nuc):
                     err = "No nuclear mask to dilate!"
                     log_error(
                         "IRIS-Viewer",
@@ -585,8 +599,7 @@ def iter_execute_sequence(
     )
     if (
         auto_complete
-        and global_nuc is not None
-        and int(global_nuc.max()) > 0
+        and _has_positive_labels(global_nuc)
         and (global_cyto is None or _count_labels(global_cyto) < _count_labels(global_nuc))
     ):
         mem_img = None
@@ -671,18 +684,7 @@ class PipelineService:
         on_step_start: Optional[Callable[[str, int, str], None]] = None,
         exclusion_mask: Optional[np.ndarray] = None,
     ) -> None:
-        """Execute segmentation pipeline groups asynchronously on a worker thread.
-
-        Args:
-            groups: Mapping of group name to SegmentationSequence.
-            image: Multi-channel input image array (C, H, W).
-            on_step_complete: Callback invoked after each individual step finishes.
-            on_group_complete: Callback invoked when a group finishes all steps.
-            on_all_complete: Callback invoked when all sequences conclude.
-            on_error: Error handler callback receiving step error details.
-            on_step_start: Optional callback invoked before each step starts.
-            exclusion_mask: Optional 2D boolean/integer mask of regions to exclude.
-        """
+        """Execute segmentation pipeline groups asynchronously on a worker thread."""
         from napari.qt import thread_worker
 
         device = self._get_device()
@@ -872,24 +874,10 @@ def execute_group_sync(
     errors_out: Optional[List[str]] = None,
     exclusion_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Optional[np.ndarray]]:
-    """Execute a segmentation sequence synchronously for batch or ROI processing.
+    """Execute a segmentation sequence synchronously for batch or ROI preview.
 
-    Used by BatchService and ROI Preview to sequentially process segmentation steps
-    without nesting napari thread workers.
-
-    Args:
-        group_name: Identifier for log reporting.
-        sequence: Ordered sequence of SegmentationStep objects to execute.
-        image: Multi-channel input image array (C, H, W).
-        backends: Dictionary mapping method name to available backend instance.
-        device: Target compute device ('cpu', 'cuda', 'mps').
-        gpu_lock: Optional threading.Lock to synchronize GPU access across workers.
-        log_prefix: Prefix tag forwarded to step logs.
-        errors_out: Optional list populated with formatted step error strings.
-        exclusion_mask: Optional 2D boolean/integer mask of regions to exclude.
-
-    Returns:
-        Dict with keys 'nuclear' and 'cytoplasm', each containing an ndarray or None.
+    - Runs steps sequentially without nesting worker threads
+    - Returns ``{'nuclear': ndarray|None, 'cytoplasm': ndarray|None}``
     """
     final_res: Dict[str, Optional[np.ndarray]] = {"nuclear": None, "cytoplasm": None}
     for event in iter_execute_sequence(

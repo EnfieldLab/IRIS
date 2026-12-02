@@ -1,13 +1,8 @@
-"""
-Mathematical Transformations & Automated Cutoff Thresholding
-=============================================================
-Provides biologically and mathematically grounded transformations and optimal
-cutoff threshold discovery algorithms for multiplexed single-cell IF and CyTOF:
-- Arcsinh transformation with standard cofactors (e.g., cofactor=5.0)
-- Otsu's inter-class variance maximization (Otsu, 1979)
-- Bimodal valley/dip detection via smoothed histogram convolution
-- Non-parametric Median Absolute Deviation (MAD) robust noise cutoff
-- Bimodal separation score quality assessment
+"""Mathematical transformations and automated cutoff thresholding algorithms.
+
+- Arcsinh transformation with configurable cofactors.
+- Otsu inter-class variance maximization and smoothed bimodal valley detection.
+- Non-parametric Median Absolute Deviation (MAD) cutoffs and bimodal separation scoring.
 """
 from __future__ import annotations
 
@@ -16,19 +11,38 @@ from typing import Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from iris_common.schema import find_sample_column as _schema_find_sample_column
+from iris_common.widgets.theme import (
+    COLOR_MUTED,
+    CONFIDENCE_HIGH_COLOR,
+    CONFIDENCE_LOW_COLOR,
+    CONFIDENCE_MEDIUM_COLOR,
+)
+
 
 def arcsinh_transform(arr: np.ndarray, cofactor: float = 5.0) -> np.ndarray:
-    """
-    Arcsinh transformation standard in CyTOF and multiplexed single-cell IF.
-    Computes arcsinh(max(x, 0) / cofactor), dampening extreme fluorescence outliers
-    while preserving linear dynamic range around zero.
+    """Apply ``arcsinh(max(x, 0) / cofactor)`` variance-stabilizing transform.
+
+    Args:
+        arr: Raw non-negative or signed intensity array.
+        cofactor: Arcsinh scaling cofactor (clamped below at ``1e-4``).
+
+    Returns:
+        Transformed float array matching the shape of *arr*.
     """
     arr_clean = np.asarray(arr, dtype=float)
     return np.arcsinh(np.maximum(arr_clean, 0.0) / max(cofactor, 1e-4))
 
 
 def log10_transform(arr: np.ndarray) -> np.ndarray:
-    """Log10(1 + x) transformation for strictly positive fluorescent signals."""
+    """Apply ``log10(max(x, 0) + 1.0)`` transformation to expression intensities.
+
+    Args:
+        arr: Input intensity array.
+
+    Returns:
+        Log-transformed float array.
+    """
     arr_clean = np.asarray(arr, dtype=float)
     return np.log10(np.maximum(arr_clean, 0.0) + 1.0)
 
@@ -36,11 +50,13 @@ def log10_transform(arr: np.ndarray) -> np.ndarray:
 def transform_values(arr: np.ndarray, scale_mode: str) -> np.ndarray:
     """Transform intensity values according to the selected scale mode.
 
-    Supports:
-    - ``"Arcsinh (Cofactor = 5)"``
-    - ``"Log10(1 + x)"``
-    - ``"Linear (Raw)"``
-    - ``"Min-Max Normalized"``
+    Args:
+        arr: Raw intensity vector or array.
+        scale_mode: Display scale identifier (``"Arcsinh (Cofactor = 5)"``,
+            ``"Log10(1 + x)"``, ``"Linear (Raw)"``, or ``"Min-Max Normalized"``).
+
+    Returns:
+        Scaled float array.
     """
     arr_clean = np.asarray(arr, dtype=float)
     mode = (scale_mode or "").lower()
@@ -70,10 +86,16 @@ def resolve_marker_col(
 ) -> Optional[str]:
     """Resolve a marker name to an existing column in *df*.
 
-    Resolution order:
-    1. Exact match (``marker``)
-    2. Preferred stat suffix (``{marker}_{preferred_stat}``)
-    3. Case-insensitive match for ``marker`` or ``{marker}_{preferred_stat}``
+    Checks exact match, ``{marker}_{preferred_stat}``, and case-insensitive
+    matches for both forms.
+
+    Args:
+        df: Cell feature table.
+        marker: Marker name to resolve.
+        preferred_stat: Summary statistic suffix to check after exact match.
+
+    Returns:
+        Resolved column name in *df*, or ``None`` if unavailable.
     """
     if df is None or not marker:
         return None
@@ -93,15 +115,16 @@ def resolve_marker_col(
     return None
 
 
-def compute_optimal_threshold(arr: np.ndarray, method: str = 'otsu') -> float:
-    """
-    Computes mathematically and biologically grounded cutoff thresholds:
-    - 'otsu': Maximizes inter-class variance between negative background and positive signal
-    - 'valley': Bimodal peak detection finding the local minimum/dip between peaks
-    - 'percentile95': 95th percentile
-    - 'percentile98': 98th percentile
-    - 'mad': Median + 2.5 * MAD (robust non-parametric noise cutoff)
-    - 'median': Median
+def compute_optimal_threshold(arr: np.ndarray, method: str = "otsu") -> float:
+    """Compute an automated positivity cutoff for a 1D intensity vector.
+
+    Args:
+        arr: Transformed or raw 1D intensity values.
+        method: Thresholding strategy among ``'otsu'``, ``'valley'``,
+            ``'percentile95'``, ``'percentile98'``, ``'mad'``, and ``'median'``.
+
+    Returns:
+        Scalar cutoff value in the units of *arr*.
     """
     valid = arr[np.isfinite(arr)]
     if len(valid) == 0:
@@ -110,20 +133,20 @@ def compute_optimal_threshold(arr: np.ndarray, method: str = 'otsu') -> float:
     if mn == mx:
         return mn
 
-    if method == 'percentile95':
+    if method == "percentile95":
         return float(np.percentile(valid, 95))
-    elif method == 'percentile98':
+    elif method == "percentile98":
         return float(np.percentile(valid, 98))
-    elif method == 'mad':
+    elif method == "mad":
         med = float(np.median(valid))
         mad = float(np.median(np.abs(valid - med)))
         return float(med + 2.5 * 1.4826 * mad)
-    elif method == 'median':
+    elif method == "median":
         return float(np.median(valid))
-    elif method == 'valley':
+    elif method == "valley":
         hist, bin_edges = np.histogram(valid, bins=128)
         window = np.array([1, 4, 6, 4, 1], dtype=float) / 16.0
-        smoothed = np.convolve(hist, window, mode='same')
+        smoothed = np.convolve(hist, window, mode="same")
         peaks = []
         for i in range(1, len(smoothed) - 1):
             if smoothed[i] > smoothed[i - 1] and smoothed[i] > smoothed[i + 1]:
@@ -134,9 +157,9 @@ def compute_optimal_threshold(arr: np.ndarray, method: str = 'otsu') -> float:
             if p2 - p1 > 2:
                 valley_idx = p1 + int(np.argmin(smoothed[p1:p2 + 1]))
                 return float((bin_edges[valley_idx] + bin_edges[valley_idx + 1]) / 2.0)
-        method = 'otsu'
+        method = "otsu"
 
-    if method == 'otsu':
+    if method == "otsu":
         hist, bin_edges = np.histogram(valid, bins=256)
         bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
         hist = hist.astype(float)
@@ -156,16 +179,26 @@ def compute_optimal_threshold(arr: np.ndarray, method: str = 'otsu') -> float:
 
 
 def assess_gating_quality(vx: np.ndarray, tx: float) -> Tuple[str, str, float]:
-    """
-    Evaluates whether threshold tx divides two distinct expression peaks (bimodal)
-    or cuts through a continuous/unimodal distribution.
-    Returns (quality_label, badge_hex_color, separation_score).
+    """Evaluate how cleanly *tx* separates negative and positive expression peaks.
+
+    Uses exact medians for ``<= 20,000`` finite cells and a deterministic strided
+    subsample (``<= 25,000`` samples) for larger cohorts so readout stays fast.
+
+    Args:
+        vx: Marker expression vector.
+        tx: Candidate threshold cutoff.
+
+    Returns:
+        Tuple ``(quality_label, badge_hex_color, separation_score)``.
     """
     clean_vx = vx[np.isfinite(vx)]
+    if len(clean_vx) > 20_000:
+        step = max(2, (len(clean_vx) + 24_999) // 25_000)
+        clean_vx = clean_vx[::step]
     v_neg = clean_vx[clean_vx < tx]
     v_pos = clean_vx[clean_vx >= tx]
     if len(v_neg) < 5 or len(v_pos) < 5:
-        return "Skewed / Extreme Cutoff", "#888888", 0.0
+        return "Skewed / Extreme Cutoff", COLOR_MUTED, 0.0
 
     med_neg = float(np.median(v_neg))
     med_pos = float(np.median(v_pos))
@@ -175,16 +208,12 @@ def assess_gating_quality(vx: np.ndarray, tx: float) -> Tuple[str, str, float]:
     sep = (med_pos - med_neg) / spread
 
     if sep >= 2.4:
-        return "Clean Bimodal Separation", "#40916C", sep
-    elif sep >= 1.4:
-        return "Moderate Peak Overlap", "#E6A23C", sep
-    else:
-        return "Continuous / Unimodal Expression", "#E57373", sep
+        return "Clean Bimodal Separation", CONFIDENCE_HIGH_COLOR, sep
+    if sep >= 1.4:
+        return "Moderate Peak Overlap", CONFIDENCE_MEDIUM_COLOR, sep
+    return "Continuous / Unimodal Expression", CONFIDENCE_LOW_COLOR, sep
 
 
-def find_sample_column(df: pd.DataFrame) -> Optional[str]:
-    """Identifies the column representing sample or TMA core identity."""
-    for col in ['Image', 'sample_id', 'Sample', 'sample', 'core', 'Core', 'TMA_Core', 'image', 'Sample_Name']:
-        if col in df.columns:
-            return col
-    return None
+def find_sample_column(df: Optional[pd.DataFrame]) -> Optional[str]:
+    """Identify the column representing sample, FOV, or TMA core identity."""
+    return _schema_find_sample_column(df)

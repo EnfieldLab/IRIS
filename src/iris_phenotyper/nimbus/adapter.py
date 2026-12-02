@@ -1,6 +1,5 @@
-"""
-IRIS Nimbus Phenotyper Adapter
-==============================
+"""IRIS Nimbus Phenotyper Adapter.
+
 Adapter exposing Nimbus (Rumberger et al., Nature Methods 2025) through the
 canonical ``PhenotyperMethodBase`` interface.
 """

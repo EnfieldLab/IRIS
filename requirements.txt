@@ -1,20 +1,31 @@
-# IRIS-Viewer Core Dependencies
+# IRIS Core & UI Dependencies
 napari[all]>=0.4.18
 numpy
 scipy
 pandas
 scikit-image
+scikit-learn
 matplotlib
 tifffile
 qtpy
 dask[array]
 openpyxl
+pyyaml
+Pillow
+joblib
+shapely>=2.0
+networkx
 
 # Phenotyping & Single-Cell Analytics
 anndata>=0.9
 scanpy>=1.9
 umap-learn>=0.5
-pyqtgraph>=0.13
+python-igraph
+leidenalg
 
 # Install IRIS in editable development mode
+# Optional extras (PyPI-clean; uses opencv-python-headless & win32-ARM64 tensorflow guard):
+#   pip install -e ".[all]"
+# Optional non-PyPI CellSAM backend:
+#   pip install git+https://github.com/vanvalenlab/cellSAM.git
 -e .

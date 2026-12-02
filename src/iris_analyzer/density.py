@@ -1,9 +1,10 @@
-"""
-IRIS Spatial Cell Density & Tissue Geometry Engine
-==================================================
-Headless-safe polygonal ROI/hole geometry, concave hull boundary estimation,
-intensity-based tissue/lumen masking, and calibrated sample-level cell density
-quantification with cohort statistics.
+"""IRIS spatial cell density and tissue geometry engine.
+
+- ``ROISpec`` & ``build_shapely_region``: polygonal inclusion/exclusion ROI unions in ``(Y, X)`` px
+- ``compute_polygon_area_and_filter``: boundary-inclusive ROI filtering and calibrated area (``um2``/``mm2``)
+- ``generate_concave_hull_region`` & ``generate_concave_hull_polygon``: MultiPolygon + hole concave hulls
+- ``generate_intensity_tissue_polygons``: Otsu/Triangle/Li nuclear tissue and lumen hole extraction
+- ``compute_cell_density``: sample- and ROI-level density quantification with cohort statistics
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import numpy as np
 import pandas as pd
 from scipy.ndimage import binary_fill_holes
 from scipy.spatial import ConvexHull, QhullError
-from shapely import MultiPoint, concave_hull, contains_xy
+from shapely import MultiPoint, concave_hull, contains_xy, intersects_xy
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
@@ -120,12 +121,18 @@ class ROISpec:
     sample: Optional[str] = None
     inclusion_polygons: List[np.ndarray] = field(default_factory=list)
     exclusion_polygons: List[np.ndarray] = field(default_factory=list)
-    microns_per_pixel: float = 1.0
+    microns_per_pixel: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.inclusion_polygons = _normalize_polygon_list(self.inclusion_polygons)
         self.exclusion_polygons = _normalize_polygon_list(self.exclusion_polygons)
-        self.microns_per_pixel = float(self.microns_per_pixel)
+        if self.microns_per_pixel is not None:
+            val = float(self.microns_per_pixel)
+            if val <= 0.0 or not np.isfinite(val):
+                raise ValueError(
+                    f"microns_per_pixel must be positive and finite, got {self.microns_per_pixel!r}."
+                )
+            self.microns_per_pixel = val
 
 
 @dataclass
@@ -158,42 +165,55 @@ def _to_valid_polygon(vertices: np.ndarray) -> Optional[BaseGeometry]:
     return poly
 
 
-def build_shapely_region(
+def _build_shapely_region_parts(
     inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
     exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
-) -> Tuple[BaseGeometry, float]:
-    """Construct union of inclusion ``(Y, X)`` polygons minus union of exclusion holes.
-
-    Uses ``.buffer(0)`` self-intersection cleanup and Shapely set operations so
-    overlapping inclusion polygons or holes are never double-counted.
-
-    Returns
-    -------
-    tuple[BaseGeometry, float]
-        Shapely geometry in ``(Y, X)`` pixel coordinates and its exact pixel area.
-    """
+) -> Tuple[BaseGeometry, Optional[BaseGeometry], Optional[BaseGeometry], float]:
+    """Build combined region plus separate inclusion and exclusion unions in ``(Y, X)`` px."""
     incl_arrays = _normalize_polygon_list(inclusion_polygons)
     incl_polys = [g for arr in incl_arrays if (g := _to_valid_polygon(arr)) is not None]
     if not incl_polys:
-        return Polygon(), 0.0
+        return Polygon(), None, None, 0.0
 
-    region = unary_union(incl_polys)
-    if not region.is_valid:
-        region = region.buffer(0)
+    incl_union = unary_union(incl_polys)
+    if not incl_union.is_valid:
+        incl_union = incl_union.buffer(0)
 
     excl_arrays = _normalize_polygon_list(exclusion_polygons)
     excl_polys = [g for arr in excl_arrays if (g := _to_valid_polygon(arr)) is not None]
+    excl_union: Optional[BaseGeometry] = None
     if excl_polys:
         excl_union = unary_union(excl_polys)
         if not excl_union.is_valid:
             excl_union = excl_union.buffer(0)
-        region = region.difference(excl_union)
+        region = incl_union.difference(excl_union)
         if not region.is_valid:
             region = region.buffer(0)
+    else:
+        region = incl_union
 
     if region.is_empty:
-        return Polygon(), 0.0
-    return region, float(region.area)
+        return Polygon(), incl_union, excl_union, 0.0
+    return region, incl_union, excl_union, float(region.area)
+
+
+def build_shapely_region(
+    inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
+    exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
+) -> Tuple[BaseGeometry, float]:
+    """Construct union of ``(Y, X)`` inclusion polygons minus exclusion holes.
+
+    Args:
+        inclusion_polygons: Sequence or array of ``(K, 2)`` vertices in ``(Y, X)`` px.
+        exclusion_polygons: Optional exclusion polygons in ``(Y, X)`` px.
+
+    Returns:
+        Tuple ``(region, pixel_area)`` in ``(Y, X)`` pixel coordinates.
+    """
+    region, _, _, pixel_area = _build_shapely_region_parts(
+        inclusion_polygons, exclusion_polygons
+    )
+    return region, pixel_area
 
 
 def compute_polygon_area_and_filter(
@@ -204,21 +224,24 @@ def compute_polygon_area_and_filter(
     sample_col: Optional[str] = None,
     sample_name: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, float, float]:
-    """Filter cells inside polygonal ROI minus exclusion holes and compute calibrated area.
+    """Filter cells inside ``(Y, X)`` inclusion polygons (boundary-inclusive) minus holes.
 
-    Uses vectorized ``shapely.contains_xy`` over canonical ``(Pos_Y, Pos_X)``
-    coordinates.
+    Args:
+        df: Single-cell DataFrame with ``Pos_Y`` and ``Pos_X`` coordinates.
+        inclusion_polygons: Inclusion polygons in ``(Y, X)`` px.
+        exclusion_polygons: Optional exclusion polygons in ``(Y, X)`` px.
+        scale_factor: Micrometers per pixel (``um/px``).
 
-    Returns
-    -------
-    tuple[pd.DataFrame, float, float]
-        ``(filtered_df, area_um2, area_mm2)``
+    Returns:
+        Tuple ``(filtered_df, area_um2, area_mm2)``.
     """
     scale = float(scale_factor)
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be a positive finite number, got {scale_factor!r}.")
 
-    geom, pixel_area = build_shapely_region(inclusion_polygons, exclusion_polygons)
+    geom, incl_union, excl_union, pixel_area = _build_shapely_region_parts(
+        inclusion_polygons, exclusion_polygons
+    )
     area_um2 = float(pixel_area) * (scale ** 2)
     area_mm2 = area_um2 / 1_000_000.0
 
@@ -236,7 +259,7 @@ def compute_polygon_area_and_filter(
         if s_col in work.columns:
             work = work[work[s_col].astype(str) == str(sample_name)]
 
-    if work.empty or geom.is_empty or pixel_area <= 0.0:
+    if work.empty or geom.is_empty or pixel_area <= 0.0 or incl_union is None:
         return work.iloc[0:0].copy(), area_um2, area_mm2
 
     y_vals = pd.to_numeric(work[COL_Y], errors="coerce").to_numpy(dtype=float)
@@ -245,7 +268,12 @@ def compute_polygon_area_and_filter(
 
     inside = np.zeros(len(work), dtype=bool)
     if finite_mask.any():
-        inside[finite_mask] = contains_xy(geom, y_vals[finite_mask], x_vals[finite_mask])
+        yv = y_vals[finite_mask]
+        xv = x_vals[finite_mask]
+        in_mask = intersects_xy(incl_union, yv, xv)
+        if excl_union is not None and not excl_union.is_empty:
+            in_mask = in_mask & (~contains_xy(excl_union, yv, xv))
+        inside[finite_mask] = in_mask
 
     return work.loc[inside].copy(), area_um2, area_mm2
 
@@ -261,16 +289,10 @@ def _convex_hull_vertices(unique_pts: np.ndarray) -> np.ndarray:
         return unique_pts.copy()
 
 
-def generate_concave_hull_polygon(
+def _extract_unique_hull_points(
     points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
-    alpha_ratio: float = 0.3,
 ) -> np.ndarray:
-    """Compute a concave hull ``(K, 2)`` polygon in ``(Y, X)`` coordinates.
-
-    Uses ``shapely.concave_hull`` with ``ratio=alpha_ratio`` when at least 4
-    unique points are present, falling back cleanly to ``scipy.spatial.ConvexHull``
-    for fewer than 4 points or degenerate geometries.
-    """
+    """Extract unique finite ``(N, 2)`` points in ``(Y, X)`` pixel coordinates."""
     if isinstance(points_or_df, pd.DataFrame):
         canon = ensure_canonical_dataframe(points_or_df, require_coordinates=True)
         pts = canon[[COL_Y, COL_X]].to_numpy(dtype=float)
@@ -287,25 +309,87 @@ def generate_concave_hull_polygon(
     pts = pts[np.all(np.isfinite(pts), axis=1)]
     if len(pts) == 0:
         return np.empty((0, 2), dtype=float)
+    return np.unique(pts, axis=0)
 
-    unique_pts = np.unique(pts, axis=0)
-    if len(unique_pts) < 4:
-        return _convex_hull_vertices(unique_pts)
+
+def _ring_coords(ring: Any) -> Optional[np.ndarray]:
+    """Extract open ``(K, 2)`` float64 ring vertices from a Shapely LinearRing."""
+    coords = np.asarray(ring.coords, dtype=float)[:, :2]
+    if len(coords) > 3 and np.allclose(coords[0], coords[-1]):
+        coords = coords[:-1]
+    return coords if len(coords) >= 3 else None
+
+
+def generate_concave_hull_region(
+    points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
+    alpha_ratio: float = 0.3,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Compute concave hull inclusion islands and interior holes in ``(Y, X)`` px.
+
+    Args:
+        points_or_df: Single-cell DataFrame or ``(N, 2)`` coordinates in ``(Y, X)`` px.
+        alpha_ratio: Concavity parameter in ``[0.0, 1.0]``.
+
+    Returns:
+        Tuple ``(inclusion_polygons, exclusion_polygons)`` ordered by descending island area.
+    """
+    unique_pts = _extract_unique_hull_points(points_or_df)
+    if len(unique_pts) < 3:
+        return [], []
+    if len(unique_pts) == 3:
+        tri = _convex_hull_vertices(unique_pts)
+        return ([tri], []) if _to_valid_polygon(tri) is not None else ([], [])
 
     ratio = float(np.clip(alpha_ratio, 0.0, 1.0))
     try:
-        hull_geom = concave_hull(MultiPoint(unique_pts), ratio=ratio)
-        if hull_geom.geom_type == "MultiPolygon" and len(hull_geom.geoms) > 0:
-            hull_geom = max(hull_geom.geoms, key=lambda g: g.area)
-        if hull_geom.geom_type == "Polygon" and hull_geom.area > 0.0:
-            coords = np.asarray(hull_geom.exterior.coords, dtype=float)[:, :2]
-            if len(coords) > 3 and np.allclose(coords[0], coords[-1]):
-                coords = coords[:-1]
-            if len(coords) >= 3:
-                return coords
+        hull_geom = concave_hull(MultiPoint(unique_pts), ratio=ratio, allow_holes=True)
+        if not hull_geom.is_valid:
+            hull_geom = hull_geom.buffer(0)
+        if hull_geom.geom_type == "Polygon":
+            poly_parts = [hull_geom] if hull_geom.area > 0.0 else []
+        elif hull_geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+            poly_parts = [
+                g for g in hull_geom.geoms if g.geom_type == "Polygon" and g.area > 0.0
+            ]
+        else:
+            poly_parts = []
+
+        if poly_parts:
+            poly_parts.sort(key=lambda g: g.area, reverse=True)
+            incl_polys: List[np.ndarray] = []
+            excl_polys: List[np.ndarray] = []
+            for poly in poly_parts:
+                ext = _ring_coords(poly.exterior)
+                if ext is None or _to_valid_polygon(ext) is None:
+                    continue
+                incl_polys.append(ext)
+                for interior in poly.interiors:
+                    hole = _ring_coords(interior)
+                    if hole is not None and _to_valid_polygon(hole) is not None:
+                        excl_polys.append(hole)
+            if incl_polys:
+                return incl_polys, excl_polys
     except Exception:
         pass
 
+    cv = _convex_hull_vertices(unique_pts)
+    return ([cv], []) if _to_valid_polygon(cv) is not None else ([], [])
+
+
+def generate_concave_hull_polygon(
+    points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
+    alpha_ratio: float = 0.3,
+) -> np.ndarray:
+    """Compute the single largest concave hull ``(K, 2)`` polygon in ``(Y, X)`` px."""
+    unique_pts = _extract_unique_hull_points(points_or_df)
+    if len(unique_pts) == 0:
+        return np.empty((0, 2), dtype=float)
+    if len(unique_pts) < 4:
+        return _convex_hull_vertices(unique_pts)
+
+    incl_polys, _ = generate_concave_hull_region(unique_pts, alpha_ratio=alpha_ratio)
+    if incl_polys:
+        return incl_polys[0]
     return _convex_hull_vertices(unique_pts)
 
 
@@ -366,29 +450,10 @@ def generate_intensity_tissue_polygons(
     subtract_holes: bool = True,
     min_hole_area_px: int = 200,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-    """Extract outer tissue polygons and interior lumen/necrosis holes from image intensity.
+    """Extract outer tissue polygons and interior holes from ``(H, W)`` or ``(C, H, W)`` intensity.
 
-    Parameters
-    ----------
-    raw_image : np.ndarray
-        2D ``(H, W)`` or 3D ``(C, H, W)`` image array.
-    channel_idx : int
-        Channel index (typically nuclear/DAPI channel) when ``raw_image`` is 3D.
-    threshold_method : str
-        One of ``'otsu'``, ``'triangle'``, or ``'li'``.
-    gaussian_sigma : float
-        Gaussian smoothing standard deviation in pixels before thresholding.
-    min_area_px : int
-        Minimum connected foreground component area in pixels.
-    subtract_holes : bool
-        If True, extract interior tissue lumens/necrosis cavities as exclusion polygons.
-    min_hole_area_px : int
-        Minimum interior cavity area in pixels to retain as an exclusion polygon.
-
-    Returns
-    -------
-    tuple[list[np.ndarray], list[np.ndarray]]
-        ``(inclusion_polygons, exclusion_polygons)`` where each polygon is ``(K, 2)`` in ``(Y, X)``.
+    Returns:
+        Tuple ``(inclusion_polygons, exclusion_polygons)`` of ``(K, 2)`` arrays in ``(Y, X)`` px.
     """
     img2d = _extract_2d_channel(raw_image, int(channel_idx))
     if img2d.size == 0:
@@ -456,7 +521,9 @@ def _resolve_density_unit(unit: str) -> Tuple[str, float]:
 
 
 def _density_from_area(count: int, area_um2: float, unit_key: str) -> float:
-    """Convert raw count and physical area (µm², or px² when scale=1.0) into cell density."""
+    """Convert raw count and area (``um2``, or ``px2`` when uncalibrated) to density (NaN if non-finite)."""
+    if not np.isfinite(area_um2):
+        return float(np.nan)
     if area_um2 <= 0.0:
         return 0.0
     label, factor = _resolve_density_unit(unit_key)
@@ -559,21 +626,14 @@ def _compute_group_stats_table(
 
 
 def _auto_sample_area_px(sub_df: pd.DataFrame) -> Tuple[float, str]:
-    """Estimate sample tissue area in px² from concave hull with bounding-box fallback."""
+    """Estimate tissue area in px² via multi-island concave hull, returning NaN for <3 non-collinear cells."""
     if COL_X in sub_df.columns and COL_Y in sub_df.columns and len(sub_df) >= 3:
-        hull_pts = generate_concave_hull_polygon(sub_df)
-        if len(hull_pts) >= 3:
-            _, px_area = build_shapely_region([hull_pts])
+        incl_polys, excl_polys = generate_concave_hull_region(sub_df)
+        if incl_polys:
+            _, px_area = build_shapely_region(incl_polys, excl_polys)
             if px_area > 0.0:
                 return float(px_area), "concave_hull"
-
-    if COL_X in sub_df.columns and COL_Y in sub_df.columns and len(sub_df) >= 1:
-        xs = pd.to_numeric(sub_df[COL_X], errors="coerce").dropna().to_numpy(dtype=float)
-        ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").dropna().to_numpy(dtype=float)
-        if len(xs) >= 2 and len(ys) >= 2:
-            span = max(1.0, float(xs.max() - xs.min())) * max(1.0, float(ys.max() - ys.min()))
-            return span, "bounding_box_fallback"
-    return 1.0, "unit_fallback"
+    return float(np.nan), "insufficient_cells"
 
 
 def compute_cell_density(
@@ -588,10 +648,11 @@ def compute_cell_density(
     stat_test: str = "mann_whitney",
     p_adjust: str = "fdr_bh",
 ) -> DensityResult:
-    """Compute calibrated cell densities per ROI/sample, group summaries, and cohort statistics.
+    """Compute calibrated cell densities per ROI/sample, summaries, and cohort statistics.
 
-    If neither ``rois`` nor ``image_shapes`` is provided, tissue area is
-    automatically estimated per sample using ``generate_concave_hull_polygon``.
+    Args:
+        scale_factor: Micrometers per pixel (``um/px``).
+        unit: Output density unit (``mm2``, ``1e4_um2``, ``um2``, ``1e6_px2``, ``1e4_px2``, ``px2``).
     """
     unit_label, _ = _resolve_density_unit(unit)
     scale = float(scale_factor)
@@ -632,7 +693,7 @@ def compute_cell_density(
     roi_units: List[Tuple[str, str, pd.DataFrame, float, float, float, float, str]] = []
     if rois:
         for roi in rois:
-            roi_scale = roi.microns_per_pixel if roi.microns_per_pixel != 1.0 else scale
+            roi_scale = float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else scale
             target_sample = roi.sample
             if target_sample is None and len(samples) == 1:
                 target_sample = samples[0]
@@ -754,9 +815,17 @@ def compute_cell_density(
                 ]
                 if sub_rep.empty:
                     continue
-                sample_means = sub_rep.groupby(COL_SAMPLE, observed=True)["Density"].mean()
+                finite_rep = sub_rep[
+                    np.isfinite(pd.to_numeric(sub_rep["Density"], errors="coerce").to_numpy(dtype=float))
+                ]
+                if finite_rep.empty:
+                    continue
+                sample_means = finite_rep.groupby(COL_SAMPLE, observed=True)["Density"].mean()
                 vals = sample_means.to_numpy(dtype=float)
+                vals = vals[np.isfinite(vals)]
                 n_samples = int(len(vals))
+                if n_samples == 0:
+                    continue
                 sd_val = float(np.std(vals, ddof=1)) if n_samples > 1 else 0.0
                 sem_val = sd_val / float(np.sqrt(n_samples)) if n_samples > 0 else 0.0
                 q25, q75 = np.percentile(vals, [25.0, 75.0])
@@ -765,9 +834,9 @@ def compute_cell_density(
                         "Group": grp,
                         "cell_type": ct,
                         "N_Samples": n_samples,
-                        "N_ROIs": int(len(sub_rep)),
-                        "Total_Cells": int(sub_rep["Count"].sum()),
-                        "Mean_Count": float(sub_rep["Count"].mean()),
+                        "N_ROIs": int(len(finite_rep)),
+                        "Total_Cells": int(finite_rep["Count"].sum()),
+                        "Mean_Count": float(finite_rep["Count"].mean()),
                         "Mean_Density": float(np.mean(vals)),
                         "SD_Density": sd_val,
                         "SEM_Density": sem_val,
@@ -819,6 +888,7 @@ __all__ = [
     "build_shapely_region",
     "compute_polygon_area_and_filter",
     "generate_concave_hull_polygon",
+    "generate_concave_hull_region",
     "generate_intensity_tissue_polygons",
     "compute_cell_density",
 ]

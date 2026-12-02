@@ -1,12 +1,11 @@
 """Human-in-the-Loop Active Learning Ensemble Phenotyping Studio Dialog.
 
-Full-featured interactive 5-tab workbench orchestrating the 4-stage
-Human-in-the-Loop (HITL) active-learning ensemble single-cell phenotyping workflow:
-  1. High Confidence Cell Selection (Stage 1 calibration, Empirical-Bayes alignment, prior matrix)
-  2. Model Optimization (XGBoost, CatBoost, LightGBM, Random Forest + HPO / CV + Patch Gallery)
-  3. Ensemble & Triage (diversity-weighted linear pooling + consolidated triage categories)
-  4. HITL Review & Retrain (cluster batches, spatial gallery, quantitative profile, AL loop)
-  5. Convergence & Export (round convergence curves, AnnData/CSV/bundle exports)
+Interactive 5-tab workbench orchestrating the 4-stage HITL phenotyping workflow:
+- High Confidence Cell Selection (Stage 1 calibration, EB core alignment, prior matrix).
+- Model Optimization (XGBoost, CatBoost, LightGBM, Random Forest + HPO / CV + Patch Gallery).
+- Ensemble & Triage (diversity-weighted linear pooling + consolidated triage categories).
+- HITL Review & Retrain (cluster batches, spatial gallery, quantitative profile, active learning).
+- Convergence & Export (round convergence curves, AnnData/CSV/bundle exports).
 """
 from __future__ import annotations
 
@@ -70,10 +69,26 @@ from iris_common.widgets.theme import (
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_CTA,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_INPUT_BG,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_STUDIO,
+    COLOR_STUDIO_BORDER,
+    COLOR_STUDIO_HOVER,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     DEFAULT_CELLTYPE_PALETTE,
     DIALOG_DARK_THEME,
     POPOUT_BUTTON_STYLE,
     SECTION_TITLE_STYLE,
+    configure_independent_window,
     configure_tab_widget,
     create_section_card,
     style_section_header,
@@ -312,13 +327,14 @@ except ImportError:
     NavigationToolbar = None
 
 _MODE_LABEL_TO_KEY: Dict[str, str] = {
-    "Fast Calibrated Preset": "fast_preset",
     "Optuna Bayesian HPO": "optuna",
+    "Fast Calibrated Preset": "fast_preset",
     "Random Search": "random_search",
     "Grid Search": "grid_search",
     "Load Saved Model Bundle": "loaded",
 }
 _KEY_TO_MODE_LABEL: Dict[str, str] = {v: k for k, v in _MODE_LABEL_TO_KEY.items()}
+_DEFAULT_MODEL_NAMES: Tuple[str, ...] = ("xgboost", "catboost")
 
 _MODEL_DISPLAY_NAMES: Dict[str, str] = {
     "xgboost": "XGBoost",
@@ -343,20 +359,20 @@ _ROLE_KEY_TO_DISPLAY: Dict[str, str] = {
 _TOP2_PARSE_RE = re.compile(r"^(.+?)\s*\(\s*[\d.]+%\s*\)\s*,\s*(.+?)\s*\(\s*[\d.]+%\s*\)$")
 
 _CONF_COLORS: Dict[str, str] = {
-    "HIGH": "#44AA66",
-    "LOW": "#CC4444",
-    "HUMAN_VERIFIED": "#42A5F5",
-    "VERIFIED_UNASSIGNED": "#9AA4B2",
+    "HIGH": CONFIDENCE_HIGH_COLOR,
+    "LOW": COLOR_DANGER,
+    "HUMAN_VERIFIED": COLOR_INFO,
+    "VERIFIED_UNASSIGNED": COLOR_MUTED,
 }
 
 _CATEGORY_COLORS: Dict[str, str] = {
-    "High-Confidence Consensus": "#44AA66",
-    "Ensemble Disagreement": "#E57373",
-    "Borderline / Subtype Tie": "#FFB74D",
+    "High-Confidence Consensus": CONFIDENCE_HIGH_COLOR,
+    "Ensemble Disagreement": COLOR_DANGER,
+    "Borderline / Subtype Tie": COLOR_WARNING,
     "Co-Expression Conflict": "#BA68C8",
     "Pan-Negative Unstained": "#78909C",
-    "Human Verified": "#42A5F5",
-    "Verified Unassigned": "#9AA4B2",
+    "Human Verified": COLOR_INFO,
+    "Verified Unassigned": COLOR_MUTED,
 }
 
 _STEP_TITLES: Tuple[str, ...] = (
@@ -368,32 +384,38 @@ _STEP_TITLES: Tuple[str, ...] = (
 )
 
 _STEPPER_ACTIVE_QSS = (
-    "QPushButton { background-color: #2D5F8B; color: #FFFFFF; font-weight: bold; "
-    "border: 1px solid #4FC3F7; border-bottom: 2px solid #00E5FF; "
+    f"QPushButton {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; font-weight: bold; "
+    f"border: 1px solid {COLOR_STUDIO_BORDER}; border-bottom: 2px solid {COLOR_INFO}; "
     "border-radius: 4px; padding: 5px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D75A8; }"
+    f"QPushButton:hover {{ background-color: {COLOR_STUDIO_HOVER}; }}"
 )
 _STEPPER_COMPLETED_QSS = (
-    "QPushButton { background-color: #1D3D2B; color: #A5D6A7; font-weight: bold; "
-    "border: 1px solid #44AA66; border-radius: 4px; padding: 5px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #255038; color: #FFFFFF; }"
+    f"QPushButton {{ background-color: {COLOR_CTA}; color: #FFFFFF; font-weight: bold; "
+    f"border: 1px solid {CONFIDENCE_HIGH_COLOR}; border-radius: 4px; padding: 5px 8px; "
+    "font-size: 11px; } "
+    "QPushButton:hover { background-color: #357A5B; color: #FFFFFF; }"
 )
 _STEPPER_PENDING_QSS = (
-    "QPushButton { background-color: #232832; color: #9AA4B2; font-weight: bold; "
-    "border: 1px solid #3c4352; border-radius: 4px; padding: 5px 8px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #2c3342; color: #E0E0E0; }"
+    f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_MUTED}; font-weight: bold; "
+    f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; padding: 5px 8px; "
+    "font-size: 11px; } "
+    f"QPushButton:hover {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; }}"
 )
 _COMPACT_TOGGLE_QSS = (
-    "QPushButton { background-color: #2D333F; color: #E0E0E0; font-weight: bold; "
-    "border: 1px solid #444C5C; border-radius: 4px; padding: 4px 10px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D4454; } "
-    "QPushButton:checked { background-color: #2D5F8B; color: #FFFFFF; border: 1px solid #4FC3F7; }"
+    f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+    f"font-weight: bold; border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+    "padding: 4px 10px; font-size: 11px; } "
+    "QPushButton:hover { background-color: #343A48; } "
+    f"QPushButton:checked {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; "
+    f"border: 1px solid {COLOR_INFO}; }}"
 )
 _PAINT_TOGGLE_QSS = (
-    "QPushButton { background-color: #2D333F; color: #E0E0E0; font-weight: bold; "
-    "border: 1px solid #444C5C; border-radius: 4px; padding: 4px 10px; font-size: 11px; } "
-    "QPushButton:hover { background-color: #3D4454; } "
-    "QPushButton:checked { background-color: #2E7D32; color: #FFFFFF; border: 1px solid #66BB6A; }"
+    f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+    f"font-weight: bold; border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+    "padding: 4px 10px; font-size: 11px; } "
+    "QPushButton:hover { background-color: #343A48; } "
+    f"QPushButton:checked {{ background-color: {COLOR_CTA}; color: #FFFFFF; "
+    f"border: 1px solid {CONFIDENCE_HIGH_COLOR}; }}"
 )
 _ACTIVE_CANVAS_MODES: Tuple[str, ...] = tuple(
     m for m in CANVAS_GRID_MODES if m != GRID_MODE_ALL_CLUSTERS
@@ -409,8 +431,8 @@ def _truncate_button_label(text: str, max_len: int = 18) -> str:
 
 
 _GUIDE_BANNER_QSS = (
-    "color: #CFD8DC; background-color: #171a21; border: 1px solid #2c3342; "
-    "border-radius: 4px; padding: 5px 8px; font-size: 11px;"
+    f"color: {COLOR_TEXT_HEADER}; background-color: {COLOR_WELL_BG}; "
+    f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; padding: 5px 8px; font-size: 11px;"
 )
 _SAMPLE_COL_CANDIDATES: Tuple[str, ...] = (
     GROUP_COL,
@@ -440,6 +462,11 @@ class _QueueModeComboBox(QComboBox):
     """QComboBox preserving programmatic 'Micro-Cluster Batches' compatibility."""
 
     def setCurrentText(self, text: str) -> None:
+        """Select a queue mode label, mapping legacy cluster labels transparently.
+
+        Args:
+            text: Target queue mode display text.
+        """
         mapped = "Expression Clusters" if str(text) == "Micro-Cluster Batches" else str(text)
         super().setCurrentText(mapped)
 
@@ -470,9 +497,10 @@ def _make_collapsible_form_section(
     toggle_btn.setCheckable(True)
     toggle_btn.setChecked(False)
     toggle_btn.setStyleSheet(
-        "QPushButton { background-color: #232832; color: #CFD8DC; font-weight: bold; "
-        "border: 1px solid #3c4352; border-radius: 4px; padding: 4px 8px; text-align: left; } "
-        "QPushButton:hover { background-color: #2c3342; color: #FFFFFF; }"
+        f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; "
+        f"font-weight: bold; border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+        "padding: 4px 8px; text-align: left; } "
+        f"QPushButton:hover {{ background-color: {COLOR_INPUT_BG}; color: #FFFFFF; }}"
     )
     container = QWidget()
     container.setVisible(False)
@@ -530,12 +558,12 @@ def _draw_empty_fig(fig: Figure, canvas: FigureCanvas, msg: str) -> None:
     """Render a clean dark-themed empty-state message onto *fig*."""
     fig.clear()
     ax = fig.add_subplot(111)
-    ax.set_facecolor("#14161d")
-    ax.text(0.5, 0.5, msg, color="#9AA4B2", ha="center", va="center", fontsize=11, wrap=True)
+    ax.set_facecolor(COLOR_WELL_BG)
+    ax.text(0.5, 0.5, msg, color=COLOR_MUTED, ha="center", va="center", fontsize=11, wrap=True)
     ax.set_xticks([])
     ax.set_yticks([])
     for sp in ax.spines.values():
-        sp.set_color("#3c4352")
+        sp.set_color(COLOR_CARD_BORDER)
     canvas.draw_idle()
 
 
@@ -555,13 +583,21 @@ class HITLEnsembleStudioDialog(QDialog):
         host_panel: Optional[Any] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the HITL Active Learning Ensemble Phenotyping Studio dialog.
+
+        Args:
+            df: Optional single-cell feature DataFrame to load immediately.
+            ctx: Optional IRIS viewer context providing live state and canvas access.
+            host_panel: Optional ``PhenotyperPanelWidget`` coordinating panel sync.
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle(
             "Human-in-the-Loop Active Learning Ensemble Phenotyping Studio"
         )
         self.resize(1320, 840)
         self.setMinimumSize(620, 560)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         self._ctx: Any = ctx
@@ -655,6 +691,7 @@ class HITLEnsembleStudioDialog(QDialog):
 
     @property
     def ctx(self) -> Any:
+        """IRIS viewer context attached to this studio."""
         return self._ctx
 
     @ctx.setter
@@ -666,6 +703,7 @@ class HITLEnsembleStudioDialog(QDialog):
 
     @property
     def host_panel(self) -> Optional[Any]:
+        """Host ``PhenotyperPanelWidget`` instance, if embedded inside IRIS Viewer."""
         return self._host_panel
 
     @host_panel.setter
@@ -676,7 +714,7 @@ class HITLEnsembleStudioDialog(QDialog):
         if prov is not None and value is not prev:
             prov.set_host_panel(value)
 
-    # ------------------------------------------------------------------ UI setup
+    # UI setup
 
     def _make_canvas_block(
         self,
@@ -684,16 +722,16 @@ class HITLEnsembleStudioDialog(QDialog):
         figsize: Tuple[float, float] = (7.2, 4.6),
     ) -> Tuple[Figure, FigureCanvas]:
         fig = Figure(figsize=figsize, dpi=100)
-        fig.patch.set_facecolor("#14161d")
+        fig.patch.set_facecolor(COLOR_WELL_BG)
         canvas = FigureCanvas(fig)
         canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         if NavigationToolbar is not None:
             toolbar = NavigationToolbar(canvas, self)
             toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
+                f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "
                 "QToolButton { background-color: transparent; border: none; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
+                f"QToolButton:hover {{ background-color: {COLOR_PRIMARY}; border: 1px solid {COLOR_STUDIO_BORDER}; }}"
             )
             parent_layout.addWidget(toolbar)
         parent_layout.addWidget(canvas, 1)
@@ -809,7 +847,7 @@ class HITLEnsembleStudioDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 10)
+        root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(6)
 
         # Slim Top Header Bar
@@ -827,7 +865,8 @@ class HITLEnsembleStudioDialog(QDialog):
 
         self.lbl_header_status = QLabel("0 cells | 0 types | Rd 0 | Ready")
         self.lbl_header_status.setStyleSheet(
-            "color: #CFD8DC; font-size: 11px; font-weight: bold; background-color: transparent;"
+            f"color: {COLOR_TEXT_HEADER}; font-size: 11px; font-weight: bold; "
+            "background-color: transparent;"
         )
         self.lbl_header_status.setWordWrap(True)
         top_row.addWidget(self.lbl_header_status, 1)
@@ -1127,7 +1166,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.chk_models: Dict[str, QCheckBox] = {}
         for mname in MODEL_NAMES:
             chk = QCheckBox(_MODEL_DISPLAY_NAMES.get(mname, mname))
-            chk.setChecked(True)
+            chk.setChecked(mname in ("xgboost", "catboost"))
             fam_lyt.addWidget(chk)
             self.chk_models[mname] = chk
         left_lyt.addWidget(card_fam)
@@ -1138,6 +1177,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.combo_stage2_mode = QComboBox()
         self.combo_stage2_mode.setMinimumHeight(26)
         self.combo_stage2_mode.addItems(list(_MODE_LABEL_TO_KEY.keys()))
+        self.combo_stage2_mode.setCurrentText(_KEY_TO_MODE_LABEL["optuna"])
         self.combo_stage2_mode.currentIndexChanged.connect(self._on_stage2_mode_changed)
         form.addRow("Training Mode:", self.combo_stage2_mode)
         opt_lyt.addLayout(form)
@@ -2170,11 +2210,12 @@ class HITLEnsembleStudioDialog(QDialog):
         self.btn_retrain_drawer_toggle.setChecked(False)
         self.btn_retrain_drawer_toggle.setMinimumHeight(26)
         self.btn_retrain_drawer_toggle.setStyleSheet(
-            "QPushButton { background-color: #232832; color: #CFD8DC; font-weight: bold; "
-            "border: 1px solid #3c4352; border-radius: 4px; padding: 4px 8px; } "
-            "QPushButton:hover { background-color: #2c3342; color: #FFFFFF; } "
-            "QPushButton:checked { background-color: #2D3D52; color: #FFFFFF; "
-            "border-color: #4B82B5; }"
+            f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; "
+            f"font-weight: bold; border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+            "padding: 4px 8px; } "
+            f"QPushButton:hover {{ background-color: {COLOR_INPUT_BG}; color: #FFFFFF; }} "
+            f"QPushButton:checked {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; "
+            f"border-color: {COLOR_STUDIO_BORDER}; }}"
         )
         self.btn_retrain_drawer_toggle.toggled.connect(self._on_retrain_drawer_toggled)
         assign_row.addWidget(self.btn_retrain_drawer_toggle)
@@ -2315,22 +2356,37 @@ class HITLEnsembleStudioDialog(QDialog):
         root.addWidget(btn_bar)
         return tab
 
-    # ------------------------------------------------------------------ Helpers
+    # Helpers
 
     def _resolve_df_from_context(self) -> Optional[pd.DataFrame]:
+        raw_df: Optional[pd.DataFrame] = None
         if self.host_panel is not None:
             mg = getattr(self.host_panel, "manual_gating", None)
             if mg is not None and hasattr(mg, "get_active_dataframe"):
-                df = mg.get_active_dataframe()
-                if df is not None and not df.empty:
-                    return df
-        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
-        if state is not None:
-            for attr in ("master_df", "current_mapped_df", "features_df"):
-                cand = getattr(state, attr, None)
+                cand = mg.get_active_dataframe()
                 if cand is not None and not cand.empty:
-                    return cand
-        return None
+                    raw_df = cand
+        if raw_df is None:
+            state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+            if state is not None:
+                for attr in ("master_df", "current_mapped_df", "features_df"):
+                    cand = getattr(state, attr, None)
+                    if cand is not None and not cand.empty:
+                        raw_df = cand
+                        break
+        if (
+            raw_df is not None
+            and not raw_df.empty
+            and self.host_panel is not None
+            and hasattr(self.host_panel, "_resolve_scoped_rows_and_df")
+        ):
+            row_mask, scoped_df, _desc, _resolved = self.host_panel._resolve_scoped_rows_and_df(
+                raw_df
+            )
+            if hasattr(self.host_panel, "_hitl_scoped_row_mask"):
+                self.host_panel._hitl_scoped_row_mask = np.asarray(row_mask, dtype=bool)
+            return scoped_df
+        return raw_df
 
     def _active_phenotyping_markers(self) -> List[str]:
         markers = [
@@ -2355,7 +2411,7 @@ class HITLEnsembleStudioDialog(QDialog):
         return [m for m in MODEL_NAMES if m in self.chk_models and self.chk_models[m].isChecked()]
 
     def _build_config(self) -> HITLEnsembleConfig:
-        sel_models = tuple(self._selected_model_names() or list(MODEL_NAMES))
+        sel_models = tuple(self._selected_model_names() or list(_DEFAULT_MODEL_NAMES))
         return HITLEnsembleConfig(
             include_morphology=bool(self.chk_stage1_morph.isChecked()),
             enable_eb_alignment=bool(self.chk_eb_align.isChecked()),
@@ -2388,7 +2444,7 @@ class HITLEnsembleStudioDialog(QDialog):
         if note:
             txt = f"{txt} | {note}"
         self.lbl_header_status.setText(txt)
-        color = "#EF9A9A" if is_error else "#CFD8DC"
+        color = COLOR_DANGER if is_error else COLOR_TEXT_HEADER
         self.lbl_header_status.setStyleSheet(
             f"color: {color}; font-size: 11px; font-weight: bold; background-color: transparent;"
         )
@@ -2665,7 +2721,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 self.prior_matrix_dialog.matrix_widget.blockSignals(False)
                 self._syncing_prior_dialog = False
 
-    # ------------------------------------------------------------------ Public API
+    # Public API
 
     def show_stage_tab(self, stage_index: int) -> None:
         """Switch to the requested 0-based stage tab and sync stepper visual states."""
@@ -2825,8 +2881,12 @@ class HITLEnsembleStudioDialog(QDialog):
             avail = set(self._available_markers)
             matched = [str(m) for m in loaded.columns if str(m) in avail]
             if matched:
-                for m in matched:
-                    self.channel_roles[m] = "phenotyping"
+                matched_set = set(matched)
+                for m in self._available_markers:
+                    if m in matched_set:
+                        self.channel_roles[m] = "phenotyping"
+                    elif _normalize_role_key(self.channel_roles.get(m)) == "phenotyping":
+                        self.channel_roles[m] = "functional_state"
                 self._populate_channel_roles_table()
             pheno = self._active_phenotyping_markers()
             self.prior_widget.set_prior(loaded, all_markers=pheno or list(loaded.columns))
@@ -2901,7 +2961,7 @@ class HITLEnsembleStudioDialog(QDialog):
     def run_quick_pipeline(
         self,
         *,
-        mode: str = "fast_preset",
+        mode: str = "optuna",
         target_col: str = "HITL_Ensemble_CellType",
         include_morphology: bool = True,
         enable_eb_alignment: bool = True,
@@ -2930,7 +2990,7 @@ class HITLEnsembleStudioDialog(QDialog):
         cfg = self._build_config()
         raw_snapshot = self.raw_df.copy()
         func_markers = self._active_functional_markers()
-        eff_mode = str(mode or "fast_preset")
+        eff_mode = str(mode or "optuna")
         selected_models = list(cfg.model_names)
 
         self._set_busy(True, "Running HITL quick pipeline (Stages 1-3)...")
@@ -3111,7 +3171,7 @@ class HITLEnsembleStudioDialog(QDialog):
             "target_col": self.txt_target_col.text().strip() or "HITL_Ensemble_CellType",
         }
 
-    # ------------------------------------------------------------------ Stage 1 execution & views
+    # Stage 1 execution & views
 
     def _set_busy(self, busy: bool, msg: Optional[str] = None) -> None:
         for btn in (
@@ -3285,14 +3345,14 @@ class HITLEnsembleStudioDialog(QDialog):
                     x - w / 2,
                     cal_df["final_pos_threshold_z"],
                     width=w,
-                    color="#00BCD4",
+                    color=COLOR_INFO,
                     label="tau_z (Pos Threshold)",
                 )
                 ax.bar(
                     x + w / 2,
                     cal_df["soft_excl_anchor_z"],
                     width=w,
-                    color="#FFB300",
+                    color=COLOR_WARNING,
                     label="excl_z (Exclusion Anchor)",
                 )
                 ax.set_xticks(x)
@@ -3328,8 +3388,8 @@ class HITLEnsembleStudioDialog(QDialog):
                     )
                     return
                 x = np.arange(len(eb_df))
-                ax.bar(x, eb_df["gain"], color="#42A5F5", alpha=0.9)
-                ax.axhline(1.0, color="#FFD54F", linestyle="--", linewidth=1.2)
+                ax.bar(x, eb_df["gain"], color=COLOR_INFO, alpha=0.9)
+                ax.axhline(1.0, color=COLOR_WARNING, linestyle="--", linewidth=1.2)
                 ax.set_xticks(x)
                 ax.set_xticklabels(eb_df["file"], rotation=35, ha="right", color=fg, fontsize=8)
                 ax.set_ylabel("Illumination Recovery Gain", color=fg)
@@ -3372,14 +3432,14 @@ class HITLEnsembleStudioDialog(QDialog):
                 x - 0.18,
                 per_cls["exact_recall"] * 100.0,
                 width=0.36,
-                color="#42A5F5",
+                color=COLOR_INFO,
                 label="Exact Recall (%)",
             )
             ax.bar(
                 x + 0.18,
                 per_cls["lineage_recall"] * 100.0,
                 width=0.36,
-                color="#66BB6A",
+                color=CONFIDENCE_HIGH_COLOR,
                 label="Lineage Recall (%)",
             )
             ax.set_xticks(x)
@@ -3418,21 +3478,21 @@ class HITLEnsembleStudioDialog(QDialog):
         self.fig_stage1.tight_layout()
         self.canvas_stage1.draw_idle()
 
-    # ------------------------------------------------------------------ Stage 2 execution & views
+    # Stage 2 execution & views
 
     @staticmethod
     def _style_learner_pill(pill: QLabel, phase: str) -> None:
         low = str(phase or "Idle").strip().lower()
         if low == "done":
-            bg, fg, brd = "#1D3D2B", "#81C784", "#44AA66"
+            bg, fg, brd = COLOR_CTA, "#FFFFFF", CONFIDENCE_HIGH_COLOR
         elif low == "error":
-            bg, fg, brd = "#3D1D1D", "#EF9A9A", "#CC4444"
+            bg, fg, brd = "#3D1D1D", COLOR_TEXT_HEADER, COLOR_DANGER
         elif low in ("idle", "skipped"):
-            bg, fg, brd = "#232832", "#9AA4B2", "#3c4352"
+            bg, fg, brd = COLOR_CARD_BG, COLOR_MUTED, COLOR_CARD_BORDER
         elif low == "queued":
-            bg, fg, brd = "#2A2E39", "#FFD54F", "#6B5E2E"
+            bg, fg, brd = COLOR_INPUT_BG, COLOR_WARNING, COLOR_WARNING
         else:
-            bg, fg, brd = "#1C3554", "#90CAF9", "#42A5F5"
+            bg, fg, brd = COLOR_STUDIO, "#FFFFFF", COLOR_INFO
         pill.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border: 1px solid {brd}; "
             "border-radius: 4px; padding: 3px 6px; font-size: 11px; font-weight: bold;"
@@ -3462,7 +3522,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.lbl_stage2_status.setText(f"{disp}: {phase} ({pct}%)")
 
     def _on_stage2_mode_changed(self) -> None:
-        mode_key = _MODE_LABEL_TO_KEY.get(self.combo_stage2_mode.currentText(), "fast_preset")
+        mode_key = _MODE_LABEL_TO_KEY.get(self.combo_stage2_mode.currentText(), "optuna")
         self.spin_optuna_trials.setEnabled(mode_key == "optuna")
         self.spin_random_iter.setEnabled(mode_key == "random_search")
         self.btn_run_stage2.setText(
@@ -3476,7 +3536,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self._render_stage2_plot()
 
     def _on_run_stage2_clicked(self) -> None:
-        mode_key = _MODE_LABEL_TO_KEY.get(self.combo_stage2_mode.currentText(), "fast_preset")
+        mode_key = _MODE_LABEL_TO_KEY.get(self.combo_stage2_mode.currentText(), "optuna")
         if mode_key == "loaded":
             self._on_load_bundle_clicked()
             return
@@ -3634,7 +3694,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 ax = fig.add_subplot(111)
                 ax.set_facecolor(bg)
                 y = np.arange(len(feats_ord))
-                ax.barh(y, vals_ord, color="#42A5F5", alpha=0.9)
+                ax.barh(y, vals_ord, color=COLOR_INFO, alpha=0.9)
                 ax.set_yticks(y)
                 ax.set_yticklabels(feats_ord, color=fg, fontsize=8.5)
                 ax.set_xlabel("Normalized Importance", color=fg)
@@ -4204,7 +4264,7 @@ class HITLEnsembleStudioDialog(QDialog):
     def _on_stage2_exit_canvas_clicked(self) -> bool:
         return self.exit_iris_canvas_grid()
 
-    # ------------------------------------------------------------------ Stage 3 execution & views
+    # Stage 3 execution & views
 
     def _on_run_stage3_clicked(self) -> None:
         if self.stage2_res is None:
@@ -4565,7 +4625,7 @@ class HITLEnsembleStudioDialog(QDialog):
                     )
                     return
                 x = np.arange(len(tier_df))
-                ax.bar(x, tier_df["pct_high"].fillna(0.0), color="#42A5F5", alpha=0.9)
+                ax.bar(x, tier_df["pct_high"].fillna(0.0), color=COLOR_INFO, alpha=0.9)
                 ax.set_xticks(x)
                 ax.set_xticklabels(tier_df["tier"], rotation=25, ha="right", color=fg, fontsize=8)
                 ax.set_ylim(0.0, 108.0)
@@ -4594,7 +4654,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 )
                 return
             x = np.arange(len(core_df))
-            ax.bar(x, core_df["pct_high"].fillna(0.0), color="#66BB6A", alpha=0.9)
+            ax.bar(x, core_df["pct_high"].fillna(0.0), color=CONFIDENCE_HIGH_COLOR, alpha=0.9)
             ax.set_xticks(x)
             ax.set_xticklabels(core_df[GROUP_COL], rotation=35, ha="right", color=fg, fontsize=8)
             ax.set_ylim(0.0, 108.0)
@@ -4622,7 +4682,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.fig_stage3.tight_layout()
         self.canvas_stage3.draw_idle()
 
-    # -------------------------------------------------------------- Stage 4 Queue & Canvas Bridge
+    # Stage 4 Queue & Canvas Bridge
 
     def _is_cluster_queue_mode(self) -> bool:
         return self.combo_queue_mode.currentText() in (
@@ -6110,7 +6170,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 self.btn_stage2_neighbor_swatch.setStyleSheet(qss)
             self._apply_contour_style_to_ctrl()
 
-    # ------------------------------------------------------------------ Inline Channel Tuning Sync
+    # Inline Channel Tuning Sync
 
     def _refresh_channel_tuning_options(self) -> None:
         avail = list(self.canvas_grid_ctrl.available_channels() or [])
@@ -6870,7 +6930,7 @@ class HITLEnsembleStudioDialog(QDialog):
                         if show_all_cols and c_idx == 4 and cat_color:
                             item.setForeground(QColor(cat_color))
                         elif show_all_cols and cluster_status == "reviewed" and c_idx in (7, 8):
-                            item.setForeground(QColor("#81C784"))
+                            item.setForeground(QColor(CONFIDENCE_HIGH_COLOR))
                         self.table_review_queue.setItem(r_idx, c_idx, item)
 
                 if show_all_cols:
@@ -6993,7 +7053,7 @@ class HITLEnsembleStudioDialog(QDialog):
                         item.setData(Qt.UserRole, int(df_idx))
                         item.setToolTip(tooltip)
                         if show_all_cols and is_rev and c_idx in (7, 8):
-                            item.setForeground(QColor("#81C784"))
+                            item.setForeground(QColor(CONFIDENCE_HIGH_COLOR))
                         elif c_idx == 1 and cat_color:
                             item.setForeground(QColor(cat_color))
                         self.table_review_queue.setItem(r_idx, c_idx, item)
@@ -7975,7 +8035,7 @@ class HITLEnsembleStudioDialog(QDialog):
         )
         self._emit_review_state()
 
-    # ------------------------------------------------------------------ Tab 5 Convergence & Exports
+    # Tab 5 Convergence & Exports
 
     def _compute_convergence_plot_payload(
         self,
@@ -7985,15 +8045,15 @@ class HITLEnsembleStudioDialog(QDialog):
             return None, None, []
         conv = conv.sort_values("round").reset_index(drop=True)
         series_cols = [
-            ("n_high_confidence", "HIGH", "#44AA66"),
-            ("n_pending_review", "Pending LOW", "#CC4444"),
-            ("n_human_verified", "HUMAN_VERIFIED", "#42A5F5"),
-            ("n_verified_unassigned", "VERIFIED_UNASSIGNED", "#9AA4B2"),
+            ("n_high_confidence", "HIGH", CONFIDENCE_HIGH_COLOR),
+            ("n_pending_review", "Pending LOW", COLOR_DANGER),
+            ("n_human_verified", "HUMAN_VERIFIED", COLOR_INFO),
+            ("n_verified_unassigned", "VERIFIED_UNASSIGNED", COLOR_MUTED),
         ]
 
         def _plot(fig: Figure, is_dark: bool, _cmap_name: str = "Auto") -> None:
-            fg = "#E0E0E0" if is_dark else "#111111"
-            bg = "#14161d" if is_dark else "#FFFFFF"
+            fg = COLOR_TEXT_HEADER if is_dark else "#111111"
+            bg = COLOR_WELL_BG if is_dark else "#FFFFFF"
             fig.patch.set_facecolor(bg)
             ax = fig.add_subplot(111)
             ax.set_facecolor(bg)
@@ -8035,7 +8095,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.fig_conv.tight_layout()
         self.canvas_conv.draw_idle()
 
-    # ------------------------------------------------------------------ File Dialogs & Exports
+    # File Dialogs & Exports
 
     def _on_browse_cohort_clicked(self) -> None:
         filepath, _ = QFileDialog.getOpenFileName(
@@ -8141,7 +8201,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.diag_dialog.raise_()
         self.diag_dialog.activateWindow()
 
-    # ------------------------------------------------------------------ Figure Studio handoff
+    # Figure Studio handoff
 
     def open_publication_studio(self) -> Optional[PublicationPlotStudioDialog]:
         """Open IRIS Figure Studio for the active tab's primary diagnostic figure."""
@@ -8252,6 +8312,11 @@ class HITLEnsembleStudioDialog(QDialog):
     open_figure_studio = open_publication_studio
 
     def closeEvent(self, event: Any) -> None:
+        """Stop timers, exit canvas patch grid, and close child dialogs cleanly.
+
+        Args:
+            event: Qt close event instance.
+        """
         self._stage2_timer.stop()
         if getattr(self, "canvas_grid_ctrl", None) is not None and self.canvas_grid_ctrl.is_active:
             try:

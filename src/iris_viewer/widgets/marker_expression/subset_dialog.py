@@ -1,10 +1,4 @@
-"""
-iris_viewer.widgets.marker_expression.subset_dialog
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Modal dialog allowing users to select a custom subset of samples
-for focused marker expression profile computation.
-"""
+"""Modal dialog for selecting a custom subset of cohort samples."""
 from __future__ import annotations
 
 from typing import List, Set
@@ -31,7 +25,14 @@ from iris_viewer.widgets.styles import (
 class SampleSubsetDialog(QDialog):
     """Modal dialog allowing users to select a custom subset of samples."""
 
-    def __init__(self, available_samples: List[str], current_selected: Set[str], parent=None):
+    def __init__(self, available_samples: List[str], current_selected: Set[str], parent=None) -> None:
+        """Initialize the sample subset checklist dialog.
+
+        Args:
+            available_samples: Ordered list of sample names available in the dataset.
+            current_selected: Set of currently selected sample names.
+            parent: Optional parent widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Select Sample Subset")
         self.resize(380, 440)
@@ -40,7 +41,7 @@ class SampleSubsetDialog(QDialog):
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
         lbl_prompt = QLabel("Choose samples to include in marker expression profile:")
@@ -50,6 +51,7 @@ class SampleSubsetDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_all = QPushButton("Select All")
+        btn_all.setStyleSheet(BUTTON_SECONDARY)
         btn_all.setMinimumHeight(28)
         btn_none = QPushButton("Select None")
         btn_none.setStyleSheet(BUTTON_SECONDARY)

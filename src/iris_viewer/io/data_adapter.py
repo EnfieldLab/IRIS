@@ -1,27 +1,7 @@
-"""
-IRIS-Suite Data Adapter
-Normalises external data formats into the IRIS-Suite internal schema.
+"""Data adapter normalizing external spatial-omics tables into IRIS internal schema.
 
-Supported input formats
------------------------
-XLSX / CSV with the following columns (as exported from common mIF analysis pipelines):
-
-  - First column (any name)    : sample identifier — typically a TMA core label
-                                 like "r1c3" or "Sample_001_image"
-  - voron_x / voron_y          : spatial coordinates (Voronoi cell centroids)
-  - GROUP                      : cell type label from manual thresholding
-  - DAPI … Ki67                : marker expression columns (no suffix)
-  - area, elongation, etc.     : morphology columns
-
-IRIS internal schema (output)
-------------------------------
-  - Image        : sample name (cleaned: _image/.tiff stripped)
-  - ObjectNumber : integer cell ID (1-indexed per sample if not present)
-  - Pos_X        : float x-coordinate (from voron_x)
-  - Pos_Y        : float y-coordinate (from voron_y)
-  - cell_type    : cell type label (from GROUP or equivalent column)
-  - <Marker>_mean: per-marker intensity (renamed from raw marker columns)
-  - <morph_col>  : morphology columns (area, perimeter, etc.) passed through
+- Normalizes sample names, coordinates, 1-indexed cell IDs, and cell-type labels
+- Auto-detects fluorescence markers and builds per-type binary overlays
 """
 from __future__ import annotations
 
@@ -38,7 +18,23 @@ _COORD_Y_ALIASES = {"voron_y", "pos_y", "y", "centroid_y", "y_centroid", "center
 _CELLTYPE_ALIASES = {"group", "cell_type", "celltype", "phenotype", "label",
                      "verified_celltype", "manual_label", "class"}
 _ID_ALIASES = {"objectnumber", "object_number", "cell_id", "id", "label_id"}
-_SAMPLE_ALIASES = {"image", "sample", "core", "filename", "tma_core", "slide"}
+_SAMPLE_ALIASES = {
+    "image", "sample", "core", "filename", "file", "sample_id", "tma_core", "slide",
+}
+
+_NULL_STRINGS = {"", "nan", "none", "<na>"}
+
+
+def _clean_sample_series(series: pd.Series) -> pd.Series:
+    """Clean sample identifiers by stripping image suffixes without creating 'nan' strings."""
+    cleaned = series.where(series.notna(), "").astype(str).str.strip()
+    cleaned = cleaned.where(~cleaned.str.lower().isin(_NULL_STRINGS), "")
+    return cleaned.str.replace(
+        r"(?:_image)?(?:\.ome)?\.tiff?$|_image$",
+        "",
+        regex=True,
+        case=False,
+    ).str.strip()
 
 # Morphology columns to pass through as-is
 _MORPH_COLS = {
@@ -46,44 +42,33 @@ _MORPH_COLS = {
     "major_axis_length", "minor_axis_length", "orientation",
     "extent", "equivalent_diameter_area", "elongation",
     "circularity", "compactness",
+    "dilated_area", "annular_area", "sphericity",
 }
 
 # Columns to always exclude from marker detection
 _NON_MARKER_COLS = (
     _COORD_X_ALIASES | _COORD_Y_ALIASES | _CELLTYPE_ALIASES |
     _ID_ALIASES | _SAMPLE_ALIASES | _MORPH_COLS |
-    {"unnamed: 0", "index", "file", "row", "col", "notes", "batch"}
+    {
+        "unnamed: 0", "index", "file", "row", "col", "notes", "batch",
+        "dna_amount", "integrated_dna",
+        "hitlensemble", "hitlensemble_openworld", "hitlensemble_prioronly",
+        "maps", "stellar", "astir", "nimbus",
+    }
+)
+
+_NON_MARKER_TOKENS = (
+    "_confidence", "_prob", "_probability", "_nimbus_positivity",
+    "nimbus_pos_", "is_novel", "isnovel", "is_low_conf",
+    "triage", "eval_split", "openworld", "prioronly",
 )
 
 
 class IrisDataAdapter:
-    """
-    Converts an external expression/annotation DataFrame into the IRIS
-    internal schema expected by both the Viewer and Phenotyper.
+    """Normalize external spatial-omics tables into IRIS schema.
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw data as loaded from xlsx or CSV.
-    sample_col : str, optional
-        Column to use as the sample identifier.  Auto-detected if None.
-    celltype_col : str, optional
-        Column holding cell type labels.  Auto-detected if None.
-    intensity_stat : str
-        Suffix to append to detected marker columns.  Default: ``"mean"``.
-
-    Attributes
-    ----------
-    normalised : pd.DataFrame
-        The normalised DataFrame in IRIS internal format.
-    markers : list[str]
-        Detected marker names (without suffix).
-    morph_cols : list[str]
-        Detected morphology column names.
-    sample_col_original : str
-        The original column name used as sample identifier.
-    celltype_col_original : str
-        The original column name used as cell type.
+    - Populates ``Image``, 1-indexed ``ObjectNumber``, ``Pos_X``/``Pos_Y``, and ``cell_type``
+    - Detects marker and morphology columns and exports matrices or ``AnnData``
     """
 
     def __init__(
@@ -98,7 +83,7 @@ class IrisDataAdapter:
 
         # Normalise column names for detection (lowercase, strip)
         self._col_lower: Dict[str, str] = {
-            c.lower().strip(): c for c in df.columns
+            str(c).lower().strip(): c for c in df.columns
         }
 
         self.sample_col_original = self._detect_col(sample_col, _SAMPLE_ALIASES, required=False)
@@ -131,28 +116,31 @@ class IrisDataAdapter:
         return None
 
     def _detect_markers(self) -> List[str]:
-        """
-        Return marker column names.
-
-        A column is treated as a marker if:
-        - Its lowercase name is NOT in ``_NON_MARKER_COLS``
-        - Its lowercase name does not start with ``unnamed``
-        - The column contains numeric data
-        - It is not a morphology column
-        """
+        """Return numeric marker column names, excluding coordinates, IDs, morphology, and QC metadata."""
         skip = {
             self.sample_col_original,
             self.celltype_col_original,
             self._x_col, self._y_col, self._id_col,
         }
-        skip = {s.lower().strip() if s else None for s in skip}
+        skip = {str(s).lower().strip() if s else None for s in skip}
+
+        try:
+            from iris_phenotyper.hitl_ensemble.schema_bridge import _is_non_marker_column
+        except ImportError:
+            _is_non_marker_column = None
 
         markers = []
         for col in self._raw.columns:
-            cl = col.lower().strip()
+            cl = str(col).lower().strip()
             if cl in skip or cl in _NON_MARKER_COLS:
                 continue
             if cl.startswith("unnamed"):
+                continue
+            if any(tok in cl for tok in _NON_MARKER_TOKENS):
+                continue
+            if _is_non_marker_column is not None and _is_non_marker_column(str(col)):
+                continue
+            if pd.api.types.is_bool_dtype(self._raw[col]):
                 continue
             if not pd.api.types.is_numeric_dtype(self._raw[col]):
                 continue
@@ -170,46 +158,54 @@ class IrisDataAdapter:
 
     def _build_normalised(self) -> pd.DataFrame:
         """Construct the IRIS internal DataFrame while preserving all original columns."""
-        # Start with a full copy to preserve all user columns
         out = self._raw.copy()
 
         # Sample identifier
         if self.sample_col_original:
-            out["Image"] = (
-                self._raw[self.sample_col_original]
-                .astype(str)
-                .str.replace(r"_image\.tiff?$", "", regex=True)
-                .str.replace(r"\.tiff?$", "", regex=True)
-                .str.strip()
-            )
-        else:
-            # Try to use the first column as the sample identifier
+            out["Image"] = _clean_sample_series(self._raw[self.sample_col_original])
+        elif len(self._raw.columns) > 0:
             first_col = self._raw.columns[0]
-            out["Image"] = (
-                self._raw[first_col]
-                .astype(str)
-                .str.replace(r"_image\.tiff?$", "", regex=True)
-                .str.strip()
-            )
+            out["Image"] = _clean_sample_series(self._raw[first_col])
 
-        # Cell ID
+        # Cell ID (always synthesize 1-indexed per-sample ObjectNumber if missing or NaN)
         if self._id_col:
-            out["ObjectNumber"] = self._raw[self._id_col].astype(int)
+            raw_ids = pd.to_numeric(self._raw[self._id_col], errors="coerce")
+            if raw_ids.isna().any():
+                if "Image" in out.columns:
+                    synth = out.groupby("Image", sort=False).cumcount() + 1
+                else:
+                    synth = pd.Series(np.arange(1, len(out) + 1), index=out.index)
+                raw_ids = raw_ids.fillna(synth)
+            out["ObjectNumber"] = raw_ids.astype(int)
+        else:
+            if "Image" in out.columns:
+                out["ObjectNumber"] = (
+                    out.groupby("Image", sort=False).cumcount() + 1
+                ).astype(int)
+            else:
+                out["ObjectNumber"] = np.arange(1, len(out) + 1, dtype=int)
 
         # Coordinates
-        out["Pos_X"] = self._raw[self._x_col].astype(float)
-        out["Pos_Y"] = self._raw[self._y_col].astype(float)
+        out["Pos_X"] = pd.to_numeric(self._raw[self._x_col], errors="coerce").astype(float)
+        out["Pos_Y"] = pd.to_numeric(self._raw[self._y_col], errors="coerce").astype(float)
 
         # Cell type
-        if self.celltype_col_original and "cell_type" not in out.columns:
-            out["cell_type"] = self._raw[self.celltype_col_original].astype(str).str.strip()
+        ct_src = (
+            out["cell_type"]
+            if "cell_type" in out.columns
+            else (self._raw[self.celltype_col_original] if self.celltype_col_original else None)
+        )
+        if ct_src is not None:
+            ct_clean = ct_src.where(ct_src.notna(), "").astype(str).str.strip()
+            is_missing = ct_clean.str.lower().isin(_NULL_STRINGS)
+            out["cell_type"] = ct_clean.where(~is_missing, "Unassigned")
 
         return out
 
     # Public helpers
 
     def per_sample(self) -> Dict[str, pd.DataFrame]:
-        """Return a dict mapping sample name → normalised DataFrame slice."""
+        """Return a dict mapping sample name to normalised DataFrame slice."""
         if "Image" not in self.normalised.columns:
             return {"all": self.normalised}
         return {
@@ -218,29 +214,16 @@ class IrisDataAdapter:
         }
 
     def intensity_matrix(self, stat: Optional[str] = None) -> pd.DataFrame:
-        """
-        Extract a cells × markers matrix.
-
-        Parameters
-        ----------
-        stat : str, optional
-            Column suffix to select.  Defaults to the adapter's
-            ``intensity_stat`` (usually ``"mean"``).
-
-        Returns
-        -------
-        pd.DataFrame indexed by ObjectNumber, columns = marker names.
-        """
+        """Extract a ``cells x markers`` intensity matrix indexed by ``ObjectNumber``."""
         s = stat or self._intensity_stat
         suffix = f"_{s}"
-        cols = [c for c in self.normalised.columns if c.endswith(suffix)]
+        cols = [c for c in self.normalised.columns if str(c).endswith(suffix)]
 
         if cols:
-            marker_names = [c.replace(suffix, "") for c in cols]
+            marker_names = [str(c)[:-len(suffix)] for c in cols]
             mat = self.normalised[cols].copy()
             mat.columns = marker_names
         else:
-            # Fallback to base markers if no suffix is found
             cols = [m for m in self.markers if m in self.normalised.columns]
             mat = self.normalised[cols].copy()
 
@@ -248,7 +231,7 @@ class IrisDataAdapter:
         return mat
 
     def cell_type_labels(self) -> Optional[pd.Series]:
-        """Return the cell_type column (or None if absent)."""
+        """Return the ``cell_type`` series indexed by ``ObjectNumber``, or None."""
         if "cell_type" in self.normalised.columns:
             return self.normalised.set_index("ObjectNumber")["cell_type"]
         return None
@@ -256,21 +239,7 @@ class IrisDataAdapter:
     # AnnData bridge
 
     def to_anndata(self, sample_name: Optional[str] = None):
-        """
-        Convert to an AnnData object for scanpy workflows.
-
-        Parameters
-        ----------
-        sample_name : str, optional
-            If given, only the cells from that sample are included.
-
-        Returns
-        -------
-        anndata.AnnData with:
-          .X          = intensity matrix (cells × markers)
-          .obs        = ObjectNumber, Pos_X, Pos_Y, cell_type, Image
-          .var_names  = marker names
-        """
+        """Convert the adapter table to an ``anndata.AnnData`` object for scanpy."""
         import anndata as ad
 
         df = self.normalised
@@ -278,8 +247,12 @@ class IrisDataAdapter:
             df = df[df["Image"] == sample_name].reset_index(drop=True)
 
         suffix = f"_{self._intensity_stat}"
-        marker_cols = [c for c in df.columns if c.endswith(suffix)]
-        marker_names = [c.replace(suffix, "") for c in marker_cols]
+        marker_cols = [c for c in df.columns if str(c).endswith(suffix)]
+        if marker_cols:
+            marker_names = [str(c)[:-len(suffix)] for c in marker_cols]
+        else:
+            marker_cols = [m for m in self.markers if m in df.columns]
+            marker_names = [str(m) for m in marker_cols]
 
         obs_cols = [c for c in ["ObjectNumber", "Pos_X", "Pos_Y", "cell_type", "Image"]
                     if c in df.columns]
@@ -287,7 +260,11 @@ class IrisDataAdapter:
         if "ObjectNumber" in obs.columns:
             obs.index = obs["ObjectNumber"].astype(str)
 
-        X = df[marker_cols].values.astype(np.float32)
+        X = (
+            df[marker_cols].values.astype(np.float32)
+            if marker_cols
+            else np.empty((len(df), 0), dtype=np.float32)
+        )
 
         adata = ad.AnnData(X=X, obs=obs)
         adata.var_names = marker_names
@@ -302,17 +279,7 @@ class IrisDataAdapter:
         sheet_name: int | str = 0,
         **kwargs,
     ) -> "IrisDataAdapter":
-        """
-        Load from an xlsx or csv file and construct the adapter.
-
-        Parameters
-        ----------
-        path : str or Path
-        sheet_name : str or int
-            Excel sheet name/index.  Ignored for CSV.
-        **kwargs
-            Passed to ``IrisDataAdapter.__init__``.
-        """
+        """Load an XLSX/CSV spreadsheet and return an initialized ``IrisDataAdapter``."""
         path = Path(path)
         if path.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
             df = pd.read_excel(path, sheet_name=sheet_name)
@@ -326,20 +293,7 @@ class IrisDataAdapter:
 # IrisPhenotypeMapper
 
 class IrisPhenotypeMapper:
-    """
-    Maps segmentation mask cell IDs to cell types from a DataFrame,
-    and builds binary masks per cell type for napari rendering.
-
-    Parameters
-    ----------
-    mask : np.ndarray (H, W), dtype uint32
-        Nuclear segmentation mask (cell IDs, background = 0).
-    df : pd.DataFrame
-        IRIS normalised DataFrame with at minimum:
-          ObjectNumber, Pos_X, Pos_Y, and a cell type column.
-    target_col : str
-        Column name to use as cell type labels.  Default: ``"cell_type"``.
-    """
+    """Map segmentation mask cell IDs to cell types and build per-type binary overlays."""
 
     # Default cell type colour palette (matplotlib named colours)
     DEFAULT_COLORS = [
@@ -373,11 +327,7 @@ class IrisPhenotypeMapper:
         return df.columns[0] if len(df.columns) > 0 else "cell_type"
 
     def resolve_ids(self) -> pd.DataFrame:
-        """
-        Attempt to assign ObjectNumber from mask pixel lookup
-        when the DataFrame has Pos_X / Pos_Y coordinates.
-        Ensures ObjectNumber corresponds to non-zero segmented labels.
-        """
+        """Assign ``ObjectNumber`` by mask pixel/3x3 lookup at ``(Pos_X, Pos_Y)`` when available."""
         df = self.df.copy()
         h, w = self.mask.shape[-2], self.mask.shape[-1]
 
@@ -430,21 +380,16 @@ class IrisPhenotypeMapper:
         return df
 
     def get_masks_by_type(self) -> Dict[str, Tuple[np.ndarray, str]]:
-        """
-        Build a binary mask per unique cell type.
-
-        Returns
-        -------
-        dict mapping cell_type → (binary_mask, hex_colour)
-        where binary_mask is uint8 array (H, W), 1 = cell of that type, 0 = background.
-        """
+        """Build uint8 binary masks and hex colors per unique cell type."""
         if self.target_col not in self.df.columns:
             return {}
 
         self.resolve_ids()
 
         unique_types = sorted(
-            [str(ct) for ct in self.df[self.target_col].dropna().unique()]
+            s
+            for s in (str(ct).strip() for ct in self.df[self.target_col].dropna().unique())
+            if s and s.lower() not in _NULL_STRINGS
         )
         palette = {
             ct: self.DEFAULT_COLORS[i % len(self.DEFAULT_COLORS)]

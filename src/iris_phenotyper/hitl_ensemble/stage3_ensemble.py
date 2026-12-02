@@ -1,9 +1,7 @@
-"""
-Stage 3: Diversity-Weighted Ensemble Inference, Conflict Gate & Triage
-======================================================================
-Vectorized multi-model linear opinion pooling with zero-vote guard, 6-bit
-triage flags, prior-guided co-expression conflict gate, coupled sub-threshold
-gate, active-learning graduation decay, and expert review locks.
+"""Stage 3: Diversity-Weighted Ensemble Inference, Conflict Gate & Triage.
+
+- Performs diversity-weighted linear opinion pooling with zero-vote guard and 6-bit triage flags.
+- Applies prior conflict gating, sub-threshold gates, graduation decay, and expert review locks.
 """
 from __future__ import annotations
 
@@ -23,6 +21,7 @@ from .config import (
     MIN_PREDICTION_PROBABILITY,
     MIN_SIMILARITY_MARGIN,
     MIN_TOP2_PROB_MARGIN,
+    NON_CELLTYPE_LABELS,
     PAN_NEGATIVE_RATIO_THRESHOLD,
     SUBTHRESH_ALL_PROB_FLOOR,
     SUBTHRESH_CONFLICT_MAX,
@@ -35,8 +34,12 @@ from .evaluation import (
     evaluate_certainty_tiers,
     evaluate_per_core_concordance,
 )
-from .stage1_seeds import apply_prior_calibrator, compute_prior_similarity_scores
-from .stage2_models import Stage2Result, _as_1d_int
+from .stage1_seeds import (
+    apply_prior_calibrator,
+    compute_prior_similarity_scores,
+    is_derived_prior_feature,
+)
+from .stage2_models import Stage2Result, _as_1d_int, ensure_derived_features
 
 
 @dataclass
@@ -201,6 +204,14 @@ def predict_ensemble_with_triage(
         out.attrs["ensemble_classes"] = ref_classes
         return out, ref_classes, ref_feats
 
+    if any(is_derived_prior_feature(f) or str(f).startswith("raw::") for f in ref_feats):
+        out = ensure_derived_features(
+            out,
+            ref_feats,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            cofactor=cofactor,
+        )
     X_all = out[ref_feats]
     vote_counts = np.zeros((n_cells, n_classes), dtype=int)
     probs_stack: List[np.ndarray] = []
@@ -376,9 +387,22 @@ def predict_ensemble_with_triage(
         pos_ok_pred = np.ones(n_cells, dtype=bool)
         term_prob_min = np.ones(n_cells, dtype=float)
         all_prob_min = np.ones(n_cells, dtype=float)
+        wildcard_tie = np.zeros(n_cells, dtype=bool)
+        borderline_single = np.zeros(n_cells, dtype=bool)
         Z_prior = cal_res["Z"]
         prob_prior = cal_res["prob_pos"]
         tau_prior = cal_res["tau_z"]
+        scale_prior = cal_res["scale_z"]
+        cal_idx_df = cal_thresh_df.set_index("marker")
+        has_pct_col = "pct_positive" in cal_idx_df.columns
+
+        if al_dim_counts:
+            dim_cnt_arr = np.array(
+                [al_dim_counts.get(str(lbl), 0) for lbl in top_labels], dtype=float
+            )
+            decay_c = np.exp(-dim_cnt_arr / al_dim_class_decay_n0)
+        else:
+            decay_c = np.ones(n_cells, dtype=float)
 
         for ct in prior.index:
             rows = np.where(top_labels == ct)[0]
@@ -395,13 +419,58 @@ def predict_ensemble_with_triage(
             if term_m:
                 term_prob_min[rows] = prob_prior.iloc[rows][term_m].min(axis=1).to_numpy()
 
-        if al_dim_counts:
-            dim_cnt_arr = np.array(
-                [al_dim_counts.get(str(lbl), 0) for lbl in top_labels], dtype=float
-            )
-            decay_c = np.exp(-dim_cnt_arr / al_dim_class_decay_n0)
-        else:
-            decay_c = np.ones(n_cells, dtype=float)
+            nan_m = [m for m in p_markers if pd.isna(prior.loc[ct, m])]
+            has_sib_wc = False
+            if pos_m and nan_m:
+                z_pos_max = np.max(
+                    np.column_stack(
+                        [
+                            (
+                                Z_prior.iloc[rows][pm].to_numpy(dtype=float)
+                                - tau_prior[pm]
+                            )
+                            / max(float(scale_prior[pm]), 1e-6)
+                            for pm in pos_m
+                        ]
+                    ),
+                    axis=1,
+                )
+                for other_ct in prior.index:
+                    if other_ct == ct:
+                        continue
+                    if not any(prior.loc[other_ct, pm] == 0 for pm in pos_m):
+                        continue
+                    other_pos_in_nan = [m for m in nan_m if prior.loc[other_ct, m] == 1]
+                    if not other_pos_in_nan:
+                        continue
+                    has_sib_wc = True
+                    n_p = float(al_pair_counts.get(frozenset({str(ct), str(other_ct)}), 0.0))
+                    if n_p < 40.0:
+                        coexp = np.all(
+                            np.column_stack(
+                                [
+                                    Z_prior.iloc[rows][wm].to_numpy(dtype=float) >= tau_prior[wm]
+                                    for wm in other_pos_in_nan
+                                ]
+                            ),
+                            axis=1,
+                        )
+                        wildcard_tie[rows] |= coexp & (
+                            z_pos_max < 2.2 * np.exp(-n_p / max(al_pair_decay_n0, 1e-6))
+                        )
+
+            if has_pct_col and len(pos_m) == 1:
+                pm = pos_m[0]
+                pct_pm = (
+                    float(cal_idx_df.loc[pm, "pct_positive"])
+                    if pm in cal_idx_df.index
+                    else 0.0
+                )
+                base_band = 0.20 if (pct_pm >= 16.0 and not has_sib_wc) else 0.80
+                z_pm = Z_prior.iloc[rows][pm].to_numpy(dtype=float)
+                borderline_single[rows] |= pos_ok_pred[rows] & (
+                    z_pm < tau_prior[pm] + base_band * decay_c[rows] * float(scale_prior[pm])
+                )
 
         eff_term = subthresh_term_floor * decay_c
         eff_all = subthresh_all_floor * decay_c
@@ -429,12 +498,14 @@ def predict_ensemble_with_triage(
     else:
         prior_sim_margin = np.ones(n_cells, dtype=float)
         prior_tie = np.zeros(n_cells, dtype=bool)
+        wildcard_tie = np.zeros(n_cells, dtype=bool)
+        borderline_single = np.zeros(n_cells, dtype=bool)
 
     pan_mask = is_pan_neg & (top_labels != "Unassigned")
     conflict_mask = (max_conflict_score > conflict_thresh) & (top_labels != "Unassigned")
-    subthresh_mask = subthresh_mask & (top_labels != "Unassigned")
+    subthresh_mask = (subthresh_mask | borderline_single) & (top_labels != "Unassigned")
     low_agree = agreement < agreement_thresh
-    narrow_margin = ((top2_prob_margin < min_prob_margin) | prior_tie) & (
+    narrow_margin = ((top2_prob_margin < min_prob_margin) | prior_tie | wildcard_tie) & (
         top_labels != "Unassigned"
     )
     low_prob = consensus_prob < min_prob
@@ -494,8 +565,30 @@ def predict_ensemble_with_triage(
         dtype=object,
     )
 
+    bio_indices = [
+        idx for idx, cname in enumerate(ref_classes) if str(cname) not in NON_CELLTYPE_LABELS
+    ]
+    if bio_indices:
+        bio_probs = mean_probs[:, bio_indices]
+        bio_votes = vote_counts[:, bio_indices]
+        bio_top_rel = np.argmax(bio_probs, axis=1)
+        bio_zero = np.where(bio_votes[rows_idx, bio_top_rel] == 0)[0]
+        if len(bio_zero) > 0:
+            has_bio_vote = np.any(bio_votes[bio_zero] > 0, axis=1)
+            for pos_z, ok_v in zip(bio_zero, has_bio_vote):
+                if ok_v:
+                    masked_b = np.where(bio_votes[pos_z] > 0, bio_probs[pos_z], -1.0)
+                    bio_top_rel[pos_z] = int(np.argmax(masked_b))
+        bio_top_labels = np.array(
+            [ref_classes[bio_indices[j]] for j in bio_top_rel], dtype=object
+        )
+        non_bio_top = np.isin(top_labels, list(NON_CELLTYPE_LABELS))
+        candidate_label = np.where(non_bio_top, bio_top_labels, top_labels)
+    else:
+        candidate_label = top_labels
+
     out["ensemble_label"] = ensemble_label
-    out["candidate_label"] = top_labels
+    out["candidate_label"] = candidate_label
     out["ensemble_agreement"] = agreement
     out["ensemble_confidence"] = consensus_prob
     out["top2_prob_margin"] = top2_prob_margin
@@ -542,13 +635,16 @@ def run_stage3_ensemble(
     feats_sub = {m: stage2_res.feature_names_map[m] for m in selected}
     qual_sub = {m: stage2_res.model_qualities.get(m, 1.0) for m in selected}
 
+    eff_cal_thresh = cal_thresh_df if cal_thresh_df is not None else stage2_res.cal_thresh_df
+    eff_prior = prior if prior is not None else stage2_res.prior
+
     df_pred, class_names, feature_names = predict_ensemble_with_triage(
         df,
         models_sub,
         le_sub,
         feats_sub,
-        cal_thresh_df=cal_thresh_df,
-        prior=prior,
+        cal_thresh_df=eff_cal_thresh,
+        prior=eff_prior,
         model_qualities=qual_sub,
         agreement_thresh=cfg.ensemble_agreement_threshold,
         min_prob=cfg.min_prediction_probability,
@@ -605,8 +701,8 @@ def run_stage3_ensemble(
     per_core_summary = None
     manual_gating_summary = None
     if compute_evaluations and len(df_pred) > 0:
-        prior_classes = list(prior.index) if prior is not None else list(class_names)
-        if scores_df is not None and cal_thresh_df is not None and prior is not None:
+        prior_classes = list(eff_prior.index) if eff_prior is not None else list(class_names)
+        if scores_df is not None and eff_cal_thresh is not None and eff_prior is not None:
             sim_df = scores_df.copy()
             if "cell_id" not in sim_df.columns and "cell_id" in df.columns:
                 sim_df["cell_id"] = df["cell_id"].to_numpy()
@@ -614,8 +710,8 @@ def run_stage3_ensemble(
                 df_pred,
                 df,
                 sim_df,
-                cal_thresh_df,
-                prior,
+                eff_cal_thresh,
+                eff_prior,
                 cofactor=cfg.arcsinh_cofactor,
                 conflict_thresh=cfg.conflict_violation_threshold,
                 min_sim_margin=cfg.min_similarity_margin,

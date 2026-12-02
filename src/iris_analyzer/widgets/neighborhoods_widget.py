@@ -1,16 +1,12 @@
-"""
-IRIS Analyzer Cellular Neighborhoods & Spatial-LDA Dock Widget & Figure Studio Dialog
-===================================================================================
-Interactive dock widget and 5-tab Figure Studio supporting:
-- Moving Window Cellular Neighborhoods (MiniBatchKMeans / KMeans / Leiden)
-- Spatial-LDA Spatial Topic Modeling (sparse ADMM spatial smoothing)
-- Editable CN/Topic metadata table with live color customization
-- Multi-mode Napari canvas overlays (Discrete CN, Topic Probability, Entropy)
-- Studio figure styling, vector PDF/SVG export, and Source Data .xlsx export
+"""IRIS Analyzer Cellular Neighborhoods and Spatial-LDA Dock Widget and Figure Studio Dialog.
+
+- Moving Window Cellular Neighborhoods (K-Means / Leiden) and Spatial-LDA topic modeling
+- Single-layer per-sample Napari Labels overlays (CN Labels - sample) with DirectLabelColormap
+- IrisPhenotypeMapper centroid-verified mask ID resolution and Legend/sample_layers_map sync
+- Multi-tab Figure Studio on TabbedPublicationStudioDialog with per-tab header controls
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.colors as mcolors
@@ -25,9 +21,7 @@ from qtpy.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -38,11 +32,9 @@ from qtpy.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -51,11 +43,17 @@ from scipy.ndimage import maximum_filter
 from iris_analyzer.neighborhoods import (
     MovingWindowCNResult,
     SpatialLDAResult,
-    compute_cn_cohort_stats,
     compute_cn_replicates_df,
     compute_inter_cn_coordination,
     run_moving_window_cn,
     run_spatial_lda,
+)
+from iris_analyzer.widgets.density_widget import (
+    _apply_auto_xtick_thinning,
+    _layer_scale_and_translate,
+    build_styled_plot_config,
+    normalize_sample_key,
+    resolve_ctx_celltype_colors,
 )
 from iris_common.logging import iris_log
 from iris_common.schema import (
@@ -64,41 +62,31 @@ from iris_common.schema import (
     COL_SAMPLE,
     COL_X,
     COL_Y,
+    ensure_canonical_dataframe,
     find_sample_column,
 )
 from iris_common.widgets.publication_studio import (
-    STUDIO_DARK_STYLESHEET,
     THEME_PRESETS,
     PlotStyleConfig,
-    PublicationStyleSidebar,
-    apply_plot_style,
-    copy_figure_to_clipboard,
-    draw_significance_brackets,
-    export_publication_figure,
-    export_source_data_excel,
+    TabbedPublicationStudioDialog,
     resolve_category_colors,
 )
 from iris_common.widgets.theme import (
     BUTTON_CTA,
+    COLOR_MUTED,
     DEFAULT_CELLTYPE_PALETTE,
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     configure_independent_window,
-    configure_tab_widget,
     create_section_card,
     style_section_header,
 )
 
 try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+    from napari.utils.colormaps import DirectLabelColormap
 except ImportError:
-    try:
-        from matplotlib.backends.backend_qt5agg import (
-            NavigationToolbar2QT as NavigationToolbar,
-        )
-    except ImportError:
-        NavigationToolbar = None
+    DirectLabelColormap = None
 
 NeighborhoodResult = Union[MovingWindowCNResult, SpatialLDAResult]
 
@@ -118,31 +106,19 @@ _METHOD_ALIASES: Dict[str, str] = {
     "spatial_lda": METHOD_SPATIAL_LDA,
 }
 
-
-def _normalize_method_name(method: Optional[str]) -> str:
-    """Resolve canonical neighborhood algorithm name from current or legacy labels."""
-    if not method:
-        return METHOD_MOVING_WINDOW
-    cleaned = str(method).strip()
-    if cleaned in _METHOD_ALIASES:
-        return _METHOD_ALIASES[cleaned]
-    return _METHOD_ALIASES.get(cleaned.lower(), METHOD_MOVING_WINDOW)
+_CLUSTER_ALIASES: Dict[str, str] = {
+    "k-means": "K-Means",
+    "kmeans": "K-Means",
+    "k_means": "K-Means",
+    "minibatchkmeans": "K-Means",
+    "minibatch_kmeans": "K-Means",
+    "minibatch-kmeans": "K-Means",
+    "leiden": "Leiden",
+}
 
 OVERLAY_DISCRETE = "Discrete CN / Dominant Topic"
 OVERLAY_TOPIC_PROB = "Topic k Continuous Probability [0-1]"
 OVERLAY_ENTROPY = "Transition Zone Entropy [0-1]"
-
-_COHORT_COL_CANDIDATES: Tuple[str, ...] = (
-    "group",
-    "Group",
-    "condition",
-    "Condition",
-    "cohort",
-    "Cohort",
-    "treatment",
-    "Treatment",
-    "phenotype_group",
-)
 
 CN_PALETTE: List[str] = [
     "#E64B35",
@@ -161,6 +137,24 @@ CN_PALETTE: List[str] = [
     "#F0E442",
     "#7E6148",
 ]
+
+
+def _normalize_method_name(method: Optional[str]) -> str:
+    """Resolve canonical neighborhood algorithm name from current or legacy labels."""
+    if not method:
+        return METHOD_MOVING_WINDOW
+    cleaned = str(method).strip()
+    if cleaned in _METHOD_ALIASES:
+        return _METHOD_ALIASES[cleaned]
+    return _METHOD_ALIASES.get(cleaned.lower(), METHOD_MOVING_WINDOW)
+
+
+def _normalize_cluster_method(cluster_method: Optional[str]) -> str:
+    """Map current or legacy clustering strings to ``'K-Means'`` or ``'Leiden'``."""
+    if not cluster_method:
+        return "K-Means"
+    key = str(cluster_method).strip().lower().replace(" ", "")
+    return _CLUSTER_ALIASES.get(key, "K-Means")
 
 
 def _resolve_celltype_col_safe(df: Optional[pd.DataFrame], preferred: str) -> str:
@@ -182,34 +176,13 @@ def _resolve_celltype_col_safe(df: Optional[pd.DataFrame], preferred: str) -> st
     return preferred or COL_CELL_TYPE
 
 
-def _infer_group_map(df: Optional[pd.DataFrame]) -> Dict[str, str]:
-    """Infer sample -> cohort group mapping from common metadata columns."""
-    if df is None or df.empty:
-        return {}
-    sample_col = find_sample_column(df)
-    if sample_col is None:
-        return {}
-    group_col: Optional[str] = None
-    lower_map = {str(c).strip().lower(): str(c) for c in df.columns}
-    for cand in _COHORT_COL_CANDIDATES:
-        if cand in df.columns:
-            group_col = cand
-            break
-        if cand.lower() in lower_map:
-            group_col = lower_map[cand.lower()]
-            break
-    if group_col is None:
-        return {}
-    pairs = df[[sample_col, group_col]].dropna().drop_duplicates(subset=[sample_col])
-    return {str(r[sample_col]): str(r[group_col]) for _, r in pairs.iterrows()}
-
-
 def _resolve_mask_object_ids(mask: np.ndarray, sub_df: pd.DataFrame) -> np.ndarray:
-    """Resolve 1-indexed segmentation ``ObjectNumber`` per row of ``sub_df``."""
-    h, w = mask.shape[-2], mask.shape[-1]
+    """Resolve segmentation ``ObjectNumber`` per row verified via ``IrisPhenotypeMapper``."""
+    if mask.ndim > 2:
+        mask = mask[0] if mask.shape[0] < mask.shape[-1] else mask[..., 0]
     n_rows = len(sub_df)
-    if n_rows == 0:
-        return np.zeros(0, dtype=np.int64)
+    if n_rows == 0 or mask.size == 0:
+        return np.zeros(n_rows, dtype=np.int64)
 
     existing = (
         pd.to_numeric(sub_df["ObjectNumber"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
@@ -217,31 +190,72 @@ def _resolve_mask_object_ids(mask: np.ndarray, sub_df: pd.DataFrame) -> np.ndarr
         else np.zeros(n_rows, dtype=np.int64)
     )
     max_mask_id = int(mask.max()) if mask.size > 0 else 0
-    if np.any(existing > 0) and np.all(existing <= max_mask_id):
-        return existing
 
-    if {COL_X, COL_Y}.issubset(sub_df.columns):
-        xs = np.round(
-            pd.to_numeric(sub_df[COL_X], errors="coerce").fillna(-1).to_numpy()
-        ).astype(np.int64)
-        ys = np.round(
-            pd.to_numeric(sub_df[COL_Y], errors="coerce").fillna(-1).to_numpy()
-        ).astype(np.int64)
+    work = sub_df.copy()
+    if COL_X not in work.columns or COL_Y not in work.columns:
+        try:
+            work = ensure_canonical_dataframe(work, inplace=False, require_coordinates=False)
+        except Exception:
+            pass
+
+    if {COL_X, COL_Y}.issubset(work.columns):
+        h, w = mask.shape[-2], mask.shape[-1]
+        xs = np.round(pd.to_numeric(work[COL_X], errors="coerce").fillna(-1).to_numpy()).astype(
+            np.int64
+        )
+        ys = np.round(pd.to_numeric(work[COL_Y], errors="coerce").fillna(-1).to_numpy()).astype(
+            np.int64
+        )
         in_bounds = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-        looked_up = np.zeros(n_rows, dtype=np.int64)
+        centroid_ids = np.zeros(n_rows, dtype=np.int64)
         if np.any(in_bounds):
             v_idx = np.flatnonzero(in_bounds)
             direct = mask[ys[v_idx], xs[v_idx]].astype(np.int64)
-            looked_up[v_idx] = direct
+            centroid_ids[v_idx] = direct
             zeros = direct == 0
             if np.any(zeros):
                 dilated = maximum_filter(mask, size=3)
-                looked_up[v_idx[zeros]] = dilated[ys[v_idx[zeros]], xs[v_idx[zeros]]].astype(
-                    np.int64
-                )
-        return np.where(looked_up > 0, looked_up, existing)
+                centroid_ids[v_idx[zeros]] = dilated[
+                    ys[v_idx[zeros]], xs[v_idx[zeros]]
+                ].astype(np.int64)
 
-    return existing
+        try:
+            from iris_viewer.io.data_adapter import IrisPhenotypeMapper
+
+            mapper_in = work.drop(columns=["ObjectNumber"], errors="ignore")
+            resolved_df = IrisPhenotypeMapper(mask, mapper_in).resolve_ids()
+            mapped_ids = (
+                pd.to_numeric(resolved_df["ObjectNumber"], errors="coerce")
+                .fillna(0)
+                .to_numpy(dtype=np.int64)
+            )
+            if np.any(mapped_ids > 0):
+                centroid_ids = mapped_ids
+        except Exception:
+            pass
+
+        matched = centroid_ids > 0
+        if np.any(matched):
+            if np.any(existing > 0):
+                agree = float(np.mean(existing[matched] == centroid_ids[matched]))
+                if agree >= 0.5:
+                    return np.where(
+                        matched,
+                        centroid_ids,
+                        np.where((existing > 0) & (existing <= max_mask_id), existing, 0),
+                    )
+            return centroid_ids
+
+    if np.any(existing > 0) and np.all(existing <= max_mask_id):
+        return existing
+    return np.zeros(n_rows, dtype=np.int64)
+
+
+def _contrast_text_color(value: float, cmap_obj: Any, norm: Any) -> str:
+    """Choose dark or light text color from the mapped RGBA luminance of *value*."""
+    r, g, b, _ = cmap_obj(norm(value))
+    lum = 0.2126 * float(r) + 0.7152 * float(g) + 0.0722 * float(b)
+    return "#111111" if lum > 0.55 else "#FFFFFF"
 
 
 def _style_colorbar(cbar: Any, config: PlotStyleConfig, label: str = "") -> None:
@@ -317,299 +331,236 @@ def _extract_replicates_with_custom_names(
     return rep_df
 
 
-class _CohortGroupDialog(QDialog):
-    """Lightweight modal dialog assigning samples to biological cohort groups."""
+class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
+    """Multi-tab Figure Studio for Cellular Neighborhoods and Spatial-LDA.
 
-    def __init__(
-        self,
-        samples: Sequence[str],
-        group_map: Dict[str, str],
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        configure_independent_window(self)
-        self.setWindowTitle("Assign Sample Cohort Groups")
-        self.resize(440, 340)
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Assign a biological group name to each sample:"))
-
-        self.table = QTableWidget(len(samples), 2)
-        self.table.setHorizontalHeaderLabels(["Sample", "Cohort Group"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
-
-        for r_idx, sample in enumerate(samples):
-            s_item = QTableWidgetItem(str(sample))
-            s_item.setFlags(s_item.flags() & ~Qt.ItemIsEditable)
-            self.table.setItem(r_idx, 0, s_item)
-            default_grp = group_map.get(str(sample), "Group_A")
-            self.table.setItem(r_idx, 1, QTableWidgetItem(str(default_grp)))
-        layout.addWidget(self.table, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("Apply")
-        btn_ok.clicked.connect(self.accept)
-        btn_row.addWidget(btn_cancel)
-        btn_row.addWidget(btn_ok)
-        layout.addLayout(btn_row)
-
-    def get_group_map(self) -> Dict[str, str]:
-        """Return ``{sample_name: group_name}`` mapping from edited cells."""
-        out: Dict[str, str] = {}
-        for r_idx in range(self.table.rowCount()):
-            s_item = self.table.item(r_idx, 0)
-            g_item = self.table.item(r_idx, 1)
-            if s_item is not None and g_item is not None:
-                g_val = g_item.text().strip()
-                if g_val:
-                    out[s_item.text().strip()] = g_val
-        return out
-
-
-class CellularNeighborhoodStudioDialog(QDialog):
-    """Multi-tab Figure Studio for Cellular Neighborhoods and Spatial-LDA."""
+    - Tab 0: Log2 Enrichment / Topic Weights Heatmap (clipped vmax<=3.5, RGBA contrast)
+    - Tab 1: Stacked Cell-Type Composition (synced phenotype colors)
+    - Tab 2: Spatial-LDA Probabilities & Transition Entropy
+    - Tab 3: Inter-CN Coordination Matrix (RGBA contrast)
+    - Tab 4: Per-Sample CN Abundance (Mean +- SEM or Per-Sample Stacked CN %)
+    """
 
     def __init__(
         self,
         result: NeighborhoodResult,
         niche_metadata: Optional[Dict[int, Dict[str, str]]] = None,
         phenotype_colors: Optional[Dict[str, str]] = None,
-        group_map: Optional[Dict[str, str]] = None,
+        *,
+        config: Optional[PlotStyleConfig] = None,
+        ctx: Any = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(parent)
-        configure_independent_window(self)
-        self.setWindowTitle("Cellular Neighborhoods \u2014 Figure Studio")
-        self.resize(1320, 840)
-        self.setMinimumSize(940, 580)
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-
+        self._ctx: Any = ctx
         self.result: NeighborhoodResult = result
         self.niche_metadata: Dict[int, Dict[str, str]] = dict(niche_metadata or {})
         self.phenotype_colors: Dict[str, str] = dict(phenotype_colors or {})
-        self.group_map: Dict[str, str] = dict(group_map or {})
-        self.style_config: PlotStyleConfig = PlotStyleConfig(
+
+        _, _, cn_names, cell_types = _extract_result_matrices(result, self.niche_metadata)
+        styled_cfg = build_styled_plot_config(
+            ctx,
+            cell_types,
+            config=config,
             palette_name="Vibrant",
-            tick_rotation=25,
         )
-        self._tab_figures: List[Figure] = []
-        self._tab_canvases: List[FigureCanvas] = []
-        self._tab_toolbars: List[Any] = []
-        self._latest_stats_df: pd.DataFrame = pd.DataFrame()
+        for ct, hex_c in self.phenotype_colors.items():
+            if ct in cell_types and ct not in styled_cfg.custom_colors:
+                styled_cfg.custom_colors[ct] = hex_c
 
-        self._build_ui()
-        self.render_all_tabs()
+        super().__init__(
+            "Cellular Neighborhoods \u2014 Figure Studio",
+            categories=cn_names,
+            config=styled_cfg,
+            log_submodule="Neighborhoods",
+            parent=parent,
+        )
+        configure_independent_window(self)
 
-    def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
-
-        splitter = QSplitter(Qt.Horizontal)
-
-        left_pane = QWidget()
-        left_layout = QVBoxLayout(left_pane)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(6)
-
-        # Studio Control Toolbar
-        ctrl_bar = QHBoxLayout()
-        ctrl_bar.setSpacing(8)
-
-        ctrl_bar.addWidget(QLabel("Heatmap Mode:"))
+        tab0_hdr = QWidget()
+        h0 = QHBoxLayout(tab0_hdr)
+        h0.setContentsMargins(0, 0, 0, 0)
+        h0.addWidget(QLabel("Heatmap Mode:"))
         self.combo_heatmap_mode = QComboBox()
         self.combo_heatmap_mode.addItems(["Log2 Enrichment", "Composition / Topic Weights"])
-        self.combo_heatmap_mode.currentIndexChanged.connect(self.render_active_tab)
-        ctrl_bar.addWidget(self.combo_heatmap_mode)
-
+        self.combo_heatmap_mode.currentIndexChanged.connect(lambda _: self._render_tab_index(0))
+        h0.addWidget(self.combo_heatmap_mode)
         self.chk_show_values = QCheckBox("Show Matrix Values")
         self.chk_show_values.setChecked(True)
-        self.chk_show_values.toggled.connect(self.render_active_tab)
-        ctrl_bar.addWidget(self.chk_show_values)
+        self.chk_show_values.toggled.connect(lambda _: self._render_tab_index(0))
+        h0.addWidget(self.chk_show_values)
+        h0.addStretch(1)
+        self.add_plot_tab(
+            "Log2 Enrichment / Topic Weights Heatmap",
+            self._render_heatmap_tab,
+            header_widget=tab0_hdr,
+        )
 
+        tab1_hdr = QWidget()
+        h1 = QHBoxLayout(tab1_hdr)
+        h1.setContentsMargins(0, 0, 0, 0)
         self.chk_pct_bars = QCheckBox("Stacked % (0-100)")
         self.chk_pct_bars.setChecked(True)
-        self.chk_pct_bars.toggled.connect(self.render_active_tab)
-        ctrl_bar.addWidget(self.chk_pct_bars)
-
-        ctrl_bar.addWidget(QLabel("Cohort Stat:"))
-        self.combo_stat_test = QComboBox()
-        self.combo_stat_test.addItems(["mann_whitney", "welch_t", "student_t", "kruskal"])
-        self.combo_stat_test.currentTextChanged.connect(self.render_active_tab)
-        ctrl_bar.addWidget(self.combo_stat_test)
-
-        ctrl_bar.addStretch(1)
-        left_layout.addLayout(ctrl_bar)
-
-        self.tabs = QTabWidget()
-        configure_tab_widget(self.tabs)
-        tab_titles = (
-            "Log2 Enrichment / Topic Weights Heatmap",
+        self.chk_pct_bars.toggled.connect(lambda _: self._render_tab_index(1))
+        h1.addWidget(self.chk_pct_bars)
+        h1.addStretch(1)
+        self.add_plot_tab(
             "Stacked Cell-Type Composition",
+            self._render_stacked_composition_tab,
+            header_widget=tab1_hdr,
+        )
+
+        self.add_plot_tab(
             "Spatial-LDA Probabilities & Transition Entropy",
+            self._render_spatial_lda_tab,
+        )
+
+        tab3_hdr = QWidget()
+        h3 = QHBoxLayout(tab3_hdr)
+        h3.setContentsMargins(0, 0, 0, 0)
+        self.chk_coord_values = QCheckBox("Show Matrix Values")
+        self.chk_coord_values.setChecked(True)
+        self.chk_coord_values.toggled.connect(lambda _: self._render_tab_index(3))
+        h3.addWidget(self.chk_coord_values)
+        h3.addStretch(1)
+        self.add_plot_tab(
             "Inter-CN Coordination Matrix",
-            "Cohort CN Abundance & Stats",
+            self._render_coordination_tab,
+            header_widget=tab3_hdr,
         )
-        for title in tab_titles:
-            tab_w = QWidget()
-            tab_l = QVBoxLayout(tab_w)
-            tab_l.setContentsMargins(4, 4, 4, 4)
-            tab_l.setSpacing(4)
 
-            fig = Figure(figsize=self.style_config.size_inches, dpi=100)
-            preset = THEME_PRESETS.get(self.style_config.theme, THEME_PRESETS["IRIS Dark"])
-            fig.patch.set_facecolor(preset["figure_facecolor"])
-            canvas = FigureCanvas(fig)
-            canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-            toolbar = None
-            if NavigationToolbar is not None:
-                toolbar = NavigationToolbar(canvas, tab_w)
-                toolbar.setStyleSheet(
-                    "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
-                    "spacing: 4px; padding: 2px; } "
-                    "QToolButton { background-color: transparent; border: 1px solid transparent; "
-                    "border-radius: 3px; padding: 3px; } "
-                    "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
-                )
-                tab_l.addWidget(toolbar)
-
-            tab_l.addWidget(canvas, 1)
-            self._tab_figures.append(fig)
-            self._tab_canvases.append(canvas)
-            self._tab_toolbars.append(toolbar)
-            self.tabs.addTab(tab_w, title)
-
-        self.tabs.currentChanged.connect(self._on_tab_changed)
-        left_layout.addWidget(self.tabs, 1)
-
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #9AA4B2; font-size: 11px; padding: 2px 4px;")
-        left_layout.addWidget(self.lbl_status)
-
-        splitter.addWidget(left_pane)
-
-        # Right Pane: Embedded Figure Style Sidebar
-        self.sidebar = PublicationStyleSidebar(
-            config=self.style_config,
-            categories=self._categories_for_tab(0),
-            parent=self,
+        tab4_hdr = QWidget()
+        h4 = QHBoxLayout(tab4_hdr)
+        h4.setContentsMargins(0, 0, 0, 0)
+        h4.addWidget(QLabel("View:"))
+        self.combo_abundance_view = QComboBox()
+        self.combo_abundance_view.addItems(
+            ["Mean +- SEM across Samples", "Per-Sample Stacked CN %"]
         )
-        self.sidebar.setMinimumWidth(315)
-        self.sidebar.styleChanged.connect(self._on_style_changed)
-        self.sidebar.copyClipboardRequested.connect(self.copy_to_clipboard)
-        self.sidebar.exportFigureRequested.connect(self.export_figure)
-        self.sidebar.exportSourceDataRequested.connect(self.export_source_data)
-        splitter.addWidget(self.sidebar)
+        self.combo_abundance_view.currentIndexChanged.connect(lambda _: self._render_tab_index(4))
+        h4.addWidget(self.combo_abundance_view)
+        h4.addStretch(1)
+        self.add_plot_tab(
+            "Per-Sample CN Abundance",
+            self._render_abundance_tab,
+            header_widget=tab4_hdr,
+        )
 
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        root.addWidget(splitter, 1)
+        self.update_result(
+            result,
+            niche_metadata=self.niche_metadata,
+            phenotype_colors=self.phenotype_colors,
+            ctx=self._ctx,
+        )
+
+    @property
+    def style_config(self) -> PlotStyleConfig:
+        """Compatibility alias returning the active ``PlotStyleConfig``."""
+        return self.config
 
     def current_figure(self) -> Figure:
-        """Return the Matplotlib Figure for the currently selected tab."""
-        idx = max(0, min(self.tabs.currentIndex(), len(self._tab_figures) - 1))
-        return self._tab_figures[idx]
+        """Compatibility alias returning the active tab Matplotlib Figure."""
+        return self.active_figure()
 
-    def _categories_for_tab(self, tab_idx: int) -> List[str]:
-        comp, _, cn_names, cell_types = _extract_result_matrices(
-            self.result, self.niche_metadata
-        )
+    def _categories_for_tab(self, tab_idx: int) -> Tuple[List[str], Dict[str, str]]:
+        _, _, cn_names, cell_types = _extract_result_matrices(self.result, self.niche_metadata)
         if tab_idx == 1:
-            return list(cell_types)
-        if tab_idx == 4 and self.group_map:
-            return sorted(set(self.group_map.values()))
-        return list(cn_names)
+            return list(cell_types), resolve_ctx_celltype_colors(self._ctx, cell_types)
+        cn_defaults: Dict[str, str] = {}
+        for idx, cname in enumerate(cn_names):
+            cn_defaults[cname] = self.niche_metadata.get(idx, {}).get(
+                "color", CN_PALETTE[idx % len(CN_PALETTE)]
+            )
+        return list(cn_names), cn_defaults
 
-    def _on_tab_changed(self, tab_idx: int) -> None:
-        self.sidebar.set_categories(self._categories_for_tab(tab_idx))
-        self.render_tab(tab_idx)
-
-    def _on_style_changed(self, new_config: PlotStyleConfig) -> None:
-        self.style_config = new_config.copy()
-        self.render_active_tab()
+    def _on_tab_changed(self, idx: int) -> None:
+        cats, defaults = self._categories_for_tab(idx)
+        self.sidebar.set_categories(cats, default_colors=defaults)
+        super()._on_tab_changed(idx)
 
     def update_result(
         self,
         result: NeighborhoodResult,
         niche_metadata: Optional[Dict[int, Dict[str, str]]] = None,
         phenotype_colors: Optional[Dict[str, str]] = None,
-        group_map: Optional[Dict[str, str]] = None,
+        *,
+        ctx: Any = None,
     ) -> None:
-        """Update cached analysis results and refresh all Studio tabs."""
+        """Update cached analysis results and refresh all Studio tabs and payload."""
+        if ctx is not None:
+            self._ctx = ctx
         self.result = result
         if niche_metadata is not None:
             self.niche_metadata = dict(niche_metadata)
         if phenotype_colors is not None:
             self.phenotype_colors = dict(phenotype_colors)
-        if group_map is not None:
-            self.group_map = dict(group_map)
-        self.sidebar.set_categories(self._categories_for_tab(self.tabs.currentIndex()))
+
+        comp, enrichment, cn_names, cell_types = _extract_result_matrices(
+            result, self.niche_metadata
+        )
+        ctx_colors = resolve_ctx_celltype_colors(self._ctx, cell_types)
+        for ct, hex_c in {**self.phenotype_colors, **ctx_colors}.items():
+            if ct in cell_types and ct not in self.config.custom_colors:
+                self.config.custom_colors[ct] = hex_c
+
+        summary_df = pd.DataFrame(enrichment, index=cn_names, columns=cell_types)
+        summary_df.index.name = "Cellular_Neighborhood"
+        if comp.size > 0 and cell_types:
+            for j, ct in enumerate(cell_types):
+                summary_df[f"{ct}__Weight"] = comp[:, j]
+
+        replicates_df = _extract_replicates_with_custom_names(result, self.niche_metadata)
+        meta: Dict[str, Any] = {
+            k: v
+            for k, v in result.metadata.items()
+            if not isinstance(v, (pd.DataFrame, np.ndarray))
+        }
+
+        cur_tab = self.tabs.currentIndex()
+        cats, defaults = self._categories_for_tab(cur_tab)
+        self.set_export_payload(
+            summary_df=summary_df,
+            replicates_df=replicates_df,
+            stats_df=None,
+            metadata=meta,
+            categories=cats,
+        )
+        self.sidebar.set_categories(cats, default_colors=defaults)
         self.render_all_tabs()
 
-    def render_active_tab(self) -> None:
-        """Re-render only the active Studio tab."""
-        self.render_tab(self.tabs.currentIndex())
-
     def render_all_tabs(self) -> None:
-        """Render every Studio tab canvas cleanly."""
-        for idx in range(len(self._tab_figures)):
-            self.render_tab(idx)
-
-    def render_tab(self, tab_idx: int) -> None:
-        """Render tab *tab_idx* using the active ``PlotStyleConfig``."""
-        if not (0 <= tab_idx < len(self._tab_figures)):
-            return
-        fig = self._tab_figures[tab_idx]
-        canvas = self._tab_canvases[tab_idx]
-        cfg = self.style_config
-
-        if tab_idx == 0:
-            self._render_heatmap_tab(fig, cfg)
-        elif tab_idx == 1:
-            self._render_stacked_composition_tab(fig, cfg)
-        elif tab_idx == 2:
-            self._render_spatial_lda_tab(fig, cfg)
-        elif tab_idx == 3:
-            self._render_coordination_tab(fig, cfg)
-        elif tab_idx == 4:
-            self._render_cohort_stats_tab(fig, cfg)
-
-        try:
-            fig.tight_layout()
-        except Exception:
-            pass
-        canvas.draw_idle()
-
+        """Render all figure tabs and update status footer."""
+        super().render_all_tabs()
         self.lbl_status.setText(
-            f"{cfg.width_mm:.1f} x {cfg.height_mm:.1f} mm | {cfg.dpi} DPI | "
-            f"Theme: {cfg.theme} | Method: {self.result.metadata.get('method', 'CN')}"
+            f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm | "
+            f"{self.config.dpi} DPI | Theme: {self.config.theme} | "
+            f"Method: {self.result.metadata.get('method', 'CN')}"
         )
 
-    def _render_heatmap_tab(self, fig: Figure, cfg: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_heatmap_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         ax = fig.add_subplot(111)
         comp, enrichment, cn_names, cell_types = _extract_result_matrices(
             self.result, self.niche_metadata
         )
         if comp.size == 0 or not cell_types:
             ax.text(0.5, 0.5, "No cellular neighborhood composition data.", ha="center", va="center")
-            apply_plot_style(fig, [ax], cfg)
-            return
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
         use_weights = self.combo_heatmap_mode.currentIndex() == 1
         mat = comp if use_weights else enrichment
         preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        cmap_override = getattr(cfg, "cmap_name", "Auto")
 
         if use_weights:
             vmax = max(float(np.nanmax(mat)), 1e-6)
-            im = ax.imshow(mat, cmap="YlOrRd", vmin=0.0, vmax=vmax, aspect="auto")
+            cmap_name = (
+                cmap_override if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+                else "YlOrRd"
+            )
+            cmap_obj = plt.get_cmap(cmap_name)
+            norm = mcolors.Normalize(vmin=0.0, vmax=vmax)
+            im = ax.imshow(mat, cmap=cmap_obj, norm=norm, aspect="auto")
             cbar_lbl = "Mean Proportion / Topic Weight"
             default_title = (
                 "Spatial-LDA Topic-Phenotype Weights"
@@ -618,15 +569,19 @@ class CellularNeighborhoodStudioDialog(QDialog):
             )
         else:
             finite = mat[np.isfinite(mat)]
-            vmax = float(np.max(np.abs(finite))) if finite.size else 1.0
-            vmax = max(vmax, 0.5)
+            max_abs = float(np.max(np.abs(finite))) if finite.size else 1.0
+            vmax = max(1.0, min(max_abs, 3.5))
+            cmap_name = (
+                cmap_override if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+                else "RdBu_r"
+            )
+            cmap_obj = plt.get_cmap(cmap_name)
             norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
-            im = ax.imshow(mat, cmap="RdBu_r", norm=norm, aspect="auto")
+            im = ax.imshow(mat, cmap=cmap_obj, norm=norm, aspect="auto")
             cbar_lbl = "Log2 Fold Enrichment"
             default_title = "Cell-Type Log2 Fold Enrichment Across Neighborhoods"
 
-        ax.set_xticks(np.arange(len(cell_types)))
-        ax.set_xticklabels(cell_types)
+        _apply_auto_xtick_thinning(ax, cell_types, cfg, max_ticks=25, target_ticks=20)
         ax.set_yticks(np.arange(len(cn_names)))
         ax.set_yticklabels(cn_names)
 
@@ -636,12 +591,8 @@ class CellularNeighborhoodStudioDialog(QDialog):
                     val = float(mat[r_i, c_j])
                     if not np.isfinite(val):
                         continue
-                    if use_weights:
-                        txt_c = "white" if val > 0.55 * vmax else "black"
-                        label_str = f"{val:.2f}"
-                    else:
-                        txt_c = "white" if abs(val) > 0.55 * vmax else "black"
-                        label_str = f"{val:+.2f}"
+                    txt_c = _contrast_text_color(val, cmap_obj, norm)
+                    label_str = f"{val:.2f}" if use_weights else f"{val:+.2f}"
                     ax.text(
                         c_j,
                         r_i,
@@ -660,25 +611,27 @@ class CellularNeighborhoodStudioDialog(QDialog):
             ax.set_ylabel("Neighborhood / Topic", color=preset["text_color"])
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
-        apply_plot_style(fig, [ax], cfg)
         _style_colorbar(cbar, cfg, label=cbar_lbl)
+        return [ax]
 
-    def _render_stacked_composition_tab(self, fig: Figure, cfg: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_stacked_composition_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         ax = fig.add_subplot(111)
         comp, _, cn_names, cell_types = _extract_result_matrices(
             self.result, self.niche_metadata
         )
         if comp.size == 0 or not cell_types:
             ax.text(0.5, 0.5, "No composition data available.", ha="center", va="center")
-            apply_plot_style(fig, [ax], cfg)
-            return
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
         is_pct = self.chk_pct_bars.isChecked()
         scale = 100.0 if is_pct else 1.0
         n_niches = comp.shape[0]
         bottom = np.zeros(n_niches, dtype=np.float64)
         cat_colors = resolve_category_colors(cell_types, cfg)
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#1F232B" if preset["is_dark"] else "#FFFFFF"
         x = np.arange(n_niches)
 
         for idx, ct in enumerate(cell_types):
@@ -695,13 +648,12 @@ class CellularNeighborhoodStudioDialog(QDialog):
                 bottom=bottom,
                 label=ct,
                 color=color,
-                edgecolor="#111111",
+                edgecolor=edge_col,
                 linewidth=0.5,
             )
             bottom += vals
 
-        ax.set_xticks(x)
-        ax.set_xticklabels(cn_names)
+        _apply_auto_xtick_thinning(ax, cn_names, cfg, max_ticks=25, target_ticks=20)
         ax.set_ylim(0.0, 100.0 if is_pct else 1.0)
         if not cfg.title:
             ax.set_title("Cellular Neighborhood Cell-Type Composition")
@@ -709,11 +661,11 @@ class CellularNeighborhoodStudioDialog(QDialog):
             ax.set_xlabel("Cellular Neighborhood / Topic")
         if not cfg.ylabel:
             ax.set_ylabel("Cell Type Composition (%)" if is_pct else "Cell Type Proportion")
-        ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0)
-        apply_plot_style(fig, [ax], cfg)
+        n_col = 2 if len(cell_types) > 12 else 1
+        ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0, ncol=n_col)
+        return [ax]
 
-    def _render_spatial_lda_tab(self, fig: Figure, cfg: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_spatial_lda_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         if not isinstance(self.result, SpatialLDAResult):
             ax = fig.add_subplot(111)
             ax.text(
@@ -726,19 +678,22 @@ class CellularNeighborhoodStudioDialog(QDialog):
             )
             ax.set_xticks([])
             ax.set_yticks([])
-            apply_plot_style(fig, [ax], cfg)
-            return
+            return [ax]
 
         probs = self.result.topic_probabilities
         entropy = self.result.topic_entropy
         if probs.size == 0:
             ax = fig.add_subplot(111)
             ax.text(0.5, 0.5, "No cells available.", ha="center", va="center")
-            apply_plot_style(fig, [ax], cfg)
-            return
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
         ax1 = fig.add_subplot(1, 2, 1)
         ax2 = fig.add_subplot(1, 2, 2)
+
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
 
         k_topics = probs.shape[1]
         topic_names = [
@@ -746,7 +701,10 @@ class CellularNeighborhoodStudioDialog(QDialog):
             for i in range(k_topics)
         ]
         cn_colors = [
-            self.niche_metadata.get(i, {}).get("color", CN_PALETTE[i % len(CN_PALETTE)])
+            cfg.custom_colors.get(
+                topic_names[i],
+                self.niche_metadata.get(i, {}).get("color", CN_PALETTE[i % len(CN_PALETTE)]),
+            )
             for i in range(k_topics)
         ]
 
@@ -755,11 +713,19 @@ class CellularNeighborhoodStudioDialog(QDialog):
             patch_artist=True,
             tick_labels=topic_names,
             showfliers=False,
+            medianprops={"color": edge_col, "linewidth": 1.4},
+            whiskerprops={"color": edge_col, "linewidth": 1.0},
+            capprops={"color": edge_col, "linewidth": 1.0},
+            boxprops={"linewidth": 1.0},
         )
         for patch, color in zip(bp["boxes"], cn_colors):
             patch.set_facecolor(color)
+            patch.set_edgecolor(edge_col)
             patch.set_alpha(0.75)
 
+        rot = cfg.tick_rotation if cfg.tick_rotation is not None else (25 if k_topics > 4 else 0)
+        ha = "right" if rot and 0 < int(rot) < 90 else "center"
+        ax1.set_xticklabels(topic_names, rotation=int(rot), ha=ha)
         ax1.set_ylim(-0.02, 1.05)
         ax1.set_title("Per-Cell Topic Probability Distribution")
         ax1.set_ylabel("Topic Posterior Probability")
@@ -768,7 +734,6 @@ class CellularNeighborhoodStudioDialog(QDialog):
         dom_ids = np.argmax(probs, axis=1)
         max_probs = np.max(probs, axis=1)
 
-        # Subsample scatter cleanly if dataset is huge while keeping deterministic order
         if len(max_probs) > 5000:
             step = max(1, len(max_probs) // 5000)
             sl = slice(None, None, step)
@@ -795,11 +760,9 @@ class CellularNeighborhoodStudioDialog(QDialog):
         ax2.set_xlabel("Max Topic Probability (Dominance)")
         ax2.set_ylabel("Normalized Shannon Entropy [0-1]")
         ax2.legend(loc="upper right", markerscale=1.3)
+        return [ax1, ax2]
 
-        apply_plot_style(fig, [ax1, ax2], cfg)
-
-    def _render_coordination_tab(self, fig: Figure, cfg: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_coordination_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         ax = fig.add_subplot(111)
 
         if isinstance(self.result, SpatialLDAResult):
@@ -822,8 +785,9 @@ class CellularNeighborhoodStudioDialog(QDialog):
                 ha="center",
                 va="center",
             )
-            apply_plot_style(fig, [ax], cfg)
-            return
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
         vals = coord_df.to_numpy(dtype=np.float64)
         k_count = vals.shape[0]
@@ -834,21 +798,26 @@ class CellularNeighborhoodStudioDialog(QDialog):
         finite = vals[np.isfinite(vals)]
         vmax = float(np.max(np.abs(finite))) if finite.size else 2.0
         vmax = max(vmax, 1.0)
+        cmap_override = getattr(cfg, "cmap_name", "Auto")
+        cmap_name = (
+            cmap_override if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+            else "RdBu_r"
+        )
+        cmap_obj = plt.get_cmap(cmap_name)
         norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
-        im = ax.imshow(vals, cmap="RdBu_r", norm=norm, aspect="equal")
+        im = ax.imshow(vals, cmap=cmap_obj, norm=norm, aspect="equal")
 
-        ax.set_xticks(np.arange(k_count))
-        ax.set_xticklabels(names)
+        _apply_auto_xtick_thinning(ax, names, cfg, max_ticks=25, target_ticks=20)
         ax.set_yticks(np.arange(k_count))
         ax.set_yticklabels(names)
 
-        if self.chk_show_values.isChecked():
+        if self.chk_coord_values.isChecked():
             for r_i in range(k_count):
                 for c_j in range(k_count):
                     zv = float(vals[r_i, c_j])
                     if not np.isfinite(zv):
                         continue
-                    txt_c = "white" if abs(zv) > 0.55 * vmax else "black"
+                    txt_c = _contrast_text_color(zv, cmap_obj, norm)
                     ax.text(
                         c_j,
                         r_i,
@@ -867,294 +836,136 @@ class CellularNeighborhoodStudioDialog(QDialog):
             ax.set_ylabel("Reference Neighborhood")
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
-        apply_plot_style(fig, [ax], cfg)
         _style_colorbar(cbar, cfg, label="Contact Z-Score")
+        return [ax]
 
-    def _render_cohort_stats_tab(self, fig: Figure, cfg: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_abundance_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         ax = fig.add_subplot(111)
         rep_df = _extract_replicates_with_custom_names(self.result, self.niche_metadata)
         if rep_df.empty:
             ax.text(0.5, 0.5, "No sample replicate data available.", ha="center", va="center")
-            apply_plot_style(fig, [ax], cfg)
-            return
-
-        effective_gmap = dict(self.group_map)
-        if not effective_gmap:
-            effective_gmap = _infer_group_map(self.result.updated_df)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
         cn_order = list(dict.fromkeys(rep_df["Cellular_Neighborhood"].astype(str).tolist()))
         n_cns = len(cn_order)
-        x_base = np.arange(n_cns, dtype=np.float64)
-
-        if not effective_gmap or len(set(effective_gmap.values())) < 2:
-            # Plot overall per-sample abundance distribution across CNs
-            means = [
-                float(rep_df.loc[rep_df["Cellular_Neighborhood"] == cn, "percentage"].mean())
-                for cn in cn_order
-            ]
-            stds = [
-                float(rep_df.loc[rep_df["Cellular_Neighborhood"] == cn, "percentage"].std(ddof=0))
-                for cn in cn_order
-            ]
-            colors = [
-                self.niche_metadata.get(i, {}).get("color", CN_PALETTE[i % len(CN_PALETTE)])
-                for i in range(n_cns)
-            ]
-            ax.bar(
-                x_base,
-                means,
-                yerr=stds,
-                capsize=3,
-                color=colors,
-                edgecolor="#111111",
-                linewidth=0.6,
-                alpha=0.85,
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+        cn_colors = [
+            cfg.custom_colors.get(
+                cn_order[i],
+                self.niche_metadata.get(i, {}).get("color", CN_PALETTE[i % len(CN_PALETTE)]),
             )
+            for i in range(n_cns)
+        ]
+
+        if self.combo_abundance_view.currentIndex() == 1:
+            work = rep_df.copy()
+            work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce")
+            work = work[np.isfinite(work["percentage"].to_numpy(dtype=float))]
+            ordered_samples = list(dict.fromkeys(work[COL_SAMPLE].astype(str).tolist()))
+            pivot = (
+                work.pivot_table(
+                    index=COL_SAMPLE,
+                    columns="Cellular_Neighborhood",
+                    values="percentage",
+                    aggfunc="mean",
+                    fill_value=0.0,
+                )
+                .reindex(index=ordered_samples, columns=cn_order)
+                .fillna(0.0)
+            )
+            n_samples = len(ordered_samples)
+            bar_edge = "none" if n_samples > 25 else ("#1F232B" if preset["is_dark"] else "#FFFFFF")
+            bar_lw = 0.0 if n_samples > 25 else 0.5
+            x = np.arange(n_samples, dtype=float)
+            bottom = np.zeros(n_samples, dtype=float)
             for idx, cn in enumerate(cn_order):
-                vals = rep_df.loc[rep_df["Cellular_Neighborhood"] == cn, "percentage"].to_numpy()
-                if vals.size:
-                    jitter = np.linspace(-0.14, 0.14, vals.size) if vals.size > 1 else np.array([0.0])
-                    ax.scatter(
-                        np.full(vals.size, x_base[idx]) + jitter,
-                        vals,
-                        color="#FFFFFF",
-                        edgecolor="#111111",
-                        s=22,
-                        zorder=4,
-                    )
-            self._latest_stats_df = pd.DataFrame()
-            ax.set_xticks(x_base)
-            ax.set_xticklabels(cn_order)
+                vals = pivot[cn].to_numpy(dtype=float)
+                ax.bar(
+                    x,
+                    vals,
+                    bottom=bottom,
+                    width=0.74,
+                    label=cn,
+                    color=cn_colors[idx],
+                    edgecolor=bar_edge,
+                    linewidth=bar_lw,
+                )
+                bottom += vals
+
+            _apply_auto_xtick_thinning(ax, ordered_samples, cfg, max_ticks=25, target_ticks=20)
+            ax.set_ylim(0.0, 105.0)
             if not cfg.title:
-                ax.set_title("Per-Sample CN Abundance (%)")
+                ax.set_title("Per-Sample Cellular Neighborhood Abundance (%)")
             if not cfg.ylabel:
                 ax.set_ylabel("CN Abundance (% of Sample Cells)")
-            apply_plot_style(fig, [ax], cfg)
-            return
+            n_col = 2 if n_cns > 12 else 1
+            ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0, ncol=n_col)
+            return [ax]
 
-        rep_df["Group"] = rep_df[COL_SAMPLE].astype(str).map(
-            {str(k): str(v) for k, v in effective_gmap.items()}
-        )
-        rep_grouped = rep_df.dropna(subset=["Group"])
-        groups = sorted(rep_grouped["Group"].astype(str).unique().tolist())
-        n_grp = len(groups)
-        grp_colors = resolve_category_colors(groups, cfg)
+        x_base = np.arange(n_cns, dtype=np.float64)
+        means: List[float] = []
+        sems: List[float] = []
+        y_top = 0.0
+        rng = np.random.default_rng(19)
 
-        bar_width = min(0.36, 0.78 / max(1, n_grp))
-        offsets = (np.arange(n_grp) - (n_grp - 1) / 2.0) * bar_width
-
-        cn_ymax: Dict[str, float] = {cn: 0.0 for cn in cn_order}
-        for g_idx, grp in enumerate(groups):
-            sub_g = rep_grouped[rep_grouped["Group"] == grp]
-            means = []
-            sems = []
-            for cn in cn_order:
-                vals = sub_g.loc[sub_g["Cellular_Neighborhood"] == cn, "percentage"].to_numpy(
-                    dtype=np.float64
+        for idx, cn in enumerate(cn_order):
+            vals = pd.to_numeric(
+                rep_df.loc[rep_df["Cellular_Neighborhood"] == cn, "percentage"],
+                errors="coerce",
+            ).to_numpy(dtype=np.float64)
+            vals = vals[np.isfinite(vals)]
+            mean_v = float(np.mean(vals)) if vals.size else 0.0
+            sem_v = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
+            means.append(mean_v)
+            sems.append(sem_v)
+            if vals.size:
+                jitter = rng.uniform(-0.15, 0.15, size=vals.size) if vals.size > 1 else np.zeros(1)
+                ax.scatter(
+                    np.full(vals.size, x_base[idx]) + jitter,
+                    vals,
+                    color=cn_colors[idx],
+                    edgecolor=edge_col,
+                    linewidth=0.8,
+                    s=26,
+                    zorder=4,
                 )
-                means.append(float(np.mean(vals)) if vals.size else 0.0)
-                sem = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
-                sems.append(sem)
-                if vals.size:
-                    cn_ymax[cn] = max(cn_ymax[cn], float(np.max(vals)))
+                y_top = max(y_top, float(np.max(vals)), mean_v + sem_v)
 
-            xs = x_base + offsets[g_idx]
-            ax.bar(
-                xs,
-                means,
-                width=bar_width * 0.9,
-                yerr=sems,
-                capsize=2.5,
-                label=grp,
-                color=grp_colors[grp],
-                edgecolor="#111111",
-                linewidth=0.5,
-                alpha=0.85,
-            )
-            for c_idx, cn in enumerate(cn_order):
-                vals = sub_g.loc[sub_g["Cellular_Neighborhood"] == cn, "percentage"].to_numpy(
-                    dtype=np.float64
-                )
-                if vals.size:
-                    jitter = (
-                        np.linspace(-bar_width * 0.22, bar_width * 0.22, vals.size)
-                        if vals.size > 1
-                        else np.array([0.0])
-                    )
-                    ax.scatter(
-                        np.full(vals.size, xs[c_idx]) + jitter,
-                        vals,
-                        color="#FFFFFF",
-                        edgecolor="#111111",
-                        s=18,
-                        zorder=4,
-                    )
-
-        stat_method = self.combo_stat_test.currentText()
-        stats_df = compute_cn_cohort_stats(
-            rep_df,
-            effective_gmap,
-            value_col="percentage",
-            stat_test=stat_method,
-            correction="fdr_bh",
+        ax.bar(
+            x_base,
+            means,
+            yerr=sems,
+            capsize=3.0,
+            color=cn_colors,
+            edgecolor=edge_col,
+            linewidth=0.7,
+            alpha=0.85,
+            error_kw={"ecolor": edge_col, "elinewidth": 1.0},
+            zorder=2,
         )
-        self._latest_stats_df = stats_df
 
-        ax.set_xticks(x_base)
-        ax.set_xticklabels(cn_order)
+        _apply_auto_xtick_thinning(ax, cn_order, cfg, max_ticks=25, target_ticks=20)
+        ax.set_ylim(0.0, max(y_top * 1.18, 1e-6))
         if not cfg.title:
-            ax.set_title("Cohort Cellular Neighborhood Abundance & Statistics")
+            ax.set_title("Per-Sample CN Abundance (Mean +- SEM)")
         if not cfg.xlabel:
             ax.set_xlabel("Cellular Neighborhood / Topic")
         if not cfg.ylabel:
-            ax.set_ylabel("Sample Abundance (%)")
-        ax.legend(loc="upper right")
-
-        apply_plot_style(fig, [ax], cfg)
-
-        # Overlay collision-free significance brackets across all CNs uniformly
-        if not stats_df.empty:
-            group_pos = {g: i for i, g in enumerate(groups)}
-            comps_all: List[Tuple[str, str, float, float]] = []
-            x_pos_all: Dict[str, float] = {}
-            y_max_all: Dict[str, float] = {}
-            for c_idx, cn in enumerate(cn_order):
-                for grp in groups:
-                    key = f"{c_idx}::{grp}"
-                    x_pos_all[key] = float(x_base[c_idx] + offsets[group_pos[grp]])
-                    y_max_all[key] = max(cn_ymax.get(cn, 1.0), 1.0)
-                sub_st = stats_df[stats_df["Cellular_Neighborhood"] == cn]
-                for row in sub_st.itertuples(index=False):
-                    comps_all.append(
-                        (
-                            f"{c_idx}::{row.group1}",
-                            f"{c_idx}::{row.group2}",
-                            float(row.p_value),
-                            float(row.q_value),
-                        )
-                    )
-            if comps_all:
-                draw_significance_brackets(
-                    ax,
-                    comps_all,
-                    x_positions=x_pos_all,
-                    y_maxes=y_max_all,
-                    config=cfg,
-                )
-
-    def copy_to_clipboard(self) -> bool:
-        """Copy the active tab figure to the Qt clipboard."""
-        ok = copy_figure_to_clipboard(
-            self.current_figure(), config=self.style_config, dpi=self.style_config.dpi
-        )
-        self.lbl_status.setText(
-            f"Copied active tab figure to clipboard at {self.style_config.dpi} DPI."
-            if ok
-            else "Clipboard unavailable in headless mode."
-        )
-        return ok
-
-    def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export the active tab figure directly to *filepath*."""
-        out = export_publication_figure(self.current_figure(), filepath, self.style_config)
-        self.lbl_status.setText(f"Exported figure to {out.name}.")
-        iris_log("IRIS-Analyzer", "Neighborhoods", f"Exported figure to {out}.", flush=True)
-        return out
-
-    def export_figure(self) -> Optional[Path]:
-        """Prompt user for an export path and save the active figure."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Figure",
-            "iris_figure.pdf",
-            "Vector PDF (*.pdf);;Scalable Vector Graphics (*.svg);;"
-            "Encapsulated PostScript (*.eps);;LZW TIFF (*.tiff *.tif);;PNG (*.png)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_figure_to_path(filepath)
-            QMessageBox.information(self, "Export Complete", f"Figure saved to {out.name}.")
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export figure: {exc}")
-            return None
-
-    def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export multi-sheet Source Data workbook (.xlsx) to *filepath*."""
-        comp, enrichment, cn_names, cell_types = _extract_result_matrices(
-            self.result, self.niche_metadata
-        )
-        summary_df = pd.DataFrame(enrichment, index=cn_names, columns=cell_types)
-        summary_df.index.name = "Cellular_Neighborhood"
-        if comp.size > 0 and cell_types:
-            for j, ct in enumerate(cell_types):
-                summary_df[f"{ct}__Weight"] = comp[:, j]
-
-        replicates_df = _extract_replicates_with_custom_names(self.result, self.niche_metadata)
-        effective_gmap = dict(self.group_map) or _infer_group_map(self.result.updated_df)
-        stats_df = self._latest_stats_df
-        if stats_df.empty and effective_gmap:
-            stats_df = compute_cn_cohort_stats(
-                replicates_df,
-                effective_gmap,
-                value_col="percentage",
-                stat_test=self.combo_stat_test.currentText(),
-            )
-
-        meta: Dict[str, Any] = {
-            k: v
-            for k, v in self.result.metadata.items()
-            if not isinstance(v, (pd.DataFrame, np.ndarray))
-        }
-        meta.update({f"style.{k}": v for k, v in self.style_config.to_dict().items()})
-        out = export_source_data_excel(
-            filepath,
-            summary_df=summary_df,
-            replicates_df=replicates_df,
-            stats_df=stats_df if not stats_df.empty else None,
-            metadata=meta,
-            include_empty_sheets=True,
-        )
-        self.lbl_status.setText(f"Exported Source Data workbook to {out.name}.")
-        iris_log(
-            "IRIS-Analyzer",
-            "Neighborhoods",
-            f"Exported source data workbook to {out}.",
-            flush=True,
-        )
-        return out
-
-    def export_source_data(self) -> Optional[Path]:
-        """Prompt user for an Excel path and write Source Data workbook."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Source Data (.xlsx)",
-            "iris_source_data.xlsx",
-            "Excel Workbook (*.xlsx)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_source_data_to_path(filepath)
-            QMessageBox.information(
-                self, "Export Complete", f"Source Data workbook saved to {out.name}."
-            )
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export Source Data: {exc}")
-            return None
-
-    def closeEvent(self, event: Any) -> None:
-        """Clear figures cleanly when closing the Studio dialog."""
-        for fig in self._tab_figures:
-            fig.clear()
-        super().closeEvent(event)
+            ax.set_ylabel("CN Abundance (% of Sample Cells)")
+        return [ax]
 
 
 class CellularNeighborhoodsWidget(QWidget):
-    """Dock widget for Moving Window CN and Spatial-LDA microenvironment analysis."""
+    """Dock widget for Moving Window CN and Spatial-LDA microenvironment analysis.
+
+    - Supports Moving Window (K-Means / Leiden) and Spatial-LDA extraction via Napari workers
+    - Renders single-layer per-sample ``CN Labels - {sample}`` Napari Labels with DirectLabelColormap
+    - Registers CN rows in ``ctx.legend_widget`` and layers in ``ctx.state.sample_layers_map``
+    - Opens 5-tab ``CellularNeighborhoodStudioDialog`` with synced phenotype colors
+    """
 
     analysisCompleted = Signal(object)
     nicheMetadataChanged = Signal(dict)
@@ -1167,12 +978,13 @@ class CellularNeighborhoodsWidget(QWidget):
         self.celltype_col: str = COL_CELL_TYPE
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
-        self.group_map: Dict[str, str] = {}
         self.phenotype_colors: Dict[str, str] = {}
         self.niche_metadata: Dict[int, Dict[str, str]] = {}
+        self._hidden_cn_ids: set[int] = set()
         self.last_result: Optional[NeighborhoodResult] = None
         self.popup_dialog: Optional[CellularNeighborhoodStudioDialog] = None
         self._table_updating: bool = False
+        self._syncing_legend: bool = False
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
@@ -1197,7 +1009,6 @@ class CellularNeighborhoodsWidget(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(12)
 
-        # Method & Parameters Box
         cfg_box, cfg_layout = create_section_card("Cellular Neighborhood Analysis")
 
         method_row = QHBoxLayout()
@@ -1214,7 +1025,6 @@ class CellularNeighborhoodsWidget(QWidget):
             "QStackedWidget, QWidget#irisCardBody { background-color: transparent; }"
         )
 
-        # Page 0: Moving Window
         mw_page = QWidget()
         mw_page.setObjectName("irisCardBody")
         mw_form = QFormLayout(mw_page)
@@ -1241,7 +1051,7 @@ class CellularNeighborhoodsWidget(QWidget):
         mw_form.addRow(self.lbl_mw_radius, self.spin_mw_radius)
 
         self.combo_mw_cluster = QComboBox()
-        self.combo_mw_cluster.addItems(["MiniBatchKMeans", "KMeans", "Leiden"])
+        self.combo_mw_cluster.addItems(["K-Means", "Leiden"])
         self.combo_mw_cluster.currentTextChanged.connect(self._sync_parameter_visibility)
         mw_form.addRow("Clustering:", self.combo_mw_cluster)
 
@@ -1267,13 +1077,8 @@ class CellularNeighborhoodsWidget(QWidget):
         self.chk_mw_coordination.setChecked(True)
         mw_form.addRow("", self.chk_mw_coordination)
 
-        self.chk_mw_contexts = QCheckBox("Spatial Contexts (k=40, thr=0.85)")
-        self.chk_mw_contexts.setChecked(False)
-        mw_form.addRow("", self.chk_mw_contexts)
-
         self.param_stack.addWidget(mw_page)
 
-        # Page 1: Spatial-LDA
         lda_page = QWidget()
         lda_page.setObjectName("irisCardBody")
         lda_form = QFormLayout(lda_page)
@@ -1319,23 +1124,14 @@ class CellularNeighborhoodsWidget(QWidget):
         self.param_stack.addWidget(lda_page)
         cfg_layout.addWidget(self.param_stack)
 
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
         self.btn_extract = QPushButton("Extract Cellular Neighborhoods")
         self.btn_extract.setStyleSheet(BUTTON_CTA)
         self.btn_extract.setMinimumHeight(28)
         self.btn_extract.clicked.connect(lambda: self.extract_neighborhoods())
-        action_row.addWidget(self.btn_extract, 2)
-
-        self.btn_groups = QPushButton("Cohort Groups...")
-        self.btn_groups.setMinimumHeight(28)
-        self.btn_groups.clicked.connect(self._open_group_dialog)
-        action_row.addWidget(self.btn_groups, 1)
-        cfg_layout.addLayout(action_row)
+        cfg_layout.addWidget(self.btn_extract)
 
         root.addWidget(cfg_box)
 
-        # Canvas Overlay Mode + Editable CN/Topic Metadata Table
         overlay_box, ov_layout = create_section_card("Canvas Overlay & Neighborhood Table")
 
         ov_row = QHBoxLayout()
@@ -1374,7 +1170,6 @@ class CellularNeighborhoodsWidget(QWidget):
 
         root.addWidget(overlay_box)
 
-        # Preview Plot & Pop-out Studio Button
         plot_box, plot_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr_row = QHBoxLayout()
@@ -1412,6 +1207,10 @@ class CellularNeighborhoodsWidget(QWidget):
         """Select neighborhood extraction algorithm (accepting legacy aliases)."""
         canonical = _normalize_method_name(method)
         self.combo_method.setCurrentText(canonical)
+
+    def set_cluster_method(self, cluster_method: str) -> None:
+        """Select Moving Window clustering method (mapping legacy KMeans names cleanly)."""
+        self.combo_mw_cluster.setCurrentText(_normalize_cluster_method(cluster_method))
 
     def _on_method_changed(self, idx: int) -> None:
         self.param_stack.setCurrentIndex(idx)
@@ -1527,12 +1326,6 @@ class CellularNeighborhoodsWidget(QWidget):
             is_cal = bool(self.scale_calibrated)
 
         self.set_scale_calibration(sf, is_cal)
-
-        if not self.group_map:
-            inferred = _infer_group_map(self.df)
-            if inferred:
-                self.group_map = inferred
-
         self._refresh_phenotype_colors()
 
         n_rows = len(self.df) if self.df is not None else 0
@@ -1548,34 +1341,7 @@ class CellularNeighborhoodsWidget(QWidget):
         )
 
     def _refresh_phenotype_colors(self) -> None:
-        if self.ctx is None:
-            return
-        state = getattr(self.ctx, "state", None)
-        if state is not None and isinstance(getattr(state, "celltype_colors", None), dict):
-            for k, v in state.celltype_colors.items():
-                self.phenotype_colors[str(k)] = str(v)
-                self.phenotype_colors[str(k).lower()] = str(v)
-
-        legend_w = getattr(self.ctx, "legend_widget", None)
-        if legend_w is not None:
-            rows = getattr(legend_w, "ref_ct_rows", []) or getattr(legend_w, "seg_rows", [])
-            for row in rows:
-                name = str(getattr(row, "name", "")).split(" [")[0].strip()
-                hex_c = getattr(row, "hex_color", None)
-                if name and hex_c:
-                    self.phenotype_colors[name] = str(hex_c)
-                    self.phenotype_colors[name.lower()] = str(hex_c)
-
-    def set_group_map(self, group_map: Optional[Dict[str, str]]) -> None:
-        """Set explicit sample -> biological cohort group mapping."""
-        self.group_map = dict(group_map or {})
-        if self.popup_dialog is not None and self.popup_dialog.isVisible():
-            self.popup_dialog.update_result(
-                self.last_result,
-                niche_metadata=self.niche_metadata,
-                phenotype_colors=self.phenotype_colors,
-                group_map=self.group_map,
-            )
+        self.phenotype_colors = resolve_ctx_celltype_colors(self.ctx)
 
     def _build_extraction_callable(self, method: Optional[str] = None):
         """Capture UI parameters and return a zero-arg callable executing analysis."""
@@ -1613,11 +1379,10 @@ class CellularNeighborhoodsWidget(QWidget):
         k_val = int(self.spin_mw_k.value())
         rad_val = float(self.spin_mw_radius.value())
         n_niches = int(self.spin_mw_niches.value())
-        cluster_method = self.combo_mw_cluster.currentText()
+        cluster_method = _normalize_cluster_method(self.combo_mw_cluster.currentText())
         resolution = float(self.spin_mw_resolution.value())
         include_self = bool(self.chk_mw_include_self.isChecked())
         do_coord = bool(self.chk_mw_coordination.isChecked())
-        do_ctx = bool(self.chk_mw_contexts.isChecked())
 
         def _run_mw() -> NeighborhoodResult:
             return run_moving_window_cn(
@@ -1632,7 +1397,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 resolution=resolution,
                 microns_per_pixel=scale,
                 compute_coordination=do_coord,
-                compute_spatial_contexts=do_ctx,
+                compute_spatial_contexts=False,
             )
 
         return _run_mw
@@ -1677,7 +1442,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 if "Radius" in self.combo_mw_mode.currentText()
                 else f"k={int(self.spin_mw_k.value())}"
             )
-            cluster_method = self.combo_mw_cluster.currentText()
+            cluster_method = _normalize_cluster_method(self.combo_mw_cluster.currentText())
             target_desc = (
                 f"res={float(self.spin_mw_resolution.value()):.2f}"
                 if cluster_method == "Leiden"
@@ -1734,6 +1499,8 @@ class CellularNeighborhoodsWidget(QWidget):
         self.btn_extract.setText("Extract Cellular Neighborhoods")
         self.last_result = result
         self.df = result.updated_df
+        self._hidden_cn_ids.clear()
+        self._refresh_phenotype_colors()
 
         self._propagate_results_to_ctx(result)
         self._populate_metadata_table(result)
@@ -1781,7 +1548,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 result,
                 niche_metadata=self.niche_metadata,
                 phenotype_colors=self.phenotype_colors,
-                group_map=self.group_map,
+                ctx=self.ctx,
             )
 
         self.analysisCompleted.emit(result)
@@ -1808,7 +1575,7 @@ class CellularNeighborhoodsWidget(QWidget):
         new_cols = [
             c
             for c in updated_df.columns
-            if c in ("Cellular_Neighborhood", "Cellular_Neighborhood_ID", "Spatial_Context")
+            if c in ("Cellular_Neighborhood", "Cellular_Neighborhood_ID")
             or c.startswith("SpatialLDA_")
             or (c.startswith("Topic_") and c.endswith("_Prob"))
         ]
@@ -1861,7 +1628,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 swatch = QPushButton()
                 swatch.setFixedSize(26, 20)
                 swatch.setStyleSheet(
-                    f"background-color: {hex_color}; border: 1px solid #888; border-radius: 3px;"
+                    f"background-color: {hex_color}; border: 1px solid {COLOR_MUTED}; border-radius: 3px;"
                 )
                 swatch.clicked.connect(lambda _c=False, cid=i: self._pick_cn_color(cid))
                 self.table_meta.setCellWidget(i, 2, swatch)
@@ -1905,7 +1672,7 @@ class CellularNeighborhoodsWidget(QWidget):
         btn = self.table_meta.cellWidget(cid, 2)
         if isinstance(btn, QPushButton):
             btn.setStyleSheet(
-                f"background-color: {hex_color}; border: 1px solid #888; border-radius: 3px;"
+                f"background-color: {hex_color}; border: 1px solid {COLOR_MUTED}; border-radius: 3px;"
             )
         self._after_metadata_edited()
 
@@ -1956,7 +1723,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     self.last_result,
                     niche_metadata=self.niche_metadata,
                     phenotype_colors=self.phenotype_colors,
-                    group_map=self.group_map,
+                    ctx=self.ctx,
                 )
 
     def _on_overlay_mode_changed(self, _mode: str) -> None:
@@ -1974,6 +1741,8 @@ class CellularNeighborhoodsWidget(QWidget):
             self.canvas.draw_idle()
             return
 
+        self._refresh_phenotype_colors()
+        ctx_colors = resolve_ctx_celltype_colors(self.ctx, cell_types)
         n_cns = comp.shape[0]
         bottom = np.zeros(n_cns, dtype=np.float64)
         x = np.arange(n_cns)
@@ -1982,7 +1751,8 @@ class CellularNeighborhoodsWidget(QWidget):
         for idx, ct in enumerate(cell_types):
             vals = comp[:, idx]
             color = (
-                self.phenotype_colors.get(ct)
+                ctx_colors.get(ct)
+                or self.phenotype_colors.get(ct)
                 or self.phenotype_colors.get(ct.lower())
                 or DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
                 or cmap(idx % 20)
@@ -2020,27 +1790,148 @@ class CellularNeighborhoodsWidget(QWidget):
             pass
         self.canvas.draw_idle()
 
+    def _build_discrete_label_colormap(self, all_cids: Sequence[int]) -> Any:
+        """Build DirectLabelColormap (or color dict fallback) mapping ``cid + 1 -> RGBA``."""
+        color_dict: Dict[Any, List[float]] = {
+            None: [0.0, 0.0, 0.0, 0.0],
+            0: [0.0, 0.0, 0.0, 0.0],
+        }
+        for cid in all_cids:
+            if cid < 0:
+                continue
+            cinfo = self.niche_metadata.get(int(cid), {})
+            hex_c = cinfo.get("color", CN_PALETTE[int(cid) % len(CN_PALETTE)])
+            try:
+                rgb = list(mcolors.to_rgb(hex_c))
+            except Exception:
+                rgb = [0.6, 0.6, 0.6]
+            alpha = 0.0 if int(cid) in self._hidden_cn_ids else 1.0
+            color_dict[int(cid) + 1] = [float(rgb[0]), float(rgb[1]), float(rgb[2]), alpha]
+        if DirectLabelColormap is not None:
+            return DirectLabelColormap(color_dict=color_dict)
+        return color_dict
+
+    def _refresh_discrete_label_colormaps(self) -> None:
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is None:
+            return
+        all_cids = sorted(self.niche_metadata.keys())
+        new_cmap = self._build_discrete_label_colormap(all_cids)
+        for lyr in getattr(viewer, "layers", []):
+            meta = getattr(lyr, "metadata", None)
+            if (
+                isinstance(meta, dict)
+                and meta.get("iris_neighborhood_overlay")
+                and meta.get("overlay_mode") == OVERLAY_DISCRETE
+            ):
+                if hasattr(lyr, "colormap") and DirectLabelColormap is not None:
+                    lyr.colormap = new_cmap
+                elif hasattr(lyr, "color"):
+                    lyr.color = new_cmap
+
+    def _register_cn_legend_rows(self, created_layers: Sequence[Any]) -> None:
+        legend_w = getattr(self.ctx, "legend_widget", None) if self.ctx is not None else None
+        if legend_w is None or not hasattr(legend_w, "add_cn_row"):
+            return
+        ref_lyr = created_layers[0] if created_layers else None
+        self._syncing_legend = True
+        try:
+            for cid in sorted(self.niche_metadata.keys()):
+                cinfo = self.niche_metadata[cid]
+                cname = cinfo.get("name", f"CN {cid}")
+                hex_c = cinfo.get("color", CN_PALETTE[int(cid) % len(CN_PALETTE)])
+                legend_w.add_cn_row(ref_lyr, cname, hex_c, layer_type="labels")
+                for row in getattr(legend_w, "cn_rows", []):
+                    if row.name == cname:
+                        row.set_checked_silent(cid not in self._hidden_cn_ids)
+                        if not getattr(row, "_iris_cn_wired", False):
+                            row.colorChanged.connect(
+                                lambda _n, new_hex, c=cid: self._on_legend_cn_color(c, new_hex)
+                            )
+                            row.visibilityChanged.connect(
+                                lambda _n, vis, c=cid: self._on_legend_cn_vis(c, vis)
+                            )
+                            row._iris_cn_wired = True
+            if hasattr(legend_w, "cn_group"):
+                legend_w.cn_group.show()
+        finally:
+            self._syncing_legend = False
+
+    def _on_legend_cn_color(self, cid: int, hex_color: str) -> None:
+        if self._syncing_legend:
+            return
+        self.set_cn_color(cid, hex_color)
+
+    def _on_legend_cn_vis(self, cid: int, visible: bool) -> None:
+        if self._syncing_legend:
+            return
+        if visible:
+            self._hidden_cn_ids.discard(int(cid))
+        else:
+            self._hidden_cn_ids.add(int(cid))
+        self._refresh_discrete_label_colormaps()
+
+    def _register_overlay_layer(
+        self,
+        layer: Any,
+        sample_name: Optional[str],
+        legend_name: Optional[str] = None,
+    ) -> None:
+        if self.ctx is None or layer is None:
+            return
+        state = getattr(self.ctx, "state", None)
+        if state is not None and sample_name and isinstance(
+            getattr(state, "sample_layers_map", None), dict
+        ):
+            smap = state.sample_layers_map
+            if sample_name in smap and layer not in smap[sample_name]:
+                smap[sample_name].append(layer)
+        ms_svc = getattr(self.ctx, "multi_sample_svc", None)
+        if ms_svc is not None and callable(getattr(ms_svc, "_register_layer", None)):
+            ms_svc._register_layer(layer, legend_name or getattr(layer, "name", ""))
+
     def render_canvas_overlay(self) -> List[Any]:
-        """Render the selected CN/Topic/Entropy overlay onto ``ctx.viewer`` if present."""
+        """Render CN Labels (1 per sample), continuous topic, or entropy overlay onto ``ctx.viewer``."""
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
         if viewer is None or not hasattr(viewer, "layers") or self.last_result is None:
             return []
 
-        # Remove previously rendered neighborhood overlays cleanly
+        state = getattr(self.ctx, "state", None)
+        legend_w = getattr(self.ctx, "legend_widget", None)
+
         for lyr in list(viewer.layers):
             meta = getattr(lyr, "metadata", None)
-            if isinstance(meta, dict) and meta.get("iris_neighborhood_overlay"):
+            if isinstance(meta, dict) and (
+                meta.get("iris_neighborhood_overlay") or meta.get("layer_type") == "niche"
+            ):
                 viewer.layers.remove(lyr)
+
+        if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+            for sname, s_layers in state.sample_layers_map.items():
+                state.sample_layers_map[sname] = [
+                    l
+                    for l in s_layers
+                    if not (
+                        isinstance(getattr(l, "metadata", None), dict)
+                        and (
+                            l.metadata.get("iris_neighborhood_overlay")
+                            or l.metadata.get("layer_type") == "niche"
+                        )
+                    )
+                ]
+
+        if legend_w is not None and hasattr(legend_w, "cn_rows"):
+            for row in list(legend_w.cn_rows):
+                if hasattr(legend_w, "remove_row"):
+                    legend_w.remove_row(row.name)
 
         df = self.last_result.updated_df
         if df.empty:
             return []
 
         mode = self.combo_overlay_mode.currentText()
-        state = getattr(self.ctx, "state", None)
         sample_col = find_sample_column(df)
 
-        # Gather per-sample masks if available
         masks_map: Dict[str, np.ndarray] = {}
         if state is not None:
             if isinstance(getattr(state, "masks_map", None), dict) and state.masks_map:
@@ -2056,17 +1947,52 @@ class CellularNeighborhoodsWidget(QWidget):
                     masks_map = {sname: nuc_mask}
 
         eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
-        created_layers: List[Any] = []
-        if masks_map and hasattr(viewer, "add_image"):
-            from napari.utils.colormaps import Colormap
 
+        bounds_translations: Dict[str, Tuple[float, float]] = {}
+        for lyr in viewer.layers:
+            lname = str(getattr(lyr, "name", "") or "")
+            if lname.startswith("Bounds - "):
+                bsname = lname[len("Bounds - ") :].strip()
+                _, tr = _layer_scale_and_translate(lyr, default_scale=eff_scale)
+                bounds_translations[bsname] = tr
+                norm_bs = normalize_sample_key(bsname)
+                if norm_bs and norm_bs not in bounds_translations:
+                    bounds_translations[norm_bs] = tr
+
+        def _find_sample_translation(sname: str) -> Optional[Tuple[float, float]]:
+            if sname in bounds_translations:
+                return bounds_translations[sname]
+            norm_s = normalize_sample_key(sname)
+            if norm_s in bounds_translations:
+                return bounds_translations[norm_s]
+            if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+                for sl in state.sample_layers_map.get(sname, []):
+                    tr = getattr(sl, "translate", None)
+                    if tr is not None and len(tr) >= 2 and (
+                        abs(float(tr[-2])) > 1e-9 or abs(float(tr[-1])) > 1e-9
+                    ):
+                        return (float(tr[-2]), float(tr[-1]))
+            return None
+
+        created_layers: List[Any] = []
+        if masks_map and (hasattr(viewer, "add_labels") or hasattr(viewer, "add_image")):
             for sname, mask_arr in masks_map.items():
                 mask = mask_arr[0] if mask_arr.ndim > 2 else mask_arr
-                if sample_col is not None and sname in set(df[sample_col].astype(str)):
-                    sub_df = df[df[sample_col].astype(str) == sname]
+                if sample_col is not None:
+                    s_series = df[sample_col].astype(str)
+                    if sname in set(s_series):
+                        sub_df = df[s_series == sname]
+                    else:
+                        norm_s = normalize_sample_key(sname)
+                        sub_df = df[s_series.map(normalize_sample_key) == norm_s]
+                        if sub_df.empty and len(masks_map) == 1:
+                            sub_df = df
                 elif len(masks_map) == 1:
                     sub_df = df
                 else:
+                    continue
+
+                if sub_df.empty:
                     continue
 
                 obj_ids = _resolve_mask_object_ids(mask, sub_df)
@@ -2074,52 +2000,93 @@ class CellularNeighborhoodsWidget(QWidget):
                 if not np.any(valid_mask):
                     continue
 
-                bounds_lyr = next(
-                    (l for l in viewer.layers if getattr(l, "name", "") == f"Bounds - {sname}"),
-                    None,
-                )
-                translation = getattr(bounds_lyr, "translate", None) if bounds_lyr else None
+                translation = _find_sample_translation(sname)
 
                 if mode == OVERLAY_DISCRETE:
-                    cn_ids = sub_df["Cellular_Neighborhood_ID"].to_numpy(dtype=np.int64)
-                    for cid in sorted(np.unique(cn_ids[valid_mask]).tolist()):
-                        target_objs = obj_ids[valid_mask & (cn_ids == cid)]
-                        if target_objs.size == 0:
-                            continue
-                        bin_mask = np.isin(mask, target_objs).astype(np.uint8)
-                        if not np.any(bin_mask):
-                            continue
-                        cinfo = self.niche_metadata.get(cid, {})
-                        cname = cinfo.get("name", f"CN {cid}")
-                        hex_c = cinfo.get("color", CN_PALETTE[cid % len(CN_PALETTE)])
-                        colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+                    cn_ids = (
+                        pd.to_numeric(sub_df["Cellular_Neighborhood_ID"], errors="coerce")
+                        .fillna(-1)
+                        .to_numpy(dtype=np.int64)
+                    )
+                    assign_mask = valid_mask & (cn_ids >= 0)
+                    if not np.any(assign_mask):
+                        continue
+
+                    max_mask_id = int(mask.max()) if mask.size > 0 else 0
+                    max_obj_id = int(obj_ids[assign_mask].max())
+                    lut_len = max(max_mask_id, max_obj_id) + 1
+                    if lut_len < 5_000_000:
+                        lut = np.zeros(lut_len, dtype=np.int32)
+                        lut[obj_ids[assign_mask]] = cn_ids[assign_mask].astype(np.int32) + 1
+                        safe_mask = np.where((mask > 0) & (mask < lut_len), mask, 0)
+                        cn_label_img = lut[safe_mask]
+                    else:
+                        cn_label_img = np.zeros(mask.shape, dtype=np.int32)
+                        for cid in sorted(np.unique(cn_ids[assign_mask]).tolist()):
+                            target_objs = obj_ids[assign_mask & (cn_ids == cid)]
+                            if target_objs.size > 0:
+                                cn_label_img[np.isin(mask, target_objs)] = int(cid) + 1
+
+                    if not np.any(cn_label_img > 0):
+                        continue
+
+                    all_cids = sorted(
+                        set(self.niche_metadata.keys())
+                        | {int(c) for c in np.unique(cn_ids[assign_mask]).tolist()}
+                    )
+                    label_cmap = self._build_discrete_label_colormap(all_cids)
+
+                    if hasattr(viewer, "add_labels"):
+                        lbl_kwargs: Dict[str, Any] = {
+                            "name": f"CN Labels - {sname}",
+                            "opacity": 0.65,
+                            "visible": True,
+                            "scale": (eff_scale, eff_scale),
+                            "metadata": {
+                                "iris_neighborhood_overlay": True,
+                                "overlay_mode": mode,
+                                "sample_name": sname,
+                                "base_name": "Cellular Neighborhoods",
+                                "layer_type": "niche",
+                            },
+                        }
+                        if DirectLabelColormap is not None:
+                            lbl_kwargs["colormap"] = label_cmap
+                        else:
+                            lbl_kwargs["color"] = label_cmap
+                        lyr = viewer.add_labels(cn_label_img, **lbl_kwargs)
+                        try:
+                            lyr.contour = 0
+                        except Exception:
+                            pass
+                    else:
                         lyr = viewer.add_image(
-                            bin_mask,
-                            name=f"CN Overlay [{sname}] - {cname}",
-                            opacity=0.6,
+                            cn_label_img,
+                            name=f"CN Labels - {sname}",
+                            opacity=0.65,
                             blending="translucent",
-                            colormap=Colormap(colors),
-                            contrast_limits=[0, 1],
                             scale=(eff_scale, eff_scale),
                             metadata={
                                 "iris_neighborhood_overlay": True,
                                 "overlay_mode": mode,
                                 "sample_name": sname,
-                                "niche": cname,
+                                "base_name": "Cellular Neighborhoods",
+                                "layer_type": "niche",
                             },
                         )
-                        if translation is not None:
-                            lyr.translate = translation
-                        created_layers.append(lyr)
+                    if translation is not None:
+                        lyr.translate = translation
+                    created_layers.append(lyr)
+                    self._register_overlay_layer(lyr, sname, "Cellular Neighborhoods")
                 else:
                     if mode == OVERLAY_TOPIC_PROB:
                         t_idx = max(0, self.combo_overlay_topic.currentIndex())
                         col_name = f"Topic_{t_idx}_Prob"
                         if col_name not in sub_df.columns:
                             continue
-                        scores = pd.to_numeric(sub_df[col_name], errors="coerce").fillna(0.0).to_numpy(
-                            dtype=np.float32
-                        )
+                        scores = pd.to_numeric(
+                            sub_df[col_name], errors="coerce"
+                        ).fillna(0.0).to_numpy(dtype=np.float32)
                         cmap_name = "viridis"
                         layer_label = f"Topic {t_idx} Probability [{sname}]"
                     else:
@@ -2134,7 +2101,8 @@ class CellularNeighborhoodsWidget(QWidget):
                     max_id = int(max(int(mask.max()), int(obj_ids[valid_mask].max())))
                     lut = np.zeros(max_id + 1, dtype=np.float32)
                     lut[obj_ids[valid_mask]] = scores[valid_mask]
-                    score_img = lut[mask]
+                    safe_mask = np.where((mask >= 0) & (mask <= max_id), mask, 0)
+                    score_img = lut[safe_mask]
                     lyr = viewer.add_image(
                         score_img,
                         name=layer_label,
@@ -2147,21 +2115,49 @@ class CellularNeighborhoodsWidget(QWidget):
                             "iris_neighborhood_overlay": True,
                             "overlay_mode": mode,
                             "sample_name": sname,
+                            "layer_type": "niche",
                         },
                     )
                     if translation is not None:
                         lyr.translate = translation
                     created_layers.append(lyr)
+                    self._register_overlay_layer(lyr, sname, layer_label)
+
+            if mode == OVERLAY_DISCRETE and created_layers:
+                self._register_cn_legend_rows(created_layers)
+            elif created_layers and legend_w is not None and hasattr(legend_w, "add_cn_row"):
+                for lyr in created_layers:
+                    legend_w.add_cn_row(lyr, getattr(lyr, "name", "CN"), "#E0E0E0", layer_type="image")
+
         elif hasattr(viewer, "add_points") and {COL_X, COL_Y}.issubset(df.columns):
             coords_yx = np.column_stack([
                 pd.to_numeric(df[COL_Y], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
                 pd.to_numeric(df[COL_X], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
             ])
+            if bounds_translations:
+                if sample_col is not None and sample_col in df.columns:
+                    s_vals = df[sample_col].astype(str)
+                    for sname in s_vals.unique():
+                        tr = _find_sample_translation(str(sname))
+                        if tr is not None and (abs(tr[0]) > 1e-9 or abs(tr[1]) > 1e-9):
+                            mask_s = (s_vals == str(sname)).to_numpy()
+                            coords_yx[mask_s, 0] += tr[0] / eff_scale
+                            coords_yx[mask_s, 1] += tr[1] / eff_scale
+                elif len(bounds_translations) == 1:
+                    tr = next(iter(bounds_translations.values()))
+                    coords_yx[:, 0] += tr[0] / eff_scale
+                    coords_yx[:, 1] += tr[1] / eff_scale
+
             if mode == OVERLAY_DISCRETE:
-                cn_ids = df["Cellular_Neighborhood_ID"].to_numpy(dtype=np.int64)
+                cn_ids = (
+                    pd.to_numeric(df["Cellular_Neighborhood_ID"], errors="coerce")
+                    .fillna(-1)
+                    .to_numpy(dtype=np.int64)
+                )
                 face_colors = [
                     self.niche_metadata.get(int(cid), {}).get(
-                        "color", CN_PALETTE[int(cid) % len(CN_PALETTE)]
+                        "color",
+                        CN_PALETTE[int(cid) % len(CN_PALETTE)] if cid >= 0 else "#666666",
                     )
                     for cid in cn_ids
                 ]
@@ -2171,9 +2167,14 @@ class CellularNeighborhoodsWidget(QWidget):
                     size=8.0,
                     name="CN Overlay - Discrete",
                     scale=(eff_scale, eff_scale),
-                    metadata={"iris_neighborhood_overlay": True, "overlay_mode": mode},
+                    metadata={
+                        "iris_neighborhood_overlay": True,
+                        "overlay_mode": mode,
+                        "layer_type": "niche",
+                    },
                 )
                 created_layers.append(lyr)
+                self._register_cn_legend_rows(created_layers)
             else:
                 if mode == OVERLAY_TOPIC_PROB:
                     t_idx = max(0, self.combo_overlay_topic.currentIndex())
@@ -2201,27 +2202,17 @@ class CellularNeighborhoodsWidget(QWidget):
                     size=8.0,
                     name=layer_title,
                     scale=(eff_scale, eff_scale),
-                    metadata={"iris_neighborhood_overlay": True, "overlay_mode": mode},
+                    metadata={
+                        "iris_neighborhood_overlay": True,
+                        "overlay_mode": mode,
+                        "layer_type": "niche",
+                    },
                 )
                 created_layers.append(lyr)
+                if legend_w is not None and hasattr(legend_w, "add_cn_row"):
+                    legend_w.add_cn_row(lyr, layer_title, "#E0E0E0", layer_type="points")
 
         return created_layers
-
-    def _open_group_dialog(self) -> None:
-        if self.df is None or self.df.empty:
-            QMessageBox.information(self, "No Data", "Load single-cell data first.")
-            return
-        sample_col = find_sample_column(self.df)
-        if sample_col is None:
-            QMessageBox.information(
-                self, "Single Sample", "No sample identifier column detected in DataFrame."
-            )
-            return
-        samples = list(dict.fromkeys(self.df[sample_col].astype(str).tolist()))
-        dlg = _CohortGroupDialog(samples, self.group_map, parent=self.window())
-        if dlg.exec_():
-            self.set_group_map(dlg.get_group_map())
-        dlg.close()
 
     def open_popup_window(self) -> Optional[CellularNeighborhoodStudioDialog]:
         """Open or focus the 5-tab Cellular Neighborhoods Figure Studio dialog."""
@@ -2238,12 +2229,13 @@ class CellularNeighborhoodsWidget(QWidget):
         if self.last_result is None:
             return None
 
+        self._refresh_phenotype_colors()
         if self.popup_dialog is None:
             self.popup_dialog = CellularNeighborhoodStudioDialog(
                 self.last_result,
                 niche_metadata=self.niche_metadata,
                 phenotype_colors=self.phenotype_colors,
-                group_map=self.group_map,
+                ctx=self.ctx,
                 parent=self.window(),
             )
         else:
@@ -2251,7 +2243,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 self.last_result,
                 niche_metadata=self.niche_metadata,
                 phenotype_colors=self.phenotype_colors,
-                group_map=self.group_map,
+                ctx=self.ctx,
             )
 
         self.popup_dialog.show()

@@ -39,8 +39,8 @@ result = pheno.fit_predict(reference_df, target_df)
 # result.labels, result.probabilities, result.confidence, result.is_novel
 ```
 
-Run paper reproduction in `/Users/wwu/.conda/envs/iris_stellar`:
+Run paper reproduction in the `iris_stellar` conda environment:
 
 ```bash
-/Users/wwu/.conda/envs/iris_stellar/bin/python -m iris_phenotyper.stellar.reproduce_paper
+conda run -n iris_stellar python -m iris_phenotyper.stellar.reproduce_paper
 ```

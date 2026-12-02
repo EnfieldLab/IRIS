@@ -1,13 +1,7 @@
-"""
-IRIS-Viewer Controller
-Thin coordinator: owns the napari viewer, creates widgets and services,
-wires Qt signals, and drives the segmentation pipeline, multi-model disagreement
-analysis, ROI preview, feature extraction, export, and session save/restore.
+"""Thin MVC coordinator for the IRIS-Viewer desktop workspace.
 
-Heavy per-domain logic lives in:
-  app/services/image_service.py   - image loading & display
-  app/services/batch_service.py   - multi-sample batch loop
-  app/services/review_service.py  - disagreement overlay & interactive review
+- Owns the napari viewer, dock widgets, shared ``AppContext``, and Qt signals
+- Delegates domain work to ``app/services/`` (image, batch, review, curation, multi-sample)
 """
 from __future__ import annotations
 
@@ -44,7 +38,6 @@ from iris_viewer.app.services import (
     CurationService,
     ImageService,
     MultiSampleService,
-    NeighborhoodService,
     ReviewService,
 )
 from iris_viewer.core import (
@@ -78,6 +71,7 @@ from iris_viewer.engine.pipeline import (
     SegmentationSequence,
     _clamp_roi_bbox,
     _count_labels,
+    _has_positive_labels,
     iter_execute_sequence,
 )
 from iris_viewer.io.exporters import (
@@ -107,7 +101,6 @@ from iris_viewer.io.mask_store import (
 )
 from iris_viewer.widgets import (
     ImageControlWidget,
-    IrisCellularNeighborhoodsWidget,
     IrisMarkerExpressionWidget,
     PhenotyperPanelWidget,
     SegmentationPanelWidget,
@@ -121,15 +114,10 @@ except ImportError:  # pragma: no cover - fallback for older napari
 
 
 class ViewerController:
-    """
-    Thin MVC coordinator for IRIS-Viewer.
+    """Thin MVC coordinator wiring viewer docks, context, and domain services.
 
-    Responsibilities:
-    - Instantiate and dock all Qt widgets.
-    - Assemble the shared context namespace (ctx) passed to services.
-    - Bind Qt signals to service methods or local handler methods.
-    - Drive the segmentation pipeline, ROI preview, model disagreement QC,
-      feature extraction, export, and session persistence.
+    - Docks control, TMA, segmentation, phenotyper, marker, analyzer, and legend panels
+    - Drives pipelines, ROI preview, disagreement QC, feature extraction, and sessions
     """
 
     def __init__(self) -> None:
@@ -171,8 +159,6 @@ class ViewerController:
         self.comparison_widget = self.control_widget.comparison_widget
         self.marker_widget = IrisMarkerExpressionWidget()
         self.analyzer_panel = IrisAnalyzerPanelWidget()
-        self.neighborhood_widget = IrisCellularNeighborhoodsWidget()
-        self.neighborhood_widget.legend_widget_ref = self.legend_widget
 
         docks = {}
         for widget, name in [
@@ -248,7 +234,6 @@ class ViewerController:
             analyzer_panel=self.analyzer_panel,
             legend_widget=self.legend_widget,
             comparison_widget=self.comparison_widget,
-            neighborhood_widget=self.neighborhood_widget,
             marker_widget=self.marker_widget,
             expression_widget=self.marker_widget,
             added_legend_entries=self.added_legend_entries,
@@ -266,7 +251,6 @@ class ViewerController:
         self.multi_sample_svc = MultiSampleService(self._ctx)
         self.curation_svc = CurationService(self._ctx)
         self.boundary_svc = BoundaryService(self._ctx)
-        self.neighborhood_svc = NeighborhoodService(self._ctx)
         self._ctx.color_svc = self.color_svc
         self._ctx.annotation_svc = self.annotation_svc
         self._ctx.review_svc = self.review_svc
@@ -275,7 +259,6 @@ class ViewerController:
         self._ctx.curation_svc = self.curation_svc
         self._ctx.boundary_svc = self.boundary_svc
         self._ctx.batch_svc = self.batch_svc
-        self._ctx.neighborhood_svc = self.neighborhood_svc
         self._ctx.track_worker = self.track_worker
         self._ctx.sync_segmentation_sources = self._sync_segmentation_sources
         self._ctx.sync_welcome_overlay = self._sync_iris_welcome_overlay
@@ -396,7 +379,6 @@ class ViewerController:
         self._bind_feature_signals()
         self._bind_multi_sample_signals()
         self._bind_curation_signals()
-        self._bind_neighborhood_signals()
         self._sync_iris_welcome_overlay()
         self._propagate_scale_calibration(
             float(getattr(self.state, "scale_factor", 1.0)),
@@ -1056,12 +1038,6 @@ class ViewerController:
         self.viewer.mouse_drag_callbacks.append(self.curation_svc.on_right_click)
         self.viewer.mouse_drag_callbacks.append(self.curation_svc.on_quick_curate_click)
 
-    def _bind_neighborhood_signals(self) -> None:
-        """Wire the legacy IrisCellularNeighborhoodsWidget signals to NeighborhoodService."""
-        nw = self.neighborhood_widget
-        nw.runNicheAnalysis.connect(self.neighborhood_svc.execute_niche_analysis)
-        nw.nicheMetadataChanged.connect(self.neighborhood_svc.update_niche_canvas_coloration)
-
     def _load_colors_smart(self, filepath: str) -> None:
         """Parse and apply color map definitions for markers or cell phenotypes."""
         import re
@@ -1596,10 +1572,27 @@ class ViewerController:
                 entry = self.state.batch_results.get(sn)
                 if isinstance(entry, dict) and isinstance(entry.get(method), dict):
                     sn_nuc = entry[method].get("nuclear")
-                    if sn_nuc is not None:
-                        self.state.masks_map[sn] = sn_nuc
-        elif self.state.current_sample_name and nuc is not None:
-            self.state.masks_map[self.state.current_sample_name] = nuc
+                    sn_cyto = entry[method].get("cytoplasm")
+                    primary = (
+                        sn_nuc
+                        if _has_positive_labels(sn_nuc)
+                        else (sn_cyto if _has_positive_labels(sn_cyto) else sn_nuc)
+                    )
+                    if primary is not None:
+                        self.state.masks_map[sn] = primary
+        elif self.state.current_sample_name:
+            primary = nuc
+            if not _has_positive_labels(primary):
+                entry = self.state.segmentation_results.get(method)
+                cyto_cand = (
+                    entry.get("cytoplasm")
+                    if isinstance(entry, dict)
+                    else self.state.cytoplasm_mask
+                )
+                if _has_positive_labels(cyto_cand):
+                    primary = cyto_cand
+            if primary is not None:
+                self.state.masks_map[self.state.current_sample_name] = primary
 
     def _resolve_sample_scope_lists(self) -> Tuple[List[str], List[str]]:
         """Return ``(all_samples, active_samples)`` from ViewerAppState."""
@@ -1979,7 +1972,7 @@ class ViewerController:
         cell_counts = {
             m: _count_labels(
                 self.state.segmentation_results[m].get("nuclear")
-                if self.state.segmentation_results[m].get("nuclear") is not None
+                if _has_positive_labels(self.state.segmentation_results[m].get("nuclear"))
                 else self.state.segmentation_results[m].get("cytoplasm")
             )
             for m in methods
@@ -2651,10 +2644,6 @@ class ViewerController:
                             g_ent = next(iter(b_ent.values()))
                         if isinstance(g_ent, dict):
                             total_cells += int(g_ent.get("nuclear_cells", 0) or 0)
-            self.control_widget.update_dashboard(
-                seg_status=f"{n_groups} pipeline(s) x {n_samples} samples",
-                total_cells=f"{total_cells:,}",
-            )
             if n_groups >= 2:
                 self.segmentation_panel.lbl_disagreement_status.setText(
                     f"Ready for disagreement check: {n_groups} pipeline(s) ({n_samples} samples)"
@@ -2828,10 +2817,8 @@ class ViewerController:
         n = len(masks)
         active = self.state.active_segmentation_method or next(iter(masks))
         nuc_active, cyto_active = self.state.get_active_masks()
-        n_cells = _count_labels(nuc_active if nuc_active is not None else cyto_active)
-        self.control_widget.update_dashboard(
-            seg_status=f"{n} pipeline(s) applied",
-            total_cells=f"{n_cells:,}",
+        n_cells = _count_labels(
+            nuc_active if _has_positive_labels(nuc_active) else cyto_active
         )
         if n >= 2:
             self.segmentation_panel.lbl_disagreement_status.setText(
@@ -3129,10 +3116,6 @@ class ViewerController:
             f"{report.flagged_regions} flagged, mean IoU={report.mean_iou:.3f}.",
         )
 
-        self.control_widget.update_dashboard(
-            total_cells=f"{report.total_ref_cells:,}",
-            confidence=f"{report.mean_iou:.3f} (mean IoU)",
-        )
         self.segmentation_panel.lbl_disagreement_status.setText(
             f"Disagreements: {report.flagged_regions:,} region(s) | "
             f"Mean IoU: {report.mean_iou:.3f} ({len(report.methods)} model(s))"
@@ -3202,7 +3185,9 @@ class ViewerController:
                         loaded_single = load_saved_pipeline_mask(Path(sn_saved[active_method]))
                         nuc_mask = loaded_single.get("nuclear")
                         cyto_mask = loaded_single.get("cytoplasm")
-            if nuc_mask is None and cyto_mask is None:
+            has_nuc = _has_positive_labels(nuc_mask)
+            has_cyto = _has_positive_labels(cyto_mask)
+            if not has_nuc and not has_cyto:
                 QMessageBox.warning(
                     self.control_widget,
                     "No Mask",
@@ -3213,8 +3198,8 @@ class ViewerController:
                 QMessageBox.warning(self.control_widget, "No Image", "Load an image first.")
                 return
 
-            primary_mask = nuc_mask if nuc_mask is not None else cyto_mask
-            cyto_arg = cyto_mask if nuc_mask is not None else None
+            primary_mask = nuc_mask if has_nuc else cyto_mask
+            cyto_arg = cyto_mask if (has_nuc and has_cyto) else None
             raw_img = self.state.raw_image
             ann_mask_single = getattr(self.state, "annotated_region_masks", {}).get(sample_tag)
 
@@ -3472,9 +3457,11 @@ class ViewerController:
                         nuc_arr = nuc_src
                         cyto_arr = cyto_src
 
-                    primary = nuc_arr if nuc_arr is not None else cyto_arr
-                    cyto_arg = cyto_arr if nuc_arr is not None else None
-                    if primary is None:
+                    has_nuc = _has_positive_labels(nuc_arr)
+                    has_cyto = _has_positive_labels(cyto_arr)
+                    primary = nuc_arr if has_nuc else cyto_arr
+                    cyto_arg = cyto_arr if (has_nuc and has_cyto) else None
+                    if not _has_positive_labels(primary):
                         continue
 
                     sn_ann_mask = ann_masks_snap.get(sn)
@@ -3577,7 +3564,9 @@ class ViewerController:
 
     def _export_mask(self, fmt: str = "") -> None:
         nuc_mask, cyto_mask = self.state.get_active_masks()
-        if nuc_mask is None and cyto_mask is None:
+        has_nuc = _has_positive_labels(nuc_mask)
+        has_cyto = _has_positive_labels(cyto_mask)
+        if not has_nuc and not has_cyto:
             QMessageBox.warning(
                 self.control_widget,
                 "No Mask",
@@ -3585,8 +3574,8 @@ class ViewerController:
             )
             return
 
-        primary_mask = nuc_mask if nuc_mask is not None else cyto_mask
-        cyto_arg = cyto_mask if nuc_mask is not None else None
+        primary_mask = nuc_mask if has_nuc else cyto_mask
+        cyto_arg = cyto_mask if (has_nuc and has_cyto) else None
         sample = self.state.current_sample_name or "sample"
         ext = fmt if fmt.startswith(".") else f".{fmt}" if fmt else ".tiff"
         default_name = f"{sample}_mask{ext}"
@@ -3957,9 +3946,7 @@ class ViewerController:
                 f"Failed to load session:\n{exc}",
             )
 
-    # ------------------------------------------------------------------
     # Artifact QC & Region Exclusion
-    # ------------------------------------------------------------------
 
     _ARTIFACT_ANNOTATIONS_LAYER = "Artifact QC Annotations"
     _ANNOTATED_REGIONS_LAYER = "Annotated Regions Mask"

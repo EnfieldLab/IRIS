@@ -48,11 +48,11 @@ result = pheno.predict(
 
 ## Environments
 
-- **Dedicated Nimbus environment** (`/Users/wwu/.conda/envs/iris_nimbus`, Python 3.11): includes `Nimbus-Inference` (`numpy<2.0.0`), `torch`, `huggingface_hub`, `scanpy`, `leidenalg`, and `iris-viewer` (editable). Use this environment for full `nimbus_inference` parity and paper benchmark reproduction.
-- **Core IRIS environment** (`/Users/wwu/.conda/envs/iris`): provides the pure-Python/PyTorch `NimbusPhenotyper` adapter and clustering utilities with lazy `torch` import.
+- **Dedicated Nimbus environment** (`iris_nimbus`, Python 3.11): includes `Nimbus-Inference` (`numpy<2.0.0`), `torch`, `huggingface_hub`, `scanpy`, `leidenalg`, and `iris-viewer` (editable). Use this environment for full `nimbus_inference` parity and paper benchmark reproduction.
+- **Core IRIS environment** (`iris`): provides the pure-Python/PyTorch `NimbusPhenotyper` adapter and clustering utilities with lazy `torch` import.
 
 ## Reproducing the Paper Benchmark
 
 ```bash
-/Users/wwu/.conda/envs/iris_nimbus/bin/python -m iris_phenotyper.nimbus.reproduce_paper
+conda run -n iris_nimbus python -m iris_phenotyper.nimbus.reproduce_paper
 ```

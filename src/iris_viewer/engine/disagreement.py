@@ -1,9 +1,7 @@
-"""
-IRIS-Viewer Multi-Model Disagreement Engine
+"""Multi-model segmentation disagreement scoring and diagnostic overlays.
 
-Compares label masks produced by multiple segmentation backends/pipelines,
-quantifies pixel and instance agreement, classifies spatial discrepancies
-(Split, Merge, Boundary Shift, Model-Exclusive), and renders diagnostic overlays.
+- Quantifies pixel/instance agreement and classifies Split/Merge/Shift/Exclusive cells
+- Renders disagreement heatmaps, contours, and per-method comparison overlays
 """
 from __future__ import annotations
 

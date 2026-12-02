@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Tuple
 
@@ -29,6 +30,7 @@ from iris_analyzer.widgets.neighborhoods_widget import (
     CellularNeighborhoodStudioDialog,
     CellularNeighborhoodsWidget,
 )
+from iris_common.engine.statistics import adjust_p_values
 
 
 def _make_noisy_two_zone_tissue(
@@ -131,7 +133,7 @@ def test_headless_import_without_napari_or_cvxpy() -> None:
         "print('HEADLESS_OK')"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = "/Users/wwu/Documents/IRIS/src"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     proc = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
@@ -322,6 +324,44 @@ def test_moving_window_cohort_replicates_and_stats() -> None:
     assert (stats_df["n1"] == 2).all()
     assert (stats_df["n2"] == 2).all()
     assert (stats_df["aggregation_level"] == "sample").all()
+    # Across-CN FDR adjustment operates globally over all tested CN rows
+    expected_q = adjust_p_values(stats_df["p_value"].to_numpy(dtype=float), method="fdr_bh")
+    np.testing.assert_allclose(stats_df["q_value"].to_numpy(dtype=float), expected_q, rtol=1e-12)
+
+
+def test_round22_cn_unassigned_isolated_and_max_edge_forwarding() -> None:
+    """Verify 0-neighbor Unassigned (-1) CNs and max_edge_um forwarding in Spatial-LDA."""
+    df_iso = pd.DataFrame(
+        {
+            "Image": ["S1"] * 7,
+            "Pos_X": [0.0, 5.0, 2.5, 10.0, 15.0, 12.5, 5000.0],
+            "Pos_Y": [0.0, 0.0, 4.0, 0.0, 0.0, 4.0, 5000.0],
+            "cell_type": ["Tumor", "Tumor", "CD8_T", "CD8_T", "Tumor", "CD8_T", "Tumor"],
+        }
+    )
+    res_mw = run_moving_window_cn(
+        df_iso,
+        window_mode="radius",
+        radius_um=20.0,
+        include_self=False,
+        n_niches=2,
+        cluster_method="K-Means",
+        compute_coordination=False,
+    )
+    assert res_mw.updated_df["Cellular_Neighborhood"].iloc[-1] == "Unassigned"
+    assert int(res_mw.updated_df["Cellular_Neighborhood_ID"].iloc[-1]) == -1
+    assert res_mw.metadata["n_unassigned"] == 1
+    assert (res_mw.updated_df["Cellular_Neighborhood_ID"].iloc[:-1] >= 0).all()
+
+    df_two, _, _ = _make_noisy_two_zone_tissue(seed=17, grid_n=10, noise_rate=0.15)
+    lda_unbounded = run_spatial_lda(
+        df_two, n_topics=3, difference_penalty=1.0, radius_um=25.0, n_iters=3, max_edge_um=None
+    )
+    lda_cut = run_spatial_lda(
+        df_two, n_topics=3, difference_penalty=1.0, radius_um=25.0, n_iters=3, max_edge_um=1.0
+    )
+    assert lda_cut.difference_l1_norm == pytest.approx(0.0)
+    assert lda_unbounded.difference_l1_norm > 0.0
 
 
 def test_widget_async_track_worker_path(qapp) -> None:
@@ -365,10 +405,13 @@ def test_widget_async_track_worker_path(qapp) -> None:
 
 
 def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
-    """Test CellularNeighborhoodsWidget, Napari overlays, 5-tab Studio, and exports."""
+    """Test CellularNeighborhoodsWidget, DirectLabelColormap overlays, Legend sync, and 5-tab Studio."""
     import napari
+    from napari.utils.colormaps import DirectLabelColormap
 
-    df_multi, group_map = _make_multi_sample_cohort_df(seed=7)
+    from iris_viewer.widgets.legend import ViewerLegendWidget
+
+    df_multi, _group_map = _make_multi_sample_cohort_df(seed=7)
     # Build a synthetic mask for S1 (160x160) placing 4x4 cell blocks at S1 cell centroids
     mask_s1 = np.zeros((160, 160), dtype=np.int32)
     s1_sub = df_multi[df_multi["Image"] == "S1"]
@@ -380,6 +423,7 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
         )
 
     viewer = napari.Viewer(show=False)
+    legend_w = ViewerLegendWidget(viewer)
     widget = None
     studio = None
     try:
@@ -391,27 +435,45 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
             resolved_dfs={},
             master_df=df_multi.copy(),
             current_mapped_df=df_multi.copy(),
+            sample_layers_map={"S1": []},
         )
-        ctx = SimpleNamespace(viewer=viewer, state=state, track_worker=None)
+        ctx = SimpleNamespace(
+            viewer=viewer,
+            state=state,
+            legend_widget=legend_w,
+            track_worker=None,
+        )
 
         widget = CellularNeighborhoodsWidget()
+        assert [
+            widget.combo_mw_cluster.itemText(i)
+            for i in range(widget.combo_mw_cluster.count())
+        ] == ["K-Means", "Leiden"]
+        assert not hasattr(widget, "chk_mw_contexts")
+        assert not hasattr(widget, "btn_groups")
+        assert not hasattr(widget, "set_group_map")
+
         widget.set_data(df_multi, celltype_col="cell_type", scale_factor=1.0, ctx=ctx)
-        widget.set_group_map(group_map)
         qapp.processEvents()
 
-        # 1. Moving Window extraction + Discrete canvas overlay
+        # 1. Moving Window extraction + single-layer per-sample DirectLabelColormap + Legend sync
         widget.combo_method.setCurrentText(METHOD_MOVING_WINDOW)
+        widget.combo_mw_cluster.setCurrentText("K-Means")
         widget.spin_mw_niches.setValue(3)
         widget.chk_mw_coordination.setChecked(True)
-        widget.chk_mw_contexts.setChecked(True)
         mw_res = widget.extract_neighborhoods(sync=True)
         assert isinstance(mw_res, MovingWindowCNResult)
         assert widget.table_meta.rowCount() == mw_res.centers.shape[0]
-        assert any(
-            isinstance(getattr(lyr, "metadata", None), dict)
-            and lyr.metadata.get("iris_neighborhood_overlay")
+        cn_layers = [
+            lyr
             for lyr in viewer.layers
-        )
+            if isinstance(getattr(lyr, "metadata", None), dict)
+            and lyr.metadata.get("iris_neighborhood_overlay")
+        ]
+        assert len(cn_layers) == 1
+        assert cn_layers[0].name == "CN Labels - S1"
+        assert isinstance(cn_layers[0].colormap, DirectLabelColormap)
+        assert len(legend_w.cn_rows) == 3
 
         # 2. Switch to Spatial-LDA and test all 3 Napari canvas overlay modes
         widget.combo_method.setCurrentText(METHOD_SPATIAL_LDA)
@@ -475,13 +537,18 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
         assert len(studio.current_figure().axes) >= 1
 
         wb = openpyxl.load_workbook(xlsx_path)
-        assert set(wb.sheetnames) == {
-            "Summary_Data",
-            "Sample_Replicates",
-            "Statistical_Tests",
-            "Figure_Parameters",
-        }
-        wb.close()
+        try:
+            assert set(wb.sheetnames) == {
+                "Summary_Data",
+                "Sample_Replicates",
+                "Statistical_Tests",
+                "Figure_Parameters",
+            }
+            assert (
+                wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
+            )
+        finally:
+            wb.close()
 
         # 4. Also verify points-only fallback when ctx has no masks
         state.masks_map.clear()
@@ -495,5 +562,6 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
             studio.close()
         if widget is not None:
             widget.close()
+        legend_w.close()
         viewer.close()
         qapp.processEvents()

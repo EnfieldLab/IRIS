@@ -1,17 +1,17 @@
-"""
-iris_viewer.widgets.segmentation_pipeline_builder
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""Sequence and pipeline builder widgets for segmentation methods.
 
-Sequence and pipeline builder widgets for segmentation methods:
-  - MultiSelectButton: Channel multi-selection dropdown
-  - StepWidget: Parameter configuration frame for single segmentation step
-  - PipelineGroupWidget: Group container for sequential steps
-  - PipelineBuilderWidget: Tabbed method group manager with ROI live preview
+- ``MultiSelectButton``: channel multi-selection dropdown with group filters
+- ``StepWidget``: per-step method, channel, and native parameter editor
+- ``PipelineGroupWidget`` / ``PipelineBuilderWidget``: tabbed pipeline manager with ROI preview
 """
 from __future__ import annotations
 
 import copy
+import importlib.util
+import inspect
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -55,12 +55,55 @@ from iris_viewer.widgets.styles import (
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_INPUT_BG,
+    COLOR_INPUT_BORDER,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_TEXT_HEADER,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     SECTION_SUBTITLE_STYLE,
     SECTION_TITLE_STYLE,
     SHARED_DARK_THEME,
     configure_tab_widget,
     create_section_card,
 )
+
+
+def get_supported_cellpose_models() -> List[str]:
+    """Return built-in Cellpose model names compatible with the installed version.
+
+    - Returns ``['cpsam_v2', 'cpsam']`` on Cellpose v4 (adding ``cpdino*`` only if ``dinov3`` imports)
+    - Returns ``['cyto3', 'nuclei']`` on legacy Cellpose v3
+    """
+    is_v4 = True
+    try:
+        from cellpose import models
+
+        eval_sig = inspect.signature(models.CellposeModel.eval)
+        is_v4 = "channel_axis" in eval_sig.parameters
+    except Exception:
+        is_v4 = True
+
+    if is_v4:
+        out = ["cpsam_v2", "cpsam"]
+        dinov3_ok = False
+        if "dinov3" in sys.modules:
+            dinov3_ok = sys.modules["dinov3"] is not None
+        else:
+            try:
+                dinov3_ok = importlib.util.find_spec("dinov3") is not None
+            except Exception:
+                dinov3_ok = False
+        if dinov3_ok:
+            out.extend(["cpdino", "cpdino-vitb"])
+        return out
+
+    return ["cyto3", "nuclei"]
 
 
 def _set_combo_value(combo: QComboBox, value: str) -> None:
@@ -197,9 +240,11 @@ class MultiSelectButton(QPushButton):
         self._popup_widget.setMinimumWidth(240)
         self._popup_widget.setMaximumWidth(340)
         self._popup_widget.setStyleSheet(
-            "QWidget#MultiSelectPopup { background-color: #1e222b; border: 1px solid #3c4352; } "
-            "QLineEdit { background-color: #14161d; color: #F0F2F5; border: 1px solid #3c4352; "
-            "border-radius: 4px; padding: 3px 6px; font-size: 11px; } "
+            f"QWidget#MultiSelectPopup {{ background-color: {COLOR_CARD_BG}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; }} "
+            f"QLineEdit {{ background-color: {COLOR_WELL_BG}; color: #F0F2F5; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+            "padding: 3px 6px; font-size: 11px; } "
             "QScrollArea { background-color: transparent; border: none; }"
         )
 
@@ -217,10 +262,10 @@ class MultiSelectButton(QPushButton):
         quick_row.setContentsMargins(0, 0, 0, 0)
         quick_row.setSpacing(4)
         quick_btn_style = (
-            "QPushButton { background-color: #2b313e; color: #E0E4EC; "
-            "border: 1px solid #3c4352; border-radius: 3px; padding: 3px 8px; "
+            f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+            f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 3px; padding: 3px 8px; "
             "font-size: 11px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #384152; color: #FFFFFF; }"
+            "QPushButton:hover { background-color: #343A48; color: #FFFFFF; }"
         )
         self.btn_select_all = QPushButton("All")
         self.btn_select_all.setStyleSheet(quick_btn_style)
@@ -292,16 +337,16 @@ class MultiSelectButton(QPushButton):
     def _pill_style(self, active: bool) -> str:
         if active:
             return (
-                "QPushButton { background-color: #2f557a; color: #FFFFFF; "
-                "border: 1px solid #5B9BD5; border-radius: 9px; padding: 2px 8px; "
+                f"QPushButton {{ background-color: {COLOR_PRIMARY}; color: #FFFFFF; "
+                "border: 1px solid #4B82B5; border-radius: 9px; padding: 2px 8px; "
                 "font-size: 10px; font-weight: bold; } "
-                "QPushButton:hover { background-color: #3a6894; }"
+                "QPushButton:hover { background-color: #4A7FBA; }"
             )
         return (
-            "QPushButton { background-color: #262b36; color: #CBD2DF; "
-            "border: 1px solid #3c4352; border-radius: 9px; padding: 2px 8px; "
+            f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_MUTED}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 9px; padding: 2px 8px; "
             "font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #323947; color: #FFFFFF; }"
+            "QPushButton:hover { background-color: #343A48; color: #FFFFFF; }"
         )
 
     def _update_group_pill_styles(self) -> None:
@@ -520,6 +565,8 @@ class StepWidget(QFrame):
     STEP_TYPES = [
         "Nuclear (Base)",
         "Cytoplasm (Sequential)",
+        "Independent (Whole-Cell / Dual)",
+        "Cytoplasm (Dilate Remaining)",
     ]
 
     def __init__(self, available_methods: List[str], markers: List[str], parent=None):
@@ -527,8 +574,8 @@ class StepWidget(QFrame):
         self.setObjectName("StepCard")
         self.setFrameShape(QFrame.StyledPanel)
         self.setStyleSheet(
-            "QFrame#StepCard { background-color: #232832; border-radius: 8px; "
-            "border: 1px solid #3c4352; margin-bottom: 2px; padding: 6px; }"
+            f"QFrame#StepCard {{ background-color: {COLOR_CARD_BG}; border-radius: 8px; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; margin-bottom: 2px; padding: 6px; }}"
         )
         self.available_methods = list(available_methods)
         self.markers = list(markers)
@@ -550,13 +597,13 @@ class StepWidget(QFrame):
         row0.addWidget(self.combo_type, stretch=1)
 
         self.lbl_status = QLabel("Idle")
-        self.lbl_status.setStyleSheet("color: #888; font-size: 10px; font-weight: bold;")
+        self.lbl_status.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 10px; font-weight: bold;")
         row0.addWidget(self.lbl_status)
 
         self.btn_remove = QPushButton("X")
         self.btn_remove.setFixedSize(20, 20)
         self.btn_remove.setStyleSheet(
-            "background-color: #CC4444; color: white; font-weight: bold; border-radius: 3px;"
+            f"background-color: {COLOR_DANGER}; color: white; font-weight: bold; border-radius: 3px;"
         )
         self.btn_remove.clicked.connect(lambda: self.removed.emit(self))
         row0.addWidget(self.btn_remove)
@@ -628,7 +675,8 @@ class StepWidget(QFrame):
         self.spin_min_cell_area.setDecimals(0)
         self.spin_min_cell_area.setRange(0.0, 100000.0)
         self.spin_min_cell_area.setSingleStep(1.0)
-        self.spin_min_cell_area.setValue(15.0)
+        self.spin_min_cell_area.setValue(0.0)
+        self.spin_min_cell_area.setSpecialValueText("Off")
         row_area.addWidget(self.spin_min_cell_area)
         row_area.addStretch()
         main_layout.addWidget(self.row_min_area_widget)
@@ -713,6 +761,14 @@ class StepWidget(QFrame):
         row_norm.addWidget(self.spin_norm_pmax, 1)
         shared_form.addRow("Norm Min %:", row_norm)
 
+        self.chk_pre_normalize_clip = QCheckBox("Pre-clip Percentiles")
+        self.chk_pre_normalize_clip.setChecked(False)
+        self.chk_pre_normalize_clip.setToolTip(
+            "Clip intensities to [Norm Min %, Max %] before model normalization "
+            "(unchecked matches native upstream preprocessing)"
+        )
+        shared_form.addRow("", self.chk_pre_normalize_clip)
+
         row_expand = QHBoxLayout()
         self.lbl_expand_radius = QLabel("Expand (px):")
         self.spin_expand_radius = QDoubleSpinBox()
@@ -747,7 +803,7 @@ class StepWidget(QFrame):
         if valid:
             self.txt_extra_kwargs.setStyleSheet("")
         else:
-            self.txt_extra_kwargs.setStyleSheet("QLineEdit { border: 1px solid #CC4444; }")
+            self.txt_extra_kwargs.setStyleSheet(f"QLineEdit {{ border: 1px solid {COLOR_DANGER}; }}")
 
     def _parse_extra_kwargs(self) -> dict:
         raw = self.txt_extra_kwargs.text().strip()
@@ -768,9 +824,10 @@ class StepWidget(QFrame):
         row_top = QHBoxLayout()
         self.combo_cp_model = QComboBox()
         self.combo_cp_model.setEditable(True)
-        self.combo_cp_model.addItems(
-            ["cpsam", "cpsam_v2", "cpdino", "cpdino-vitb", "cyto3", "cyto2", "cyto", "nuclei"]
-        )
+        cp_models = get_supported_cellpose_models()
+        self.combo_cp_model.addItems(cp_models)
+        if "cpsam_v2" in cp_models:
+            self.combo_cp_model.setCurrentText("cpsam_v2")
         self.combo_cp_model.setToolTip(
             "Select built-in Cellpose model or enter custom weights path"
         )
@@ -867,9 +924,39 @@ class StepWidget(QFrame):
         self.spin_cp_stitch.setSingleStep(0.05)
         self.spin_cp_stitch.setDecimals(2)
         self.spin_cp_stitch.setValue(0.0)
-        form.addRow("Stitch Thresh:", self.spin_cp_stitch)
+        self.spin_cp_min_size = QSpinBox()
+        self.spin_cp_min_size.setRange(0, 10000)
+        self.spin_cp_min_size.setValue(15)
+        self.spin_cp_min_size.setToolTip(
+            "Native Cellpose min_size in pixels (objects below this size are removed)"
+        )
+        row_stitch = QHBoxLayout()
+        row_stitch.addWidget(self.spin_cp_stitch, 1)
+        row_stitch.addWidget(QLabel("Min Size (px):"))
+        row_stitch.addWidget(self.spin_cp_min_size, 1)
+        form.addRow("Stitch Thresh:", row_stitch)
 
         self.adv_stack.addWidget(self.adv_page_cp)
+        self.combo_cp_model.currentTextChanged.connect(self._on_cp_model_changed)
+        self._on_cp_model_changed(self.combo_cp_model.currentText())
+
+    def _on_cp_model_changed(self, model_text: str) -> None:
+        mt = str(model_text or "").strip().lower()
+        if mt.startswith("cpsam"):
+            self.spin_cp_bsize.blockSignals(True)
+            try:
+                self.spin_cp_bsize.setValue(256)
+            finally:
+                self.spin_cp_bsize.blockSignals(False)
+            self.spin_cp_bsize.setEnabled(False)
+            self.spin_cp_bsize.setToolTip(
+                "Tile block size is fixed at 256 px by Cellpose-SAM models"
+            )
+        else:
+            self.spin_cp_bsize.setEnabled(True)
+            self.spin_cp_bsize.setToolTip(
+                "Tile block size in pixels (0 = Auto)"
+            )
 
     def _build_stardist_page(self) -> None:
         self.page_sd = QWidget()
@@ -880,9 +967,13 @@ class StepWidget(QFrame):
         self.combo_sd_model = QComboBox()
         self.combo_sd_model.setEditable(True)
         self.combo_sd_model.addItems(
-            ["2D_versatile_fluo", "2D_versatile_he", "2D_paper_dsb2018"]
+            ["2D_versatile_fluo", "2D_paper_dsb2018"]
         )
         form.addRow("Model:", self.combo_sd_model)
+
+        self.chk_sd_model_defaults = QCheckBox("Use Model Default Thresholds")
+        self.chk_sd_model_defaults.setChecked(True)
+        form.addRow("", self.chk_sd_model_defaults)
 
         row_thresh = QHBoxLayout()
         self.spin_sd_prob = QDoubleSpinBox()
@@ -902,6 +993,9 @@ class StepWidget(QFrame):
         row_thresh.addWidget(self.spin_sd_nms)
         form.addRow("Prob Thresh:", row_thresh)
 
+        self.chk_sd_model_defaults.toggled.connect(self._on_sd_defaults_toggled)
+        self._on_sd_defaults_toggled(True)
+
         self.chk_sd_norm = QCheckBox("Normalize Input")
         self.chk_sd_norm.setChecked(True)
         form.addRow("", self.chk_sd_norm)
@@ -913,11 +1007,6 @@ class StepWidget(QFrame):
         form = QFormLayout(self.adv_page_sd)
         form.setContentsMargins(0, 2, 0, 2)
         form.setSpacing(4)
-
-        self.chk_sd_model_defaults = QCheckBox("Use Model Default Thresholds")
-        self.chk_sd_model_defaults.setChecked(False)
-        self.chk_sd_model_defaults.toggled.connect(self._on_sd_defaults_toggled)
-        form.addRow("", self.chk_sd_model_defaults)
 
         row_scale = QHBoxLayout()
         self.spin_sd_scale = QDoubleSpinBox()
@@ -956,7 +1045,6 @@ class StepWidget(QFrame):
                 "fluorescence_nuclei_and_cells",
                 "fluorescence_nuclei",
                 "fluorescence_cells",
-                "brightfield_nuclei",
             ]
         )
         self.combo_is_model.setToolTip(
@@ -970,7 +1058,8 @@ class StepWidget(QFrame):
         self.spin_is_pixel_size.setRange(0.0, 10.0)
         self.spin_is_pixel_size.setSingleStep(0.05)
         self.spin_is_pixel_size.setDecimals(3)
-        self.spin_is_pixel_size.setValue(0.5)
+        self.spin_is_pixel_size.setSpecialValueText("Auto")
+        self.spin_is_pixel_size.setValue(0.0)
         self.chk_is_cleanup = QCheckBox("Cleanup Fragments")
         self.chk_is_cleanup.setChecked(True)
         row_opts.addWidget(self.spin_is_pixel_size)
@@ -1063,6 +1152,14 @@ class StepWidget(QFrame):
         form.setContentsMargins(0, 2, 0, 2)
         form.setSpacing(4)
 
+        self.combo_cs_model = QComboBox()
+        self.combo_cs_model.setEditable(True)
+        self.combo_cs_model.addItems(["cellsam_general", "cellsam_extra"])
+        self.combo_cs_model.setToolTip(
+            "Select built-in CellSAM checkpoint ('cellsam_general' or 'cellsam_extra')"
+        )
+        form.addRow("Model:", self.combo_cs_model)
+
         self.txt_cs_token = QLineEdit()
         self.txt_cs_token.setPlaceholderText("DeepCell Token")
         self.txt_cs_token.setEchoMode(QLineEdit.Password)
@@ -1075,7 +1172,51 @@ class StepWidget(QFrame):
         self.spin_cs_bbox.setValue(0.4)
         form.addRow("BBox Thresh:", self.spin_cs_bbox)
 
+        self.lbl_cs_status = QLabel()
+        self.lbl_cs_status.setWordWrap(True)
+        form.addRow("Status:", self.lbl_cs_status)
+
         self.stack.addWidget(self.page_cs)
+
+    def _update_cs_status(self, *_args: Any) -> None:
+        """Refresh CellSAM DeepCell token and local checkpoint readiness indicator."""
+        raw_path = (
+            self.txt_cs_model_path.text().strip()
+            if hasattr(self, "txt_cs_model_path")
+            else ""
+        )
+        model_path = os.path.expanduser(raw_path) if raw_path else ""
+        token = self.txt_cs_token.text().strip() or os.environ.get(
+            "DEEPCELL_ACCESS_TOKEN", ""
+        ).strip()
+        model_name = self.combo_cs_model.currentText().strip() or "cellsam_general"
+
+        has_cached = False
+        cache_dir = Path.home() / ".deepcell" / "models"
+        if cache_dir.is_dir():
+            has_cached = any(cache_dir.glob(f"cellsam_v*/{model_name}.pt")) or (
+                cache_dir / f"{model_name}.pt"
+            ).is_file()
+
+        if model_path:
+            if Path(model_path).is_file():
+                msg = f"Local checkpoint ready: {Path(model_path).name}"
+                color = CONFIDENCE_HIGH_COLOR
+            else:
+                msg = f"Local checkpoint not found: {model_path}"
+                color = COLOR_DANGER
+        elif has_cached:
+            msg = f"Cached checkpoint ready ({model_name})"
+            color = CONFIDENCE_HIGH_COLOR
+        elif token:
+            msg = "DeepCell token configured (auto-downloads on run)"
+            color = COLOR_INFO
+        else:
+            msg = "Set DeepCell Token or local Model Path"
+            color = COLOR_MUTED
+
+        self.lbl_cs_status.setText(msg)
+        self.lbl_cs_status.setStyleSheet(f"color: {color}; font-size: 10px;")
 
     def _build_cellsam_advanced_page(self) -> None:
         self.adv_page_cs = QWidget()
@@ -1137,14 +1278,9 @@ class StepWidget(QFrame):
         row_flags_a.addWidget(self.chk_cs_remove_bounds)
         form.addRow("WSI / Clean:", row_flags_a)
 
-        row_flags_b = QHBoxLayout()
-        self.chk_cs_fast = QCheckBox("Fast")
-        self.chk_cs_fast.setChecked(False)
         self.chk_cs_all_channels = QCheckBox("Use All Channels")
         self.chk_cs_all_channels.setChecked(False)
-        row_flags_b.addWidget(self.chk_cs_fast)
-        row_flags_b.addWidget(self.chk_cs_all_channels)
-        form.addRow("Mode:", row_flags_b)
+        form.addRow("Channels:", self.chk_cs_all_channels)
 
         self.adv_stack.addWidget(self.adv_page_cs)
 
@@ -1160,6 +1296,7 @@ class StepWidget(QFrame):
             self.combo_dilate_mode,
             self.combo_expansion_mode,
             self.combo_is_target,
+            self.combo_cs_model,
             self.combo_cs_use_wsi,
         ):
             combo.currentTextChanged.connect(emit_fn)
@@ -1177,6 +1314,7 @@ class StepWidget(QFrame):
             self.spin_cp_batch_size,
             self.spin_cp_bsize,
             self.spin_cp_stitch,
+            self.spin_cp_min_size,
             self.spin_sd_prob,
             self.spin_sd_nms,
             self.spin_sd_scale,
@@ -1218,14 +1356,18 @@ class StepWidget(QFrame):
             self.chk_cs_gauge_size,
             self.chk_cs_postprocess,
             self.chk_cs_remove_bounds,
-            self.chk_cs_fast,
             self.chk_cs_all_channels,
+            self.chk_pre_normalize_clip,
         ):
             chk.toggled.connect(emit_fn)
 
         self.txt_cs_token.textChanged.connect(emit_fn)
         self.txt_cs_model_path.textChanged.connect(emit_fn)
+        self.combo_cs_model.currentTextChanged.connect(self._update_cs_status)
+        self.txt_cs_token.textChanged.connect(self._update_cs_status)
+        self.txt_cs_model_path.textChanged.connect(self._update_cs_status)
         self.txt_extra_kwargs.textChanged.connect(emit_fn)
+        self._update_cs_status()
 
     def _update_dropdowns(self) -> None:
         curr_nuc = self.combo_nuc.currentText()
@@ -1280,10 +1422,12 @@ class StepWidget(QFrame):
             self.adv_stack.setCurrentWidget(self.adv_page_empty)
 
         step_type = self.combo_type.currentText()
-        if step_type == "Nuclear (Base)":
+        if step_type == "Cytoplasm (Dilate Remaining)":
+            self._on_dilate_mode_changed(self.combo_dilate_mode.currentText())
+        elif step_type == "Nuclear (Base)":
             self.lbl_mem.hide()
             self.combo_mem.hide()
-        elif step_type == "Cytoplasm (Sequential)" and method_name == "StarDist":
+        elif method_name == "StarDist":
             self.lbl_mem.hide()
             self.combo_mem.hide()
         else:
@@ -1297,19 +1441,24 @@ class StepWidget(QFrame):
             self.combo_mem.setVisible(show_mem)
 
     def _on_type_changed(self, step_type: str) -> None:
-        self.combo_method.show()
-        self.lbl_algorithm.show()
-        self.lbl_dilate.hide()
-        self.spin_dilate.hide()
-        self.lbl_dilate_mode.hide()
-        self.combo_dilate_mode.hide()
-        self.lbl_nuc.show()
-        self.combo_nuc.show()
-        self.stack.show()
-        self.row_min_area_widget.show()
-        self.btn_toggle_advanced.show()
-        self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
-        self._on_method_changed(self.combo_method.currentText())
+        is_dilate = step_type == "Cytoplasm (Dilate Remaining)"
+        self.combo_method.setVisible(not is_dilate)
+        self.lbl_algorithm.setVisible(not is_dilate)
+        self.lbl_dilate.setVisible(is_dilate)
+        self.spin_dilate.setVisible(is_dilate)
+        self.lbl_dilate_mode.setVisible(is_dilate)
+        self.combo_dilate_mode.setVisible(is_dilate)
+        self.lbl_nuc.setVisible(not is_dilate)
+        self.combo_nuc.setVisible(not is_dilate)
+        self.stack.setVisible(not is_dilate)
+        self.row_min_area_widget.setVisible(not is_dilate)
+        self.btn_toggle_advanced.setVisible(not is_dilate)
+        if is_dilate:
+            self.advanced_container.setVisible(False)
+            self._on_dilate_mode_changed(self.combo_dilate_mode.currentText())
+        else:
+            self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
+            self._on_method_changed(self.combo_method.currentText())
 
     def update_markers(self, markers: List[str]) -> None:
         self.markers = list(markers)
@@ -1317,13 +1466,13 @@ class StepWidget(QFrame):
 
     def set_status(self, status: str) -> None:
         self.lbl_status.setText(status)
-        color = "#888"
+        color = COLOR_MUTED
         if status == "Running":
-            color = "#44AAEE"
+            color = COLOR_INFO
         elif status == "Done":
-            color = "#44AA44"
+            color = CONFIDENCE_HIGH_COLOR
         elif status in ("Failed", "Error"):
-            color = "#DD4444"
+            color = COLOR_DANGER
         self.lbl_status.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: bold;")
 
     def set_channel_providers(self, groups_provider, active_provider) -> None:
@@ -1419,6 +1568,7 @@ class StepWidget(QFrame):
             "gaussian_sigma": float(self.spin_gaussian_sigma.value()),
             "norm_pmin": float(self.spin_norm_pmin.value()),
             "norm_pmax": float(self.spin_norm_pmax.value()),
+            "pre_normalize_clip": bool(self.chk_pre_normalize_clip.isChecked()),
             "min_cell_area": max(
                 0, int(round(float(self.spin_min_cell_area.value()) / (eff ** 2)))
             ),
@@ -1449,6 +1599,7 @@ class StepWidget(QFrame):
             params["batch_size"] = int(self.spin_cp_batch_size.value())
             params["bsize"] = int(bsize_val) if bsize_val > 0 else None
             params["stitch_threshold"] = float(self.spin_cp_stitch.value())
+            params["min_size"] = int(self.spin_cp_min_size.value())
             params["cellpose_normalize"] = bool(self.chk_cp_normalize.isChecked())
         elif method == "StarDist":
             use_defaults = bool(self.chk_sd_model_defaults.isChecked())
@@ -1467,7 +1618,8 @@ class StepWidget(QFrame):
             ov_t = float(self.spin_is_overlap_thresh.value())
             win_sz = int(self.spin_is_window_size.value())
             params["model_name"] = self.combo_is_model.currentText().strip()
-            params["pixel_size"] = float(self.spin_is_pixel_size.value())
+            raw_is_ps = float(self.spin_is_pixel_size.value())
+            params["pixel_size"] = raw_is_ps if raw_is_ps > 0.0 else None
             params["cleanup_fragments"] = bool(self.chk_is_cleanup.isChecked())
             params["target"] = self.combo_is_target.currentText()
             params["resolve_cell_and_nucleus"] = bool(self.chk_is_resolve.isChecked())
@@ -1481,6 +1633,7 @@ class StepWidget(QFrame):
             params["overlap_threshold"] = ov_t if ov_t > 0.0 else None
             params["window_size"] = win_sz if win_sz > 0 else None
         elif method == "CellSAM":
+            params["model_name"] = self.combo_cs_model.currentText().strip() or "cellsam_general"
             params["token"] = self.txt_cs_token.text().strip()
             params["bbox_threshold"] = float(self.spin_cs_bbox.value())
             params["model_path"] = self.txt_cs_model_path.text().strip()
@@ -1493,7 +1646,6 @@ class StepWidget(QFrame):
             params["iou_threshold"] = float(self.spin_cs_iou_thresh.value())
             params["postprocess"] = bool(self.chk_cs_postprocess.isChecked())
             params["remove_boundaries"] = bool(self.chk_cs_remove_bounds.isChecked())
-            params["fast"] = bool(self.chk_cs_fast.isChecked())
             params["use_all_channels"] = bool(self.chk_cs_all_channels.isChecked())
 
         return SegmentationStep(method_name=method, params=params, rule=rule)
@@ -1603,6 +1755,8 @@ class StepWidget(QFrame):
             self.spin_norm_pmin.setValue(float(params["norm_pmin"]))
         if "norm_pmax" in params and params["norm_pmax"] is not None:
             self.spin_norm_pmax.setValue(float(params["norm_pmax"]))
+        if "pre_normalize_clip" in params and params["pre_normalize_clip"] is not None:
+            self.chk_pre_normalize_clip.setChecked(bool(params["pre_normalize_clip"]))
         if "expand_radius" in params and params["expand_radius"] is not None:
             px_val = max(0, int(round(float(params["expand_radius"]))))
             self.spin_expand_radius.setValue(
@@ -1649,8 +1803,11 @@ class StepWidget(QFrame):
                 self.spin_cp_bsize.setValue(int(params["bsize"] or 0))
             if "stitch_threshold" in params and params["stitch_threshold"] is not None:
                 self.spin_cp_stitch.setValue(float(params["stitch_threshold"]))
+            if "min_size" in params and params["min_size"] is not None:
+                self.spin_cp_min_size.setValue(max(0, int(params["min_size"])))
             if "cellpose_normalize" in params:
                 self.chk_cp_normalize.setChecked(bool(params["cellpose_normalize"]))
+            self._on_cp_model_changed(self.combo_cp_model.currentText())
         elif method == "StarDist":
             if "model_name" in params and params["model_name"] is not None:
                 _set_combo_value(self.combo_sd_model, str(params["model_name"]))
@@ -1673,8 +1830,12 @@ class StepWidget(QFrame):
         elif method == "InstanSeg":
             if "model_name" in params and params["model_name"] is not None:
                 _set_combo_value(self.combo_is_model, str(params["model_name"]))
-            if "pixel_size" in params and params["pixel_size"] is not None:
-                self.spin_is_pixel_size.setValue(float(params["pixel_size"]))
+            if "pixel_size" in params:
+                self.spin_is_pixel_size.setValue(
+                    float(params["pixel_size"])
+                    if params["pixel_size"] is not None
+                    else 0.0
+                )
             if "cleanup_fragments" in params:
                 self.chk_is_cleanup.setChecked(bool(params["cleanup_fragments"]))
             if "target" in params and params["target"] is not None:
@@ -1702,6 +1863,8 @@ class StepWidget(QFrame):
             if "window_size" in params:
                 self.spin_is_window_size.setValue(int(params["window_size"] or 0))
         elif method == "CellSAM":
+            if "model_name" in params and params["model_name"] is not None:
+                _set_combo_value(self.combo_cs_model, str(params["model_name"]))
             if "token" in params and params["token"] is not None:
                 self.txt_cs_token.setText(str(params["token"]))
             if "bbox_threshold" in params and params["bbox_threshold"] is not None:
@@ -1726,10 +1889,9 @@ class StepWidget(QFrame):
                 self.chk_cs_postprocess.setChecked(bool(params["postprocess"]))
             if "remove_boundaries" in params:
                 self.chk_cs_remove_bounds.setChecked(bool(params["remove_boundaries"]))
-            if "fast" in params:
-                self.chk_cs_fast.setChecked(bool(params["fast"]))
             if "use_all_channels" in params:
                 self.chk_cs_all_channels.setChecked(bool(params["use_all_channels"]))
+            self._update_cs_status()
 
 
 class PipelineGroupWidget(QWidget):
@@ -1788,8 +1950,8 @@ class PipelineGroupWidget(QWidget):
         self.completion_bar = QFrame()
         self.completion_bar.setObjectName("CompletionDilationBar")
         self.completion_bar.setStyleSheet(
-            "QFrame#CompletionDilationBar { background-color: #232832; "
-            "border: 1px solid #3c4352; border-radius: 6px; padding: 4px; }"
+            f"QFrame#CompletionDilationBar {{ background-color: {COLOR_CARD_BG}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 6px; padding: 4px; }}"
         )
         comp_layout = QVBoxLayout(self.completion_bar)
         comp_layout.setContentsMargins(6, 6, 6, 6)
@@ -2080,7 +2242,7 @@ class PipelineBuilderWidget(QWidget):
         self._syncing_save_masks_chk: bool = False
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setContentsMargins(0, 4, 0, 0)
         main_layout.setSpacing(8)
 
         # Header controls
@@ -2169,7 +2331,7 @@ class PipelineBuilderWidget(QWidget):
         self.chk_save_masks_to_disk.setChecked(False)
         self.chk_save_masks_to_disk.toggled.connect(self._on_save_masks_toggled)
 
-        self.btn_load_saved_masks = QPushButton("Load Saved Masks...")
+        self.btn_load_saved_masks = QPushButton("Load Saved Masks")
         self.btn_load_saved_masks.setMinimumHeight(26)
         self.btn_load_saved_masks.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_saved_masks.clicked.connect(

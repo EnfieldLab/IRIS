@@ -1,7 +1,7 @@
-"""InstanSeg Segmentation Backend."""
-import importlib.util
+"""InstanSeg segmentation backend."""
+from __future__ import annotations
+
 import os
-import sys
 import time
 import warnings
 from pathlib import Path
@@ -11,7 +11,7 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend
+from .base import SegmentationBackend, has_modules
 
 warnings.filterwarnings("ignore", message=".*Disabling autocast.*")
 warnings.filterwarnings("ignore", message=".*`torch.jit.load` is deprecated.*")
@@ -22,7 +22,7 @@ def _resolve_instanseg_model_and_target(
     explicit_target: Optional[str] = None,
     skip_nuclear: bool = False,
 ) -> tuple[str, str]:
-    """Map UI preset names to official InstanSeg archive names and output target heads."""
+    """Map UI presets and BioImage.IO names to ``(resolved_model_name, target_head)``."""
     clean = (model_name or "fluorescence_nuclei_and_cells").strip()
     norm_target = (explicit_target or "").strip()
     if not norm_target or norm_target.lower() == "auto":
@@ -45,40 +45,35 @@ def _resolve_instanseg_model_and_target(
     return clean, resolved_explicit or "all_outputs"
 
 
-def _has_modules(*names: str) -> bool:
-    for mod_name in names:
-        if mod_name in sys.modules:
-            if sys.modules[mod_name] is None:
-                return False
-            continue
-        try:
-            if importlib.util.find_spec(mod_name) is None:
-                return False
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return False
-    return True
-
-
 class InstanSegBackend(SegmentationBackend):
+    """InstanSeg joint nuclear and whole-cell fluorescence segmentation backend.
+
+    - Passes ``[nuclear]`` or ``[nuclear, membrane]`` tensors with MPS-to-CPU fallback
+    - Reconciles paired nuclear/whole-cell heads 1-to-1 when both are emitted
+    """
+
     name = "InstanSeg"
     supports_cytoplasm = True
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._cached_model = None
         self._cached_model_name = None
         self._cached_device = None
 
     def is_available(self) -> bool:
-        return _has_modules("instanseg", "torch")
+        """Return True when ``instanseg`` and ``torch`` are importable."""
+        return has_modules("instanseg", "torch")
 
     def get_default_params(self) -> Dict[str, Any]:
+        """Return default InstanSeg parameters for UI and pipeline steps."""
         return {
             "model_name": "fluorescence_nuclei_and_cells",
             "target": "auto",
-            "pixel_size": 0.5,
+            "pixel_size": None,
             "resolve_cell_and_nucleus": True,
             "cleanup_fragments": True,
             "normalise": True,
+            "pre_normalize_clip": False,
             "rescale_output": True,
             "tile_size": 512,
             "batch_size": 1,
@@ -105,8 +100,13 @@ class InstanSegBackend(SegmentationBackend):
         diameter: Optional[float] = None,
         device: str = "cpu",
         expand_radius: int = 0,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, Optional[np.ndarray]]:
+        """Run InstanSeg nuclear and/or whole-cell segmentation.
+
+        - Stacks ``[nuclear, membrane]`` (or ``[nuclear]`` alone) with MPS fallback
+        - Reconciles paired outputs or expands nuclei by ``expand_radius`` if single-head
+        """
         import gc
 
         import torch
@@ -115,12 +115,12 @@ class InstanSegBackend(SegmentationBackend):
         requested_model = str(kwargs.get("model_name", "fluorescence_nuclei_and_cells"))
         explicit_target = kwargs.get("target")
         skip_nuclear = bool(kwargs.get("skip_nuclear", False))
-        pixel_size = kwargs.get("pixel_size", 0.5)
-        if pixel_size is not None and pixel_size <= 0:
-            pixel_size = None
+        raw_ps = kwargs.get("pixel_size", None)
+        pixel_size = float(raw_ps) if (raw_ps is not None and float(raw_ps) > 0.0) else None
         resolve_cell_and_nucleus = bool(kwargs.get("resolve_cell_and_nucleus", True))
         cleanup_fragments = bool(kwargs.get("cleanup_fragments", True))
         normalise = bool(kwargs.get("normalise", True))
+        pre_normalize_clip = bool(kwargs.get("pre_normalize_clip", False))
         rescale_output = bool(kwargs.get("rescale_output", True))
         tile_size = max(64, int(kwargs.get("tile_size", 512) or 512))
         batch_size = max(1, int(kwargs.get("batch_size", 1) or 1))
@@ -184,13 +184,16 @@ class InstanSegBackend(SegmentationBackend):
         else:
             raw_channels = [np.asarray(image[0] if image.ndim == 3 else image)]
 
+        eff_pmin = norm_pmin if pre_normalize_clip else None
+        eff_pmax = norm_pmax if pre_normalize_clip else None
         normalized_img = np.stack(
             [
                 self._preprocess_channel(
                     ch,
                     gaussian_sigma=gaussian_sigma,
-                    norm_pmin=norm_pmin,
-                    norm_pmax=norm_pmax,
+                    norm_pmin=eff_pmin,
+                    norm_pmax=eff_pmax,
+                    clip=True,
                 )
                 for ch in raw_channels
             ],

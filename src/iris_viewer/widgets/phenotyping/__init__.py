@@ -1,16 +1,19 @@
-"""
-iris_viewer.widgets.phenotyping
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""Modular subpackage for single-cell multiplex spatial phenotyping.
 
-Modular subpackage for single-cell multiplex spatial phenotyping, containing:
-  - thresholding: Mathematical transforms & automated Otsu/valley thresholding
-  - hierarchy: Hierarchical gating tree node representation
-  - sample_impact_dialog: Cohort-level sample impact and cross-core distribution analysis
-  - gating_studio_dialog: Interactive multi-dimensional gating studio dialog
-  - manual_gating: Dock subpanel widget for manual gating
-  - diagnostics_dialog: Phenotyping diagnostics, Nimbus heatmap, and method concordance
-  - ensemble_studio_dialog: 4-stage HITL Ensemble Phenotyping Studio
-  - panel: Main PhenotyperPanelWidget coordinating gating, clustering, ASTIR, MAPS, and HITL
+Provides:
+  - ``thresholding``: Mathematical transforms and automated thresholding helpers
+  - ``hierarchy``: Hierarchical gating tree node representation
+  - ``sample_impact_dialog``: Cohort-level sample impact and cross-core analysis
+  - ``gating_studio_dialog``: Interactive multi-dimensional gating studio dialog
+  - ``manual_gating``: Dock subpanel widget for manual gating
+  - ``diagnostics_dialog``: Phenotyping diagnostics, Nimbus heatmap, and concordance
+  - ``ensemble_inspector_widgets``: Patch renderer, quantitative profile, prior
+    matrix editor, and single-cell evidence inspector
+  - ``patch_gallery_widget``: Disk-backed patch provider, spatial gallery,
+    ``IRISGridDialog``, and configuration dialogs
+  - ``canvas_patch_grid``: Canvas-native Napari patch-grid projection and HUD
+  - ``ensemble_studio_dialog``: Four-stage HITL active-learning ensemble studio
+  - ``panel``: Main ``PhenotyperPanelWidget`` coordinating all phenotyping modes
 """
 
 from typing import Any
@@ -80,6 +83,7 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    """Lazily resolve heavy studio symbols on demand."""
     if name == "HITLEnsembleStudioDialog":
         from iris_viewer.widgets.phenotyping.ensemble_studio_dialog import (
             HITLEnsembleStudioDialog,

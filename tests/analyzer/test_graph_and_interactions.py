@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import openpyxl
 import pandas as pd
+import pytest
 import scipy.sparse as sp
 from qtpy.QtCore import Qt
 from scipy.sparse.csgraph import shortest_path
@@ -20,9 +21,12 @@ from iris_analyzer.graph import (
 )
 from iris_analyzer.interactions import InteractionResult, run_pairwise_interactions
 from iris_analyzer.widgets.interactions_widget import (
+    ATTRACTION_EDGE_COLOR,
+    AVOIDANCE_EDGE_COLOR,
     PairwiseInteractionStudioDialog,
     PairwiseInteractionsWidget,
 )
+from iris_common.engine.statistics import adjust_p_values
 from iris_common.widgets.publication_studio import PlotStyleConfig
 
 
@@ -297,6 +301,38 @@ def test_cohort_comparison_across_biological_groups():
     assert row["p_value"] < 0.05
     assert bool(row["significant"]) is True
 
+    # Across-pair FDR adjustment operates over all unique tested (pair, group1, group2) rows
+    uniq_stats = res.cohort_stats_df.loc[
+        res.cohort_stats_df["source_type"] <= res.cohort_stats_df["target_type"]
+    ]
+    assert len(uniq_stats) >= 2
+    expected_q = adjust_p_values(uniq_stats["p_value"].to_numpy(dtype=float), method="fdr_bh")
+    np.testing.assert_allclose(uniq_stats["q_value"].to_numpy(dtype=float), expected_q, rtol=1e-12)
+
+
+def test_nan_sample_normalization_and_absent_type_masking():
+    """Verify missing sample IDs map to 'Sample_0' and absent types mask pt_s to NaN before FDR."""
+    df = pd.DataFrame(
+        {
+            "Image": [np.nan, None, "nan", "S2", "S2", "S2", "S2"],
+            "Pos_X": [0.0, 5.0, 2.5, 100.0, 105.0, 102.5, 108.0],
+            "Pos_Y": [0.0, 0.0, 4.0, 100.0, 100.0, 104.0, 102.0],
+            "cell_type": ["A", "A", "A", "A", "B", "A", "B"],
+        }
+    )
+    res = run_pairwise_interactions(df, mode="radius", radius_um=20.0, n_permutations=60)
+    samples = set(res.replicates_df["Image"].astype(str))
+    assert "Sample_0" in samples
+    assert "nan" not in samples
+
+    s0_ab = res.replicates_df[
+        (res.replicates_df["Image"] == "Sample_0")
+        & (res.replicates_df["source_type"] == "A")
+        & (res.replicates_df["target_type"] == "B")
+    ].iloc[0]
+    assert np.isnan(s0_ab["p_two_sided"])
+    assert np.isnan(s0_ab["q_value"])
+
 
 def test_headless_import_without_napari_or_qt():
     """Verify graph.py and interactions.py import cleanly with napari=None and no Qt."""
@@ -377,8 +413,14 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
     widget = PairwiseInteractionsWidget(ctx=mock_ctx)
     studio = None
     try:
+        assert widget.spin_max_edge.value() == pytest.approx(100.0)
+        assert widget.spin_permutations.value() == 1000
+        assert ATTRACTION_EDGE_COLOR == "#FF6B6B"
+        assert AVOIDANCE_EDGE_COLOR == "#4DABF7"
+        assert not hasattr(widget, "btn_assign_groups")
+        assert not hasattr(widget, "set_group_map")
+
         widget.set_data(full_df, celltype_col="cell_type", scale_factor=1.0, ctx=mock_ctx)
-        widget.set_group_map(group_map)
 
         # Switch graph mode through UI controls and verify contextual visibility
         widget.combo_graph_mode.setCurrentText("Voronoi-Delaunay 2-Hop")
@@ -398,7 +440,7 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
         res = widget.run_analysis()
         assert res is not None
         assert widget.last_result is res
-        assert not res.cohort_stats_df.empty
+        assert res.cohort_stats_df.empty
 
         # Highlight TypeA <-> TypeB edges on canvas
         widget.combo_source_type.setCurrentText("TypeA")
@@ -424,11 +466,11 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
             # Verify no zero-length self-segments
             assert np.all(np.linalg.norm(homotypic[:, 0, :] - homotypic[:, 1, :], axis=1) > 0)
 
-        # Open Studio Dialog and verify Qt.Window flag + all 5 tabs
+        # Open Studio Dialog and verify Qt.Window flag + all 4 tabs
         studio = widget.open_popup_window()
         assert isinstance(studio, PairwiseInteractionStudioDialog)
         assert bool(studio.windowFlags() & Qt.Window)
-        assert studio.tabs.count() == 5
+        assert studio.tabs.count() == 4
 
         for tab_idx in range(studio.tabs.count()):
             studio.tabs.setCurrentIndex(tab_idx)
@@ -452,17 +494,21 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
         out_svg = studio.export_figure_to_path(svg_path)
         assert out_svg.exists() and out_svg.stat().st_size > 1000
 
-        # Test Nature Source Data Excel export (including Statistical_Tests sheet)
+        # Test Source Data Excel export (without Statistical_Tests when group_map=None)
         xlsx_path = tmp_path / "interactions_source_data.xlsx"
         out_xlsx = studio.export_source_data_to_path(xlsx_path)
         assert out_xlsx.exists() and out_xlsx.stat().st_size > 1000
 
         wb = openpyxl.load_workbook(out_xlsx)
-        assert "Summary_Data" in wb.sheetnames
-        assert "Sample_Replicates" in wb.sheetnames
-        assert "Statistical_Tests" in wb.sheetnames
-        assert "Figure_Parameters" in wb.sheetnames
-        wb.close()
+        try:
+            assert "Summary_Data" in wb.sheetnames
+            assert "Sample_Replicates" in wb.sheetnames
+            assert "Figure_Parameters" in wb.sheetnames
+            assert (
+                wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
+            )
+        finally:
+            wb.close()
     finally:
         if studio is not None:
             studio.close()

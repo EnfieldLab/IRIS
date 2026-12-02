@@ -1,8 +1,7 @@
-"""
-HITL Ensemble Evaluation Utilities
-==================================
-Headless evaluation metrics, calibration diagnostics, manual-gating concordance,
-certainty-tier benchmarking, per-core summaries, and pairwise model agreement.
+"""HITL Ensemble Evaluation Utilities.
+
+- Computes standardized classification, calibration, and certainty-tier benchmark metrics.
+- Reports manual-gating concordance, per-core breakdowns, and pairwise base-model agreement.
 """
 from __future__ import annotations
 

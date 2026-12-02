@@ -1,6 +1,11 @@
+"""On-canvas floating legend overlay for visible Napari layers."""
+from __future__ import annotations
+
 import napari
 from qtpy.QtCore import QEvent, Qt
 from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+from iris_viewer.widgets.styles import COLOR_MUTED
 
 
 def _resolve_mask_group_info(layer):
@@ -388,7 +393,7 @@ class CanvasLegendOverlay(QWidget):
 
         if not has_items:
             empty = QLabel("No active layers")
-            empty.setStyleSheet("color: #888; font-size: 11px; font-style: italic;")
+            empty.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-style: italic;")
             self.layout.addWidget(empty)
 
 

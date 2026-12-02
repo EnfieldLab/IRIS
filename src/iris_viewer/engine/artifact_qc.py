@@ -1,13 +1,7 @@
-"""
-IRIS-Viewer Headless Artifact QC & Region Classification Engine
-==============================================================
+"""Artifact QC and tissue-compartment classification engine.
 
-Pure NumPy/SciPy/scikit-image/scikit-learn engine for multi-scale tissue
-compartment & artifact classification, manual region/exclusion rasterization,
-downstream cell mask filtering, and joblib model persistence.
-
-Zero top-level Qt/Napari imports so this module works cleanly in headless CLI
-and worker-thread environments.
+- Extracts multi-scale cross-channel QC features lazily from Dask/Zarr stacks
+- Rasterizes region/exclusion annotations, filters masks, and persists QC models
 """
 from __future__ import annotations
 
@@ -534,11 +528,7 @@ def extract_multiscale_qc_features(
     channel_indices: Optional[Sequence[int]] = None,
     downsample: int = 4,
 ) -> Tuple[np.ndarray, Tuple[int, int], Tuple[int, int], List[str], List[int]]:
-    """Extract multi-scale ilastik/QuPath spatial and cross-channel features lazily.
-
-    Slices only the selected channels with stride *downsample* before calling
-    ``.compute()`` on Dask/Zarr arrays.
-    """
+    """Extract multi-scale spatial and cross-channel QC features lazily via stride slicing."""
     ds = max(1, int(downsample))
     full_hw, resolved_channels = _resolve_channel_indices(image, channel_indices)
     is_2d = int(image.ndim) == 2
@@ -1007,13 +997,7 @@ def rasterize_manual_exclusion_annotations(
     sample_name: Optional[str] = None,
     region_classes: Optional[Sequence[Union[RegionClassSpec, Dict[str, Any]]]] = None,
 ) -> ArtifactPredictionResult:
-    """Rasterize manual region and exclusion polygons directly at full resolution.
-
-    ``annotated_mask`` stores all annotated classes (built-in + custom compartments +
-    excluded artifacts). ``class_map`` and ``exclusion_mask`` store only classes with
-    ``is_excluded=True``; painting a non-excluded class on top clears those pixels from
-    ``class_map`` and ``exclusion_mask``.
-    """
+    """Rasterize region and exclusion polygons into ``annotated_mask``, ``class_map``, and ``exclusion_mask``."""
     h, w = int(image_hw[0]), int(image_hw[1])
     if h <= 0 or w <= 0:
         raise ValueError(f"Expected positive image dimensions, got {(h, w)}.")

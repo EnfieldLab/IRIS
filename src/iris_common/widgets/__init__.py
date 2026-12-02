@@ -1,9 +1,8 @@
-"""
-IRIS Common Shared Widgets & Theme Utilities
-============================================
-Headless-safe exports for shared themes and lazy access to Qt widgets
-(``SampleScopeBar``, ``FigureStudioDialog``, ``FigureStyleSidebar``).
-Never imports ``qtpy`` or ``napari`` at module import time.
+"""IRIS Common shared Qt widgets, theme tokens, and Figure Studio exports.
+
+- ``theme``: unified dark QSS stylesheets, color tokens, and Matplotlib rcParams presets
+- ``sample_scope``: lazy-loaded ``SampleScopeBar`` for Active / Selected / All filtering
+- ``publication_studio``: lazy-loaded ``PublicationPlotStudioDialog``, ``TabbedPublicationStudioDialog``, ``PublicationStyleSidebar``, and Excel/figure exporters
 """
 from __future__ import annotations
 
@@ -23,6 +22,7 @@ from .theme import (
     COLOR_CTA_HOVER,
     COLOR_DANGER,
     COLOR_DANGER_BASE,
+    COLOR_INFO,
     COLOR_INPUT_BG,
     COLOR_INPUT_BORDER,
     COLOR_MUTED,
@@ -50,6 +50,7 @@ from .theme import (
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
+    segmented_nav_button_style,
     style_section_header,
 )
 
@@ -62,12 +63,15 @@ _PUBLICATION_STUDIO_EXPORTS = {
     "SCIENTIFIC_PALETTES",
     "STUDIO_DARK_STYLESHEET",
     "THEME_PRESETS",
+    "TabbedPublicationStudioDialog",
+    "append_excel_sheets",
     "apply_plot_style",
     "copy_figure_to_clipboard",
     "draw_significance_brackets",
     "export_publication_figure",
     "export_source_data_excel",
     "get_palette_colors",
+    "populate_table_widget",
     "resolve_category_colors",
 }
 
@@ -110,6 +114,7 @@ __all__ = [
     "COLOR_DANGER",
     "COLOR_DANGER_BASE",
     "COLOR_SUCCESS",
+    "COLOR_INFO",
     "COLOR_WARNING",
     "COLOR_MUTED",
     "COLOR_CARD_BG",
@@ -130,6 +135,7 @@ __all__ = [
     "BUTTON_SUCCESS",
     "DEFAULT_MARKER_COLORS",
     "DEFAULT_CELLTYPE_PALETTE",
+    "segmented_nav_button_style",
     "configure_independent_window",
     "configure_tab_widget",
     "style_section_header",

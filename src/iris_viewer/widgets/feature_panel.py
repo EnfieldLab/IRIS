@@ -28,6 +28,8 @@ from iris_viewer.widgets.styles import (
     BUTTON_CTA,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
+    COLOR_INFO,
+    CONFIDENCE_HIGH_COLOR,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
@@ -72,7 +74,7 @@ class FeaturePanelWidget(QWidget):
 
         self.content_widget = QWidget()
         self.main_layout = QVBoxLayout()
-        self.main_layout.setContentsMargins(10, 10, 10, 10)
+        self.main_layout.setContentsMargins(0, 4, 0, 0)
         self.main_layout.setSpacing(10)
         self.content_widget.setLayout(self.main_layout)
 
@@ -236,10 +238,6 @@ class FeaturePanelWidget(QWidget):
         self.lbl_extract_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.main_layout.addWidget(self.lbl_extract_status)
 
-    # Utility
-    def _add_separator(self, layout):
-        pass
-
     def _toggle_compartment_checks(self, state: bool) -> None:
         for chk in self.compartment_checkboxes.values():
             chk.setChecked(state)
@@ -278,7 +276,7 @@ class FeaturePanelWidget(QWidget):
                 f"Spatial Units: µm / µm² ({self._scale_factor:.4g} µm/px)"
             )
             self.lbl_scale_units.setStyleSheet(
-                "color: #4CC9F0; font-size: 11px; font-weight: bold; "
+                f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold; "
                 "background-color: transparent;"
             )
         else:
@@ -347,7 +345,7 @@ class FeaturePanelWidget(QWidget):
             f"Extracted {len(df):,} cells{sample_txt} x {n_cols} features"
         )
         self.lbl_extract_status.setStyleSheet(
-            "color: #44AA66; font-weight: bold; font-size: 11px; "
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
             "background-color: transparent;"
         )
         self.btn_export.setEnabled(True)
@@ -364,6 +362,6 @@ class FeaturePanelWidget(QWidget):
         if is_extracting:
             self.lbl_extract_status.setText("Extracting features...")
             self.lbl_extract_status.setStyleSheet(
-                "color: #44AAFF; font-weight: bold; font-size: 11px; "
+                f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )

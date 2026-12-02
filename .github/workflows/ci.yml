@@ -1,0 +1,54 @@
+name: IRIS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Ruff Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install ruff
+        run: python -m pip install --upgrade pip ruff
+      - name: Run ruff check
+        run: ruff check src tests scripts
+
+  test:
+    name: Pytest (${{ matrix.os }} / py${{ matrix.python-version }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python-version: ["3.10", "3.11"]
+    env:
+      QT_API: pyqt5
+      KMP_DUPLICATE_LIB_OK: "TRUE"
+      OMP_NUM_THREADS: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+      - name: Install IRIS and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[hitl,dev]" PyQt5
+      - name: Verify CLI entrypoint
+        run: iris --version
+      - name: Run pytest suite
+        run: pytest --ignore=tests/viewer/test_segmentation_backends_and_pipeline.py -q

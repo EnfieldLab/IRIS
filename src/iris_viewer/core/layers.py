@@ -1,8 +1,4 @@
-"""
-iris_viewer.core.layers
-=======================
-Helpers for attaching and querying structured metadata and polymorphic layer types.
-"""
+"""Helpers for attaching and querying structured metadata and polymorphic layer types."""
 from __future__ import annotations
 
 from typing import Any, Optional

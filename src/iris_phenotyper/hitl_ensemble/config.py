@@ -1,6 +1,5 @@
-"""
-HITL Ensemble Configuration
-===========================
+"""HITL Ensemble Configuration.
+
 Centralized constants, model defaults, and tunable dataclass configuration for
 the 4-stage semi-automated Human-in-the-Loop (HITL) ensemble phenotyper.
 """
@@ -9,8 +8,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Dict, Mapping, Tuple
 
-# ─── Core Panel & Feature Definitions ────────────────────────────────────────
+# Core panel & feature definitions
 MODEL_NAMES: Tuple[str, ...] = ("xgboost", "catboost", "lightgbm", "random_forest")
+DEFAULT_MODEL_NAMES: Tuple[str, ...] = ("xgboost", "catboost")
 
 TECHNICAL_CHANNEL_ALIASES: Tuple[str, ...] = (
     "DAPI",
@@ -30,8 +30,6 @@ NON_CELLTYPE_LABELS: Tuple[str, ...] = (
     "Unassigned",
     "Unknown",
     "Unresolved",
-    "Other T cells",
-    "Other Immune cells",
     "",
 )
 
@@ -72,22 +70,21 @@ ORDERED_MARKERS: Tuple[str, ...] = (
 )
 
 ORDERED_CELL_TYPES: Tuple[str, ...] = (
-    "CD4+ T cells",
-    "PD1+ CD4+ T cells",
-    "Treg",
-    "CD8+ T cells",
-    "PD1+ CD8+ T cells",
+    "aSMA+ cells",
+    "Epithelial cells",
+    "PD-L1+ Tumour cells",
     "B cells",
     "CD56+ cells",
     "CD11c+ cells",
     "Macrophages",
-    "CD11c+ CD68+ cells",
-    "aSMA+ cells",
-    "Epithelial cells",
-    "PD-L1+ Tumour cells",
+    "CD4+ T cells",
+    "CD8+ T cells",
+    "PD1+ CD8+ T cells",
+    "Other T cells",
+    "Other Immune cells",
 )
 
-# ─── Stage 1: Self-Calibrating Seed Selection & EB Core Alignment ────────────
+# Self-calibrating seed selection & EB core alignment parameters
 ARCSINH_COFACTOR: float = 1.0
 SOFT_EXCLUSION_WEIGHT: float = 0.5
 SPILLOVER_QUANTILE: float = 0.90
@@ -103,14 +100,14 @@ EB_MIN_CORE_GAIN_RATIO: float = 0.78
 EB_BG_DEADZONE_Z: float = 0.20
 EB_MAX_BG_SHIFT_Z: float = 1.60
 
-# ─── Stage 2: Core-Grouped CV & Model Calibration ────────────────────────────
+# Core-grouped CV & model calibration parameters
 RANDOM_STATE: int = 42
 TEST_SIZE: float = 0.2
 N_CV_FOLDS: int = 5
 N_JOBS: int = 3
 IMBALANCE_STRATEGY: str = "class_weight"
-CLASS_WEIGHT_POWER: float = 0.70
-MAX_CLASS_WEIGHT: float = 12.0
+CLASS_WEIGHT_POWER: float = 0.25
+MAX_CLASS_WEIGHT: float = 5.0
 RANDOM_SEARCH_N_ITER: int = 10
 OPTUNA_N_TRIALS: int = 25
 BOOSTING_MAX_ROUNDS: int = 800
@@ -118,7 +115,7 @@ EARLY_STOPPING_ROUNDS: int = 30
 OVERFIT_GAP_THRESHOLD: float = 0.03
 TEMP_CAL_SMOOTHING: float = 1e-2
 
-# ─── Stage 3 & 4: Ensemble Consensus, Conflict Gate & Active Learning ────────
+# Ensemble consensus, conflict gate & active learning parameters
 ENSEMBLE_AGREEMENT_THRESHOLD: float = 0.75
 MIN_PREDICTION_PROBABILITY: float = 0.50
 MIN_TOP2_PROB_MARGIN: float = 0.20
@@ -139,7 +136,7 @@ TRIAGE_CATEGORIES: Tuple[str, ...] = (
     "Pan-Negative Unstained",
 )
 
-# ─── Canonical Model Base Defaults (02a..02d) ─────────────────────────────────
+# Canonical model base defaults
 BASE_DEFAULTS_MAP: Dict[str, Dict[str, Any]] = {
     "xgboost": {
         "n_estimators": BOOSTING_MAX_ROUNDS,
@@ -187,8 +184,9 @@ class HITLEnsembleConfig:
 
     # General feature & model selection
     include_morphology: bool = INCLUDE_MORPHOLOGY
+    include_prior_features: bool = True
     enable_eb_alignment: bool = True
-    model_names: Tuple[str, ...] = MODEL_NAMES
+    model_names: Tuple[str, ...] = DEFAULT_MODEL_NAMES
 
     # Stage 1: Calibration & Seed Selection
     arcsinh_cofactor: float = ARCSINH_COFACTOR
@@ -256,7 +254,11 @@ class HITLEnsembleConfig:
                 continue
             if k == "model_names" and v is not None:
                 kwargs[k] = tuple(str(x) for x in v)
-            elif k in ("unanimous_prior_tie_relief", "auto_assign_pan_negative"):
+            elif k in (
+                "include_prior_features",
+                "unanimous_prior_tie_relief",
+                "auto_assign_pan_negative",
+            ):
                 if v is not None:
                     kwargs[k] = bool(v)
             elif k == "micro_cluster_target_k":
@@ -277,6 +279,7 @@ __all__ = [
     "CONFLICT_VIOLATION_THRESHOLD",
     "COSINE_SIM_TOP_PERCENTILE",
     "DEFAULT_EXCLUDED_FUNCTIONAL",
+    "DEFAULT_MODEL_NAMES",
     "DEFAULT_PROTEIN_MARKERS",
     "EARLY_STOPPING_ROUNDS",
     "EB_BG_DEADZONE_Z",

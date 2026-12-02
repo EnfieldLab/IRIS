@@ -1,10 +1,8 @@
-"""
-ASTIR Core Pipeline
-===================
-Faithful PyTorch variational inference implementation of ASTIR (Automated
-aSsignmenT sIngle-cell pRoteomics; Geuenich et al., Cell Systems 2021) compatible
-with PyTorch 2.x / NumPy 2.x, alongside optional delegation to the upstream
-``astir`` package when installed.
+"""ASTIR Core Pipeline.
+
+PyTorch variational inference implementation of ASTIR (Geuenich et al., Cell Systems 2021):
+- Compatible with PyTorch 2.x and NumPy 2.x with optional upstream ``astir`` delegation.
+- Fits cell-state and cell-type posterior probabilities from marker panels and YAML configs.
 """
 from __future__ import annotations
 
@@ -71,6 +69,16 @@ _METADATA_COL_LOWER = {
     "voron_x",
     "voron_y",
     "area",
+    "dilated_area",
+    "annular_area",
+    "nuclear_area",
+    "cyto_area",
+    "dna_amount",
+    "integrated_dna",
+    "circularity",
+    "sphericity",
+    "elongation",
+    "roundness",
     "perimeter",
     "eccentricity",
     "solidity",
@@ -88,13 +96,13 @@ _METADATA_COL_LOWER = {
 
 
 def _import_torch() -> Any:
-    """Import PyTorch cleanly, guarding duplicate macOS OpenMP runtimes."""
-    if sys.platform == "darwin":
+    """Import PyTorch safely with macOS/Windows OpenMP collision guards."""
+    if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
     import torch
 
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         try:
             torch.set_num_threads(1)
         except RuntimeError:
@@ -158,22 +166,51 @@ def _resolve_dtype(dtype: Optional[Union[str, Any]], device: str) -> Any:
     return resolved
 
 
+def _prior_df_to_astir_dict(prior_df: pd.DataFrame) -> Dict[str, Dict[str, List[str]]]:
+    """Convert a normalized prior marker DataFrame into an ASTIR ``cell_types`` mapping."""
+    ct_map: Dict[str, List[str]] = {}
+    for ct_name, row in prior_df.iterrows():
+        markers = [
+            str(col).strip()
+            for col, val in row.items()
+            if pd.notna(val) and np.isfinite(float(val)) and float(val) >= 0.5
+        ]
+        if markers:
+            ct_map[str(ct_name).strip()] = markers
+    return {"cell_types": ct_map}
+
+
 def normalize_marker_config(
-    marker_config: Union[str, Path, Mapping[str, Any], CellTypePanel],
+    marker_config: Union[str, Path, Mapping[str, Any], CellTypePanel, pd.DataFrame],
     *,
     marker_panel: Optional[MarkerPanel] = None,
 ) -> Tuple[Optional[Dict[str, List[str]]], Optional[Dict[str, List[str]]], Optional[Dict[str, Any]]]:
-    """Parse a YAML path, dict, or ``CellTypePanel`` into ASTIR marker dictionaries.
+    """Parse a YAML/Excel/CSV path, DataFrame, dict, or ``CellTypePanel`` into ASTIR dicts.
 
-    Returns ``(cell_types_dict, cell_states_dict, hierarchy_dict)``.
+    Args:
+        marker_config: Marker specification source.
+        marker_panel: Optional ``MarkerPanel`` providing channel metadata when parsing
+            a ``CellTypePanel``.
+
+    Returns:
+        Tuple ``(cell_types_dict, cell_states_dict, hierarchy_dict)``.
     """
-    if isinstance(marker_config, (str, Path)):
+    if isinstance(marker_config, pd.DataFrame):
+        from iris_phenotyper.hitl_ensemble.schema_bridge import load_prior_marker_info
+
+        raw: Dict[str, Any] = _prior_df_to_astir_dict(load_prior_marker_info(marker_config))
+    elif isinstance(marker_config, (str, Path)):
         path = Path(marker_config)
-        with path.open("r", encoding="utf-8") as fh:
-            loaded = yaml.safe_load(fh)
-        if not isinstance(loaded, Mapping):
-            raise ValueError(f"Marker YAML {path} did not parse to a mapping.")
-        raw: Dict[str, Any] = dict(loaded)
+        if path.suffix.lower() in {".xlsx", ".xls", ".csv", ".tsv"}:
+            from iris_phenotyper.hitl_ensemble.schema_bridge import load_prior_marker_info
+
+            raw = _prior_df_to_astir_dict(load_prior_marker_info(path))
+        else:
+            with path.open("r", encoding="utf-8") as fh:
+                loaded = yaml.safe_load(fh)
+            if not isinstance(loaded, Mapping):
+                raise ValueError(f"Marker YAML {path} did not parse to a mapping.")
+            raw = dict(loaded)
     elif isinstance(marker_config, CellTypePanel):
         if marker_panel is not None:
             raw = marker_config.to_astir_dict(marker_panel)
@@ -194,7 +231,7 @@ def normalize_marker_config(
         raw = dict(marker_config)
     else:
         raise TypeError(
-            "marker_config must be a YAML path, mapping, or CellTypePanel, "
+            "marker_config must be a YAML/Excel/CSV path, DataFrame, mapping, or CellTypePanel, "
             f"got {type(marker_config).__name__}."
         )
 
@@ -482,9 +519,11 @@ class ASTIRDataset:
         return int(self._exprs.shape[0])
 
     def get_exprs(self) -> Any:
+        """Return unstandardized expression tensor of shape ``(n_cells, n_markers)``."""
         return self._exprs
 
     def get_standardized(self) -> Any:
+        """Return z-score standardized expression tensor used by recognition networks."""
         return self._exprs_x
 
     def standardize_external(self, expr_df: pd.DataFrame) -> Any:
@@ -495,6 +534,7 @@ class ASTIRDataset:
         return (y_t - self._exprs_mean) / self._exprs_std
 
     def get_exprs_df(self) -> pd.DataFrame:
+        """Return unstandardized expression matrix as a labeled DataFrame."""
         return pd.DataFrame(
             self._exprs.detach().cpu().numpy(),
             index=self._cell_names,
@@ -502,30 +542,39 @@ class ASTIRDataset:
         )
 
     def get_marker_mat(self) -> Any:
+        """Return binary cell-type-by-marker prior indicator tensor."""
         return self._marker_mat
 
     def get_mu(self) -> Any:
+        """Return per-marker empirical expression mean tensor."""
         return self._exprs_mean
 
     def get_sigma(self) -> Any:
+        """Return per-marker empirical expression standard-deviation tensor."""
         return self._exprs_std
 
     def get_design(self) -> Any:
+        """Return batch/covariate design matrix tensor."""
         return self._design
 
     def get_n_classes(self) -> int:
+        """Return number of cell-type classes defined in marker prior."""
         return len(self._classes)
 
     def get_n_features(self) -> int:
+        """Return number of modeled protein markers."""
         return len(self._m_features)
 
     def get_features(self) -> List[str]:
+        """Return ordered list of modeled marker names."""
         return list(self._m_features)
 
     def get_classes(self) -> List[str]:
+        """Return ordered list of cell-type names."""
         return list(self._classes)
 
     def get_cell_names(self) -> List[Any]:
+        """Return cell identifiers aligned with dataset rows."""
         return list(self._cell_names)
 
     def get_mu_init(self, n_putative_cells: int = 10) -> np.ndarray:
@@ -570,12 +619,15 @@ def _build_type_recognition_net(
     F = torch.nn.functional
 
     class TypeRecognitionNet(nn.Module):
+        """Amortized MLP inference network predicting cell-type responsibilities."""
+
         def __init__(self, c_dim: int, g_dim: int, h_dim: int = 20) -> None:
             super().__init__()
             self.hidden_1 = nn.Linear(g_dim, h_dim)
             self.hidden_2 = nn.Linear(h_dim, c_dim + 1)
 
         def forward(self, x: Any) -> Tuple[Any, Any]:
+            """Compute posterior probabilities and log-probabilities for ``c_dim + 1`` classes."""
             h = F.leaky_relu(self.hidden_1(x))
             logits = self.hidden_2(h)
             return F.softmax(logits, dim=1), F.log_softmax(logits, dim=1)
@@ -600,6 +652,8 @@ def _build_state_recognition_net(
     F = torch.nn.functional
 
     class StateRecognitionNet(nn.Module):
+        """Amortized MLP encoder predicting cell-state Gaussian variational parameters."""
+
         def __init__(
             self,
             c_dim: int,
@@ -626,6 +680,7 @@ def _build_state_recognition_net(
                 self.bn_out_std = nn.BatchNorm1d(c_dim)
 
         def forward(self, x: Any) -> Tuple[Any, Any]:
+            """Predict variational mean and standard-deviation parameters for input cells."""
             h = self.linear1(x)
             if self.batch_norm:
                 h = self.bn1(h)
@@ -774,6 +829,7 @@ class ASTIRCellTypeModel:
         batch_size: int = 128,
         delta_loss: float = 1e-3,
     ) -> None:
+        """Optimize variational ELBO with Adam until convergence or ``max_epochs``."""
         torch = _import_torch()
         y_all = self._dset.get_exprs()
         x_all = self._dset.get_standardized()
@@ -817,6 +873,7 @@ class ASTIRCellTypeModel:
         )
 
     def predict(self, expr_df: pd.DataFrame) -> pd.DataFrame:
+        """Predict cell-type posterior probabilities for an external expression DataFrame."""
         torch = _import_torch()
         x_t = self._dset.standardize_external(expr_df)
         with torch.no_grad():
@@ -829,14 +886,17 @@ class ASTIRCellTypeModel:
         )
 
     def get_assignment(self) -> pd.DataFrame:
+        """Return fitted cell-type probability matrix indexed by cell name."""
         if self._assignment.empty:
             raise RuntimeError("The cell-type model has not been trained yet.")
         return self._assignment.copy()
 
     def get_losses(self) -> np.ndarray:
+        """Return training negative-ELBO loss trajectory across epochs."""
         return np.asarray(self._losses, dtype=np.float64)
 
     def is_converged(self) -> bool:
+        """Return True if relative ELBO change reached ``delta_loss``."""
         return self._is_converged
 
 
@@ -941,6 +1001,7 @@ class ASTIRCellStateModel:
         delta_loss: float = 1e-3,
         delta_loss_batch: int = 10,
     ) -> None:
+        """Optimize variational cell-state factor model until convergence."""
         torch = _import_torch()
         if self._is_converged:
             return
@@ -990,6 +1051,7 @@ class ASTIRCellStateModel:
         )
 
     def predict_raw(self, expr_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        """Predict raw cell-state factor activations for training or external cells."""
         torch = _import_torch()
         self._recog.eval()
         x_in = (
@@ -1004,14 +1066,17 @@ class ASTIRCellStateModel:
         return pd.DataFrame(g_np, index=idx, columns=self._dset.get_classes())
 
     def get_assignment(self) -> pd.DataFrame:
+        """Return fitted cell-state score DataFrame indexed by cell name."""
         if self._assignment.empty:
             raise RuntimeError("The cell-state model has not been trained yet.")
         return self._assignment.copy()
 
     def get_losses(self) -> np.ndarray:
+        """Return training cell-state loss trajectory."""
         return np.asarray(self._losses, dtype=np.float64)
 
     def is_converged(self) -> bool:
+        """Return True if sliding-window loss improvement fell below ``delta_loss``."""
         return self._is_converged
 
 
@@ -1236,6 +1301,24 @@ class ASTIRPipeline:
         device: Optional[str] = None,
         engine: Literal["auto", "iris", "official"] = "iris",
     ) -> None:
+        """Prepare expression matrices, design matrix, and ASTIR datasets.
+
+        Args:
+            expr_input: Expression DataFrame, AnnData, or ``(array, markers, cell_ids)`` tuple.
+            marker_config: Marker YAML/table path, mapping, or ``CellTypePanel``.
+            marker_panel: Optional ``MarkerPanel`` metadata.
+            design: Optional explicit covariate design matrix.
+            batch_col: Optional metadata column for constructing batch indicators.
+            create_design_mat: Whether to construct an indicator design matrix.
+            apply_arcsinh: Whether to arcsinh-transform raw intensities (or ``"auto"``).
+            arcsinh_cofactor: Arcsinh transformation cofactor.
+            winsorize_percentiles: Optional lower/upper quantile clipping tuple.
+            preferred_stat: Preferred feature suffix when extracting marker columns.
+            random_seed: Random seed for initialization and sampling.
+            dtype: Optional floating-point precision string or torch dtype.
+            device: Target compute device (``None`` for automatic selection).
+            engine: Inference engine (``"iris"``, ``"official"``, or ``"auto"``).
+        """
         self.random_seed = int(random_seed)
         self.preferred_stat = preferred_stat
         self.device = resolve_device(device)
@@ -1336,7 +1419,19 @@ class ASTIRPipeline:
         n_init: int = 5,
         n_init_epochs: int = 5,
     ) -> "ASTIRPipeline":
-        """Fit cell-type Bayesian variational inference model with multi-start restarts."""
+        """Fit cell-type Bayesian variational inference model with multi-start restarts.
+
+        Args:
+            max_epochs: Maximum optimization epochs for the best restart.
+            learning_rate: Adam optimizer learning rate.
+            batch_size: Mini-batch size per gradient step.
+            delta_loss: Early-stopping relative ELBO convergence tolerance.
+            n_init: Number of random initialization restarts.
+            n_init_epochs: Epochs run per initialization restart before selection.
+
+        Returns:
+            Self after fitting ``self._type_model``.
+        """
         if self.engine_used == "official":
             assert self._official_astir is not None
             self._official_astir.fit_type(
@@ -1502,7 +1597,18 @@ class ASTIRPipeline:
         apply_arcsinh: Union[bool, Literal["auto"]] = False,
         arcsinh_cofactor: float = 5.0,
     ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """Predict cell-type probabilities and labels on unseen data using recognition net."""
+        """Predict cell-type probabilities and labels on unseen data using recognition net.
+
+        Args:
+            new_expr: Single-cell DataFrame or ``AnnData`` expression input.
+            threshold: Posterior cutoff below which predictions map to ``"Unknown"``.
+            assignment_type: Calling mode (``"threshold"`` or ``"max"``).
+            apply_arcsinh: Whether to arcsinh-transform intensities prior to standardization.
+            arcsinh_cofactor: Cofactor used when ``apply_arcsinh`` is enabled.
+
+        Returns:
+            Tuple ``(probabilities_df, assignments_df)`` indexed by cell identifier.
+        """
         if self.engine_used == "official":
             assert self._official_astir is not None
             features = self._official_astir.get_type_dataset().get_features()

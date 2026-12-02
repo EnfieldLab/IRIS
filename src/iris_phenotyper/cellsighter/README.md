@@ -50,12 +50,12 @@ result.validate()
 ```python
 model = CellSighterPhenotyper(epochs=20, ensemble_size=2)
 model.fit(
-    root_dir="/Users/wwu/Documents/IRIS_Benchmarks/cellsighter/data",
+    root_dir="/path/to/IRIS_Benchmarks/cellsighter/data",
     train_set=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
     val_set=["11", "12"],
 )
 result = model.predict(
-    root_dir="/Users/wwu/Documents/IRIS_Benchmarks/cellsighter/data",
+    root_dir="/path/to/IRIS_Benchmarks/cellsighter/data",
     image_names=["13", "14", "15", "16"],
 )
 ```
@@ -63,8 +63,8 @@ result = model.predict(
 ## Paper Reproduction Script
 
 ```bash
-/Users/wwu/.conda/envs/iris/bin/python -m iris_phenotyper.cellsighter.reproduce_paper \
+conda run -n iris python -m iris_phenotyper.cellsighter.reproduce_paper \
     --epochs 20 --ensemble-size 2 --samples-per-epoch 10240
 ```
 
-Outputs are written to `/Users/wwu/Documents/IRIS_Benchmarks/cellsighter/results/`.
+Inputs and outputs resolve via `$IRIS_BENCHMARKS_DIR/cellsighter/` (or the sibling `../IRIS_Benchmarks/cellsighter/` directory).

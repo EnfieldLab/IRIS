@@ -4,7 +4,7 @@ Faithful PyTorch implementation of **MAPS** (Machine learning for Analysis of Pr
 
 ## Overview
 
-MAPS is a supervised feed-forward neural network (4-layer MLP with `ReLU` and `Dropout` followed by a linear classification head) operating on single-cell marker expressions and cell size/area (`cellSize` or `area`) — **not** a spatial graph neural network.
+MAPS is a supervised feed-forward neural network (4-layer MLP with `ReLU` and `Dropout` followed by a linear classification head) operating on single-cell marker expressions and cell size/area (`cellSize` or `area`) -- **not** a spatial graph neural network.
 
 Key properties faithfully matched to `mahmoodlab/MAPS`:
 - Architecture (`MAPSMLP`): 4 hidden blocks (`Linear(hidden_dim=512) -> ReLU -> Dropout(p)`) + `Linear(512, num_classes)`. Checkpoint keys (`fc.*`, `classifier.*`) are directly compatible with official pretrained `.pt` checkpoints.
@@ -35,4 +35,4 @@ result = model.predict(valid_df)
 
 ## Paper Reproduction
 
-Run `python -m iris_phenotyper.maps.reproduce_paper` (after downloading datasets into `/Users/wwu/Documents/IRIS_Benchmarks/maps/data/`) to evaluate both official pretrained checkpoints and freshly trained MAPS models against published benchmarks and write outputs to `/Users/wwu/Documents/IRIS_Benchmarks/maps/results/`.
+Run `python -m iris_phenotyper.maps.reproduce_paper` (with datasets placed under `$IRIS_BENCHMARKS_DIR/maps/data/` or sibling `../IRIS_Benchmarks/maps/data/`) to evaluate both official pretrained checkpoints and freshly trained MAPS models against published benchmarks and write outputs to `results/`.

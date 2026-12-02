@@ -1,12 +1,7 @@
-"""
-iris_viewer.app.services.curation_service
-=========================================
-Handles interactive user curation workflows, including:
-- Right-click context menu to check cell identity and reclassify phenotype.
-- Left-click (or Alt+click) quick curation to reclassify cells into the selected phenotype.
-- Cross-referencing 2D world cursor positions against multi-sample canvas masks and bounding boxes.
-- Dynamically creating and updating phenotypic mask image layers on napari canvas.
-- Synchronizing cell classification updates across current_mapped_df, resolved_dfs, and master_df.
+"""Interactive user curation service for phenotype inspection and reclassification.
+
+- Supports right-click inspection/reassignment and quick-click curation
+- Syncs edits across mapped, resolved, and master DataFrames
 """
 from __future__ import annotations
 
@@ -32,9 +27,7 @@ from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
 
 
 class CurationService:
-    """
-    Handles interactive user curation inputs on the Napari canvas.
-    """
+    """Interactive phenotype curation handlers for the napari canvas."""
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
@@ -97,11 +90,7 @@ class CurationService:
         yield
 
     def get_cell_at_position(self, position: Any) -> Tuple[Optional[int], Optional[str]]:
-        """Cross-references world cursor position with translated segmentation layers and masks.
-
-        Returns:
-            Tuple[Optional[int], Optional[str]]: (cell_id, sample_name) or (None, None)
-        """
+        """Return ``(cell_id, sample_name)`` under world cursor *position*, or ``(None, None)``."""
         if position is None or len(position) < 2:
             return None, None
 
@@ -177,9 +166,11 @@ class CurationService:
         )
         menu = QMenu(parent_widget)
         menu.setStyleSheet(
-            "QMenu { background-color: #222; color: #FFF; border: 1px solid #555; padding: 5px; } "
-            "QMenu::item { padding: 4px 20px; } "
-            "QMenu::item:selected { background-color: #3A6A9A; }"
+            "QMenu { background-color: #232832; color: #F0F2F5; border: 1px solid #4B5364; "
+            "border-radius: 4px; padding: 4px; } "
+            "QMenu::item { padding: 5px 18px 5px 8px; border-radius: 3px; } "
+            "QMenu::item:selected { background-color: #3A6A9A; color: #FFFFFF; } "
+            "QMenu::separator { height: 1px; background-color: #3c4352; margin: 4px 6px; }"
         )
 
         sample_label = f"{sample_name} | " if sample_name else ""
@@ -197,7 +188,7 @@ class CurationService:
                 )
 
         menu.addSeparator()
-        add_new_action = menu.addAction("Add New Phenotype Label...")
+        add_new_action = menu.addAction("Add New Phenotype Label")
         add_new_action.triggered.connect(
             lambda: self.prompt_new_phenotype(obj_id, ref_col, sample_name)
         )

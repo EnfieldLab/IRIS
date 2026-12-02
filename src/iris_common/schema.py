@@ -1,15 +1,9 @@
-"""
-IRIS Canonical DataFrame Schema & Column Resolution
-=================================================
-Centralizes the IRIS canonical single-cell schema constants and resolution
-helpers used across Viewer, Phenotyper, and Analyzer packages.
+"""IRIS canonical single-cell DataFrame schema and column resolution.
 
-Canonical columns:
-- Sample identifier : ``Image``
-- Cell identifier   : ``ObjectNumber`` (1-indexed positive integers; 0 = background)
-- Spatial X         : ``Pos_X``
-- Spatial Y         : ``Pos_Y``
-- Default phenotype : ``cell_type``
+- Canonical columns: ``Image`` (sample), ``ObjectNumber`` (1-indexed ID), ``Pos_X``, ``Pos_Y``, ``cell_type``
+- ``find_sample_column``: case-insensitive lookup across sample/FOV/TMA core column aliases
+- ``resolve_marker_column``: match marker names across exact, preferred-stat, and fallback intensity suffixes
+- ``ensure_canonical_dataframe``: populate canonical columns from aliases without mutating existing data
 """
 from __future__ import annotations
 
@@ -126,16 +120,7 @@ def resolve_marker_column(
     marker: str,
     preferred_stat: str = "mean",
 ) -> Optional[str]:
-    """Resolve a marker name to its matching intensity column in ``df``.
-
-    Resolution order:
-    1. Exact match (``marker``)
-    2. Preferred stat suffix (``f"{marker}_{preferred_stat}"``)
-    3. Case-insensitive exact match
-    4. Case-insensitive preferred stat match
-    5. Fallback stat suffixes (``mean``, ``median``, ``sum``, ``max``, ``min``, ``std``)
-    6. Base marker name if ``marker`` already carries a stat suffix (e.g., ``CD3_mean`` -> ``CD3``)
-    """
+    """Resolve *marker* to its matching intensity column across exact and stat-suffixed names."""
     if df is None or not marker or len(df.columns) == 0:
         return None
 
@@ -214,15 +199,7 @@ def ensure_canonical_dataframe(
     clean_sample_names: bool = True,
     require_coordinates: bool = False,
 ) -> pd.DataFrame:
-    """Normalize a single-cell DataFrame into IRIS canonical column conventions.
-
-    Preserves all existing columns while ensuring canonical columns are populated
-    when matching aliases or defaults are available:
-    - ``Image``: sample/core identifier
-    - ``ObjectNumber``: 1-indexed positive integer cell IDs
-    - ``Pos_X`` / ``Pos_Y``: float spatial coordinates
-    - ``cell_type``: string phenotype label column
-    """
+    """Populate canonical ``Image``, ``ObjectNumber``, ``Pos_X``, ``Pos_Y``, and ``cell_type`` columns."""
     out = df if inplace else df.copy()
 
     # 1. Sample column ('Image')

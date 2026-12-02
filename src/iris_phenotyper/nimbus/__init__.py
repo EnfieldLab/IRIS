@@ -1,8 +1,6 @@
-"""
-IRIS Nimbus Phenotyping Method
-==============================
-Faithful PyTorch implementation and IRIS adapter for Nimbus
-(Rumberger et al., Nature Methods 2025; bioRxiv 10.1101/2024.06.02.597062).
+"""IRIS Nimbus phenotyping method.
+
+PyTorch Residual U-Net and IRIS adapter for Nimbus (Rumberger et al., Nature Methods 2025).
 """
 from __future__ import annotations
 
@@ -10,7 +8,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 

@@ -1,8 +1,10 @@
-"""
-IRIS Common
-===========
-Shared domain types, canonical schema utilities, statistical analysis engine,
-and headless-safe UI theme/publication widgets shared across IRIS packages.
+"""IRIS Common shared schema, types, logging, statistics, and studio utilities.
+
+- ``schema``: canonical columns (``Image``, ``ObjectNumber``, ``Pos_X``, ``Pos_Y``, ``cell_type``) and alias lookup
+- ``types``: ``MarkerPanel``, ``CellTypeRule``, ``CellTypePanel``, and ``BoundingBox`` dataclasses
+- ``logging``: prefixed terminal logging (``iris_log``, ``log_info``, ``log_warn``, ``log_error``)
+- ``engine``: sample-aware hypothesis testing, multiple-testing adjustment, and significance formatting
+- ``widgets``: lazy-loaded Qt themes, ``SampleScopeBar``, and Figure Studio exporters
 """
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ from .schema import (
 )
 from .types import BoundingBox, CellTypePanel, CellTypeRule, MarkerPanel
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",

@@ -1,10 +1,4 @@
-"""
-iris_viewer.widgets.marker_expression.widget
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Dockable tab widget for Marker Expression Profiling with embedded scientific heatmap
-and interactive pop-up window inspection.
-"""
+"""Dockable marker expression profiling widget with embedded heatmap."""
 from __future__ import annotations
 
 import re
@@ -38,6 +32,11 @@ from iris_viewer.widgets.marker_expression.dialog import MarkerExpressionDialog
 from iris_viewer.widgets.marker_expression.subset_dialog import SampleSubsetDialog
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
 from iris_viewer.widgets.styles import (
+    BUTTON_SECONDARY,
+    COLOR_CARD_BORDER,
+    COLOR_MUTED,
+    COLOR_TEXT_HEADER,
+    COLOR_WELL_BG,
     POPOUT_BUTTON_STYLE,
     SECTION_TITLE_STYLE,
     SHARED_DARK_THEME,
@@ -46,12 +45,14 @@ from iris_viewer.widgets.styles import (
 
 
 class IrisMarkerExpressionWidget(QWidget):
-    """
-    Dockable tab widget for Marker Expression Profiling with embedded scientific heatmap
-    and interactive pop-up window inspection.
-    """
+    """Dockable tab widget for marker expression profiling and pop-out inspection."""
 
     def __init__(self, parent=None) -> None:
+        """Initialize the marker expression dock widget.
+
+        Args:
+            parent: Optional parent widget.
+        """
         super().__init__(parent)
         self.df: Optional[pd.DataFrame] = None
         self.markers: List[str] = []
@@ -103,7 +104,8 @@ class IrisMarkerExpressionWidget(QWidget):
         self.combo_group_by.currentIndexChanged.connect(self._on_group_by_changed)
         row1.addWidget(self.combo_group_by, 1)
 
-        self.btn_subset = QPushButton("Subsets...")
+        self.btn_subset = QPushButton("Subsets")
+        self.btn_subset.setStyleSheet(BUTTON_SECONDARY)
         self.btn_subset.setMinimumHeight(28)
         self.btn_subset.setToolTip("Open sample subset selection dialog")
         self.btn_subset.clicked.connect(self._open_subset_dialog)
@@ -149,7 +151,7 @@ class IrisMarkerExpressionWidget(QWidget):
         pg.addLayout(plot_hdr)
 
         self.figure = Figure(figsize=(6, 5))
-        self.figure.patch.set_facecolor("#14161d")
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(320)
@@ -166,7 +168,14 @@ class IrisMarkerExpressionWidget(QWidget):
         celltype_col: Optional[str] = None,
         selected_samples: Optional[List[str]] = None,
     ) -> None:
-        """Updates internal data references and refreshes the heatmap display."""
+        """Update internal data references and refresh the embedded heatmap.
+
+        Args:
+            df: Single-cell DataFrame.
+            markers: Marker names to display as heatmap columns.
+            celltype_col: Grouping column used for heatmap rows.
+            selected_samples: Active sample names for scoped filtering.
+        """
         if df is not None:
             self.df = df
         if markers is not None:
@@ -253,6 +262,7 @@ class IrisMarkerExpressionWidget(QWidget):
             self.update_plot()
 
     def set_group_by(self, col: str) -> None:
+        """Set the grouping column for heatmap rows and re-render."""
         self.celltype_col = col
         if hasattr(self, 'combo_group_by'):
             idx = self.combo_group_by.findText(col)
@@ -266,7 +276,12 @@ class IrisMarkerExpressionWidget(QWidget):
         self.update_plot()
 
     def set_current_dataset(self, dataset_name: str, subset_samples: Optional[List[str]] = None) -> None:
-        """Sets the active dataset or cohort sample filter and updates the plot."""
+        """Set the active dataset or cohort sample filter and update the plot.
+
+        Args:
+            dataset_name: Scope mode label or ``"Sample: <name>"``.
+            subset_samples: Explicit sample names when using selected scope.
+        """
         self._dataset_none = False
         ds = str(dataset_name or "").strip()
 
@@ -302,6 +317,7 @@ class IrisMarkerExpressionWidget(QWidget):
         self.update_plot()
 
     def set_assignment_callback(self, cb: Callable[[List[str], str], None]) -> None:
+        """Register callback invoked when clusters are assigned a phenotype label."""
         self.assignment_callback = cb
         if self.popup_dialog is not None:
             self.popup_dialog.set_assignment_callback(cb)
@@ -370,14 +386,14 @@ class IrisMarkerExpressionWidget(QWidget):
     def _render_empty(self, message: str) -> None:
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor("#14161d")
-        ax.text(0.5, 0.5, message, color="#9AA4B2", ha="center", va="center", fontsize=11)
+        ax.set_facecolor(COLOR_WELL_BG)
+        ax.text(0.5, 0.5, message, color=COLOR_MUTED, ha="center", va="center", fontsize=11)
         ax.set_xticks([])
         ax.set_yticks([])
         self.canvas.draw()
 
     def update_plot(self) -> None:
-        """Renders the embedded dock heatmap."""
+        """Render the embedded dock marker expression heatmap."""
         if self.df is None or self.df.empty or not self.markers:
             self._render_empty("Load sample image and annotations to view marker profile.")
             return
@@ -472,7 +488,7 @@ class IrisMarkerExpressionWidget(QWidget):
 
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor('#14161d')
+        ax.set_facecolor(COLOR_WELL_BG)
 
         cmap = plt.get_cmap(self.combo_cmap.currentText())
         im = ax.imshow(plot_values, aspect='auto', cmap=cmap, vmin=vmin, vmax=vmax, interpolation='nearest')
@@ -485,18 +501,18 @@ class IrisMarkerExpressionWidget(QWidget):
 
         ax.set_xticks(np.arange(-0.5, n_cols, 1), minor=True)
         ax.set_yticks(np.arange(-0.5, n_rows, 1), minor=True)
-        ax.grid(which='minor', color='#222630', linestyle='-', linewidth=0.5)
+        ax.grid(which='minor', color='#232832', linestyle='-', linewidth=0.5)
         ax.tick_params(which='minor', bottom=False, left=False)
 
         cbar = self.figure.colorbar(im, ax=ax, pad=0.02, fraction=0.035)
         cbar.set_label(cbar_label, color='white', fontsize=9)
         cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
 
-        ax.set_xlabel("Markers", color='#DDD', fontsize=9, fontweight='bold', labelpad=4)
-        ax.set_ylabel(ct_col, color='#DDD', fontsize=9, fontweight='bold', labelpad=4)
+        ax.set_xlabel("Markers", color=COLOR_TEXT_HEADER, fontsize=9, fontweight='bold', labelpad=4)
+        ax.set_ylabel(ct_col, color=COLOR_TEXT_HEADER, fontsize=9, fontweight='bold', labelpad=4)
 
         for spine in ax.spines.values():
-            spine.set_color('#444')
+            spine.set_color(COLOR_CARD_BORDER)
 
         max_row_len = max([len(str(r)) for r in matrix.index]) if not matrix.empty else 10
         left_m = float(np.clip((max_row_len + 2) * 0.014, 0.20, 0.45))
@@ -504,7 +520,7 @@ class IrisMarkerExpressionWidget(QWidget):
         self.canvas.draw()
 
     def open_popup_window(self) -> None:
-        """Opens or activates the full-size interactive Marker Expression Dialog."""
+        """Open or focus the full-size interactive ``MarkerExpressionDialog``."""
         if self.df is None or self.df.empty:
             QMessageBox.information(self, "No Data", "Please load sample data and annotations first.")
             return

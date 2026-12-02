@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import List, Optional
+from typing import List
 
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
@@ -32,6 +32,12 @@ from iris_viewer.widgets.canvas_scalebar import CanvasScaleBarOverlay
 from iris_viewer.widgets.multi_sample import MultiSampleComparisonWidget
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
+    BUTTON_SECONDARY,
+    COLOR_CARD_BORDER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_TEXT_HEADER,
+    SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
 )
@@ -112,7 +118,7 @@ class ImageControlWidget(QWidget):
         layout.addWidget(self.btn_load_dir)
 
         self.lbl_dir_path = QLabel("No directory selected")
-        self.lbl_dir_path.setStyleSheet("color: #888; font-style: italic; font-size: 11px;")
+        self.lbl_dir_path.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_dir_path.setWordWrap(True)
         layout.addWidget(self.lbl_dir_path)
 
@@ -135,11 +141,13 @@ class ImageControlWidget(QWidget):
         row_colors = QHBoxLayout()
         row_colors.setSpacing(8)
         self.btn_load_marker_color = QPushButton("Marker Colors")
+        self.btn_load_marker_color.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_marker_color.setToolTip("Load custom CSV/XLSX for channel color mappings")
         self.btn_load_marker_color.clicked.connect(self._on_load_marker_color_clicked)
         row_colors.addWidget(self.btn_load_marker_color)
 
         self.btn_load_celltype_color = QPushButton("Cell Type Colors")
+        self.btn_load_celltype_color.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_celltype_color.setToolTip("Load custom CSV/XLSX for cell phenotype colors")
         self.btn_load_celltype_color.clicked.connect(self._on_load_celltype_color_clicked)
         row_colors.addWidget(self.btn_load_celltype_color)
@@ -147,6 +155,7 @@ class ImageControlWidget(QWidget):
 
         # Load existing mask & session controls
         self.btn_load_mask = QPushButton("Load Mask File")
+        self.btn_load_mask.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_mask.setToolTip("Load an existing segmentation mask TIFF file")
         self.btn_load_mask.clicked.connect(self._on_load_mask_clicked)
         layout.addWidget(self.btn_load_mask)
@@ -154,11 +163,13 @@ class ImageControlWidget(QWidget):
         row_session = QHBoxLayout()
         row_session.setSpacing(8)
         self.btn_save_session = QPushButton("Save Session")
+        self.btn_save_session.setStyleSheet(BUTTON_SECONDARY)
         self.btn_save_session.setToolTip("Save current workspace session metadata to JSON")
         self.btn_save_session.clicked.connect(self.saveSessionTriggered.emit)
         row_session.addWidget(self.btn_save_session)
 
         self.btn_load_session = QPushButton("Load Session")
+        self.btn_load_session.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_session.setToolTip("Load saved workspace session metadata from JSON")
         self.btn_load_session.clicked.connect(self.loadSessionTriggered.emit)
         row_session.addWidget(self.btn_load_session)
@@ -177,7 +188,7 @@ class ImageControlWidget(QWidget):
         layout.addWidget(self.btn_load_anno)
 
         self.lbl_annotation = QLabel("No file loaded")
-        self.lbl_annotation.setStyleSheet("color: #888; font-size: 11px; font-style: italic;")
+        self.lbl_annotation.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_annotation.setWordWrap(True)
         layout.addWidget(self.lbl_annotation)
 
@@ -242,6 +253,7 @@ class ImageControlWidget(QWidget):
         row_scale.addWidget(self.spin_scale)
 
         self.btn_reset_scale_px = QPushButton("Reset to px")
+        self.btn_reset_scale_px.setStyleSheet(BUTTON_SECONDARY)
         self.btn_reset_scale_px.setToolTip(
             "Reset spatial calibration to uncalibrated pixel units (px)"
         )
@@ -251,9 +263,7 @@ class ImageControlWidget(QWidget):
         layout.addLayout(row_scale)
 
         self.lbl_scale_unit_mode = QLabel("Unit: px")
-        self.lbl_scale_unit_mode.setStyleSheet(
-            "color: #888; font-size: 11px; font-style: italic;"
-        )
+        self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
         layout.addWidget(self.lbl_scale_unit_mode)
 
         # Camera Lock
@@ -265,7 +275,7 @@ class ImageControlWidget(QWidget):
 
         # Scale Bar Controls
         lbl_sb_title = QLabel("Scale Bar")
-        lbl_sb_title.setStyleSheet("color: #DDD; font-size: 12px; font-weight: bold;")
+        lbl_sb_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
         layout.addWidget(lbl_sb_title)
 
         self.chk_show_scalebar = QCheckBox("Show Scale Bar on Canvas")
@@ -327,7 +337,7 @@ class ImageControlWidget(QWidget):
 
         # Canvas Legend
         lbl_leg_title = QLabel("On-Canvas Legend")
-        lbl_leg_title.setStyleSheet("color: #DDD; font-size: 12px; font-weight: bold;")
+        lbl_leg_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
         layout.addWidget(lbl_leg_title)
 
         self.chk_canvas_legend = QCheckBox("Show On-Canvas Legend")
@@ -362,7 +372,7 @@ class ImageControlWidget(QWidget):
 
         # Viewing Window Size Controls
         lbl_view_title = QLabel("Viewing Window Size")
-        lbl_view_title.setStyleSheet("color: #DDD; font-size: 12px; font-weight: bold;")
+        lbl_view_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
         layout.addWidget(lbl_view_title)
 
         row_size_preset = QHBoxLayout()
@@ -411,13 +421,14 @@ class ImageControlWidget(QWidget):
         row_size_btns.addWidget(self.btn_apply_canvas_size)
 
         self.btn_reset_canvas_size = QPushButton("Reset Auto Fit")
+        self.btn_reset_canvas_size.setStyleSheet(BUTTON_SECONDARY)
         self.btn_reset_canvas_size.setToolTip("Unlock canvas to dynamically fit the IRIS window")
         self.btn_reset_canvas_size.clicked.connect(self._reset_canvas_size)
         row_size_btns.addWidget(self.btn_reset_canvas_size)
         layout.addLayout(row_size_btns)
 
         self.lbl_canvas_size_status = QLabel("Canvas: Auto (Fit Window)")
-        self.lbl_canvas_size_status.setStyleSheet("color: #888; font-size: 11px; font-style: italic;")
+        self.lbl_canvas_size_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
         layout.addWidget(self.lbl_canvas_size_status)
 
         self.main_layout.addWidget(box)
@@ -719,7 +730,9 @@ class ImageControlWidget(QWidget):
         if hasattr(self, 'canvas_legend') and self.canvas_legend:
             self.canvas_legend._reposition()
         self.lbl_canvas_size_status.setText(f"Canvas: {w} × {h} px{label_suffix}")
-        self.lbl_canvas_size_status.setStyleSheet("color: #4CC9F0; font-size: 11px; font-weight: bold;")
+        self.lbl_canvas_size_status.setStyleSheet(
+            f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold;"
+        )
 
     def _reset_canvas_size(self) -> None:
         """Unlock canvas dimensions and allow it to fit the viewer window automatically."""
@@ -744,7 +757,7 @@ class ImageControlWidget(QWidget):
         if hasattr(self, 'canvas_legend') and self.canvas_legend:
             self.canvas_legend._reposition()
         self.lbl_canvas_size_status.setText("Canvas: Auto (Fit Window)")
-        self.lbl_canvas_size_status.setStyleSheet("color: #888; font-size: 11px; font-style: italic;")
+        self.lbl_canvas_size_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
 
     def _on_copy_canvas_clicked(self) -> None:
         """Copy currently visible canvas with scale bar to system clipboard."""
@@ -785,11 +798,11 @@ class ImageControlWidget(QWidget):
                 accel_text = "Apple Silicon (MPS)"
 
         lbl_cpu = QLabel(f"CPU: {cpu_cores} Cores Available")
-        lbl_cpu.setStyleSheet("color: #BBB; font-size: 11px;")
+        lbl_cpu.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
         layout.addWidget(lbl_cpu)
 
         lbl_gpu = QLabel(f"Accelerator: {accel_text}")
-        lbl_gpu.setStyleSheet("color: #BBB; font-size: 11px;")
+        lbl_gpu.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
         layout.addWidget(lbl_gpu)
 
         self.main_layout.addWidget(box)
@@ -798,7 +811,10 @@ class ImageControlWidget(QWidget):
     def _add_divider(self, layout):
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
-        line.setStyleSheet("color: #383D48; background-color: #383D48; max-height: 1px; margin: 4px 0;")
+        line.setStyleSheet(
+            f"color: {COLOR_CARD_BORDER}; background-color: {COLOR_CARD_BORDER}; "
+            "max-height: 1px; margin: 4px 0;"
+        )
         layout.addWidget(line)
 
     def on_col_change(self):
@@ -809,7 +825,7 @@ class ImageControlWidget(QWidget):
         dir_path = QFileDialog.getExistingDirectory(self, "Select Image Directory")
         if dir_path:
             self.lbl_dir_path.setText(dir_path)
-            self.lbl_dir_path.setStyleSheet("color: #BBB; font-size: 11px;")
+            self.lbl_dir_path.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
             self.loadDirectoryTriggered.emit(dir_path)
 
     def _on_load_marker_color_clicked(self):
@@ -849,13 +865,11 @@ class ImageControlWidget(QWidget):
         if self._scale_calibrated:
             self.lbl_scale_unit_mode.setText("Unit: µm")
             self.lbl_scale_unit_mode.setStyleSheet(
-                "color: #4CC9F0; font-size: 11px; font-weight: bold;"
+                f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold;"
             )
         else:
             self.lbl_scale_unit_mode.setText("Unit: px")
-            self.lbl_scale_unit_mode.setStyleSheet(
-                "color: #888; font-size: 11px; font-style: italic;"
-            )
+            self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.btn_reset_scale_px.setEnabled(self._scale_calibrated)
 
     def _on_scale_changed(self, val: float) -> None:
@@ -909,14 +923,3 @@ class ImageControlWidget(QWidget):
         self.combo_sample.clear()
         self.combo_sample.addItems(sample_names)
         self.combo_sample.blockSignals(False)
-
-    def update_dashboard(
-        self,
-        image_dims: Optional[str] = None,
-        num_channels: Optional[str] = None,
-        seg_status: Optional[str] = None,
-        total_cells: Optional[str] = None,
-        confidence: Optional[str] = None
-    ):
-        """Update dashboard labels with current state. (Deprecated)"""
-        pass

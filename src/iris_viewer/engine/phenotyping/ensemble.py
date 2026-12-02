@@ -1,19 +1,7 @@
-"""
-IRIS-Phenotyper Ensemble Voting Engine
+"""Ensemble Voting Engine for Viewer Phenotyping Backends.
 
-Merges per-cell type probability predictions from multiple backends using
-three voting strategies:
-
-- ``soft_vote``         — weighted average of posterior probabilities
-- ``weighted_majority`` — user-assigned method weights, winner-take-all
-- ``borda_count``       — rank-based aggregation (robust to calibration issues)
-
-Output
-------
-For each cell, produces:
-    final_cell_type      : str
-    cell_type_confidence : float   (fraction of methods that agree)
-    per_method_breakdown : dict    {method_name: assigned_type}
+- Merges per-cell probability predictions via ``soft_vote``, ``weighted_majority``, or ``borda_count``.
+- Outputs ``final_cell_type``, ``cell_type_confidence``, and per-method breakdowns.
 """
 from __future__ import annotations
 
@@ -35,19 +23,13 @@ EnsembleResult = Tuple[
 
 
 class PhenotypingEnsemble:
-    """
-    Ensemble voter for cell type predictions.
+    """Ensemble voter for cell type predictions.
 
-    Parameters
-    ----------
-    method_weights : dict, optional
-        Manual per-method weights for ``weighted_majority`` and ``soft_vote``.
-        Keys are method names; values are positive floats.
-        Absent methods default to 1.0 (equal weighting).
-    min_probability_threshold : float
-        Minimum per-cell winning probability for the assignment to be
-        considered confident.  Cells below this threshold are labelled
-        ``"Unresolved"`` and flagged for review.  Default: 0.3
+    Args:
+        method_weights: Optional mapping of method name to positive weight for
+            ``weighted_majority`` and ``soft_vote`` (defaults to 1.0 per method).
+        min_probability_threshold: Minimum per-cell winning probability required
+            before labeling a cell ``"Unresolved"`` (default 0.30).
     """
 
     UNRESOLVED_LABEL: str = "Unresolved"
@@ -67,24 +49,16 @@ class PhenotypingEnsemble:
         predictions: Predictions,
         strategy: str = "soft_vote",
     ) -> EnsembleResult:
-        """
-        Aggregate predictions from all backends into a final cell type call.
+        """Aggregate predictions from all backends into a final cell type call.
 
-        Parameters
-        ----------
-        predictions : Predictions
-            ``{method_name: {cell_id: {cell_type: probability}}}``
-        strategy : str
-            One of ``"soft_vote"``, ``"weighted_majority"``, ``"borda_count"``.
+        Args:
+            predictions: Mapping ``{method_name: {cell_id: {cell_type: probability}}}``.
+            strategy: Voting strategy (``"soft_vote"``, ``"weighted_majority"``, or
+                ``"borda_count"``).
 
-        Returns
-        -------
-        final_types : Dict[int, str]
-            ``cell_id → final_cell_type``
-        confidences : Dict[int, float]
-            ``cell_id → confidence score in [0, 1]``
-        per_method : Dict[int, Dict]
-            ``cell_id → {method_name: assigned_type}``
+        Returns:
+            Tuple ``(final_types, confidences, per_method)`` mapping ``cell_id``
+            to final label, confidence score in ``[0, 1]``, and per-method labels.
         """
         if not predictions:
             raise ValueError("No predictions provided to the ensemble.")

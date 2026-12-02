@@ -1,9 +1,7 @@
-"""
-IRIS Reusable Sample Scope Selector Widget
-==========================================
-Provides a unified sample-scope selector bar (``Active Sample(s)``,
-``Selected Samples`` with checkable multi-select dropdown, and ``All Samples``)
-and canonical DataFrame filtering across IRIS Viewer, Phenotyper, and Analyzer.
+"""IRIS reusable sample-scope selector widget and DataFrame filter.
+
+- ``SampleScopeBar``: switches between ``Active Sample(s)``, ``Selected Samples``, and ``All Samples``
+- ``filter_dataframe``: subsets single-cell DataFrames by exact name or normalized TIFF/role stem
 """
 from __future__ import annotations
 
@@ -96,14 +94,12 @@ def _dedupe_names(names: Sequence[str]) -> List[str]:
 
 
 class SampleScopeBar(QWidget):
-    """
-    Compact reusable widget for choosing sample analysis/visualization scope.
+    """Compact reusable widget for choosing sample analysis/visualization scope.
 
-    Signals
-    -------
-    scopeChanged : Signal(str, list)
-        Emitted with ``(mode, resolved_samples)`` whenever scope mode or checked
-        sample selection changes through user interaction or ``set_scope_mode``.
+    Signals:
+        scopeChanged: Emitted with ``(mode, resolved_samples)`` whenever scope mode
+            or checked sample selection changes via user interaction or
+            ``set_scope_mode``.
     """
 
     scopeChanged = Signal(str, list)

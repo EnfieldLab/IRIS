@@ -1,8 +1,8 @@
-"""
-IRIS Common Statistical Engine
-==============================
-Sample-aware hypothesis testing, multiple-testing correction, effect sizes,
-and publication-grade significance formatting.
+"""IRIS sample-aware hypothesis testing and multiple-testing adjustment engine.
+
+- ``run_group_comparison``: sample-aggregated Mann-Whitney, Welch/Student t, paired Wilcoxon, Kruskal-Wallis, and one-way ANOVA + Tukey HSD
+- ``adjust_p_values``: pure-NumPy BH FDR, Bonferroni, and Holm adjustment preserving NaNs
+- ``format_significance``: star (``****``..``ns``) and numeric ``p``/``q`` labels
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from iris_common.schema import COL_SAMPLE, resolve_marker_column
+from iris_common.schema import COL_SAMPLE, find_sample_column, resolve_marker_column
 
 VALID_TESTS = (
     "mann_whitney",
@@ -101,11 +101,7 @@ def adjust_p_values(
     p_values: Sequence[float] | np.ndarray,
     method: str = "fdr_bh",
 ) -> np.ndarray:
-    """Adjust p-values for multiple hypothesis testing using pure NumPy.
-
-    Supported methods: ``'fdr_bh'``, ``'bonferroni'``, ``'holm'``, ``'none'``.
-    NaN values are preserved at their original indices.
-    """
+    """Adjust p-values for multiple testing (``fdr_bh``, ``bonferroni``, ``holm``, ``none``), preserving NaNs."""
     arr = np.asarray(p_values, dtype=float)
     if arr.size == 0:
         return arr.copy()
@@ -150,15 +146,7 @@ def adjust_p_values(
 
 
 def format_significance(p_or_q: Optional[float], mode: str = "stars") -> str:
-    """Format a p-value or q-value into significance stars or text.
-
-    Parameters
-    ----------
-    p_or_q:
-        P-value or FDR-adjusted q-value.
-    mode:
-        One of ``'stars'``, ``'p_value'``, ``'q_value'``, or ``'stars_and_p'``.
-    """
+    """Format a p-value or q-value into stars or numeric text (``stars``, ``p_value``, ``q_value``, ``stars_and_p``)."""
     m = mode.lower().strip()
     if p_or_q is None or not np.isfinite(p_or_q):
         return "ns" if m == "stars" else "N/A"
@@ -272,15 +260,17 @@ def _run_pairwise_stat(
         if n1 == 0:
             return np.nan, 1.0, None, None, 0, 0, "No matched pairs available"
         diffs = v1 - v2
-        if np.allclose(diffs, 0.0):
+        nz = diffs[np.abs(diffs) > 1e-15]
+        if nz.size == 0:
             return 0.0, 1.0, 0.0, "matched_rank_biserial", n1, n2, "All paired differences are zero"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             res = stats.wilcoxon(v1, v2, alternative="two-sided", zero_method="wilcox")
-        pos = float(np.sum(diffs > 0))
-        neg = float(np.sum(diffs < 0))
-        total = pos + neg
-        eff = (pos - neg) / total if total > 0 else 0.0
+        ranks = stats.rankdata(np.abs(nz))
+        w_plus = float(np.sum(ranks[nz > 0]))
+        w_minus = float(np.sum(ranks[nz < 0]))
+        total_rank_sum = float(nz.size * (nz.size + 1) / 2.0)
+        eff = (w_plus - w_minus) / total_rank_sum if total_rank_sum > 0.0 else 0.0
         return float(res.statistic), float(res.pvalue), eff, "matched_rank_biserial", n1, n2, ""
 
     v1 = g1_df[value_col].to_numpy(dtype=float)
@@ -335,12 +325,7 @@ def run_group_comparison(
     sample_agg_func: Literal["mean", "median"] = "mean",
     alpha: float = 0.05,
 ) -> ComparisonResultList:
-    """Compare a numeric readout across groups with optional sample-level aggregation.
-
-    Defaults to aggregating cell-level rows to sample-level summaries per
-    ``[group_col, sample_col]`` so biological sample N (not cell count) drives
-    inference and avoids pseudoreplication.
-    """
+    """Compare a numeric readout across groups with sample-level aggregation by default."""
     resolved_val_col = value_col if value_col in df.columns else resolve_marker_column(df, value_col)
     if resolved_val_col is None:
         raise KeyError(f"Value column {value_col!r} not found in DataFrame.")
@@ -356,28 +341,40 @@ def run_group_comparison(
     if norm_corr == "tukey" and norm_test != "anova_oneway":
         raise ValueError("correction='tukey' is only supported with test='anova_oneway'.")
 
+    resolved_sample_col: Optional[str] = (
+        sample_col if sample_col in df.columns else find_sample_column(df)
+    )
     if aggregation_level is not None:
         if aggregation_level not in ("sample", "cell"):
             raise ValueError(
                 f"aggregation_level must be 'sample' or 'cell', got {aggregation_level!r}."
             )
         use_sample_agg = aggregation_level == "sample"
-        if use_sample_agg and sample_col not in df.columns:
+        if use_sample_agg and (
+            (sample_col != COL_SAMPLE and sample_col not in df.columns)
+            or resolved_sample_col is None
+        ):
             raise KeyError(
                 f"Sample column {sample_col!r} not found for aggregation_level='sample'."
             )
         effective_level = aggregation_level
     else:
-        use_sample_agg = bool(aggregate_by_sample and sample_col in df.columns)
+        use_sample_agg = bool(
+            aggregate_by_sample
+            and resolved_sample_col is not None
+            and resolved_sample_col in df.columns
+        )
         effective_level = "sample" if use_sample_agg else "cell"
 
     keep_cols = [group_col, resolved_val_col]
-    if use_sample_agg and sample_col in df.columns and sample_col not in keep_cols:
-        keep_cols.append(sample_col)
+    if (
+        resolved_sample_col is not None
+        and resolved_sample_col in df.columns
+        and resolved_sample_col not in keep_cols
+    ):
+        keep_cols.append(resolved_sample_col)
     if paired_by and paired_by in df.columns and paired_by not in keep_cols:
         keep_cols.append(paired_by)
-    elif sample_col in df.columns and sample_col not in keep_cols:
-        keep_cols.append(sample_col)
 
     work = df[keep_cols].copy()
     work[resolved_val_col] = pd.to_numeric(work[resolved_val_col], errors="coerce")
@@ -394,9 +391,13 @@ def run_group_comparison(
         groups = sorted({str(v) for v in work[group_col].unique()})
     work["_group_str"] = work[group_col].astype(str)
 
-    if use_sample_agg:
-        agg_cols = ["_group_str", sample_col]
-        if paired_by and paired_by in work.columns and paired_by not in (group_col, sample_col):
+    if use_sample_agg and resolved_sample_col is not None:
+        agg_cols = ["_group_str", resolved_sample_col]
+        if (
+            paired_by
+            and paired_by in work.columns
+            and paired_by not in (group_col, resolved_sample_col)
+        ):
             agg_cols.append(paired_by)
         grouped = work.groupby(agg_cols, observed=True, as_index=False)[resolved_val_col]
         work_eval = grouped.median() if sample_agg_func == "median" else grouped.mean()
@@ -433,14 +434,19 @@ def run_group_comparison(
     if norm_test == "kruskal" and len(nonempty_arrays) >= 2:
         omnibus_test = "kruskal"
         try:
-            k_res = stats.kruskal(*nonempty_arrays)
-            omnibus_stat, omnibus_p = float(k_res.statistic), float(k_res.pvalue)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                k_res = stats.kruskal(*nonempty_arrays)
+            omnibus_stat = float(k_res.statistic) if np.isfinite(k_res.statistic) else 0.0
+            omnibus_p = float(k_res.pvalue) if np.isfinite(k_res.pvalue) else 1.0
         except ValueError:
             omnibus_stat, omnibus_p = 0.0, 1.0
     elif norm_test == "anova_oneway" and len(nonempty_arrays) >= 2:
         omnibus_test = "anova_oneway"
         try:
-            f_res = stats.f_oneway(*nonempty_arrays)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                f_res = stats.f_oneway(*nonempty_arrays)
             omnibus_stat = float(f_res.statistic) if np.isfinite(f_res.statistic) else 0.0
             omnibus_p = float(f_res.pvalue) if np.isfinite(f_res.pvalue) else 1.0
         except ValueError:
@@ -448,7 +454,26 @@ def run_group_comparison(
 
     # Handle Tukey HSD post-hoc for one-way ANOVA when requested
     if norm_test == "anova_oneway" and norm_corr == "tukey":
-        tukey_res = stats.tukey_hsd(*[group_frames[g][resolved_val_col].to_numpy(dtype=float) for g in groups])
+        group_arrays = [group_frames[g][resolved_val_col].to_numpy(dtype=float) for g in groups]
+        all_vals = np.concatenate(group_arrays) if group_arrays else np.empty(0, dtype=float)
+        tukey_res = None
+        fallback_note = ""
+        if len(group_arrays) < 2 or any(arr.size < 2 for arr in group_arrays):
+            fallback_note = "Tukey HSD requires >= 2 observations per group"
+        elif (
+            all_vals.size == 0
+            or float(np.var(all_vals)) <= 0.0
+            or float(np.ptp(all_vals)) <= 1e-15 * float(np.max(np.abs(all_vals)))
+        ):
+            fallback_note = "Zero total variance across groups"
+        else:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    tukey_res = stats.tukey_hsd(*group_arrays)
+            except Exception as exc:
+                fallback_note = f"Tukey HSD fallback: {exc}"
+
         group_idx = {g: idx for idx, g in enumerate(groups)}
         results: List[StatTestResult] = []
         for g1, g2 in pair_list:
@@ -456,9 +481,20 @@ def run_group_comparison(
             df2 = group_frames.get(g2, work_eval.iloc[0:0])
             v1 = df1[resolved_val_col].to_numpy(dtype=float)
             v2 = df2[resolved_val_col].to_numpy(dtype=float)
-            i, j = group_idx[g1], group_idx[g2]
-            stat_val = float(tukey_res.statistic[i, j])
-            p_val = float(tukey_res.pvalue[i, j])
+            note = fallback_note
+            if tukey_res is not None and g1 in group_idx and g2 in group_idx:
+                i, j = group_idx[g1], group_idx[g2]
+                stat_val = float(tukey_res.statistic[i, j])
+                p_val = float(tukey_res.pvalue[i, j])
+                if not np.isfinite(stat_val) or not np.isfinite(p_val):
+                    stat_val = 0.0 if not np.isfinite(stat_val) else stat_val
+                    p_val = 1.0 if not np.isfinite(p_val) else p_val
+                    note = note or "Non-finite Tukey HSD result; defaulted to p=1.0"
+            else:
+                stat_val = 0.0
+                p_val = 1.0
+                if not note:
+                    note = "Group missing from Tukey HSD comparison"
             q_val = p_val
             eff = _cohens_d(v1, v2, welch=False)
             results.append(
@@ -484,6 +520,7 @@ def run_group_comparison(
                     omnibus_test=omnibus_test,
                     omnibus_statistic=omnibus_stat,
                     omnibus_p_value=omnibus_p,
+                    notes=note,
                 )
             )
         return ComparisonResultList(
@@ -507,7 +544,11 @@ def run_group_comparison(
         pair_test = norm_test
         reported_name = norm_test
 
-    pair_key = paired_by or (sample_col if sample_col in work_eval.columns else None)
+    pair_key = paired_by or (
+        resolved_sample_col
+        if (resolved_sample_col is not None and resolved_sample_col in work_eval.columns)
+        else None
+    )
 
     raw_records: List[Dict[str, Any]] = []
     raw_p_values: List[float] = []

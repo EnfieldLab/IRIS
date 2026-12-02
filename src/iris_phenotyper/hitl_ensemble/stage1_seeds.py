@@ -1,9 +1,7 @@
-"""
-Stage 1: Prior-Guided Calibration, EB Core Alignment & Seed Selection
-=====================================================================
-Self-calibrating two-regime marker thresholding, composition-safe Empirical-Bayes
-core alignment, signed prior similarity scoring, high-confidence stratified seed
-selection, and leak-free outer core-grouped CV splitting.
+"""Stage 1: Prior-Guided Calibration, EB Core Alignment & Seed Selection.
+
+- Computes two-regime marker positivity calibration and composition-safe Empirical-Bayes core alignment.
+- Scores signed prior similarity and selects high-confidence stratified training seeds with outer GroupKFold splits.
 """
 from __future__ import annotations
 
@@ -86,39 +84,131 @@ class Stage1Result:
     summary: Dict[str, Any] = field(default_factory=dict)
 
 
+def _otsu_threshold_1d(values: np.ndarray) -> float:
+    """Compute deterministic 1D between-class-variance Otsu threshold."""
+    if len(values) == 0:
+        return 0.0
+    if len(values) < 2 or np.unique(values).size < 2 or float(np.ptp(values)) < 1e-8:
+        return float(np.quantile(values, 0.75))
+
+    hist, bin_edges = np.histogram(values, bins=256)
+    total = float(hist.sum())
+    if total <= 0.0:
+        return float(np.quantile(values, 0.75))
+
+    prob = hist.astype(float) / total
+    centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w0 = np.cumsum(prob)[:-1]
+    w1 = 1.0 - w0
+    m0 = np.cumsum(prob * centers)[:-1]
+    total_mean = float(np.sum(prob * centers))
+    m1 = total_mean - m0
+    valid = (w0 > 0.0) & (w1 > 0.0)
+    if not np.any(valid):
+        return float(np.quantile(values, 0.75))
+
+    mu0 = np.where(valid, m0 / np.maximum(w0, 1e-12), 0.0)
+    mu1 = np.where(valid, m1 / np.maximum(w1, 1e-12), 0.0)
+    between_var = np.where(valid, w0 * w1 * (mu0 - mu1) ** 2, -1.0)
+    best_idx = int(np.argmax(between_var))
+    return float(bin_edges[best_idx + 1])
+
+
+def _gmm_midpoint_1d(
+    values: np.ndarray,
+    rng: np.random.RandomState,
+    random_state: int,
+    covariance_type: str = "tied",
+) -> float:
+    """Fit a 1D 2-component GMM posterior-0.5 midpoint threshold."""
+    if len(values) == 0:
+        return 0.0
+    if len(values) < 10 or np.unique(values).size < 2 or float(np.std(values)) < 1e-8:
+        return float(np.quantile(values, 0.75))
+
+    sample_n = min(40000, len(values))
+    if len(values) > sample_n:
+        idx = rng.choice(len(values), size=sample_n, replace=False)
+        sub = values[idx].reshape(-1, 1)
+    else:
+        sub = values.reshape(-1, 1)
+    if np.unique(sub).size < 2 or float(np.std(sub)) < 1e-8:
+        return float(np.quantile(values, 0.75))
+
+    try:
+        gmm = GaussianMixture(
+            n_components=2,
+            covariance_type=covariance_type,
+            random_state=random_state,
+            n_init=10,
+        ).fit(sub)
+        order = np.argsort(gmm.means_.ravel())
+        mu_neg = float(gmm.means_.ravel()[order[0]])
+        mu_pos = float(gmm.means_.ravel()[order[1]])
+        if abs(mu_pos - mu_neg) < 1e-8:
+            return float(np.quantile(values, 0.75))
+        grid = np.linspace(mu_neg, mu_pos, 500)
+        gp = gmm.predict_proba(grid.reshape(-1, 1))[:, order[1]]
+        return float(grid[min(int(np.searchsorted(gp, 0.5)), 499)])
+    except (ValueError, RuntimeError):
+        return float(np.quantile(values, 0.75))
+
+
 def _fit_2comp_threshold(
     pool: np.ndarray,
     rng: np.random.RandomState,
     random_state: int,
 ) -> float:
-    """Fit a 1D 2-component tied-variance GMM threshold with degenerate fallbacks."""
+    """Fit zero-aware 1D Otsu + 2/3-component GMM threshold with safe edge fallbacks."""
     if len(pool) == 0:
         return 0.0
     if len(pool) < 10 or np.unique(pool).size < 2 or float(np.std(pool)) < 1e-8:
         return float(np.quantile(pool, 0.75))
 
-    sample_n = min(40000, len(pool))
-    idx = rng.choice(len(pool), size=sample_n, replace=False)
-    sub = pool[idx].reshape(-1, 1)
-    if np.unique(sub).size < 2 or float(np.std(sub)) < 1e-8:
-        return float(np.quantile(pool, 0.75))
+    gmm_t = _gmm_midpoint_1d(pool, rng, random_state, covariance_type="tied")
+    otsu_full = _otsu_threshold_1d(pool)
+    tau = max(gmm_t, otsu_full)
 
-    try:
-        gmm = GaussianMixture(
-            n_components=2,
-            covariance_type="tied",
-            random_state=random_state,
-            n_init=10,
-        ).fit(sub)
-        order = np.argsort(gmm.means_.ravel())
-        mu_neg, mu_pos = float(gmm.means_.ravel()[order[0]]), float(gmm.means_.ravel()[order[1]])
-        if abs(mu_pos - mu_neg) < 1e-8:
-            return float(np.quantile(pool, 0.75))
-        grid = np.linspace(mu_neg, mu_pos, 500)
-        gp = gmm.predict_proba(grid.reshape(-1, 1))[:, order[1]]
-        return float(grid[min(int(np.searchsorted(gp, 0.5)), 499)])
-    except (ValueError, RuntimeError):
-        return float(np.quantile(pool, 0.75))
+    nz_mask = pool > 0.25
+    if float(np.mean(~nz_mask)) >= 0.10 and int(nz_mask.sum()) >= 150:
+        pool_nz = pool[nz_mask]
+        if np.unique(pool_nz).size >= 2 and float(np.std(pool_nz)) >= 1e-8:
+            gmm_nz = _gmm_midpoint_1d(pool_nz, rng, random_state, covariance_type="tied")
+            otsu_nz = _otsu_threshold_1d(pool_nz)
+            tau = max(tau, gmm_nz, otsu_nz)
+
+    if len(pool) >= 300:
+        sample_n = min(40000, len(pool))
+        sub = (
+            pool[rng.choice(len(pool), size=sample_n, replace=False)]
+            if len(pool) > sample_n
+            else pool
+        ).reshape(-1, 1)
+        for cov_type in ("full", "tied"):
+            try:
+                gmm3 = GaussianMixture(
+                    n_components=3,
+                    covariance_type=cov_type,
+                    random_state=random_state,
+                    n_init=5,
+                    reg_covar=1e-4,
+                ).fit(sub)
+                order = np.argsort(gmm3.means_.ravel())
+                _m0, m1, m2 = [float(gmm3.means_.ravel()[i]) for i in order]
+                _w0, _w1, w2 = [float(gmm3.weights_.ravel()[i]) for i in order]
+                if m1 <= 2.35 and (m2 - m1) >= 0.75 and w2 >= 0.003:
+                    grid = np.linspace(m1, m2, 500)
+                    probs = gmm3.predict_proba(grid.reshape(-1, 1))
+                    p2 = probs[:, order[2]] / np.maximum(
+                        probs[:, order[1]] + probs[:, order[2]], 1e-12
+                    )
+                    tau3 = float(grid[min(int(np.searchsorted(p2, 0.5)), 499)])
+                    tau = max(tau, tau3)
+            except (ValueError, RuntimeError):
+                continue
+
+    cap = float(np.quantile(pool, 0.993))
+    return float(min(tau, cap))
 
 
 def fit_prior_calibrator(
@@ -182,12 +272,27 @@ def fit_prior_calibrator(
             clean_ctrl = ctrl_vals[ctrl_vals <= np.quantile(ctrl_vals, 0.85)]
             if len(clean_ctrl) == 0:
                 clean_ctrl = ctrl_vals
-            ctrl_mad = max(
-                float(np.median(np.abs(clean_ctrl - np.median(clean_ctrl))) * 1.4826),
-                0.15,
-            )
-            bg_floor = float(np.median(ctrl_vals)) + 2.5 * ctrl_mad
+            ctrl_med = float(np.median(ctrl_vals))
+            raw_mad = float(np.median(np.abs(clean_ctrl - np.median(clean_ctrl))) * 1.4826)
+            ctrl_mad = max(raw_mad, 0.15)
+            bg_floor = ctrl_med + 2.5 * ctrl_mad
+            if ctrl_med < 0.05 and raw_mad < 0.05:
+                zi_floor = min(
+                    float(np.quantile(ctrl_vals, 0.90)),
+                    float(np.quantile(vals, 0.975)),
+                )
+                bg_floor = max(bg_floor, zi_floor)
             spillover_val = float(np.quantile(ctrl_vals, spillover_q))
+            per_ctrl_q: List[float] = []
+            min_each = max(50, min_ctrl // 5)
+            for k in neg_ctrls:
+                ck_m = Z[k].to_numpy(dtype=float) > gmm_tau[k] + 0.25
+                for p in parents[m]:
+                    ck_m &= Z[p].to_numpy(dtype=float) < gmm_tau[p]
+                if int(ck_m.sum()) >= min_each:
+                    per_ctrl_q.append(float(np.quantile(vals[ck_m], 0.85)))
+            if per_ctrl_q:
+                spillover_val = max(spillover_val, max(per_ctrl_q))
         else:
             bg_floor, spillover_val = gmm_tau[m], gmm_tau[m]
 
@@ -530,6 +635,13 @@ def apply_eb_core_aligner(
 
     df_eb = df_target.copy()
     if len(df_eb) == 0:
+        raw_empty = {
+            f"raw::{m}": np.empty(0, dtype=float)
+            for m in markers
+            if f"raw::{m}" not in df_eb.columns
+        }
+        if raw_empty:
+            df_eb = pd.concat([df_eb, pd.DataFrame(raw_empty, index=df_eb.index)], axis=1)
         empty_diag = pd.DataFrame(
             columns=[
                 "file",
@@ -543,8 +655,17 @@ def apply_eb_core_aligner(
         )
         return df_eb, empty_diag
 
+    raw_to_add: Dict[str, np.ndarray] = {}
     for m in markers:
-        df_eb[m] = df_eb[m].clip(lower=0.0)
+        clipped = df_eb[m].clip(lower=0.0)
+        raw_col = f"raw::{m}"
+        if raw_col not in df_eb.columns:
+            raw_to_add[raw_col] = clipped.to_numpy(dtype=float)
+        df_eb[m] = clipped
+    if raw_to_add:
+        attrs_keep = dict(df_eb.attrs)
+        df_eb = pd.concat([df_eb, pd.DataFrame(raw_to_add, index=df_eb.index)], axis=1)
+        df_eb.attrs = attrs_keep
     Z_all = np.arcsinh(df_eb[markers] / cofactor)
 
     marker_pos = [df_eb.columns.get_loc(m) for m in markers]
@@ -566,7 +687,7 @@ def apply_eb_core_aligner(
         )
         n_c = len(pos_rows)
 
-        # Step A: Dim-core illumination recovery gain
+        # Dim-core illumination recovery gain
         ratios = []
         for gm in gain_markers:
             q95_c = float(np.quantile(Zc[gm].to_numpy(), 0.95))
@@ -582,7 +703,7 @@ def apply_eb_core_aligner(
         X_g = np.sinh(Z_g) * cofactor
         X_eb = X_g.copy()
 
-        # Step B: Isolated negative-control background subtraction
+        # Isolated negative-control background subtraction
         n_elev_ch = sum(
             float(np.quantile(Z_g[em].to_numpy(), 0.20)) > core_q20_glob.get(em, 0.0) + 0.25
             for em in elev_markers
@@ -664,15 +785,21 @@ def compute_prior_similarity_scores(
     avail = set(Z.columns)
     scores: Dict[Any, np.ndarray] = {}
     conj_valid: Dict[Any, np.ndarray] = {}
+    pos_sets_ct: Dict[Any, set] = {}
+    neg_sets_ct: Dict[Any, set] = {}
+    no_viol_map: Dict[Any, np.ndarray] = {}
 
     for ct in prior.index:
         sig = prior.loc[ct]
         pos_m = [m for m in sig[sig == 1].index.tolist() if m in avail]
         neg_m = [m for m in sig[sig == 0].index.tolist() if m in avail]
+        pos_sets_ct[ct] = set(pos_m)
+        neg_sets_ct[ct] = set(neg_m)
 
         if not pos_m:
             scores[ct] = np.zeros(len(Z), dtype=float)
             conj_valid[ct] = np.zeros(len(Z), dtype=bool)
+            no_viol_map[ct] = np.zeros(len(Z), dtype=bool)
             continue
 
         w_pos = np.full(len(pos_m), 1.0 / np.sqrt(len(pos_m)))
@@ -696,9 +823,48 @@ def compute_prior_similarity_scores(
                     for m in neg_m
                 ]
             ).max(axis=1)
-            conj_valid[ct] = pos_ok & (max_viol <= conflict_thresh)
+            no_viol = max_viol <= conflict_thresh
+            conj_valid[ct] = pos_ok & no_viol
+            no_viol_map[ct] = no_viol
         else:
             conj_valid[ct] = pos_ok
+            no_viol_map[ct] = np.ones(len(Z), dtype=bool)
+
+    # Hierarchical wildcard specialization: attenuate parent when child matches diff_m
+    base_conj_valid = {ct: arr.copy() for ct, arr in conj_valid.items()}
+    ct_list = list(prior.index)
+    for ct_parent in ct_list:
+        pos_p = pos_sets_ct[ct_parent]
+        neg_p = neg_sets_ct[ct_parent]
+        if not pos_p:
+            continue
+        for ct_child in ct_list:
+            if ct_child == ct_parent:
+                continue
+            pos_c = pos_sets_ct[ct_child]
+            if not (0 < len(pos_p) < len(pos_c) and pos_p < pos_c):
+                continue
+            diff_m = pos_c - pos_p
+            if not all(pd.isna(prior.loc[ct_parent, m]) for m in diff_m):
+                continue
+            if not neg_p.isdisjoint(pos_c):
+                continue
+
+            diff_list = sorted(diff_m)
+            tau_diff = np.array([tau_z[m] for m in diff_list], dtype=float)
+            pos_ok_diff = (Z[diff_list].to_numpy(dtype=float) >= tau_diff[None, :]).all(axis=1)
+            min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
+
+            atten_mask = no_viol_map[ct_child] & pos_ok_diff
+            if np.any(atten_mask):
+                scores[ct_parent] = np.where(
+                    atten_mask,
+                    scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
+                    scores[ct_parent],
+                )
+            clear_mask = pos_ok_diff & base_conj_valid[ct_child]
+            if np.any(clear_mask):
+                conj_valid[ct_parent] = conj_valid[ct_parent] & (~clear_mask)
 
     return pd.DataFrame(scores, index=Z.index), pd.DataFrame(conj_valid, index=Z.index)
 
@@ -798,19 +964,38 @@ def select_high_confidence_cells(
         if len(cand_idx) == 0:
             continue
 
-        target_n = max(
-            int(round((top_percentile / 100.0) * len(cand_idx))),
-            min(min_cells, len(cand_idx)),
-        )
-        if len(cand_idx) <= target_n:
-            sel_idx = cand_idx
+        pct_n = int(round((top_percentile / 100.0) * len(cand_idx)))
+        is_large_rare_boost = len(scores_df) >= 2000 and min_cells > pct_n
+        if is_large_rare_boost:
+            floor_n = min(min_rare_boost, len(cand_idx))
+            score_floor = max(0.35, float(cand.quantile(0.50)))
+            pure_mask = (cand >= score_floor) & (margin.loc[cand_idx] >= min_margin * 1.25)
+            pure_idx = cand_idx[pure_mask.to_numpy()]
+            if len(pure_idx) < floor_n:
+                rem_idx = cand_idx.difference(pure_idx)
+                extra = cand.loc[rem_idx].nlargest(floor_n - len(pure_idx)).index
+                work_idx = cand_idx[cand_idx.isin(pure_idx.union(extra))]
+                target_n = len(work_idx)
+            else:
+                work_idx = pure_idx
+                target_n = min(min_cells, len(work_idx))
+            work_cand = cand.loc[work_idx]
+        else:
+            work_idx = cand_idx
+            work_cand = cand
+            target_n = max(pct_n, min(min_cells, len(cand_idx)))
+
+        if len(work_idx) <= target_n:
+            sel_idx = work_idx
         elif Z is not None:
             pos_m = [
                 m for m in prior.loc[ct][prior.loc[ct] == 1].index.tolist() if m in Z.columns
             ]
             sel_idx = _select_stratified_candidates(
-                cand, cand_idx, Z, pos_m, target_n, n_intensity_bins, rng
+                work_cand, work_idx, Z, pos_m, target_n, n_intensity_bins, rng
             )
+        elif is_large_rare_boost:
+            sel_idx = work_cand.nlargest(target_n).index
         else:
             thresh = np.percentile(cand, 100 - top_percentile)
             sel = cand[cand >= thresh]
@@ -952,6 +1137,107 @@ def build_leakfree_outer_cv_splits(
     return splits, core_to_fold
 
 
+def is_derived_prior_feature(col_name: str) -> bool:
+    """Return True if ``col_name`` is a calibrated prior-derived model feature."""
+    s = str(col_name)
+    return s.startswith(("prior_z::", "prior_prob::", "prior_sim::")) or s in (
+        "prior_sim_margin",
+        "prior_max_ratio",
+    )
+
+
+def compute_prior_derived_features(
+    df: pd.DataFrame,
+    prior: Optional[pd.DataFrame],
+    cal_thresh_df: Optional[pd.DataFrame],
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    lambda_excl: float = SOFT_EXCLUSION_WEIGHT,
+    conflict_thresh: Optional[float] = CONFLICT_VIOLATION_THRESHOLD,
+    cal_result: Optional[Dict[str, Any]] = None,
+    scores_df: Optional[pd.DataFrame] = None,
+) -> Tuple[Dict[str, np.ndarray], List[str]]:
+    """Compute calibrated prior-derived features deterministically from prior calibration."""
+    if (
+        prior is None
+        or prior.empty
+        or cal_thresh_df is None
+        or cal_thresh_df.empty
+        or "marker" not in cal_thresh_df.columns
+    ):
+        return {}, []
+
+    cal_idx_df = cal_thresh_df.drop_duplicates(subset=["marker"], keep="last").copy()
+    cal_idx_df["marker"] = cal_idx_df["marker"].astype(str)
+    cal_idx_df = cal_idx_df.set_index("marker")
+    p_markers = [
+        str(m) for m in prior.columns if str(m) in cal_idx_df.index and str(m) in df.columns
+    ]
+    if not p_markers:
+        return {}, []
+
+    ct_list = list(prior.index)
+    ordered_cols = (
+        [f"prior_z::{m}" for m in p_markers]
+        + [f"prior_prob::{m}" for m in p_markers]
+        + [f"prior_sim::{ct}" for ct in ct_list]
+        + ["prior_sim_margin", "prior_max_ratio"]
+    )
+    if len(df) == 0:
+        return {col: np.empty(0, dtype=float) for col in ordered_cols}, ordered_cols
+
+    if cal_result is None:
+        cal_dict = {
+            "markers": p_markers,
+            "cofactor": float(cofactor),
+            "tau_z": cal_idx_df.loc[p_markers, "final_pos_threshold_z"].to_dict(),
+            "excl_z": cal_idx_df.loc[p_markers, "soft_excl_anchor_z"].to_dict(),
+            "scale_z": cal_idx_df.loc[p_markers, "scale_z"].to_dict(),
+            "calibration_df": cal_thresh_df,
+        }
+        cal_res = apply_prior_calibrator(df, cal_dict)
+    else:
+        cal_res = cal_result
+
+    if scores_df is None:
+        p_scores_df, _ = compute_prior_similarity_scores(
+            cal_res,
+            prior,
+            lambda_excl=lambda_excl,
+            conflict_thresh=conflict_thresh,
+        )
+    else:
+        p_scores_df = scores_df
+
+    Z = cal_res["Z"]
+    tau_z = cal_res["tau_z"]
+    scale_z = cal_res["scale_z"]
+    prob_pos = cal_res["prob_pos"]
+
+    derived: Dict[str, np.ndarray] = {}
+    for m in p_markers:
+        z_vals = Z[m].to_numpy(dtype=float)
+        derived[f"prior_z::{m}"] = (z_vals - float(tau_z[m])) / max(float(scale_z[m]), 1e-6)
+    for m in p_markers:
+        derived[f"prior_prob::{m}"] = prob_pos[m].to_numpy(dtype=float)
+    for ct in ct_list:
+        derived[f"prior_sim::{ct}"] = p_scores_df[ct].to_numpy(dtype=float)
+
+    p_vals = p_scores_df[ct_list].to_numpy(dtype=float) if ct_list else np.empty((len(df), 0))
+    if p_vals.shape[1] >= 2:
+        p_part = np.partition(p_vals, -2, axis=1)
+        derived["prior_sim_margin"] = p_part[:, -1] - p_part[:, -2]
+    elif p_vals.shape[1] == 1:
+        derived["prior_sim_margin"] = p_vals[:, 0]
+    else:
+        derived["prior_sim_margin"] = np.zeros(len(df), dtype=float)
+
+    tau_vec = np.array([max(float(tau_z[m]), 1e-6) for m in p_markers], dtype=float)
+    z_mat = Z[p_markers].to_numpy(dtype=float)
+    derived["prior_max_ratio"] = np.max(z_mat / tau_vec[None, :], axis=1)
+    return derived, ordered_cols
+
+
 def run_stage1_seed_selection(
     df_raw: pd.DataFrame,
     prior: pd.DataFrame,
@@ -1052,6 +1338,23 @@ def run_stage1_seed_selection(
     df_eb["sim_best_type"] = best_type
     df_eb["sim_best_score"] = scores_df.max(axis=1) if len(scores_df.columns) > 0 else 0.0
     df_eb["sim_margin"] = margin
+    if bool(getattr(cfg, "include_prior_features", True)):
+        derived_cols, ordered_derived = compute_prior_derived_features(
+            df_eb,
+            prior_clean,
+            cal_thresh_df,
+            cofactor=cfg.arcsinh_cofactor,
+            lambda_excl=cfg.soft_exclusion_weight,
+            conflict_thresh=cfg.conflict_violation_threshold,
+            cal_result=cal_result,
+            scores_df=scores_df,
+        )
+        if ordered_derived:
+            derived_df = pd.DataFrame(
+                {c: derived_cols[c] for c in ordered_derived},
+                index=df_eb.index,
+            )
+            df_eb = pd.concat([df_eb, derived_df], axis=1)
 
     adata = None
     if build_adata:
@@ -1106,9 +1409,11 @@ __all__ = [
     "build_leakfree_outer_cv_splits",
     "calibrate_markers_from_prior",
     "clean_cell_features",
+    "compute_prior_derived_features",
     "compute_prior_similarity_scores",
     "fit_eb_core_aligner",
     "fit_prior_calibrator",
+    "is_derived_prior_feature",
     "run_stage1_seed_selection",
     "select_high_confidence_cells",
 ]

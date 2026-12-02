@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Evaluation & Benchmark Reporting
-================================================
+"""IRIS Phenotyper Evaluation & Benchmark Reporting.
+
 Standardized classification metrics, confusion matrices, and Markdown report
 formatting shared across all phenotyping benchmarks.
 """
@@ -52,6 +51,7 @@ class EvaluationResult:
         raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Return metric field ``key`` if present, otherwise ``default``."""
         if key in self.__dataclass_fields__:
             return getattr(self, key)
         return default
@@ -60,6 +60,7 @@ class EvaluationResult:
         return isinstance(key, str) and key in self.__dataclass_fields__
 
     def keys(self) -> List[str]:
+        """Return list of dataclass field names exposed by mapping lookup."""
         return list(self.__dataclass_fields__.keys())
 
     def to_dict(self, include_tables: bool = True) -> Dict[str, Any]:
@@ -221,27 +222,19 @@ def evaluate_predictions(
 ) -> EvaluationResult:
     """Compute standardized single-cell phenotyping classification metrics.
 
-    Parameters
-    ----------
-    y_true:
-        Ground-truth cell-type labels.
-    y_pred:
-        Predicted cell-type labels.
-    y_prob:
-        Optional class probability matrix (rows = cells, columns = class names).
-    labels:
-        Optional explicit ordered list of class labels for per-class reporting and
-        confusion matrices. Defaults to the sorted union of observed true and
-        predicted classes.
-    zero_division:
-        Value returned by precision/recall/F1 when a class has zero support or
-        zero predicted positives.
+    Args:
+        y_true: Ground-truth cell-type labels.
+        y_pred: Predicted cell-type labels.
+        y_prob: Optional class probability matrix (rows = cells, columns = class names).
+        labels: Optional explicit ordered list of class labels for per-class reporting
+            and confusion matrices. Defaults to the sorted union of observed true and
+            predicted classes.
+        zero_division: Value returned by precision/recall/F1 when a class has zero
+            support or zero predicted positives.
 
-    Returns
-    -------
-    EvaluationResult
-        Dataclass (also dict-subscriptable) with overall metrics, ``per_class_df``,
-        and raw/normalized confusion matrices.
+    Returns:
+        ``EvaluationResult`` dataclass (also dict-subscriptable) with overall metrics,
+        ``per_class_df``, and raw/normalized confusion matrices.
     """
     yt_str, yp_str, prob_aligned = _align_inputs(y_true, y_pred, y_prob=y_prob)
 
@@ -369,24 +362,20 @@ def format_benchmark_report(
 ) -> str:
     """Format an evaluation result or method comparison mapping into Markdown.
 
-    Parameters
-    ----------
-    evaluation:
-        Either a single ``EvaluationResult`` (or metric dict) OR a mapping from
-        method name to ``EvaluationResult`` (for multi-method comparisons).
-    method_name:
-        Method display name when formatting a single result.
-    dataset_name:
-        Optional benchmark dataset identifier.
-    paper_metrics:
-        Optional published reference metrics (e.g., ``{"accuracy": 0.962, "macro_f1": 0.941}``)
-        shown alongside reproduced values for single-method reports.
-    metadata:
-        Optional run metadata displayed in a summary list.
-    include_per_class:
-        Whether to include the per-class precision/recall/F1/support table.
-    include_confusion_matrix:
-        Whether to include the raw confusion matrix table.
+    Args:
+        evaluation: Either a single ``EvaluationResult`` (or metric dict) OR a mapping
+            from method name to ``EvaluationResult`` (for multi-method comparisons).
+        method_name: Method display name when formatting a single result.
+        dataset_name: Optional benchmark dataset identifier.
+        paper_metrics: Optional published reference metrics (e.g.,
+            ``{"accuracy": 0.962, "macro_f1": 0.941}``) shown alongside reproduced
+            values for single-method reports.
+        metadata: Optional run metadata displayed in a summary list.
+        include_per_class: Whether to include the per-class precision/recall/F1/support table.
+        include_confusion_matrix: Whether to include the raw confusion matrix table.
+
+    Returns:
+        Markdown-formatted benchmark report string.
     """
     is_single = isinstance(evaluation, EvaluationResult) or (
         isinstance(evaluation, Mapping)

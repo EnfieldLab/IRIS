@@ -1,9 +1,4 @@
-"""
-IRIS-Viewer Shared Styles
-=========================
-Re-exports canonical dark UI tokens, section card helpers, and Viewer color
-defaults from ``iris_common.widgets.theme`` as a single source of truth.
-"""
+"""Shared UI theme tokens, section card helpers, and Viewer color defaults from ``iris_common``."""
 from __future__ import annotations
 
 from iris_common.widgets.theme import (
@@ -20,6 +15,7 @@ from iris_common.widgets.theme import (
     COLOR_CTA_HOVER,
     COLOR_DANGER,
     COLOR_DANGER_BASE,
+    COLOR_INFO,
     COLOR_INPUT_BG,
     COLOR_INPUT_BORDER,
     COLOR_MUTED,
@@ -46,6 +42,7 @@ from iris_common.widgets.theme import (
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
+    segmented_nav_button_style,
     style_section_header,
 )
 
@@ -66,6 +63,7 @@ __all__ = [
     "COLOR_DANGER",
     "COLOR_DANGER_BASE",
     "COLOR_SUCCESS",
+    "COLOR_INFO",
     "COLOR_WARNING",
     "COLOR_MUTED",
     "COLOR_CARD_BG",
@@ -90,4 +88,5 @@ __all__ = [
     "configure_tab_widget",
     "style_section_header",
     "create_section_card",
+    "segmented_nav_button_style",
 ]

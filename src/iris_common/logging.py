@@ -1,15 +1,12 @@
-"""
-IRIS Shared Terminal Logging Utilities
-======================================
-Headless-safe terminal logging helpers enforcing canonical top-level module
-prefixes across IRIS-Viewer, IRIS-Phenotyper, and IRIS-Analyzer.
+"""IRIS standardized terminal logging utilities.
 
-Format:
-    ``[IRIS-Viewer] [Segmentation] Loaded 128 cells.``
-    ``[IRIS-Phenotyper] [Gating] [WARN] Missing marker column; skipping.``
+- Enforces canonical module prefixes across ``IRIS-Viewer``, ``IRIS-Phenotyper``, and ``IRIS-Analyzer``
+- ``format_iris_log``: format ``[Module] [Submodule] [LEVEL] message`` strings
+- ``iris_log`` / ``log_info`` / ``log_warn`` / ``log_error``: stream-safe terminal output with ``errors='replace'`` fallback
 """
 from __future__ import annotations
 
+import sys
 from typing import Dict, Optional, TextIO, Tuple
 
 ALLOWED_MODULES: Tuple[str, ...] = (
@@ -41,13 +38,7 @@ _LEVEL_ALIASES: Dict[str, str] = {
 
 
 def resolve_iris_module(module: str) -> str:
-    """Resolve a module name or short alias to one of ``ALLOWED_MODULES``.
-
-    Raises
-    ------
-    ValueError
-        If *module* does not match one of the three canonical IRIS modules.
-    """
+    """Resolve a module name or short alias to one of ``ALLOWED_MODULES``."""
     if not isinstance(module, str):
         raise ValueError(
             f"Unknown IRIS module {module!r}; expected one of {ALLOWED_MODULES}."
@@ -114,12 +105,31 @@ def iris_log(
     flush: bool = True,
     file: Optional[TextIO] = None,
 ) -> str:
-    """Print a formatted IRIS log line to terminal and return the formatted string."""
+    """Print a formatted IRIS log line and return the formatted string."""
     formatted = format_iris_log(module, submodule, message, level=level)
-    if file is None:
-        print(formatted, flush=flush)
-    else:
-        print(formatted, flush=flush, file=file)
+    try:
+        if file is None:
+            print(formatted, flush=flush)
+        else:
+            print(formatted, flush=flush, file=file)
+    except UnicodeEncodeError:
+        target = sys.stdout if file is None else file
+        enc = getattr(target, "encoding", None) or "ascii"
+        try:
+            safe_text = formatted.encode(enc, errors="replace").decode(enc, errors="replace")
+        except LookupError:
+            safe_text = formatted.encode("ascii", errors="replace").decode("ascii")
+        try:
+            if file is None:
+                print(safe_text, flush=flush)
+            else:
+                print(safe_text, flush=flush, file=file)
+        except UnicodeEncodeError:
+            ascii_text = formatted.encode("ascii", errors="replace").decode("ascii")
+            if file is None:
+                print(ascii_text, flush=flush)
+            else:
+                print(ascii_text, flush=flush, file=file)
     return formatted
 
 

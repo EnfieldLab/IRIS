@@ -1,7 +1,13 @@
-"""Cellpose Segmentation Backend."""
-import importlib.util
+"""Cellpose segmentation backend for nuclear and whole-cell masks.
+
+- Supports Cellpose v4 (cpsam_v2, cpsam, cpdino) and legacy v3 APIs
+- Performs optional two-pass nuclear + membrane whole-cell reconciliation
+"""
+from __future__ import annotations
+
+import gc
+import inspect
 import os
-import sys
 import time
 import warnings
 from pathlib import Path
@@ -11,28 +17,37 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend
+from .base import SegmentationBackend, has_modules
 
 warnings.filterwarnings("ignore", message=".*Sparse invariant checks.*")
 warnings.filterwarnings("ignore", message=".*channels argument is deprecated.*")
 warnings.filterwarnings("ignore", message=".*model_type argument is not used.*")
 
+_LEGACY_V3_MODELS = ("cyto3", "cyto2", "cyto", "nuclei")
 
-def _has_modules(*names: str) -> bool:
-    for mod_name in names:
-        if mod_name in sys.modules:
-            if sys.modules[mod_name] is None:
-                return False
-            continue
-        try:
-            if importlib.util.find_spec(mod_name) is None:
-                return False
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return False
-    return True
+
+def _default_cellpose_model_type() -> str:
+    """Return the default Cellpose model name for the installed v4 or v3 API."""
+    try:
+        from cellpose import models
+
+        sig = inspect.signature(models.CellposeModel.eval)
+        if "channel_axis" in sig.parameters:
+            model_names = getattr(models, "MODEL_NAMES", None)
+            if model_names is None or "cpsam_v2" in model_names:
+                return "cpsam_v2"
+            if "cpsam" in model_names:
+                return "cpsam"
+            if len(model_names) > 0:
+                return str(model_names[0])
+            return "cpsam_v2"
+        return "cyto3"
+    except Exception:
+        return "cpsam_v2"
 
 
 def _resolve_torch_device(torch_mod: Any, req_device: str) -> tuple[Any, bool, str]:
+    """Resolve requested compute device to an available PyTorch device tuple."""
     if req_device == "mps":
         mps_mod = getattr(getattr(torch_mod, "backends", None), "mps", None)
         if mps_mod is None or mps_mod.is_available():
@@ -47,21 +62,28 @@ def _resolve_torch_device(torch_mod: Any, req_device: str) -> tuple[Any, bool, s
 
 
 class CellposeBackend(SegmentationBackend):
+    """Cellpose segmentation backend supporting nuclear and whole-cell dual passes.
+
+    - Supports Cellpose v4 (``channel_axis`` + ``pretrained_model``) and v3
+    - Reconciles 2-channel whole-cell cytoplasm IDs to nuclei when membrane is given
+    """
+
     name = "Cellpose"
     supports_cytoplasm = True
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._cached_model_cyto = None
-        self._cached_model_nuc = None
         self._cached_device = None
         self._cached_cyto_type = None
 
     def is_available(self) -> bool:
-        return _has_modules("cellpose", "torch")
+        """Return True when ``cellpose`` and ``torch`` are importable."""
+        return has_modules("cellpose", "torch")
 
     def get_default_params(self) -> Dict[str, Any]:
+        """Return default Cellpose parameters for UI and pipeline steps."""
         return {
-            "model_type": "cpsam",
+            "model_type": _default_cellpose_model_type(),
             "diameter": None,
             "flow_threshold": 0.4,
             "cellprob_threshold": 0.0,
@@ -69,11 +91,13 @@ class CellposeBackend(SegmentationBackend):
             "resample": True,
             "augment": False,
             "niter": None,
+            "min_size": 15,
             "max_size_fraction": 0.4,
             "batch_size": 8,
             "bsize": None,
             "stitch_threshold": 0.0,
             "cellpose_normalize": True,
+            "pre_normalize_clip": False,
             "gaussian_sigma": 0.0,
             "norm_pmin": 1.0,
             "norm_pmax": 99.8,
@@ -92,51 +116,66 @@ class CellposeBackend(SegmentationBackend):
         model_type: str,
         is_v4: bool,
     ) -> Any:
-        raw_mt = str(model_type or "cpsam").strip()
+        raw_mt = str(model_type or ("cpsam_v2" if is_v4 else "cyto3")).strip()
         expanded_mt = os.path.expanduser(raw_mt)
         if os.path.exists(expanded_mt):
-            if is_v4:
-                return models_mod.CellposeModel(
-                    gpu=use_gpu, device=torch_device, pretrained_model=expanded_mt
-                )
             return models_mod.CellposeModel(
                 gpu=use_gpu, device=torch_device, pretrained_model=expanded_mt
             )
 
+        local_dirs = []
+        model_dir = getattr(models_mod, "MODEL_DIR", None)
+        if model_dir is not None:
+            local_dirs.append(Path(model_dir))
+        env_dir = os.environ.get("CELLPOSE_LOCAL_MODELS_PATH") or getattr(
+            models_mod, "CELLPOSE_LOCAL_MODELS_PATH", None
+        )
+        if env_dir:
+            local_dirs.append(Path(os.path.expanduser(str(env_dir))))
+
+        local_weight_path: Optional[Path] = None
+        for d in local_dirs:
+            cand = d / raw_mt
+            if cand.exists():
+                local_weight_path = cand
+                break
+
         pretrained_arg = raw_mt
         model_names = getattr(models_mod, "MODEL_NAMES", None)
-        model_dir = getattr(models_mod, "MODEL_DIR", None)
-        if is_v4 and model_names is not None:
-            if raw_mt in ("cpsam", "cpsam_v2", "cyto3", "cyto2", "cyto"):
-                if (
-                    raw_mt == "cpsam"
-                    and model_dir is not None
-                    and (Path(model_dir) / "cpsam").exists()
-                ):
-                    pretrained_arg = "cpsam"
-                elif raw_mt == "cpsam_v2" and "cpsam_v2" in model_names:
-                    pretrained_arg = "cpsam_v2"
-                elif (
-                    "cpsam_v2" in model_names
-                    and model_dir is not None
-                    and (Path(model_dir) / "cpsam_v2").exists()
-                ):
-                    pretrained_arg = "cpsam_v2"
-                elif "cpsam" in model_names:
-                    pretrained_arg = "cpsam"
-            elif raw_mt in model_names:
+        if is_v4:
+            if model_names is not None and raw_mt in model_names:
                 pretrained_arg = raw_mt
-            else:
-                if (
-                    "cpsam_v2" in model_names
-                    and model_dir is not None
-                    and (Path(model_dir) / "cpsam_v2").exists()
-                ):
-                    pretrained_arg = "cpsam_v2"
+            elif local_weight_path is not None:
+                pretrained_arg = str(local_weight_path)
+            elif raw_mt in _LEGACY_V3_MODELS:
+                if model_names is None or "cpsam_v2" in model_names:
+                    fallback_mt = "cpsam_v2"
                 elif "cpsam" in model_names:
-                    pretrained_arg = "cpsam"
+                    fallback_mt = "cpsam"
                 elif len(model_names) > 0:
-                    pretrained_arg = model_names[0]
+                    fallback_mt = str(model_names[0])
+                else:
+                    fallback_mt = "cpsam_v2"
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    f"Cellpose v4 does not include legacy v3 model '{raw_mt}'; "
+                    f"mapping to '{fallback_mt}'.",
+                )
+                pretrained_arg = fallback_mt
+            elif model_names is not None and len(model_names) > 0:
+                if "cpsam_v2" in model_names:
+                    fallback_mt = "cpsam_v2"
+                elif "cpsam" in model_names:
+                    fallback_mt = "cpsam"
+                else:
+                    fallback_mt = str(model_names[0])
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    f"Cellpose v4 model '{raw_mt}' was not found; falling back to '{fallback_mt}'.",
+                )
+                pretrained_arg = fallback_mt
 
         if is_v4:
             return models_mod.CellposeModel(
@@ -154,11 +193,13 @@ class CellposeBackend(SegmentationBackend):
         diameter: Optional[float] = None,
         device: str = "cpu",
         expand_radius: int = 0,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, Optional[np.ndarray]]:
-        import gc
-        import inspect
+        """Segment nuclei and optional whole-cell cytoplasm using Cellpose.
 
+        - Supports v4/v3 APIs, local/custom weights, and MPS-to-CPU fallback
+        - Runs dual nuclear + whole-cell passes when a membrane channel is set
+        """
         import torch
         from cellpose import models
 
@@ -168,7 +209,22 @@ class CellposeBackend(SegmentationBackend):
         if image.ndim > 3:
             raise ValueError(f"Expected 2D or 3D image, got shape {image.shape}.")
 
-        model_type = str(kwargs.get("model_type") or "cpsam").strip()
+        sig = inspect.signature(models.CellposeModel.eval)
+        is_v4 = "channel_axis" in sig.parameters
+        model_names = getattr(models, "MODEL_NAMES", None)
+        if is_v4:
+            if model_names is None or "cpsam_v2" in model_names:
+                default_mt = "cpsam_v2"
+            elif "cpsam" in model_names:
+                default_mt = "cpsam"
+            elif len(model_names) > 0:
+                default_mt = str(model_names[0])
+            else:
+                default_mt = "cpsam_v2"
+        else:
+            default_mt = "cyto3"
+
+        model_type = str(kwargs.get("model_type") or default_mt).strip()
         flow_threshold = float(kwargs.get("flow_threshold", 0.4))
         cellprob_threshold = float(kwargs.get("cellprob_threshold", 0.0))
         raw_overlap = kwargs.get("tile_overlap", 0.1)
@@ -179,12 +235,15 @@ class CellposeBackend(SegmentationBackend):
         augment = bool(kwargs.get("augment", False))
         raw_niter = kwargs.get("niter", None)
         niter = int(raw_niter) if (raw_niter is not None and int(raw_niter) > 0) else None
+        raw_min_size = kwargs.get("min_size", 15)
+        min_size = 15 if raw_min_size is None else max(0, int(raw_min_size))
         max_size_fraction = float(kwargs.get("max_size_fraction", 0.4))
         batch_size = max(1, int(kwargs.get("batch_size", 8) or 8))
         raw_bsize = kwargs.get("bsize", None)
         bsize = int(raw_bsize) if (raw_bsize is not None and int(raw_bsize) > 0) else None
         stitch_threshold = float(kwargs.get("stitch_threshold", 0.0) or 0.0)
         cellpose_normalize = bool(kwargs.get("cellpose_normalize", True))
+        pre_normalize_clip = bool(kwargs.get("pre_normalize_clip", False))
         skip_nuclear = bool(kwargs.get("skip_nuclear", False))
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
         norm_pmin = kwargs.get("norm_pmin", 1.0)
@@ -200,8 +259,6 @@ class CellposeBackend(SegmentationBackend):
 
         torch_device, use_gpu, actual_device = _resolve_torch_device(torch, device)
 
-        sig = inspect.signature(models.CellposeModel.eval)
-        is_v4 = "channel_axis" in sig.parameters
         if image.ndim == 3:
             nuc_idx = max(0, min(int(nuclear_channel), image.shape[0] - 1))
             has_membrane = (
@@ -240,10 +297,16 @@ class CellposeBackend(SegmentationBackend):
             self._cached_cyto_type = model_type
             self._cached_device = actual_device
 
+        eff_pmin = norm_pmin if pre_normalize_clip else None
+        eff_pmax = norm_pmax if pre_normalize_clip else None
         mem_raw = np.asarray(image[mem_idx]) if (has_membrane and mem_idx is not None) else None
         nuc_raw = np.asarray(image[nuc_idx] if image.ndim == 3 else image)
         nuc_proc = self._preprocess_channel(
-            nuc_raw, gaussian_sigma=gaussian_sigma, norm_pmin=norm_pmin, norm_pmax=norm_pmax
+            nuc_raw,
+            gaussian_sigma=gaussian_sigma,
+            norm_pmin=eff_pmin,
+            norm_pmax=eff_pmax,
+            clip=True,
         )
 
         base_eval_kw: Dict[str, Any] = {
@@ -255,12 +318,34 @@ class CellposeBackend(SegmentationBackend):
             "resample": resample,
             "augment": augment,
             "niter": niter,
+            "min_size": min_size,
             "max_size_fraction": max_size_fraction,
             "bsize": bsize,
             "stitch_threshold": stitch_threshold,
             "normalize": cellpose_normalize,
         }
         base_eval_kw.update(extra_kw)
+
+        backbone_name = str(getattr(self._cached_model_cyto, "backbone", "") or "").lower()
+        mt_lower = model_type.lower()
+        is_cpsam_model = (
+            mt_lower.startswith("cpsam")
+            or backbone_name == "sam_vitl"
+            or (is_v4 and mt_lower in _LEGACY_V3_MODELS)
+        )
+        if is_cpsam_model and base_eval_kw.get("bsize") is not None:
+            try:
+                eff_bsize = int(base_eval_kw["bsize"])
+            except Exception:
+                eff_bsize = 256
+            if eff_bsize != 256:
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    f"Cellpose '{model_type}' requires bsize=256 (got {eff_bsize}); "
+                    f"clamping to 256.",
+                )
+                base_eval_kw["bsize"] = 256
 
         def _filter_eval_kw(model_obj: Any, raw_kw: Dict[str, Any]) -> Dict[str, Any]:
             eval_sig = inspect.signature(model_obj.eval)
@@ -327,8 +412,9 @@ class CellposeBackend(SegmentationBackend):
                 mem_proc = self._preprocess_channel(
                     mem_raw,
                     gaussian_sigma=gaussian_sigma,
-                    norm_pmin=norm_pmin,
-                    norm_pmax=norm_pmax,
+                    norm_pmin=eff_pmin,
+                    norm_pmax=eff_pmax,
+                    clip=True,
                 )
                 wc_img = np.stack([mem_proc, nuc_proc], axis=0 if is_v4 else -1)
                 wc_eval_kw = dict(base_eval_kw)

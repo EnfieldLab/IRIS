@@ -1,10 +1,7 @@
-"""
-CellSighter Paper Reproduction on Melanoma Lymph Node MIBI Dataset
-================================================================
-Reproduces CellSighter (Amitay et al., Nature Communications 2023,
-DOI: 10.1038/s41467-023-40066-7) on the official Mendeley Data benchmark
-"Multiplexed Images of Melanoma Lymph Node Metastases"
-(DOI: 10.17632/zcz8743fcv.2).
+"""CellSighter Paper Reproduction on Melanoma Lymph Node MIBI Dataset.
+
+- Reproduces CellSighter (Amitay et al., Nature Communications 2023) on Mendeley DOI ``10.17632/zcz8743fcv.2``.
+- Evaluates ResNet50 image-crop ensembles against held-out melanoma lymph node FOVs.
 """
 from __future__ import annotations
 
@@ -16,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -30,8 +27,18 @@ from iris_phenotyper.cellsighter.pipeline import (
 )
 from iris_phenotyper.evaluation import evaluate_predictions, format_benchmark_report
 
-DEFAULT_DATA_DIR = Path("/Users/wwu/Documents/IRIS_Benchmarks/cellsighter/data")
-DEFAULT_RESULTS_DIR = Path("/Users/wwu/Documents/IRIS_Benchmarks/cellsighter/results")
+
+def _default_benchmark_dir() -> Path:
+    """Resolve the CellSighter benchmark root via env var or sibling IRIS_Benchmarks."""
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "cellsighter"
+    return Path(__file__).resolve().parents[4] / "IRIS_Benchmarks" / "cellsighter"
+
+
+DEFAULT_BENCHMARK_DIR = _default_benchmark_dir()
+DEFAULT_DATA_DIR = DEFAULT_BENCHMARK_DIR / "data"
+DEFAULT_RESULTS_DIR = DEFAULT_BENCHMARK_DIR / "results"
 
 DEFAULT_TRAIN_FOVS: List[str] = [str(i) for i in range(1, 11)] + ["12"]
 DEFAULT_VAL_FOVS: List[str] = ["11"]
@@ -250,6 +257,7 @@ def run_melanoma_reproduction(
 
 
 def main() -> None:
+    """CLI entrypoint for reproducing CellSighter on the Melanoma MIBI dataset."""
     parser = argparse.ArgumentParser(
         description="Reproduce CellSighter on the Mendeley Melanoma MIBI benchmark."
     )

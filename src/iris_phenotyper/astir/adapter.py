@@ -1,6 +1,5 @@
-"""
-ASTIR Phenotyper Adapter
-========================
+"""ASTIR Phenotyper Adapter.
+
 Wraps ``ASTIRPipeline`` into the canonical ``PhenotyperMethodBase`` contract,
 returning standardized ``PhenotypingPredictionResult`` outputs.
 """
@@ -114,6 +113,33 @@ class ASTIRPhenotyper(PhenotyperMethodBase):
         engine: Literal["auto", "iris", "official"] = "auto",
         auto_refit: bool = True,
     ) -> None:
+        """Configure the ASTIR variational-inference phenotyper adapter.
+
+        Args:
+            marker_config: Path to marker YAML, mapping, or ``CellTypePanel``.
+            marker_panel: Optional ``MarkerPanel`` metadata defining channel roles.
+            max_epochs: Maximum variational-inference epochs.
+            learning_rate: Adam optimizer learning rate.
+            batch_size: Mini-batch size per VI optimization step.
+            delta_loss: Early-stopping relative ELBO convergence tolerance.
+            n_init: Number of random restarts evaluated before full optimization.
+            n_init_epochs: Training epochs run per initialization restart.
+            threshold: Minimum posterior probability required for type assignment.
+            assignment_type: Assignment rule (``"threshold"`` or ``"max"``).
+            arcsinh_cofactor: Cofactor used when ``arcsinh`` transform is applied.
+            apply_arcsinh: Whether to arcsinh-transform raw intensities (or ``"auto"``).
+            winsorize_percentiles: Optional lower/upper clipping percentiles.
+            intensity_stat: Intensity summary suffix when selecting feature columns.
+            batch_col: Optional metadata column used to build the batch design matrix.
+            create_design_mat: Whether to construct an indicator batch design matrix.
+            fit_states: Whether to fit ASTIR's cell-state factor model alongside types.
+            run_diagnostics: Whether to compute ASTIR diagnostics during pipeline runs.
+            random_seed: Seed for NumPy/PyTorch initialization and restarts.
+            dtype: Optional floating-point precision string (e.g., ``"float64"``).
+            device: Target compute device (``None`` for automatic selection).
+            engine: Execution backend (``"auto"``, ``"iris"``, or ``"official"``).
+            auto_refit: Whether ``predict()`` refits automatically on unseen inputs.
+        """
         self.marker_config = marker_config
         self.marker_panel = marker_panel
         self.max_epochs = int(max_epochs)
@@ -193,7 +219,19 @@ class ASTIRPhenotyper(PhenotyperMethodBase):
         design: Optional[Union[pd.DataFrame, np.ndarray]] = None,
         **kwargs: Any,
     ) -> "ASTIRPhenotyper":
-        """Fit ASTIR variational inference on single-cell expression features."""
+        """Fit ASTIR variational inference on single-cell expression features.
+
+        Args:
+            features: Single-cell DataFrame or ``AnnData`` expression container.
+            cell_type_panel: Optional ``CellTypePanel`` overriding ``self.marker_config``.
+            marker_config: Optional marker YAML path, dict, or ``CellTypePanel``.
+            marker_panel: Optional ``MarkerPanel`` overriding ``self.marker_panel``.
+            design: Optional explicit batch/covariate design matrix.
+            **kwargs: Optional hyperparameter overrides for this fit call.
+
+        Returns:
+            Fitted ``ASTIRPhenotyper`` instance.
+        """
         cfg = self._resolve_marker_config(
             cell_type_panel=cell_type_panel or kwargs.get("panel"),
             marker_config=marker_config or kwargs.get("marker_dict"),
@@ -274,7 +312,21 @@ class ASTIRPhenotyper(PhenotyperMethodBase):
         refit: Optional[bool] = None,
         **kwargs: Any,
     ) -> PhenotypingPredictionResult:
-        """Run ASTIR inference and return a validated ``PhenotypingPredictionResult``."""
+        """Run ASTIR inference and return a validated ``PhenotypingPredictionResult``.
+
+        Args:
+            features: Single-cell DataFrame or ``AnnData`` expression container.
+            cell_type_panel: Optional ``CellTypePanel`` if triggering a refit.
+            marker_config: Optional marker configuration if triggering a refit.
+            marker_panel: Optional ``MarkerPanel`` if triggering a refit.
+            threshold: Posterior probability cutoff for hard calling (defaults to ``self.threshold``).
+            assignment_type: Calling rule override (``"threshold"`` or ``"max"``).
+            refit: Explicitly force or forbid refitting prior to prediction.
+            **kwargs: Additional keyword arguments forwarded to ``fit()`` when refitting.
+
+        Returns:
+            Standardized ``PhenotypingPredictionResult`` with posterior probabilities.
+        """
         object_ids, cell_names = _extract_object_index_and_names(features)
         fp = _compute_dataset_fingerprint(features, object_ids)
 

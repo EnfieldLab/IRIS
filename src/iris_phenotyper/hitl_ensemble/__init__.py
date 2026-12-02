@@ -1,6 +1,5 @@
-"""
-HITL Ensemble Phenotyper Subpackage
-====================================
+"""HITL Ensemble Phenotyper Subpackage.
+
 Semi-automated 4-stage Human-in-the-Loop (HITL) ensemble phenotyping pipeline
 for multiplexed spatial proteomics in IRIS.
 """
@@ -9,7 +8,7 @@ from __future__ import annotations
 import os
 import sys
 
-if sys.platform == "darwin":
+if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -32,6 +31,7 @@ from .config import (
     CONFLICT_VIOLATION_THRESHOLD,
     COSINE_SIM_TOP_PERCENTILE,
     DEFAULT_EXCLUDED_FUNCTIONAL,
+    DEFAULT_MODEL_NAMES,
     DEFAULT_PROTEIN_MARKERS,
     EARLY_STOPPING_ROUNDS,
     EB_BG_DEADZONE_Z,
@@ -120,6 +120,7 @@ from .stage2_models import (
     compute_sample_weights_for_fit,
     cross_validate_with_resampling,
     encode_labels,
+    ensure_derived_features,
     extract_feature_importances,
     find_best_resampling,
     fit_with_strategy,
@@ -171,6 +172,7 @@ __all__ = [
     "CONFLICT_VIOLATION_THRESHOLD",
     "COSINE_SIM_TOP_PERCENTILE",
     "DEFAULT_EXCLUDED_FUNCTIONAL",
+    "DEFAULT_MODEL_NAMES",
     "DEFAULT_PROTEIN_MARKERS",
     "EARLY_STOPPING_ROUNDS",
     "EB_BG_DEADZONE_Z",
@@ -248,6 +250,7 @@ __all__ = [
     "cross_validate_with_resampling",
     "detect_available_markers",
     "encode_labels",
+    "ensure_derived_features",
     "evaluate_against_manual_gating",
     "evaluate_certainty_tiers",
     "evaluate_per_core_concordance",

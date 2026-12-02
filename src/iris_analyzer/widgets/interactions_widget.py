@@ -1,16 +1,16 @@
-"""
-IRIS Analyzer Pairwise Spatial Interaction Dock Widget & Figure Studio Dialog
-===========================================================================
-Interactive dock widget and multi-tab Figure Studio for spatial
-cell-cell interaction discovery, Napari canvas edge highlighting,
-cohort comparison, and Source Data export.
+"""IRIS Analyzer Pairwise Spatial Interaction Dock Widget and Figure Studio Dialog.
+
+- Asynchronous spatial graph + stratified permutation testing via Napari thread_worker
+- Global multi-sample canvas edge highlighting cap with Attraction (#FF6B6B) / Avoidance (#4DABF7) coloring
+- Synced phenotype node colors, RGBA luminance-aware heatmap text contrast, and wider network margins
+- Multi-tab Figure Studio built on TabbedPublicationStudioDialog with Source Data export
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 import pandas as pd
@@ -18,14 +18,12 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, FancyArrowPatch
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import Signal
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -37,10 +35,8 @@ from qtpy.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -52,24 +48,18 @@ from iris_analyzer.graph import (
     extract_pair_edges_yx,
 )
 from iris_analyzer.interactions import InteractionResult, run_pairwise_interactions
-from iris_common.engine.statistics import run_group_comparison
-from iris_common.logging import iris_log
-from iris_common.schema import (
-    CELL_TYPE_ALIASES,
-    COL_CELL_TYPE,
-    COL_SAMPLE,
-    find_sample_column,
+from iris_analyzer.widgets.density_widget import (
+    _layer_scale_and_translate,
+    build_styled_plot_config,
+    normalize_sample_key,
+    resolve_ctx_celltype_colors,
 )
+from iris_common.logging import iris_log
+from iris_common.schema import CELL_TYPE_ALIASES, COL_CELL_TYPE
 from iris_common.widgets.publication_studio import (
-    STUDIO_DARK_STYLESHEET,
     THEME_PRESETS,
     PlotStyleConfig,
-    PublicationStyleSidebar,
-    apply_plot_style,
-    copy_figure_to_clipboard,
-    draw_significance_brackets,
-    export_publication_figure,
-    export_source_data_excel,
+    TabbedPublicationStudioDialog,
     format_significance_label,
     resolve_category_colors,
 )
@@ -78,21 +68,10 @@ from iris_common.widgets.theme import (
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
-    configure_tab_widget,
+    configure_independent_window,
     create_section_card,
     style_section_header,
 )
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    try:
-        from matplotlib.backends.backend_qt5agg import (
-            NavigationToolbar2QT as NavigationToolbar,
-        )
-    except ImportError:
-        NavigationToolbar = None
-
 
 GRAPH_MODE_SPECS: Dict[str, Tuple[str, int]] = {
     "Voronoi-Delaunay 1-Hop": ("delaunay", 1),
@@ -103,17 +82,9 @@ GRAPH_MODE_SPECS: Dict[str, Tuple[str, int]] = {
     "Fixed Radius (\u00b5m)": ("radius", 1),
 }
 
-_COHORT_COL_CANDIDATES: Tuple[str, ...] = (
-    "group",
-    "Group",
-    "condition",
-    "Condition",
-    "cohort",
-    "Cohort",
-    "treatment",
-    "Treatment",
-    "phenotype_group",
-)
+ATTRACTION_EDGE_COLOR = "#FF6B6B"
+AVOIDANCE_EDGE_COLOR = "#4DABF7"
+NS_EDGE_COLOR = "#9AA4B2"
 
 
 def _resolve_cell_type_col_safe(df: Optional[pd.DataFrame], preferred: str) -> str:
@@ -143,43 +114,6 @@ def _extract_unique_types(df: Optional[pd.DataFrame], col: str) -> List[str]:
     return sorted({str(v) for v in vals if str(v)})
 
 
-def _infer_group_map(df: Optional[pd.DataFrame]) -> Dict[str, str]:
-    """Infer sample -> group mapping when *df* has a clear biological group column."""
-    if df is None or df.empty:
-        return {}
-    sample_col = find_sample_column(df)
-    if sample_col is None:
-        return {}
-    lower_map = {str(c).strip().lower(): str(c) for c in df.columns}
-    group_col: Optional[str] = None
-    for cand in _COHORT_COL_CANDIDATES:
-        if cand in df.columns:
-            group_col = cand
-            break
-        if cand.lower() in lower_map:
-            group_col = lower_map[cand.lower()]
-            break
-    if group_col is None or group_col == sample_col:
-        return {}
-
-    grouped = (
-        df[[sample_col, group_col]]
-        .dropna()
-        .assign(
-            _s=lambda d: d[sample_col].astype(str).str.strip(),
-            _g=lambda d: d[group_col].astype(str).str.strip(),
-        )
-    )
-    grouped = grouped[(grouped["_s"] != "") & (grouped["_g"] != "")]
-    if grouped.empty:
-        return {}
-
-    mapping: Dict[str, str] = {}
-    for s_name, sub in grouped.groupby("_s", sort=False):
-        mapping[str(s_name)] = str(sub["_g"].iloc[0])
-    return mapping if len(set(mapping.values())) >= 2 else {}
-
-
 def _cluster_order(matrix: pd.DataFrame, symmetric: bool) -> Tuple[List[str], List[str]]:
     """Compute Ward hierarchical leaf ordering for matrix rows and columns."""
     rows = list(matrix.index)
@@ -202,13 +136,22 @@ def _cluster_order(matrix: pd.DataFrame, symmetric: bool) -> Tuple[List[str], Li
         return rows, cols
 
 
-def _resolve_diverging_cmap(palette_name: str) -> str:
-    """Resolve a diverging Matplotlib colormap name from a PlotStyleConfig palette."""
+def _resolve_diverging_cmap(palette_name: str, cmap_override: str = "Auto") -> str:
+    """Resolve a diverging Matplotlib colormap name from style config overrides."""
+    if cmap_override and cmap_override != "Auto" and cmap_override in plt.colormaps():
+        return cmap_override
     if palette_name in ("RdBu_r", "coolwarm"):
         return palette_name
     if palette_name in ("viridis", "Viridis"):
         return "viridis"
     return "RdBu_r"
+
+
+def _contrast_text_color(value: float, cmap_obj: Any, norm: Any) -> str:
+    """Choose dark or light text color from the mapped RGBA luminance of *value*."""
+    r, g, b, _ = cmap_obj(norm(value))
+    lum = 0.2126 * float(r) + 0.7152 * float(g) + 0.0722 * float(b)
+    return "#111111" if lum > 0.55 else "#FFFFFF"
 
 
 def _style_colorbar(cbar: Any, config: PlotStyleConfig, label: str = "") -> None:
@@ -235,188 +178,103 @@ def _style_colorbar(cbar: Any, config: PlotStyleConfig, label: str = "") -> None
         cbar.outline.set_linewidth(max(0.5, float(config.spine_linewidth)))
 
 
-class _CohortGroupDialog(QDialog):
-    """Independent dialog for assigning biological cohort groups to samples."""
+class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
+    """Multi-tab Figure Studio for pairwise spatial interaction results.
 
-    def __init__(
-        self,
-        samples: Sequence[str],
-        group_map: Dict[str, str],
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Assign Sample Cohort Groups")
-        self.resize(440, 360)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-
-        self._samples = list(samples)
-        self._group_map = dict(group_map)
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-
-        hint = QLabel(
-            "Assign each biological sample/FOV to a group (e.g., Control, Treated) "
-            "for sample-level cohort interaction testing."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        self.table = QTableWidget(len(self._samples), 2)
-        self.table.setHorizontalHeaderLabels(["Sample", "Group"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-
-        for idx, s_name in enumerate(self._samples):
-            s_item = QTableWidgetItem(s_name)
-            s_item.setFlags(s_item.flags() & ~Qt.ItemIsEditable)
-            self.table.setItem(idx, 0, s_item)
-
-            g_item = QTableWidgetItem(self._group_map.get(s_name, "Group_A"))
-            self.table.setItem(idx, 1, g_item)
-
-        layout.addWidget(self.table, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        btn_apply = QPushButton("Apply Groups")
-        btn_apply.clicked.connect(self.accept)
-        btn_row.addWidget(btn_cancel)
-        btn_row.addWidget(btn_apply)
-        layout.addLayout(btn_row)
-
-    def get_group_map(self) -> Dict[str, str]:
-        """Read edited sample -> group mapping from the table."""
-        out: Dict[str, str] = {}
-        for row_idx in range(self.table.rowCount()):
-            s_item = self.table.item(row_idx, 0)
-            g_item = self.table.item(row_idx, 1)
-            if s_item is None:
-                continue
-            s_name = s_item.text().strip()
-            g_name = g_item.text().strip() if g_item is not None else ""
-            if s_name and g_name:
-                out[s_name] = g_name
-        return out
-
-
-class PairwiseInteractionStudioDialog(QDialog):
-    """Multi-tab Figure Studio for pairwise spatial interaction results."""
+    - Tab 0: Clustered Z-Score / Log2FC Heatmap (luminance-aware cell text contrast)
+    - Tab 1: Significance Bubble Matrix (-log10 q vs effect size)
+    - Tab 2: Spatial Interaction Network (synced node colors, wide margin_x=0.85, external legend >=12 types)
+    - Tab 3: Searchable and class-filterable Pairwise Table
+    """
 
     def __init__(
         self,
         result: InteractionResult,
         style_config: Optional[PlotStyleConfig] = None,
+        *,
+        config: Optional[PlotStyleConfig] = None,
+        ctx: Any = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Pairwise Interactions \u2014 Figure Studio")
-        self.resize(1340, 840)
-        self.setMinimumSize(960, 600)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
-
-        self.result = result
-        self.config: PlotStyleConfig = (
-            style_config.copy()
-            if style_config is not None
-            else PlotStyleConfig(
-                theme="IRIS Dark",
-                palette_name="RdBu_r",
-                tick_rotation=45,
-                width_mm=183.0,
-                height_mm=130.0,
-                dpi=300,
-            )
+        self._ctx: Any = ctx
+        base_cfg = config if config is not None else style_config
+        styled_cfg = build_styled_plot_config(
+            ctx,
+            result.cell_types,
+            config=base_cfg,
+            theme="IRIS Dark",
+            palette_name="RdBu_r",
+            width_mm=183.0,
+            height_mm=130.0,
+            dpi=300,
         )
-        self._tab_figures: Dict[int, Figure] = {}
-        self._tab_canvases: Dict[int, FigureCanvas] = {}
-        self._cohort_stats_cache: Optional[pd.DataFrame] = None
+        super().__init__(
+            "Pairwise Interactions \u2014 Figure Studio",
+            categories=result.cell_types,
+            config=styled_cfg,
+            log_submodule="Interactions",
+            parent=parent,
+        )
+        configure_independent_window(self)
+        self.result: InteractionResult = result
 
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-        self._build_ui()
-        self._populate_controls()
-        self._populate_pairwise_table()
-        self.tabs.currentChanged.connect(self._on_tab_changed)
-        self.render_active_tab()
-
-    def _build_ui(self) -> None:
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 10, 10, 10)
-        main_layout.setSpacing(6)
-
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.tabs = QTabWidget()
-        configure_tab_widget(self.tabs)
-
-        # Tab 0: Clustered Z-Score / Log2FC Heatmap
-        tab0 = QWidget()
-        t0_layout = QVBoxLayout(tab0)
-        t0_layout.setContentsMargins(6, 6, 6, 6)
-        t0_layout.setSpacing(6)
-        t0_bar = QHBoxLayout()
+        tab0_hdr = QWidget()
+        t0_bar = QHBoxLayout(tab0_hdr)
+        t0_bar.setContentsMargins(0, 0, 0, 0)
         t0_bar.addWidget(QLabel("Metric:"))
         self.combo_heatmap_metric = QComboBox()
         self.combo_heatmap_metric.addItems(["Z-Score", "Log2 Fold Change"])
-        self.combo_heatmap_metric.currentIndexChanged.connect(self.render_active_tab)
+        self.combo_heatmap_metric.currentIndexChanged.connect(lambda _: self._render_tab_index(0))
         t0_bar.addWidget(self.combo_heatmap_metric)
 
         self.chk_heatmap_cluster = QCheckBox("Hierarchical Clustering")
         self.chk_heatmap_cluster.setChecked(True)
-        self.chk_heatmap_cluster.toggled.connect(self.render_active_tab)
+        self.chk_heatmap_cluster.toggled.connect(lambda _: self._render_tab_index(0))
         t0_bar.addWidget(self.chk_heatmap_cluster)
 
         self.chk_heatmap_stars = QCheckBox("Show Significance (*)")
         self.chk_heatmap_stars.setChecked(True)
-        self.chk_heatmap_stars.toggled.connect(self.render_active_tab)
+        self.chk_heatmap_stars.toggled.connect(lambda _: self._render_tab_index(0))
         t0_bar.addWidget(self.chk_heatmap_stars)
         t0_bar.addStretch(1)
-        t0_layout.addLayout(t0_bar)
-        self._attach_plot_canvas(tab0, t0_layout, tab_idx=0)
-        self.tabs.addTab(tab0, "Clustered Z-Score / Log2FC Heatmap")
+        self.add_plot_tab(
+            "Clustered Z-Score / Log2FC Heatmap",
+            self._render_heatmap_tab,
+            header_widget=tab0_hdr,
+        )
 
-        # Tab 1: Significance Bubble Matrix
-        tab1 = QWidget()
-        t1_layout = QVBoxLayout(tab1)
-        t1_layout.setContentsMargins(6, 6, 6, 6)
-        t1_layout.setSpacing(6)
-        t1_bar = QHBoxLayout()
+        tab1_hdr = QWidget()
+        t1_bar = QHBoxLayout(tab1_hdr)
+        t1_bar.setContentsMargins(0, 0, 0, 0)
         t1_bar.addWidget(QLabel("Color Metric:"))
         self.combo_bubble_metric = QComboBox()
         self.combo_bubble_metric.addItems(["Z-Score", "Log2 Fold Change"])
-        self.combo_bubble_metric.currentIndexChanged.connect(self.render_active_tab)
+        self.combo_bubble_metric.currentIndexChanged.connect(lambda _: self._render_tab_index(1))
         t1_bar.addWidget(self.combo_bubble_metric)
 
         self.chk_bubble_cluster = QCheckBox("Match Clustered Order")
         self.chk_bubble_cluster.setChecked(True)
-        self.chk_bubble_cluster.toggled.connect(self.render_active_tab)
+        self.chk_bubble_cluster.toggled.connect(lambda _: self._render_tab_index(1))
         t1_bar.addWidget(self.chk_bubble_cluster)
         t1_bar.addStretch(1)
-        t1_layout.addLayout(t1_bar)
-        self._attach_plot_canvas(tab1, t1_layout, tab_idx=1)
-        self.tabs.addTab(tab1, "Significance Bubble Matrix")
+        self.add_plot_tab(
+            "Significance Bubble Matrix",
+            self._render_bubble_tab,
+            header_widget=tab1_hdr,
+        )
 
-        # Tab 2: Spatial Interaction Network
-        tab2 = QWidget()
-        t2_layout = QVBoxLayout(tab2)
-        t2_layout.setContentsMargins(6, 6, 6, 6)
-        t2_layout.setSpacing(6)
-        t2_bar = QHBoxLayout()
+        tab2_hdr = QWidget()
+        t2_bar = QHBoxLayout(tab2_hdr)
+        t2_bar.setContentsMargins(0, 0, 0, 0)
         t2_bar.addWidget(QLabel("Layout:"))
         self.combo_network_layout = QComboBox()
         self.combo_network_layout.addItems(["Circular", "Spring"])
-        self.combo_network_layout.currentIndexChanged.connect(self.render_active_tab)
+        self.combo_network_layout.currentIndexChanged.connect(lambda _: self._render_tab_index(2))
         t2_bar.addWidget(self.combo_network_layout)
 
         self.chk_show_ns_edges = QCheckBox("Show Non-Significant Edges")
         self.chk_show_ns_edges.setChecked(False)
-        self.chk_show_ns_edges.toggled.connect(self.render_active_tab)
+        self.chk_show_ns_edges.toggled.connect(lambda _: self._render_tab_index(2))
         t2_bar.addWidget(self.chk_show_ns_edges)
 
         t2_bar.addWidget(QLabel("Edge Width Scale:"))
@@ -424,180 +282,77 @@ class PairwiseInteractionStudioDialog(QDialog):
         self.spin_edge_scale.setRange(0.5, 4.0)
         self.spin_edge_scale.setSingleStep(0.25)
         self.spin_edge_scale.setValue(1.5)
-        self.spin_edge_scale.valueChanged.connect(self.render_active_tab)
+        self.spin_edge_scale.valueChanged.connect(lambda _: self._render_tab_index(2))
         t2_bar.addWidget(self.spin_edge_scale)
         t2_bar.addStretch(1)
-        t2_layout.addLayout(t2_bar)
-        self._attach_plot_canvas(tab2, t2_layout, tab_idx=2)
-        self.tabs.addTab(tab2, "Spatial Interaction Network")
+        self.add_plot_tab(
+            "Spatial Interaction Network",
+            self._render_network_tab,
+            header_widget=tab2_hdr,
+        )
 
-        # Tab 3: Cohort Comparison & Stats
-        tab3 = QWidget()
-        t3_layout = QVBoxLayout(tab3)
+        tab3_widget = QWidget()
+        t3_layout = QVBoxLayout(tab3_widget)
         t3_layout.setContentsMargins(6, 6, 6, 6)
         t3_layout.setSpacing(6)
         t3_bar = QHBoxLayout()
-        t3_bar.addWidget(QLabel("Pair:"))
-        self.combo_cohort_pair = QComboBox()
-        self.combo_cohort_pair.currentIndexChanged.connect(self.render_active_tab)
-        t3_bar.addWidget(self.combo_cohort_pair, 1)
-
-        t3_bar.addWidget(QLabel("Metric:"))
-        self.combo_cohort_metric = QComboBox()
-        self.combo_cohort_metric.addItems(["z_score", "log2_fc"])
-        self.combo_cohort_metric.currentIndexChanged.connect(self.render_active_tab)
-        t3_bar.addWidget(self.combo_cohort_metric)
-
-        t3_bar.addWidget(QLabel("Test:"))
-        self.combo_cohort_test = QComboBox()
-        self.combo_cohort_test.addItems(
-            ["mann_whitney", "welch_t", "student_t", "kruskal", "anova_oneway"]
-        )
-        self.combo_cohort_test.currentIndexChanged.connect(self.render_active_tab)
-        t3_bar.addWidget(self.combo_cohort_test)
-        t3_layout.addLayout(t3_bar)
-        self._attach_plot_canvas(tab3, t3_layout, tab_idx=3)
-        self.tabs.addTab(tab3, "Cohort Comparison & Stats")
-
-        # Tab 4: Pairwise Table
-        tab4 = QWidget()
-        t4_layout = QVBoxLayout(tab4)
-        t4_layout.setContentsMargins(6, 6, 6, 6)
-        t4_layout.setSpacing(6)
-        t4_bar = QHBoxLayout()
-        t4_bar.addWidget(QLabel("Filter:"))
+        t3_bar.addWidget(QLabel("Filter:"))
         self.edit_table_search = QLineEdit()
         self.edit_table_search.setPlaceholderText("Filter source or target cell type...")
         self.edit_table_search.textChanged.connect(self._populate_pairwise_table)
-        t4_bar.addWidget(self.edit_table_search, 1)
+        t3_bar.addWidget(self.edit_table_search, 1)
 
-        t4_bar.addWidget(QLabel("Class:"))
+        t3_bar.addWidget(QLabel("Class:"))
         self.combo_table_class = QComboBox()
         self.combo_table_class.addItems(
             ["All", "Attraction", "Avoidance", "Non-significant"]
         )
         self.combo_table_class.currentIndexChanged.connect(self._populate_pairwise_table)
-        t4_bar.addWidget(self.combo_table_class)
-        t4_layout.addLayout(t4_bar)
+        t3_bar.addWidget(self.combo_table_class)
+        t3_layout.addLayout(t3_bar)
 
         self.pairwise_table = QTableWidget(0, 0)
         self.pairwise_table.setAlternatingRowColors(True)
         self.pairwise_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        t4_layout.addWidget(self.pairwise_table, 1)
-        self.tabs.addTab(tab4, "Pairwise Table")
+        t3_layout.addWidget(self.pairwise_table, 1)
+        self.add_table_tab("Pairwise Table", tab3_widget)
 
-        left_pane = QWidget()
-        left_layout = QVBoxLayout(left_pane)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(4)
-        left_layout.addWidget(self.tabs, 1)
-
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #9AA4B2; font-size: 11px; padding: 2px 4px;")
-        left_layout.addWidget(self.lbl_status)
-
-        self.splitter.addWidget(left_pane)
-
-        self.sidebar = PublicationStyleSidebar(
-            config=self.config,
-            categories=self.result.cell_types,
-            parent=self,
-        )
-        self.sidebar.setMinimumWidth(310)
-        self.sidebar.styleChanged.connect(self._on_style_changed)
-        self.sidebar.copyClipboardRequested.connect(self.copy_to_clipboard)
-        self.sidebar.exportFigureRequested.connect(self.export_figure)
-        self.sidebar.exportSourceDataRequested.connect(self.export_source_data)
-
-        self.splitter.addWidget(self.sidebar)
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 1)
-        main_layout.addWidget(self.splitter, 1)
-
-    def _attach_plot_canvas(
-        self,
-        container: QWidget,
-        layout: QVBoxLayout,
-        tab_idx: int,
-    ) -> None:
-        fig = Figure(figsize=self.config.size_inches, dpi=100)
-        preset = THEME_PRESETS.get(self.config.theme, THEME_PRESETS["IRIS Dark"])
-        fig.patch.set_facecolor(preset["figure_facecolor"])
-        canvas = FigureCanvas(fig)
-        canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-        if NavigationToolbar is not None:
-            toolbar = NavigationToolbar(canvas, container)
-            toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
-                "spacing: 4px; padding: 2px; } "
-                "QToolButton { background-color: transparent; border: 1px solid transparent; "
-                "border-radius: 3px; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
-            )
-            layout.addWidget(toolbar)
-
-        layout.addWidget(canvas, 1)
-        self._tab_figures[tab_idx] = fig
-        self._tab_canvases[tab_idx] = canvas
-
-    def _populate_controls(self) -> None:
-        self.combo_cohort_pair.blockSignals(True)
-        self.combo_cohort_pair.clear()
-        cts = self.result.cell_types
-        is_sym = bool(self.result.metadata.get("symmetric", True))
-        for i, src in enumerate(cts):
-            start_j = i if is_sym else 0
-            for j in range(start_j, len(cts)):
-                tgt = cts[j]
-                sep = " <-> " if is_sym else " -> "
-                self.combo_cohort_pair.addItem(f"{src}{sep}{tgt}", (src, tgt))
-        self.combo_cohort_pair.blockSignals(False)
-
-        stat_test = str(self.result.metadata.get("stat_test", "mann_whitney"))
-        idx_t = self.combo_cohort_test.findText(stat_test)
-        if idx_t >= 0:
-            self.combo_cohort_test.blockSignals(True)
-            self.combo_cohort_test.setCurrentIndex(idx_t)
-            self.combo_cohort_test.blockSignals(False)
-
-    def update_result(self, result: InteractionResult) -> None:
-        """Replace the active InteractionResult and refresh all views."""
-        self.result = result
-        self._cohort_stats_cache = None
-        self.sidebar.set_categories(result.cell_types)
-        self._populate_controls()
-        self._populate_pairwise_table()
-        self.render_active_tab()
+        self.update_result(result)
 
     def current_figure(self) -> Figure:
-        """Return the active Matplotlib Figure (falling back to Tab 0 on table tab)."""
-        idx = self.tabs.currentIndex()
-        return self._tab_figures.get(idx, self._tab_figures[0])
+        """Compatibility alias returning the active tab Matplotlib Figure."""
+        return self.active_figure()
 
-    def _on_tab_changed(self, _idx: int) -> None:
-        self.render_active_tab()
+    def update_result(self, result: InteractionResult, *, ctx: Any = None) -> None:
+        """Replace the active InteractionResult and refresh all views and payload."""
+        if ctx is not None:
+            self._ctx = ctx
+        self.result = result
 
-    def _on_style_changed(self, new_config: PlotStyleConfig) -> None:
-        self.config = new_config.copy()
-        self.render_active_tab()
+        ctx_colors = resolve_ctx_celltype_colors(self._ctx, result.cell_types)
+        if ctx_colors:
+            merged = dict(ctx_colors)
+            merged.update(self.config.custom_colors)
+            self.config.custom_colors = merged
 
-    def render_active_tab(self) -> None:
-        """Render the currently selected plot tab with current styling."""
-        idx = self.tabs.currentIndex()
-        if idx == 0:
-            self._render_heatmap_tab(self._tab_figures[0], self.config)
-            self._draw_canvas(0)
-        elif idx == 1:
-            self._render_bubble_tab(self._tab_figures[1], self.config)
-            self._draw_canvas(1)
-        elif idx == 2:
-            self._render_network_tab(self._tab_figures[2], self.config)
-            self._draw_canvas(2)
-        elif idx == 3:
-            self._render_cohort_tab(self._tab_figures[3], self.config)
-            self._draw_canvas(3)
+        self._populate_pairwise_table()
+        replicates = (
+            result.replicates_df
+            if not result.replicates_df.empty
+            else None
+        )
+        self.set_export_payload(
+            summary_df=result.pairwise_df,
+            replicates_df=replicates,
+            stats_df=None,
+            metadata=result.metadata,
+            categories=result.cell_types,
+        )
+        self.render_all_tabs()
 
+    def render_all_tabs(self) -> None:
+        """Render all plot tabs and update footer status with graph counts."""
+        super().render_all_tabs()
         self.lbl_status.setText(
             f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm | "
             f"{self.config.dpi} DPI | Theme: {self.config.theme} | "
@@ -606,26 +361,34 @@ class PairwiseInteractionStudioDialog(QDialog):
             f"Edges: {self.result.graph_result.edge_count}"
         )
 
-    def _draw_canvas(self, tab_idx: int) -> None:
-        fig = self._tab_figures[tab_idx]
-        try:
-            fig.tight_layout()
-        except Exception:
-            pass
-        self._tab_canvases[tab_idx].draw_idle()
+    def _render_tab_index(self, idx: int) -> None:
+        super()._render_tab_index(idx)
+        if idx == 2:
+            info = self._plot_tabs.get(idx)
+            if info is not None:
+                fig: Figure = info["figure"]
+                for ax in fig.axes:
+                    ax.grid(False)
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    for sp_name in ("bottom", "left", "top", "right"):
+                        if sp_name in ax.spines:
+                            ax.spines[sp_name].set_visible(False)
+                info["canvas"].draw_idle()
 
-    def _render_heatmap_tab(self, fig: Figure, config: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_heatmap_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
         ax = fig.add_subplot(111)
-
         use_z = self.combo_heatmap_metric.currentText() == "Z-Score"
         mat = self.result.z_matrix if use_z else self.result.log2fc_matrix
         if mat.empty:
             ax.text(0.5, 0.5, "No interaction matrix available.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
-            apply_plot_style(fig, [ax], config)
-            return
+            return [ax]
 
         is_sym = bool(self.result.metadata.get("symmetric", True))
         if self.chk_heatmap_cluster.isChecked():
@@ -643,13 +406,19 @@ class PairwiseInteractionStudioDialog(QDialog):
         if vmax <= 1e-9:
             vmax = 1.0
 
-        cmap_name = _resolve_diverging_cmap(config.palette_name)
+        cmap_name = _resolve_diverging_cmap(
+            config.palette_name,
+            getattr(config, "cmap_name", "Auto"),
+        )
+        cmap_obj = plt.get_cmap(cmap_name)
         norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
-        im = ax.imshow(vals, cmap=cmap_name, norm=norm, aspect="equal")
+        im = ax.imshow(vals, cmap=cmap_obj, norm=norm, aspect="equal")
 
         n_r, n_c = vals.shape
+        rot = config.tick_rotation if config.tick_rotation is not None else 45
+        ha = "right" if rot and 0 < int(rot) < 90 else "center"
         ax.set_xticks(np.arange(n_c))
-        ax.set_xticklabels(col_order)
+        ax.set_xticklabels(col_order, rotation=int(rot), ha=ha)
         ax.set_yticks(np.arange(n_r))
         ax.set_yticklabels(row_order)
 
@@ -665,7 +434,7 @@ class PairwiseInteractionStudioDialog(QDialog):
                         stars = format_significance_label(qv, qv, mode="stars")
                         if stars != "ns":
                             v_cell = float(vals[r_i, c_j])
-                            txt_c = "white" if abs(v_cell) > 0.55 * vmax else "black"
+                            txt_c = _contrast_text_color(v_cell, cmap_obj, norm)
                             ax.text(
                                 c_j,
                                 r_i,
@@ -690,25 +459,26 @@ class PairwiseInteractionStudioDialog(QDialog):
             ax.set_ylabel("Source Cell Type")
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        apply_plot_style(fig, [ax], config)
         _style_colorbar(
             cbar,
             config,
             label="Interaction Z-Score" if use_z else "Log2 Fold Change",
         )
+        return [ax]
 
-    def _render_bubble_tab(self, fig: Figure, config: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_bubble_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
         ax = fig.add_subplot(111)
-
         use_z = self.combo_bubble_metric.currentText() == "Z-Score"
         mat = self.result.z_matrix if use_z else self.result.log2fc_matrix
         if mat.empty:
             ax.text(0.5, 0.5, "No interaction data available.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
-            apply_plot_style(fig, [ax], config)
-            return
+            return [ax]
 
         is_sym = bool(self.result.metadata.get("symmetric", True))
         if self.chk_bubble_cluster.isChecked():
@@ -735,7 +505,10 @@ class PairwiseInteractionStudioDialog(QDialog):
         if vmax <= 1e-9:
             vmax = 1.0
 
-        cmap_name = _resolve_diverging_cmap(config.palette_name)
+        cmap_name = _resolve_diverging_cmap(
+            config.palette_name,
+            getattr(config, "cmap_name", "Auto"),
+        )
         norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
 
         preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
@@ -759,10 +532,12 @@ class PairwiseInteractionStudioDialog(QDialog):
             alpha=0.92,
         )
 
+        rot = config.tick_rotation if config.tick_rotation is not None else 45
+        ha = "right" if rot and 0 < int(rot) < 90 else "center"
         ax.set_xlim(-0.6, n_c - 0.4)
         ax.set_ylim(n_r - 0.4, -0.6)
         ax.set_xticks(np.arange(n_c))
-        ax.set_xticklabels(col_order)
+        ax.set_xticklabels(col_order, rotation=int(rot), ha=ha)
         ax.set_yticks(np.arange(n_r))
         ax.set_yticklabels(row_order)
 
@@ -791,31 +566,32 @@ class PairwiseInteractionStudioDialog(QDialog):
                 )
             )
         cbar = fig.colorbar(sc, ax=ax, fraction=0.046, pad=0.04)
-        ax.legend(
-            handles=leg_handles,
-            title="-log10(q)",
-            bbox_to_anchor=(1.26, 1.0),
-            loc="upper left",
-            borderaxespad=0.0,
-        )
-        apply_plot_style(fig, [ax], config)
         _style_colorbar(
             cbar,
             config,
             label="Interaction Z-Score" if use_z else "Log2 Fold Change",
         )
+        ax.legend(
+            handles=leg_handles,
+            title="-log10(q)",
+            bbox_to_anchor=(1.24, 1.0),
+            loc="upper left",
+            borderaxespad=0.0,
+        )
+        return [ax]
 
-    def _render_network_tab(self, fig: Figure, config: PlotStyleConfig) -> None:
-        fig.clear()
+    def _render_network_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
         ax = fig.add_subplot(111)
-
         cts = self.result.cell_types
         if not cts:
             ax.text(0.5, 0.5, "No cell types to display.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
-            apply_plot_style(fig, [ax], config)
-            return
+            return [ax]
 
         is_sym = bool(self.result.metadata.get("symmetric", True))
         graph = nx.Graph() if is_sym else nx.DiGraph()
@@ -870,9 +646,9 @@ class PairwiseInteractionStudioDialog(QDialog):
             node_palette_cfg.palette_name = "Vibrant"
         node_colors = resolve_category_colors(cts, node_palette_cfg)
 
-        attr_color = "#E64B35"
-        avoid_color = "#3C78D8"
-        ns_color = "#777777"
+        attr_color = ATTRACTION_EDGE_COLOR
+        avoid_color = AVOIDANCE_EDGE_COLOR
+        ns_color = NS_EDGE_COLOR
 
         for edge in edges_to_draw:
             p0 = pos[edge["src"]]
@@ -945,14 +721,17 @@ class PairwiseInteractionStudioDialog(QDialog):
 
         cx = float(np.mean(xs)) if xs else 0.0
         cy = float(np.mean(ys)) if ys else 0.0
+        use_external_legend = len(cts) >= 12
+
         for ct in cts:
             disp = config.custom_labels.get(ct, ct)
             px, py = float(pos[ct][0]), float(pos[ct][1])
             dx, dy = px - cx, py - cy
             norm_d = float(np.hypot(dx, dy))
             if norm_d > 1e-6:
-                ox = px + (dx / norm_d) * 0.22
-                oy = py + (dy / norm_d) * 0.22
+                offset_r = 0.24 if use_external_legend else 0.22
+                ox = px + (dx / norm_d) * offset_r
+                oy = py + (dy / norm_d) * offset_r
                 ha = "left" if dx > 0.25 else ("right" if dx < -0.25 else "center")
                 va = "bottom" if dy > 0.2 else ("top" if dy < -0.2 else "center")
             else:
@@ -963,16 +742,17 @@ class PairwiseInteractionStudioDialog(QDialog):
                 disp,
                 ha=ha,
                 va=va,
-                fontsize=float(config.tick_size),
+                fontsize=max(7.0, float(config.tick_size) - (1.0 if use_external_legend else 0.0)),
                 fontfamily=config.font_family,
                 fontweight="bold",
                 color=preset["text_color"],
                 zorder=5,
             )
 
-        margin = 0.52
-        x_min, x_max = (min(xs) - margin, max(xs) + margin) if xs else (-1.0, 1.0)
-        y_min, y_max = (min(ys) - margin, max(ys) + margin) if ys else (-1.0, 1.0)
+        margin_x = 0.85
+        margin_y = 0.55
+        x_min, x_max = (min(xs) - margin_x, max(xs) + margin_x) if xs else (-1.0, 1.0)
+        y_min, y_max = (min(ys) - margin_y, max(ys) + margin_y) if ys else (-1.0, 1.0)
         ax.set_xlim(x_min, x_max)
         ax.set_ylim(y_min, y_max)
         ax.set_aspect("equal", adjustable="box")
@@ -985,158 +765,40 @@ class PairwiseInteractionStudioDialog(QDialog):
             handles.append(
                 Line2D([0], [0], color=ns_color, lw=1.2, ls=":", label="Non-significant")
             )
-        ax.legend(handles=handles, loc="upper right")
+        if use_external_legend:
+            for ct in cts:
+                disp = config.custom_labels.get(ct, ct)
+                handles.append(
+                    Line2D(
+                        [0],
+                        [0],
+                        marker="o",
+                        color="none",
+                        markerfacecolor=node_colors[ct],
+                        markeredgecolor=preset["text_color"],
+                        markersize=7.5,
+                        label=disp,
+                    )
+                )
+            ax.legend(
+                handles=handles,
+                bbox_to_anchor=(1.02, 1.0),
+                loc="upper left",
+                borderaxespad=0.0,
+                frameon=True,
+                ncol=1,
+            )
+        else:
+            ax.legend(handles=handles, loc="upper right", frameon=True)
 
         if not config.title:
             ax.set_title("Spatial Cell-Type Interaction Network")
-        apply_plot_style(fig, [ax], config)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp_name in ("bottom", "left", "top", "right"):
             if sp_name in ax.spines:
                 ax.spines[sp_name].set_visible(False)
-
-    def _compute_pair_cohort_stats(
-        self,
-        src: str,
-        tgt: str,
-        metric: str,
-        stat_test: str,
-    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """Return ``(pair_replicates_df, pair_stats_df)`` for Cohort Comparison tab."""
-        rep = self.result.replicates_df
-        if rep.empty:
-            return pd.DataFrame(), pd.DataFrame()
-
-        sub = rep[(rep["source_type"] == src) & (rep["target_type"] == tgt)].copy()
-        if sub.empty:
-            return sub, pd.DataFrame()
-
-        mapped = sub[sub["group"] != "Unassigned"].copy()
-        if mapped.empty:
-            mapped = sub.copy()
-
-        mapped[metric] = pd.to_numeric(mapped[metric], errors="coerce")
-        mapped = mapped.dropna(subset=[metric])
-        if mapped.empty:
-            return mapped, pd.DataFrame()
-
-        groups = sorted({str(g) for g in mapped["group"].unique()})
-        if len(groups) < 2:
-            return mapped, pd.DataFrame()
-
-        sample_col = str(self.result.metadata.get("sample_col", COL_SAMPLE))
-        p_adj = str(self.result.metadata.get("p_adjust", "fdr_bh"))
-        fdr_thr = float(self.result.metadata.get("fdr_threshold", 0.05))
-        comp = run_group_comparison(
-            mapped,
-            value_col=metric,
-            group_col="group",
-            sample_col=sample_col,
-            aggregate_by_sample=True,
-            test=stat_test,
-            correction=p_adj,
-            alpha=fdr_thr,
-        )
-        return mapped, comp.to_dataframe()
-
-    def _render_cohort_tab(self, fig: Figure, config: PlotStyleConfig) -> None:
-        fig.clear()
-        ax = fig.add_subplot(111)
-
-        pair_data = self.combo_cohort_pair.currentData()
-        if pair_data is None:
-            ax.text(0.5, 0.5, "No cell-type pairs available.", ha="center", va="center")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            apply_plot_style(fig, [ax], config)
-            return
-
-        src, tgt = pair_data
-        metric = self.combo_cohort_metric.currentText()
-        stat_test = self.combo_cohort_test.currentText()
-        pair_df, stats_df = self._compute_pair_cohort_stats(src, tgt, metric, stat_test)
-        self._cohort_stats_cache = stats_df
-
-        if pair_df.empty:
-            ax.text(
-                0.5,
-                0.5,
-                f"No sample-level values available for {src} <-> {tgt}.",
-                ha="center",
-                va="center",
-            )
-            ax.set_xticks([])
-            ax.set_yticks([])
-            apply_plot_style(fig, [ax], config)
-            return
-
-        groups = sorted({str(g) for g in pair_df["group"].unique()})
-        group_arrays = [
-            pair_df.loc[pair_df["group"] == g, metric].to_numpy(dtype=np.float64)
-            for g in groups
-        ]
-
-        cat_cfg = config.copy()
-        if cat_cfg.palette_name in ("RdBu_r", "coolwarm", "Viridis", "viridis"):
-            cat_cfg.palette_name = "Vibrant"
-        group_colors = resolve_category_colors(groups, cat_cfg)
-        preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
-
-        positions = np.arange(len(groups), dtype=np.float64)
-        bp = ax.boxplot(
-            group_arrays,
-            positions=positions,
-            widths=0.45,
-            patch_artist=True,
-            showfliers=False,
-        )
-        for idx_g, box in enumerate(bp["boxes"]):
-            col = group_colors[groups[idx_g]]
-            box.set_facecolor(mcolors.to_rgba(col, alpha=0.35))
-            box.set_edgecolor(col)
-            box.set_linewidth(1.5)
-        for med in bp["medians"]:
-            med.set_color(preset["text_color"])
-            med.set_linewidth(1.8)
-        for whisk in bp["whiskers"]:
-            whisk.set_color(preset["tick_color"])
-        for cap in bp["caps"]:
-            cap.set_color(preset["tick_color"])
-
-        rng = np.random.default_rng(0)
-        y_maxes: Dict[str, float] = {}
-        for idx_g, g in enumerate(groups):
-            vals = group_arrays[idx_g]
-            jitter = rng.uniform(-0.12, 0.12, size=vals.size) if vals.size > 1 else np.zeros(1)
-            ax.scatter(
-                np.full(vals.size, positions[idx_g]) + jitter,
-                vals,
-                s=46,
-                color=group_colors[g],
-                edgecolors=preset["text_color"],
-                linewidths=0.8,
-                zorder=5,
-                label=g,
-            )
-            y_maxes[g] = float(np.max(vals)) if vals.size else 0.0
-
-        ax.axhline(0.0, color=preset["spine_color"], linestyle="--", linewidth=0.9, alpha=0.7)
-        ax.set_xticks(positions)
-        ax.set_xticklabels(groups)
-
-        if not stats_df.empty:
-            x_map = {g: float(positions[idx_g]) for idx_g, g in enumerate(groups)}
-            draw_significance_brackets(ax, stats_df, x_map, y_maxes, config)
-
-        if not config.title:
-            ax.set_title(f"{src} <-> {tgt} across Sample Groups")
-        if not config.xlabel:
-            ax.set_xlabel("Biological Group")
-        if not config.ylabel:
-            ax.set_ylabel("Interaction Z-Score" if metric == "z_score" else "Log2 Fold Change")
-
-        apply_plot_style(fig, [ax], config)
+        return [ax]
 
     def _populate_pairwise_table(self) -> None:
         df = self.result.pairwise_df
@@ -1185,108 +847,15 @@ class PairwiseInteractionStudioDialog(QDialog):
         self.pairwise_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.pairwise_table.setSortingEnabled(True)
 
-    def active_stats_df(self) -> Optional[pd.DataFrame]:
-        """Return cohort statistics DataFrame (or current pair comparison if populated)."""
-        if self.result.cohort_stats_df is not None and not self.result.cohort_stats_df.empty:
-            return self.result.cohort_stats_df
-        if self._cohort_stats_cache is not None and not self._cohort_stats_cache.empty:
-            return self._cohort_stats_cache
-        return None
-
-    def copy_to_clipboard(self) -> bool:
-        """Copy the active figure at configured DPI into the system clipboard."""
-        ok = copy_figure_to_clipboard(
-            self.current_figure(),
-            config=self.config,
-            dpi=self.config.dpi,
-        )
-        self.lbl_status.setText(
-            f"Copied figure to clipboard at {self.config.dpi} DPI."
-            if ok
-            else "Clipboard unavailable in current headless environment."
-        )
-        return ok
-
-    def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export the active figure directly to *filepath*."""
-        out = export_publication_figure(self.current_figure(), filepath, self.config)
-        self.lbl_status.setText(f"Exported figure to {out.name}.")
-        iris_log("IRIS-Analyzer", "Interactions", f"Exported figure to {out}.", flush=True)
-        return out
-
-    def export_figure(self) -> Optional[Path]:
-        """Prompt for an output path and export the active figure."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Figure",
-            "iris_figure.pdf",
-            "Vector PDF (*.pdf);;Scalable Vector Graphics (*.svg);;"
-            "Encapsulated PostScript (*.eps);;LZW TIFF (*.tiff *.tif);;PNG (*.png)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_figure_to_path(filepath)
-            QMessageBox.information(self, "Export Complete", f"Figure saved to {out.name}.")
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export figure: {exc}")
-            return None
-
-    def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export multi-sheet Source Data Excel workbook directly to *filepath*."""
-        meta: Dict[str, Any] = dict(self.result.metadata)
-        meta.update({f"style.{k}": v for k, v in self.config.to_dict().items()})
-        replicates = (
-            self.result.replicates_df
-            if not self.result.replicates_df.empty
-            else None
-        )
-        out = export_source_data_excel(
-            filepath,
-            summary_df=self.result.pairwise_df,
-            replicates_df=replicates,
-            stats_df=self.active_stats_df(),
-            metadata=meta,
-        )
-        self.lbl_status.setText(f"Exported Source Data workbook to {out.name}.")
-        iris_log(
-            "IRIS-Analyzer",
-            "Interactions",
-            f"Exported source data workbook to {out}.",
-            flush=True,
-        )
-        return out
-
-    def export_source_data(self) -> Optional[Path]:
-        """Prompt for an Excel path and export Source Data."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Source Data (.xlsx)",
-            "iris_source_data.xlsx",
-            "Excel Workbook (*.xlsx)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_source_data_to_path(filepath)
-            QMessageBox.information(
-                self, "Export Complete", f"Source Data workbook saved to {out.name}."
-            )
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export Source Data: {exc}")
-            return None
-
-    def closeEvent(self, event: Any) -> None:
-        """Clear Matplotlib figure references cleanly on dialog close."""
-        for fig in self._tab_figures.values():
-            fig.clear()
-        super().closeEvent(event)
-
 
 class PairwiseInteractionsWidget(QWidget):
-    """Dockable widget for configuring and running pairwise spatial interaction analysis."""
+    """Dockable widget for configuring and running pairwise spatial interaction analysis.
+
+    - Supports Delaunay (1/2/3-hop), KNN, KNN+Radius, and Fixed Radius spatial graphs
+    - Defaults Delaunay max edge to 100.0 px (rescaled to physical um) and 1000 permutations
+    - Executes asynchronously via ``ctx.track_worker`` with safe synchronous fallback
+    - Highlights Attraction (#FF6B6B) and Avoidance (#4DABF7) canvas edges with global cap
+    """
 
     analysisCompleted = Signal(object)
     edgesHighlighted = Signal(object)
@@ -1299,7 +868,6 @@ class PairwiseInteractionsWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self.ctx: Any = ctx
-        self.group_map: Dict[str, str] = {}
         self.last_result: Optional[InteractionResult] = None
         self.last_graph: Optional[SpatialGraphResult] = None
         self.last_highlighted_edges: Optional[np.ndarray] = None
@@ -1329,7 +897,6 @@ class PairwiseInteractionsWidget(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(12)
 
-        # Graph & Permutation Controls
         config_box, cb_layout = create_section_card("Spatial Graph & Permutation Test")
 
         form = QFormLayout()
@@ -1349,7 +916,7 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_max_edge.setDecimals(1)
         self.spin_max_edge.setSingleStep(10.0)
         self.spin_max_edge.setSpecialValueText("Off (None)")
-        self.spin_max_edge.setValue(0.0)
+        self.spin_max_edge.setValue(100.0)
         self.spin_max_edge.setSuffix(" px")
         self.lbl_max_edge = QLabel("Max Edge (px):")
         form.addRow(self.lbl_max_edge, self.spin_max_edge)
@@ -1372,7 +939,7 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_permutations = QSpinBox()
         self.spin_permutations.setRange(50, 5000)
         self.spin_permutations.setSingleStep(50)
-        self.spin_permutations.setValue(500)
+        self.spin_permutations.setValue(1000)
         form.addRow("Permutations:", self.spin_permutations)
 
         self.spin_fdr = QDoubleSpinBox()
@@ -1385,24 +952,14 @@ class PairwiseInteractionsWidget(QWidget):
 
         cb_layout.addLayout(form)
 
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
         self.btn_run = QPushButton("Run Interaction Analysis")
         self.btn_run.setStyleSheet(BUTTON_CTA)
         self.btn_run.setMinimumHeight(28)
-        self.btn_run.clicked.connect(self.run_analysis)
-        action_row.addWidget(self.btn_run, 2)
-
-        self.btn_assign_groups = QPushButton("Cohort Groups...")
-        self.btn_assign_groups.setMinimumHeight(28)
-        self.btn_assign_groups.setToolTip("Assign sample cohort groups for statistical comparison")
-        self.btn_assign_groups.clicked.connect(self._open_group_dialog)
-        action_row.addWidget(self.btn_assign_groups, 1)
-        cb_layout.addLayout(action_row)
+        self.btn_run.clicked.connect(lambda: self.run_analysis())
+        cb_layout.addWidget(self.btn_run)
 
         root.addWidget(config_box)
 
-        # Canvas Edge Highlighting Controls
         edge_box, edge_layout = create_section_card("Canvas Edge Highlighting")
 
         pair_row = QHBoxLayout()
@@ -1421,7 +978,6 @@ class PairwiseInteractionsWidget(QWidget):
         edge_layout.addWidget(self.btn_highlight_edges)
         root.addWidget(edge_box)
 
-        # Embedded Heatmap Preview + Popout
         plot_box, plot_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr_row = QHBoxLayout()
@@ -1472,10 +1028,6 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_k.setVisible(show_k)
         self.lbl_radius.setVisible(show_radius)
         self.spin_radius.setVisible(show_radius)
-
-    def set_group_map(self, group_map: Optional[Dict[str, str]]) -> None:
-        """Set explicit sample -> biological group mapping for cohort comparisons."""
-        self.group_map = dict(group_map or {})
 
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Update physical scale (µm/px) and rescale spatial graph distances between px and µm."""
@@ -1548,11 +1100,6 @@ class PairwiseInteractionsWidget(QWidget):
 
         self.set_scale_calibration(sf, is_cal)
 
-        if not self.group_map:
-            inferred = _infer_group_map(self.df)
-            if inferred:
-                self.group_map = inferred
-
         types = _extract_unique_types(self.df, self.celltype_col)
         self.combo_source_type.blockSignals(True)
         self.combo_target_type.blockSignals(True)
@@ -1593,22 +1140,75 @@ class PairwiseInteractionsWidget(QWidget):
             "microns_per_pixel": float(self.scale_factor) if self.scale_calibrated else 1.0,
         }
 
-    def run_analysis(self) -> Optional[InteractionResult]:
-        """Run pairwise spatial interaction testing and update embedded heatmap."""
+    def run_analysis(self, *, sync: Optional[bool] = None) -> Optional[InteractionResult]:
+        """Run pairwise spatial interaction testing (async via Napari if available)."""
         if self.df is None or self.df.empty:
             self.lbl_status.setText("No single-cell data available.")
             return None
 
+        df_snap = self.df.copy()
+        ct_col = self.celltype_col
         kwargs = self._current_graph_kwargs()
         n_perm = int(self.spin_permutations.value())
-        res = run_pairwise_interactions(
-            self.df,
-            cell_type_col=self.celltype_col,
-            n_permutations=n_perm,
-            fdr_threshold=float(self.spin_fdr.value()),
-            group_map=self.group_map if self.group_map else None,
-            **kwargs,
+        fdr_thr = float(self.spin_fdr.value())
+        mode_label = self.combo_graph_mode.currentText()
+
+        def _run() -> InteractionResult:
+            return run_pairwise_interactions(
+                df_snap,
+                cell_type_col=ct_col,
+                n_permutations=n_perm,
+                fdr_threshold=fdr_thr,
+                group_map=None,
+                **kwargs,
+            )
+
+        has_tracker = (
+            self.ctx is not None
+            and hasattr(self.ctx, "track_worker")
+            and callable(self.ctx.track_worker)
         )
+        use_async = (not sync) if sync is not None else bool(has_tracker)
+
+        if use_async and has_tracker:
+            from napari.qt import thread_worker
+
+            self.btn_run.setEnabled(False)
+            self.btn_run.setText("Analyzing...")
+
+            @thread_worker
+            def _worker():
+                return _run()
+
+            worker = _worker()
+            worker.returned.connect(
+                lambda res, ml=mode_label, np_=n_perm: self._on_analysis_complete(res, ml, np_)
+            )
+            self.ctx.track_worker(
+                worker,
+                on_error=self._on_analysis_error,
+                error_title="Interaction Error",
+                error_prefix="Failed to compute pairwise spatial interactions",
+            )
+            worker.start()
+            return None
+
+        try:
+            res = _run()
+        except Exception as exc:
+            self._on_analysis_error(exc)
+            return None
+        self._on_analysis_complete(res, mode_label, n_perm)
+        return res
+
+    def _on_analysis_complete(
+        self,
+        res: InteractionResult,
+        mode_label: str,
+        n_perm: int,
+    ) -> None:
+        self.btn_run.setEnabled(True)
+        self.btn_run.setText("Run Interaction Analysis")
         self.last_result = res
         self.last_graph = res.graph_result
         self._render_compact_heatmap(res)
@@ -1616,7 +1216,6 @@ class PairwiseInteractionsWidget(QWidget):
         n_attr = int((res.pairwise_df["interaction_class"] == "Attraction").sum())
         n_avoid = int((res.pairwise_df["interaction_class"] == "Avoidance").sum())
         n_samples = len(res.graph_result.sample_slices) or 1
-        mode_label = self.combo_graph_mode.currentText()
         iris_log(
             "IRIS-Analyzer",
             "Interactions",
@@ -1631,10 +1230,21 @@ class PairwiseInteractionsWidget(QWidget):
         )
 
         if self.popup_dialog is not None and self.popup_dialog.isVisible():
-            self.popup_dialog.update_result(res)
+            self.popup_dialog.update_result(res, ctx=self.ctx)
 
         self.analysisCompleted.emit(res)
-        return res
+
+    def _on_analysis_error(self, exc: Exception) -> None:
+        self.btn_run.setEnabled(True)
+        self.btn_run.setText("Run Interaction Analysis")
+        self.lbl_status.setText(f"Analysis error: {exc}")
+        iris_log(
+            "IRIS-Analyzer",
+            "Interactions",
+            f"Analysis failed: {exc}",
+            level="ERROR",
+            flush=True,
+        )
 
     def _render_empty_preview(self) -> None:
         self.figure.clear()
@@ -1672,8 +1282,9 @@ class PairwiseInteractionsWidget(QWidget):
         if vmax <= 1e-9:
             vmax = 1.0
 
+        cmap_obj = plt.get_cmap("RdBu_r")
         norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
-        im = ax.imshow(vals, cmap="RdBu_r", norm=norm, aspect="equal")
+        im = ax.imshow(vals, cmap=cmap_obj, norm=norm, aspect="equal")
 
         labels = list(z_mat.columns)
         ax.set_xticks(np.arange(len(labels)))
@@ -1690,7 +1301,7 @@ class PairwiseInteractionsWidget(QWidget):
                 if np.isfinite(qv) and qv < fdr_thr and abs(zv) >= z_thr:
                     stars = format_significance_label(qv, qv, mode="stars")
                     if stars != "ns":
-                        txt_c = "white" if abs(zv) > 0.55 * vmax else "black"
+                        txt_c = _contrast_text_color(zv, cmap_obj, norm)
                         ax.text(
                             c_j,
                             r_i,
@@ -1714,30 +1325,27 @@ class PairwiseInteractionsWidget(QWidget):
             pass
         self.canvas.draw_idle()
 
-    def _open_group_dialog(self) -> None:
-        if self.df is None or self.df.empty:
-            QMessageBox.information(self, "No Data", "Load single-cell data first.")
-            return
-        sample_col = find_sample_column(self.df)
-        if sample_col is None:
-            QMessageBox.information(
-                self,
-                "Single Sample",
-                "No sample column detected in DataFrame for cohort grouping.",
-            )
-            return
-        samples = list(dict.fromkeys(self.df[sample_col].astype(str).tolist()))
-        dlg = _CohortGroupDialog(samples, self.group_map, parent=self.window())
-        if dlg.exec_():
-            self.group_map = dlg.get_group_map()
-            self.lbl_status.setText(
-                f"Assigned {len(self.group_map)} samples across "
-                f"{len(set(self.group_map.values()))} cohort groups."
-            )
-        dlg.close()
+    def _resolve_pair_edge_style(self, src_type: str, tgt_type: str) -> Tuple[str, str]:
+        """Return ``(hex_edge_color, interaction_class)`` for ``(src_type, tgt_type)``."""
+        if self.last_result is None or self.last_result.pairwise_df.empty:
+            return "#00E5FF", "Uncomputed"
+
+        pw = self.last_result.pairwise_df
+        match = pw[(pw["source_type"] == src_type) & (pw["target_type"] == tgt_type)]
+        if match.empty and bool(self.last_result.metadata.get("symmetric", True)):
+            match = pw[(pw["source_type"] == tgt_type) & (pw["target_type"] == src_type)]
+        if match.empty:
+            return "#00E5FF", "Unknown"
+
+        cls_name = str(match["interaction_class"].iloc[0])
+        if cls_name == "Attraction":
+            return ATTRACTION_EDGE_COLOR, cls_name
+        if cls_name == "Avoidance":
+            return AVOIDANCE_EDGE_COLOR, cls_name
+        return NS_EDGE_COLOR, cls_name
 
     def highlight_edges_on_canvas(self) -> np.ndarray:
-        """Extract interacting pair segments and render them on the Napari viewer."""
+        """Extract globally capped pair segments and render them on the Napari viewer."""
         if self.df is None or self.df.empty:
             return np.empty((0, 2, 2), dtype=np.float64)
 
@@ -1757,16 +1365,20 @@ class PairwiseInteractionsWidget(QWidget):
         ct_series = self.df[self.celltype_col].astype(str).str.strip()
         src_mask = (ct_series == src_type).to_numpy()
         tgt_mask = (ct_series == tgt_type).to_numpy()
-        segments = extract_pair_edges_yx(
-            self.df,
-            graph_res.adjacency,
+
+        n_samples = len(graph_res.sample_slices) or 1
+        max_per_sample = max(25, 5000 // max(1, n_samples))
+
+        segments, render_segs, has_translation = self._extract_capped_segments(
+            graph_res,
             src_mask,
             tgt_mask,
-            max_edges=5000,
+            max_per_sample=max_per_sample,
         )
         self.last_highlighted_edges = segments
         self.edgesHighlighted.emit(segments)
 
+        edge_color, cls_name = self._resolve_pair_edge_style(src_type, tgt_type)
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
         if viewer is not None and hasattr(viewer, "layers") and hasattr(viewer, "add_shapes"):
             to_remove = [
@@ -1781,19 +1393,14 @@ class PairwiseInteractionsWidget(QWidget):
             for lyr in to_remove:
                 viewer.layers.remove(lyr)
 
-            if len(segments) > 0:
+            if len(render_segs) > 0:
                 layer_name = f"Interaction Edges: {src_type} <-> {tgt_type}"
-                render_segs = self._apply_canvas_sample_translations(segments, graph_res, src_mask)
                 eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
-                scale_tuple = (
-                    (1.0, 1.0)
-                    if render_segs is not segments
-                    else (eff_scale, eff_scale)
-                )
+                scale_tuple = (1.0, 1.0) if has_translation else (eff_scale, eff_scale)
                 viewer.add_shapes(
                     render_segs,
                     shape_type="line",
-                    edge_color="#00E5FF",
+                    edge_color=edge_color,
                     edge_width=1.5,
                     name=layer_name,
                     scale=scale_tuple,
@@ -1801,51 +1408,60 @@ class PairwiseInteractionsWidget(QWidget):
                         "layer_type": "interaction_edges",
                         "source_type": src_type,
                         "target_type": tgt_type,
+                        "interaction_class": cls_name,
                     },
                 )
 
         self.lbl_status.setText(
-            f"Highlighted {len(segments)} edges ({src_type} <-> {tgt_type})."
+            f"Highlighted {len(segments)} edges ({src_type} <-> {tgt_type}, {cls_name})."
         )
-        n_samples = len(graph_res.sample_slices) or 1
         iris_log(
             "IRIS-Analyzer",
             "Interactions",
             f"Highlighted {len(segments)} canvas edge(s) for {src_type} <-> {tgt_type} "
-            f"across {n_samples} sample(s).",
+            f"({cls_name}) across {n_samples} sample(s).",
             flush=True,
         )
         return segments
 
-    def _apply_canvas_sample_translations(
+    def _extract_capped_segments(
         self,
-        segments: np.ndarray,
         graph_res: SpatialGraphResult,
         src_mask: np.ndarray,
-    ) -> np.ndarray:
-        """Offset edge segments when multi-sample Napari Bounds layers are translated."""
-        viewer = getattr(self.ctx, "viewer", None)
-        if viewer is None or not hasattr(viewer, "layers") or len(graph_res.sample_slices) <= 1:
-            return segments
-
+        tgt_mask: np.ndarray,
+        *,
+        max_per_sample: int,
+    ) -> Tuple[np.ndarray, np.ndarray, bool]:
+        """Extract globally capped per-sample local and translated world edge segments."""
+        eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
         translations: Dict[str, Tuple[float, float]] = {}
-        for lyr in viewer.layers:
-            lname = str(getattr(lyr, "name", ""))
-            if lname.startswith("Bounds - "):
-                s_name = lname[len("Bounds - ") :].strip()
-                tr = tuple(getattr(lyr, "translate", (0.0, 0.0)))
-                if len(tr) >= 2 and (abs(float(tr[0])) > 1e-9 or abs(float(tr[1])) > 1e-9):
-                    translations[s_name] = (float(tr[0]), float(tr[1]))
+        viewer = getattr(self.ctx, "viewer", None)
+        if viewer is not None and hasattr(viewer, "layers"):
+            for lyr in viewer.layers:
+                lname = str(getattr(lyr, "name", ""))
+                if lname.startswith("Bounds - "):
+                    s_name = lname[len("Bounds - ") :].strip()
+                    _, (ty, tx) = _layer_scale_and_translate(lyr, default_scale=eff_scale)
+                    if abs(ty) > 1e-9 or abs(tx) > 1e-9:
+                        translations[s_name] = (ty, tx)
+                        norm = normalize_sample_key(s_name)
+                        if norm and norm not in translations:
+                            translations[norm] = (ty, tx)
 
-        if not translations:
-            return segments
+        if not graph_res.sample_slices:
+            segs = extract_pair_edges_yx(
+                self.df,
+                graph_res.adjacency,
+                src_mask,
+                tgt_mask,
+                max_edges=max_per_sample,
+            )
+            return segs, segs, False
 
-        # Map each sample's local edges in world space using sample_slices.
-        out_chunks: List[np.ndarray] = []
         adj = graph_res.adjacency
-        tgt_type = self.combo_target_type.currentText().strip()
-        ct_series = self.df[self.celltype_col].astype(str).str.strip()
-        tgt_mask = (ct_series == tgt_type).to_numpy()
+        local_chunks: List[np.ndarray] = []
+        world_chunks: List[np.ndarray] = []
+        has_translation = bool(translations)
 
         for s_name, s_idx in graph_res.sample_slices.items():
             sub_df = self.df.iloc[s_idx]
@@ -1855,24 +1471,38 @@ class PairwiseInteractionsWidget(QWidget):
                 sub_adj,
                 src_mask[s_idx],
                 tgt_mask[s_idx],
-                max_edges=5000,
+                max_edges=max_per_sample,
             )
             if len(sub_segs) == 0:
                 continue
-            ty, tx = translations.get(s_name, (0.0, 0.0))
-            eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
-            scaled = sub_segs * eff_scale
-            scaled[:, :, 0] += ty
-            scaled[:, :, 1] += tx
-            out_chunks.append(scaled)
+            local_chunks.append(sub_segs)
+            if has_translation:
+                ty, tx = translations.get(
+                    s_name,
+                    translations.get(normalize_sample_key(s_name), (0.0, 0.0)),
+                )
+                scaled = sub_segs * eff_scale
+                scaled[:, :, 0] += ty
+                scaled[:, :, 1] += tx
+                world_chunks.append(scaled)
 
-        return np.vstack(out_chunks) if out_chunks else segments
+        if not local_chunks:
+            empty = np.empty((0, 2, 2), dtype=np.float64)
+            return empty, empty, False
+
+        local_segs = np.vstack(local_chunks)
+        world_segs = np.vstack(world_chunks) if has_translation else local_segs
+        if len(local_segs) > 5000:
+            keep = np.linspace(0, len(local_segs) - 1, 5000, dtype=int)
+            local_segs = local_segs[keep]
+            world_segs = world_segs[keep] if has_translation else local_segs
+        return local_segs, world_segs, has_translation
 
     def open_popup_window(self) -> Optional[PairwiseInteractionStudioDialog]:
         """Open or focus the Pairwise Interactions Figure Studio dialog."""
         if self.last_result is None:
             if self.df is not None and not self.df.empty:
-                self.run_analysis()
+                self.run_analysis(sync=True)
             else:
                 QMessageBox.information(
                     self,
@@ -1886,10 +1516,11 @@ class PairwiseInteractionsWidget(QWidget):
         if self.popup_dialog is None:
             self.popup_dialog = PairwiseInteractionStudioDialog(
                 self.last_result,
+                ctx=self.ctx,
                 parent=self.window(),
             )
         else:
-            self.popup_dialog.update_result(self.last_result)
+            self.popup_dialog.update_result(self.last_result, ctx=self.ctx)
 
         self.popup_dialog.show()
         self.popup_dialog.raise_()
@@ -1905,6 +1536,8 @@ class PairwiseInteractionsWidget(QWidget):
 
 
 __all__ = [
+    "ATTRACTION_EDGE_COLOR",
+    "AVOIDANCE_EDGE_COLOR",
     "GRAPH_MODE_SPECS",
     "PairwiseInteractionStudioDialog",
     "PairwiseInteractionsWidget",

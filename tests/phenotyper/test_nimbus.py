@@ -368,3 +368,26 @@ def test_upstream_nimbus_directory_integration(tmp_path: Path) -> None:
         np.abs(res_native.marker_positivity.values - res.marker_positivity.values).max()
     )
     assert max_diff < 1e-5
+
+
+def test_benchmark_checkpoint_inference(iris_benchmarks_dir: Path) -> None:
+    """Verify real Nimbus benchmark checkpoint runs cleanly when IRIS_Benchmarks is available."""
+    ckpt = iris_benchmarks_dir / "nimbus" / "checkpoints" / "V1.pt"
+    if not ckpt.is_file():
+        pytest.skip(f"Nimbus benchmark checkpoint not found: {ckpt}")
+
+    img, mask, channels = _make_synthetic_fov(height=64, width=64)
+    pheno = NimbusPhenotyper(
+        checkpoint=str(ckpt),
+        dataset_magnification=10.0,
+        model_magnification=10.0,
+        test_time_aug=False,
+        device="cpu",
+        use_upstream=False,
+        n_clusters=2,
+    )
+    res = pheno.predict(img, mask, channel_names=channels)
+    res.validate()
+    assert res.marker_positivity is not None
+    assert len(res.labels) == 4
+

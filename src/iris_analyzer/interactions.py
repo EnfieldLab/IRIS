@@ -1,8 +1,8 @@
-"""
-IRIS Analyzer Pairwise Spatial Interaction Engine
-=================================================
-Headless-safe permutation-based spatial cell-cell interaction analysis
-using vectorized sparse matrix multiplication (SpMM) stratified by sample.
+"""IRIS Analyzer pairwise spatial interaction permutation engine.
+
+- ``run_pairwise_interactions``: stratified within-sample label permutations via batched SpMM (``Y^T @ A @ Y``)
+- Computes enrichment/avoidance Z-scores, log2 fold-changes, empirical/analytical p-values, and BH/Holm/Bonferroni FDR
+- Sample-level cohort hypothesis testing across unique cell-type pairs with ``InteractionResult`` matrices
 """
 from __future__ import annotations
 
@@ -12,9 +12,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.special import erfc
 
 from iris_analyzer.graph import SpatialGraphResult, build_spatial_graph
-from iris_common.engine.statistics import adjust_p_values, run_group_comparison
+from iris_common.engine.statistics import (
+    adjust_p_values,
+    format_significance,
+    run_group_comparison,
+)
 from iris_common.schema import (
     CELL_TYPE_ALIASES,
     COL_CELL_TYPE,
@@ -332,9 +337,10 @@ def run_pairwise_interactions(
 ) -> InteractionResult:
     """Run stratified spatial cell-cell pairwise interaction permutation testing.
 
-    Permutations shuffle phenotype labels strictly within each sample boundary
-    before computing ``O = Y^T @ (A @ Y)`` using chunked sparse-dense matrix
-    multiplication.
+    Args:
+        radius_um: Distance cutoff in micrometers (``um``).
+        max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+        microns_per_pixel: Coordinate scale factor (``um/px``).
     """
     if int(n_permutations) < 1:
         raise ValueError(f"n_permutations must be >= 1, got {n_permutations!r}.")
@@ -436,9 +442,10 @@ def run_pairwise_interactions(
         if can_accumulate_perms
         else None
     )
+    sum_g_accum = np.zeros((n_types, n_types), dtype=np.float64)
+    var_g_accum = np.zeros((n_types, n_types), dtype=np.float64)
 
     rep_records: List[Dict[str, Any]] = []
-    sample_obs_list: List[np.ndarray] = []
 
     for s_name, idx_s in sample_slices.items():
         idx_arr = np.asarray(idx_s, dtype=np.int64)
@@ -457,32 +464,40 @@ def run_pairwise_interactions(
         total_obs += obs_s
         if total_perms is not None and perms_s is not None:
             total_perms += perms_s
-        elif not can_accumulate_perms:
-            sample_obs_list.append(obs_s)
+        elif is_block_diag:
+            sum_g_accum += sum_s
+            if n_perm > 1:
+                var_s = np.maximum(
+                    0.0,
+                    (sum_sq_s - (np.square(sum_s) / float(n_perm))) / float(n_perm - 1),
+                )
+                var_g_accum += var_s
 
         exp_s, z_s, log2fc_s, pe_s, pa_s, pt_s = _compute_stats_from_moments(
             obs_s, sum_s, sum_sq_s, ge_s, le_s, n_perm
         )
 
-        # Track which cell types are actually present in this sample.
+        # Mask absent cell-type pairs before adjust_p_values so they do not inflate q-values.
         present_counts = np.bincount(labels_s[labels_s >= 0], minlength=n_types)
+        both_present_mat = np.outer(present_counts > 0, present_counts > 0)
+        pt_s_masked = np.where(both_present_mat, pt_s, np.nan)
         sample_group = str(group_map.get(s_name, "Unassigned")) if group_map else "All"
 
         # Per-sample FDR adjustment for replicate classification.
         if is_symmetric:
             iu, ju = np.triu_indices(n_types, k=0)
-            q_s_ut = adjust_p_values(pt_s[iu, ju], method=p_adjust)
-            q_s = np.ones((n_types, n_types), dtype=np.float64)
+            q_s_ut = adjust_p_values(pt_s_masked[iu, ju], method=p_adjust)
+            q_s = np.full((n_types, n_types), np.nan, dtype=np.float64)
             q_s[iu, ju] = q_s_ut
             q_s[ju, iu] = q_s_ut
         else:
-            q_s = adjust_p_values(pt_s.ravel(), method=p_adjust).reshape(n_types, n_types)
+            q_s = adjust_p_values(pt_s_masked.ravel(), method=p_adjust).reshape(n_types, n_types)
 
         for i in range(n_types):
             src_name = cell_types[i]
             for j in range(n_types):
                 tgt_name = cell_types[j]
-                both_present = (present_counts[i] > 0) and (present_counts[j] > 0)
+                both_present = bool(both_present_mat[i, j])
                 z_val = float(z_s[i, j]) if both_present else np.nan
                 fc_val = float(log2fc_s[i, j]) if both_present else np.nan
                 q_val = float(q_s[i, j]) if both_present else np.nan
@@ -515,6 +530,35 @@ def run_pairwise_interactions(
         sum_sq_g = np.square(total_perms).sum(axis=0)
         ge_g = np.sum(total_perms >= (total_obs[None, :, :] - 1e-12), axis=0)
         le_g = np.sum(total_perms <= (total_obs[None, :, :] + 1e-12), axis=0)
+        expected_g, z_g, log2fc_g, pe_g, pa_g, pt_g = _compute_stats_from_moments(
+            total_obs, sum_g, sum_sq_g, ge_g, le_g, n_perm
+        )
+    elif is_block_diag:
+        expected_g = sum_g_accum / float(n_perm)
+        std_g = np.sqrt(np.maximum(0.0, var_g_accum))
+        z_g = np.divide(
+            total_obs - expected_g,
+            std_g,
+            out=np.zeros_like(total_obs, dtype=np.float64),
+            where=std_g > 1e-12,
+        )
+        log2fc_g = np.log2((total_obs + 0.5) / (expected_g + 0.5))
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        pe_g = np.where(
+            std_g > 1e-12,
+            np.clip(0.5 * erfc(z_g * inv_sqrt2), 0.0, 1.0),
+            1.0,
+        )
+        pa_g = np.where(
+            std_g > 1e-12,
+            np.clip(0.5 * erfc(-z_g * inv_sqrt2), 0.0, 1.0),
+            1.0,
+        )
+        pt_g = np.where(
+            std_g > 1e-12,
+            np.clip(erfc(np.abs(z_g) * inv_sqrt2), 0.0, 1.0),
+            1.0,
+        )
     else:
         total_obs, sum_g, sum_sq_g, ge_g, le_g = _run_global_stratified_permutations(
             adj=adj_f64,
@@ -524,10 +568,9 @@ def run_pairwise_interactions(
             n_permutations=n_perm,
             rng=rng,
         )
-
-    expected_g, z_g, log2fc_g, pe_g, pa_g, pt_g = _compute_stats_from_moments(
-        total_obs, sum_g, sum_sq_g, ge_g, le_g, n_perm
-    )
+        expected_g, z_g, log2fc_g, pe_g, pa_g, pt_g = _compute_stats_from_moments(
+            total_obs, sum_g, sum_sq_g, ge_g, le_g, n_perm
+        )
 
     if is_symmetric:
         iu, ju = np.triu_indices(n_types, k=0)
@@ -644,7 +687,8 @@ def _compute_cohort_stats(
     if mapped_df.empty or mapped_df["group"].nunique() < 2:
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
 
-    stat_rows: List[Dict[str, Any]] = []
+    unique_rows: List[Dict[str, Any]] = []
+    mirror_flags: List[bool] = []
     for i, src in enumerate(cell_types):
         start_j = i if is_symmetric else 0
         for j in range(start_j, len(cell_types)):
@@ -669,16 +713,30 @@ def _compute_cohort_stats(
                 row["source_type"] = src
                 row["target_type"] = tgt
                 row["pair"] = f"{src} <-> {tgt}"
-                stat_rows.append(row)
-                if is_symmetric and i != j:
-                    mirror = dict(row)
-                    mirror["source_type"] = tgt
-                    mirror["target_type"] = src
-                    mirror["pair"] = f"{tgt} <-> {src}"
-                    stat_rows.append(mirror)
+                unique_rows.append(row)
+                mirror_flags.append(bool(is_symmetric and i != j))
 
-    if not stat_rows:
+    if not unique_rows:
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
+
+    if len(unique_rows) > 1 and p_adjust.lower().strip() != "tukey":
+        raw_ps = [r["p_value"] for r in unique_rows]
+        adj_qs = adjust_p_values(raw_ps, method=p_adjust)
+        for row, q_val in zip(unique_rows, adj_qs):
+            q_clean = float(q_val) if np.isfinite(q_val) else 1.0
+            row["q_value"] = q_clean
+            row["significant"] = bool(q_clean < fdr_threshold)
+            row["significance_label"] = format_significance(q_clean, mode="stars")
+
+    stat_rows: List[Dict[str, Any]] = []
+    for row, should_mirror in zip(unique_rows, mirror_flags):
+        stat_rows.append(row)
+        if should_mirror:
+            mirror = dict(row)
+            mirror["source_type"] = row["target_type"]
+            mirror["target_type"] = row["source_type"]
+            mirror["pair"] = f"{mirror['source_type']} <-> {mirror['target_type']}"
+            stat_rows.append(mirror)
 
     out_df = pd.DataFrame(stat_rows)
     ordered_cols = [c for c in COHORT_STATS_COLUMNS if c in out_df.columns]

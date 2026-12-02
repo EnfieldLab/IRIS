@@ -1,12 +1,7 @@
-"""
-IRIS-Viewer Legend Widget
-Layer visibility and color management, using the unified IRIS dark theme
-and Control-reference section cards.
+"""Layer visibility and color legend widget using the unified IRIS dark theme.
 
-Extended with:
-- Non-exclusive user-defined channel grouping (many-to-many marker membership)
-- Searchable/active-filtered channel controls with context-menu assignment
-- 2-tier Global + Collapsible Per-Sample Segmentation Masks (for 20+ samples)
+- Supports many-to-many user channel groups, search, active filtering, and solo toggles
+- Provides 2-tier global + collapsible per-sample segmentation mask rows
 """
 from __future__ import annotations
 
@@ -44,8 +39,10 @@ from iris_viewer.core.layers import (
     get_layer_type,
 )
 from iris_viewer.widgets.styles import (
-    BUTTON_PRIMARY,
+    BUTTON_CTA,
     BUTTON_SECONDARY,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
     COLOR_MUTED,
     COLOR_PRIMARY,
     DEFAULT_CELLTYPE_PALETTE,
@@ -92,36 +89,36 @@ _FILTER_TOGGLE_STYLE = """
     }
 """
 
-_COMPACT_ICON_BTN_STYLE = """
-    QPushButton {
+_COMPACT_ICON_BTN_STYLE = f"""
+    QPushButton {{
         background-color: transparent;
-        color: #AEB7C4;
+        color: {COLOR_MUTED};
         border: none;
         border-radius: 3px;
         padding: 0px 2px;
         font-size: 13px;
         font-weight: bold;
-    }
-    QPushButton:hover {
+    }}
+    QPushButton:hover {{
         background-color: #323744;
         color: #FFFFFF;
-    }
+    }}
 """
 
-_GROUP_CONTAINER_STYLE = """
-    QFrame#LegendSubGroup {
-        background-color: #262930;
-        border: 1px solid #363C49;
+_GROUP_CONTAINER_STYLE = f"""
+    QFrame#LegendSubGroup {{
+        background-color: {COLOR_CARD_BG};
+        border: 1px solid {COLOR_CARD_BORDER};
         border-radius: 6px;
-    }
+    }}
 """
 
-_MASK_QUICKBAR_STYLE = """
-    QFrame#MaskQuickBar {
-        background-color: #262930;
-        border: 1px solid #363C49;
+_MASK_QUICKBAR_STYLE = f"""
+    QFrame#MaskQuickBar {{
+        background-color: {COLOR_CARD_BG};
+        border: 1px solid {COLOR_CARD_BORDER};
         border-radius: 6px;
-    }
+    }}
 """
 
 
@@ -389,7 +386,7 @@ class _ChannelGroupDialog(QDialog):
         all_markers = _unique_ordered(list(markers) + list(selected_markers or []))
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
         lbl_name = QLabel("Group Name:")
@@ -434,7 +431,7 @@ class _ChannelGroupDialog(QDialog):
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.setStyleSheet(BUTTON_SECONDARY)
         self.btn_ok = QPushButton("Save Group")
-        self.btn_ok.setStyleSheet(BUTTON_PRIMARY)
+        self.btn_ok.setStyleSheet(BUTTON_CTA)
         btn_row.addWidget(self.btn_cancel)
         btn_row.addWidget(self.btn_ok)
         layout.addLayout(btn_row)
@@ -664,12 +661,11 @@ class _SampleMaskGroupWidget(QFrame):
 
 
 class ViewerLegendWidget(QWidget):
-    """
-    Layer legend panel for IRIS-Viewer with groups for:
-    - Channels (with non-exclusive user-defined groups, search, active filter, solo)
-    - Segmentation Masks (2-tier global controls + collapsible per-sample accordion)
-    - Disagreement & QC (disagreement heatmap, contours, and per-method comparison colors)
-    - Phenotypes & Cellular Neighborhoods
+    """Layer legend panel for IRIS-Viewer channels, masks, QC, and overlays.
+
+    - Channels (user-defined groups, search, active filter, solo)
+    - Segmentation Masks (global controls + per-sample accordion)
+    - Disagreement & QC, Phenotypes, and Cellular Neighborhoods
     """
 
     layerSelected = Signal(str)
@@ -957,9 +953,7 @@ class ViewerLegendWidget(QWidget):
                 if row.checkbox.checkState() != target:
                     row.checkbox.setCheckState(target)
 
-    # ------------------------------------------------------------------
     # Layer event helpers
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _disconnect_layer_callback(layer: Any, cb: Any) -> None:
@@ -1004,9 +998,7 @@ class ViewerLegendWidget(QWidget):
             row.label.setCursor(Qt.PointingHandCursor)
             row.label.setToolTip("Click to select and edit ROI on canvas")
 
-    # ------------------------------------------------------------------
-    # PART A: Non-Exclusive User-Defined Channel Grouping
-    # ------------------------------------------------------------------
+    # Part A: Non-Exclusive User-Defined Channel Grouping
 
     def get_channel_groups(self) -> Dict[str, List[str]]:
         """Return a deep-ish copy of user-defined channel groups."""
@@ -1680,9 +1672,7 @@ class ViewerLegendWidget(QWidget):
         """Register channel row without creating an automatic dictionary group."""
         self.add_channel_row(layer, name, initial_color)
 
-    # ------------------------------------------------------------------
-    # PART B: 2-Tier Global + Collapsible Per-Sample Segmentation Masks
-    # ------------------------------------------------------------------
+    # Part B: 2-Tier Global + Collapsible Per-Sample Segmentation Masks
 
     def set_mask_render_mode(self, mode: str) -> None:
         """Toggle segmentation Labels layers between 'filled' (0) and 'outline' (2)."""
@@ -2210,9 +2200,7 @@ class ViewerLegendWidget(QWidget):
             layer_type=layer_type,
         )
 
-    # ------------------------------------------------------------------
     # Generic Group Rows (Disagreement & QC, Phenotypes, Neighborhoods)
-    # ------------------------------------------------------------------
 
     def _add_layer_row(
         self,

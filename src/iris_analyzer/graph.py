@@ -1,14 +1,8 @@
-"""
-IRIS Analyzer Spatial Graph Construction
-========================================
-Headless-safe per-sample spatial cell graph construction and edge-segment
-extraction for downstream spatial proteomics analytics.
+"""IRIS Analyzer spatial cell graph construction and edge extraction.
 
-Supports:
-- Voronoi-Delaunay triangulation (1-hop direct and exact/cumulative 2/3-hop rings)
-- Unconstrained k-nearest neighbors (``knn``)
-- Radius-constrained k-nearest neighbors (``knn_radius``)
-- Fixed physical distance radius graphs (``radius``)
+- ``build_spatial_graph``: sample-isolated Voronoi-Delaunay (1/2/3-hop exact or cumulative), ``knn``, ``knn_radius``, and ``radius`` CSR graphs
+- ``normalize_graph_mode``: canonicalize UI graph mode strings and implied hop counts
+- ``extract_pair_edges_yx``: deduplicated ``(E, 2, 2)`` ``[[y0, x0], [y1, x1]]`` segments for canvas overlays
 """
 from __future__ import annotations
 
@@ -443,33 +437,11 @@ def build_spatial_graph(
 ) -> SpatialGraphResult:
     """Build a strictly per-sample block-diagonal spatial cell graph.
 
-    Parameters
-    ----------
-    df:
-        Single-cell DataFrame containing spatial coordinates (``Pos_X``, ``Pos_Y`` or aliases).
-    mode:
-        One of ``"delaunay"``, ``"knn"``, ``"knn_radius"``, or ``"radius"``
-        (friendly UI mode labels are also accepted).
-    hop:
-        Topological hop distance for ``"delaunay"`` mode (e.g., ``1``, ``2``, ``3``).
-    exact_ring:
-        When ``True`` and ``hop >= 2``, returns exact geodesic ring ``d_G == hop``;
-        otherwise returns cumulative neighborhood ``1 <= d_G <= hop``.
-    k:
-        Number of neighbors for ``"knn"`` and ``"knn_radius"`` modes.
-    radius_um:
-        Physical distance cutoff in micrometers for ``"knn_radius"`` and ``"radius"``.
-    max_edge_um:
-        Optional maximum chord length (in micrometers) retained on 1-hop Delaunay edges
-        prior to hop expansion.
-    microns_per_pixel:
-        Coordinate scale factor converting pixels to micrometers.
-    sample_col:
-        Optional column identifying biological samples/FOVs. Auto-detected via
-        ``iris_common.schema.find_sample_column`` when ``None``.
-    symmetric:
-        Whether to symmetrize ``knn`` and ``knn_radius`` graphs. (``delaunay`` and
-        ``radius`` are always symmetric.)
+    Args:
+        mode: ``"delaunay"``, ``"knn"``, ``"knn_radius"``, or ``"radius"`` (or UI aliases).
+        radius_um: Distance cutoff in micrometers (``um``).
+        max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+        microns_per_pixel: Coordinate scale factor (``um/px``).
     """
     if not np.isfinite(microns_per_pixel) or float(microns_per_pixel) <= 0.0:
         raise ValueError(
@@ -518,10 +490,17 @@ def build_spatial_graph(
 
     sample_slices: Dict[str, np.ndarray] = {}
     if resolved_sample_col is not None:
-        sample_series = df[resolved_sample_col].astype(str)
+        raw_series = df[resolved_sample_col]
+        str_vals = raw_series.astype("string").str.strip()
+        is_missing = (
+            raw_series.isna()
+            | (str_vals == "")
+            | str_vals.str.lower().isin({"nan", "none", "<na>"})
+        )
+        clean_series = str_vals.where(~is_missing, other="Sample_0").astype(str)
         # Preserve first-seen sample order cleanly across Python/pandas versions.
-        seen_samples = list(dict.fromkeys(sample_series.tolist()))
-        raw_vals = sample_series.to_numpy()
+        seen_samples = list(dict.fromkeys(clean_series.tolist()))
+        raw_vals = clean_series.to_numpy()
         for s_name in seen_samples:
             sample_slices[s_name] = np.flatnonzero(raw_vals == s_name).astype(np.int64)
     else:
@@ -611,12 +590,7 @@ def extract_pair_edges_yx(
     target_mask: np.ndarray | pd.Series | Sequence[bool] | Iterable[bool],
     max_edges: Optional[int] = 5000,
 ) -> np.ndarray:
-    """Extract ``(E, 2, 2)`` line segments ``[[y0, x0], [y1, x1]]`` for Napari Shapes.
-
-    Selects edges ``(u, v)`` in ``adjacency`` where ``source_mask[u]`` and
-    ``target_mask[v]`` are True, deduplicating symmetric reverse segments so
-    each rendered segment appears once.
-    """
+    """Extract deduplicated ``(E, 2, 2)`` line segments ``[[y_src, x_src], [y_tgt, x_tgt]]`` in px."""
     n_cells = len(df)
     if adjacency.shape != (n_cells, n_cells):
         raise ValueError(

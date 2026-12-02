@@ -1,45 +1,131 @@
-"""
-iris_viewer.app.services.annotation_service
-============================================
-Handles loading and normalising annotation CSV/XLSX files into the
-shared application state via ``IrisDataAdapter``.
+"""Handles loading and normalizing annotation CSV/XLSX files into state.
 
-Separated from ``MultiSampleService`` to keep each module focused.
+- Parses CSV/XLSX files via ``IrisDataAdapter`` and cleans sample identifiers
+- Populates phenotype dropdowns and syncs downstream expression, gating, and analyzer panels
 """
 from __future__ import annotations
 
 import types
 from pathlib import Path
+from typing import List
 
+import pandas as pd
 from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log
-from iris_viewer.io.data_adapter import IrisDataAdapter
+from iris_viewer.io.data_adapter import (
+    _CELLTYPE_ALIASES,
+    _COORD_X_ALIASES,
+    _COORD_Y_ALIASES,
+    _ID_ALIASES,
+    _MORPH_COLS,
+    _NULL_STRINGS,
+    _SAMPLE_ALIASES,
+    IrisDataAdapter,
+    _clean_sample_series,
+)
+
+_PRIORITY_PHENOTYPE_COLS = (
+    "cell_type",
+    "Verified_CellType",
+    "CellType",
+    "GROUP",
+    "Phenotype",
+    "Label",
+    "HITLEnsemble",
+    "HITLEnsemble_OpenWorld",
+    "HITLEnsemble_PriorOnly",
+    "MAPS",
+    "STELLAR",
+    "ASTIR",
+    "Nimbus",
+    "Manual_Gate",
+    "Cellular_Neighborhood",
+)
+
+_EXCLUDED_PHENOTYPE_EXACT = (
+    _COORD_X_ALIASES
+    | _COORD_Y_ALIASES
+    | _ID_ALIASES
+    | _SAMPLE_ALIASES
+    | _MORPH_COLS
+    | {"dna_amount", "integrated_dna", "unnamed: 0", "index", "annotated_region"}
+)
+
+_EXCLUDED_PHENOTYPE_TOKENS = (
+    "_confidence",
+    "_prob",
+    "_probability",
+    "_nimbus_positivity",
+    "nimbus_pos_",
+    "_mean",
+    "_median",
+    "_min",
+    "_max",
+    "_sum",
+    "_nuc_",
+    "_cyto_",
+    "_mem_",
+    "_nc_ratio",
+)
+
+
+def _is_phenotype_candidate_column(
+    df: pd.DataFrame, col: str, marker_set_lower: set[str]
+) -> bool:
+    """Return True when *col* holds categorical phenotype/clustering labels."""
+    cl = str(col).strip().lower()
+    if cl in _EXCLUDED_PHENOTYPE_EXACT or cl in marker_set_lower or cl.startswith("unnamed"):
+        return False
+    if cl in {"cellular_neighborhood", "manual_gate", "verified_celltype", "cell_type", "group"}:
+        return True
+    if any(tok in cl for tok in _EXCLUDED_PHENOTYPE_TOKENS):
+        return False
+    series = df[col]
+    if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
+        return False
+    if pd.api.types.is_integer_dtype(series):
+        return cl in _CELLTYPE_ALIASES or "celltype" in cl or "cluster" in cl or "niche" in cl
+    return True
+
+
+def _select_phenotype_columns(df: pd.DataFrame, adapter: IrisDataAdapter) -> List[str]:
+    """Select and prioritize categorical phenotype columns for ``combo_ref``."""
+    marker_set_lower = {str(m).strip().lower() for m in getattr(adapter, "markers", []) or []}
+    eligible = [
+        str(c) for c in df.columns if _is_phenotype_candidate_column(df, c, marker_set_lower)
+    ]
+    if not eligible:
+        return [str(c) for c in df.columns]
+
+    rank: dict[str, tuple[int, int]] = {}
+    for idx, col in enumerate(eligible):
+        cl = col.lower()
+        prio_idx = next(
+            (i for i, p in enumerate(_PRIORITY_PHENOTYPE_COLS) if cl == p.lower()),
+            None,
+        )
+        if prio_idx is not None:
+            rank[col] = (0, prio_idx)
+        elif cl.startswith("hitlensemble") or cl.startswith("hitl_ensemble"):
+            rank[col] = (1, idx)
+        elif any(cl.startswith(p) for p in ("maps", "stellar", "astir", "nimbus")):
+            rank[col] = (2, idx)
+        elif cl in _CELLTYPE_ALIASES or "celltype" in cl or "phenotype" in cl:
+            rank[col] = (3, idx)
+        else:
+            rank[col] = (4, idx)
+    return sorted(eligible, key=lambda c: rank[c])
 
 
 class AnnotationService:
-    """
-    Loads annotation spreadsheets and populates ``ctx.state.master_df``.
-
-    Parameters
-    ----------
-    ctx :
-        Application context namespace exposing ``state``, ``control_widget``,
-        and optionally ``segmentation_panel``.
-    """
+    """Loads annotation spreadsheets and populates ``ctx.state.master_df``."""
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
 
     def load_annotation_file(self, file_path: str) -> None:
-        """
-        Parse *file_path* (CSV or XLSX) through ``IrisDataAdapter`` and store
-        the normalised DataFrame in ``ctx.state.master_df``.
-
-        On success the control widget's cell-type combo boxes are populated
-        and a reference to the adapter is cached on ``ctx.state._data_adapter``
-        for downstream re-use.
-        """
+        """Parse *file_path* via ``IrisDataAdapter`` and populate downstream panels."""
         ctx = self.ctx
         try:
             adapter = IrisDataAdapter.from_file(file_path)
@@ -51,28 +137,18 @@ class AnnotationService:
             return
 
         ctx.state.master_df = adapter.normalised
-        # Normalise sample name variants in the Image column
         if "Image" in ctx.state.master_df.columns:
-            ctx.state.master_df["Image"] = (
+            ctx.state.master_df["Image"] = _clean_sample_series(
                 ctx.state.master_df["Image"]
-                .astype(str)
-                .str.replace(".tiff", "", regex=False)
-                .str.replace("_image", "", regex=False)
             )
 
         ctx.state._data_adapter = adapter
 
-        # Propagate detected markers to the segmentation channel dropdowns
         if not ctx.state.markers and adapter.markers:
             ctx.state.markers = adapter.markers
-            if hasattr(ctx, "segmentation_panel"):
+            if hasattr(ctx, "segmentation_panel") and ctx.segmentation_panel is not None:
                 ctx.segmentation_panel.update_channel_dropdowns(ctx.state.markers)
-            if hasattr(ctx, "expression_widget"):
-                ctx.expression_widget.set_data(markers=ctx.state.markers)
-            if hasattr(ctx, "phenotyper_panel"):
-                ctx.phenotyper_panel.set_data(markers=ctx.state.markers)
 
-        # Populate the cell-type reference combo and quick-curation dropdown
         self._populate_celltype_combos(adapter)
 
         if hasattr(ctx, "control_widget") and hasattr(ctx.control_widget, "lbl_annotation"):
@@ -80,27 +156,48 @@ class AnnotationService:
         if hasattr(ctx, "comparison_widget") and hasattr(ctx.comparison_widget, "lbl_annotation"):
             ctx.comparison_widget.lbl_annotation.setText(Path(file_path).name)
 
-        if hasattr(ctx, "multi_sample_svc"):
+        if hasattr(ctx, "multi_sample_svc") and ctx.multi_sample_svc is not None:
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
-        elif hasattr(ctx, "expression_widget"):
-            cw = getattr(ctx, "control_widget", None)
-            ref_col = cw.combo_ref.currentText() if cw and hasattr(cw, "combo_ref") else "cell_type"
-            selected_s = (
-                list(ctx.state.sample_layers_map.keys())
-                or ([ctx.state.current_sample_name] if ctx.state.current_sample_name else [])
-            )
-            ctx.expression_widget.set_data(
+
+        cw = getattr(ctx, "control_widget", None)
+        ref_col = (
+            cw.combo_ref.currentText().strip()
+            if cw is not None and hasattr(cw, "combo_ref")
+            else "cell_type"
+        ) or "cell_type"
+        markers = list(getattr(ctx.state, "markers", None) or adapter.markers or [])
+        sample_layers_map = getattr(ctx.state, "sample_layers_map", {}) or {}
+        cur_sample = getattr(ctx.state, "current_sample_name", None)
+        selected_s = list(sample_layers_map.keys()) or ([cur_sample] if cur_sample else [])
+        scale_val = (
+            float(cw.spin_scale.value())
+            if cw is not None and hasattr(cw, "spin_scale")
+            else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+        )
+
+        expr_w = getattr(ctx, "expression_widget", None) or getattr(ctx, "marker_widget", None)
+        if expr_w is not None and hasattr(expr_w, "set_data"):
+            expr_w.set_data(
                 df=adapter.normalised,
-                markers=ctx.state.markers or adapter.markers,
+                markers=markers,
                 celltype_col=ref_col,
                 selected_samples=selected_s,
             )
-            if hasattr(ctx, "phenotyper_panel"):
-                ctx.phenotyper_panel.set_data(
-                    df=adapter.normalised,
-                    markers=ctx.state.markers or adapter.markers,
-                )
-
+        pp = getattr(ctx, "phenotyper_panel", None)
+        if pp is not None and hasattr(pp, "set_data"):
+            pp.set_data(
+                df=adapter.normalised,
+                markers=markers,
+            )
+        ap = getattr(ctx, "analyzer_panel", None)
+        if ap is not None and hasattr(ap, "set_data"):
+            ap.set_data(
+                df=adapter.normalised,
+                markers=markers,
+                celltype_col=ref_col,
+                scale_factor=scale_val,
+                ctx=ctx,
+            )
 
         n_samples = (
             int(adapter.normalised["Image"].nunique())
@@ -125,14 +222,8 @@ class AnnotationService:
 
     def _populate_celltype_combos(self, adapter: IrisDataAdapter) -> None:
         """Fill the Cell Phenotype and Quick Curation dropdowns from *adapter*."""
-        cols = adapter.normalised.columns.tolist()
-
-        best_col = next(
-            (c for c in ("cell_type", "Verified_CellType", "CellType", "GROUP", "Phenotype", "Label")
-             if c in cols),
-            None,
-        )
-        default_col = best_col or (cols[0] if cols else "")
+        cols = _select_phenotype_columns(adapter.normalised, adapter)
+        default_col = cols[0] if cols else ""
 
         widgets = []
         if hasattr(self.ctx, "control_widget") and self.ctx.control_widget:
@@ -155,7 +246,11 @@ class AnnotationService:
 
         if ref_col in adapter.normalised.columns:
             unique_types = sorted(
-                str(t) for t in adapter.normalised[ref_col].dropna().unique() if str(t).strip()
+                s
+                for s in (
+                    str(t).strip() for t in adapter.normalised[ref_col].dropna().unique()
+                )
+                if s and s.lower() not in _NULL_STRINGS
             )
             for w in widgets:
                 if hasattr(w, "combo_quick_type"):

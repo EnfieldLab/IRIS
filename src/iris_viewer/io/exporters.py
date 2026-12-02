@@ -1,7 +1,4 @@
-"""
-IRIS-Common Exporters
-Shared export functions for both Viewer and Phenotyper outputs.
-"""
+"""Shared exporters for segmentation masks, feature tables, maps, and phenotypes."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,12 +14,7 @@ def export_segmentation_mask(
     nuclear_mask: np.ndarray,
     cytoplasm_mask: Optional[np.ndarray] = None,
 ) -> None:
-    """
-    Export segmentation label masks in multiple formats (TIFF, OME-TIFF, PNG, NumPy NPY/NPZ).
-
-    Channel 0: nuclear label mask (required)
-    Channel 1: cytoplasm label mask (optional)
-    """
+    """Export nuclear (Ch0) and optional cytoplasm (Ch1) masks to TIFF, PNG, NPY, or NPZ."""
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
@@ -168,12 +160,7 @@ def export_phenotyping_results(
     df: pd.DataFrame,
     sample_name: str = "",
 ) -> None:
-    """
-    Export phenotyping results as CSV.
-    Expects *df* to contain at minimum:
-      ObjectNumber, cell_type, cell_type_confidence
-    and optionally per-method probability columns.
-    """
+    """Export phenotyping DataFrame (cell types, confidences, probabilities) to CSV/table."""
     export_features_csv(filepath, df, sample_name)
 
 

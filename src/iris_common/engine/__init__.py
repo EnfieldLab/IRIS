@@ -1,7 +1,8 @@
-"""
-IRIS Common Computational Engines
-=================================
-Headless-safe statistical and analytical utilities shared across IRIS packages.
+"""IRIS Common statistical analysis engine exports.
+
+- ``run_group_comparison``: sample-aggregated pairwise and omnibus cohort comparisons
+- ``adjust_p_values`` / ``format_significance``: multiple-testing correction and star/numeric formatting
+- ``StatTestResult`` / ``ComparisonResultList``: structured results with tidy DataFrame serialization
 """
 from __future__ import annotations
 

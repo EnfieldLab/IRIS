@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Adapter for STELLAR
-===================================
+"""IRIS Phenotyper Adapter for STELLAR.
+
 Wraps :class:`STELLARPipeline` behind :class:`PhenotyperMethodBase` for
 unified IRIS single-cell phenotyping, spatial label transfer, and novel
 cell-type discovery.
@@ -52,6 +51,30 @@ _NON_FEATURE_NAMES = {
         "confidence",
         "is_novel",
         "method_name",
+        "area",
+        "dilated_area",
+        "annular_area",
+        "nuclear_area",
+        "cyto_area",
+        "dna_amount",
+        "integrated_dna",
+        "voron_x",
+        "voron_y",
+        "cellsize",
+        "cell_size",
+        "perimeter",
+        "eccentricity",
+        "solidity",
+        "circularity",
+        "sphericity",
+        "elongation",
+        "roundness",
+        "nc_area_ratio",
+        "major_axis_length",
+        "minor_axis_length",
+        "orientation",
+        "extent",
+        "equivalent_diameter_area",
     )
 }
 
@@ -412,15 +435,17 @@ class STELLARPhenotyper(PhenotyperMethodBase):
     ) -> "STELLARPhenotyper":
         """Store reference training data or run joint transductive STELLAR fit.
 
-        Parameters
-        ----------
-        train_df:
-            Annotated reference spatial single-cell DataFrame.
-        target_df:
-            Optional unannotated target spatial DataFrame. When supplied,
-            STELLAR immediately performs joint transductive training on
-            ``(train_df, target_df)``. When omitted, reference data is stored
-            and transductive training runs upon ``predict(target_df)``.
+        Args:
+            train_df: Annotated reference spatial single-cell DataFrame.
+            target_df: Optional unannotated target spatial DataFrame. When supplied,
+                STELLAR immediately performs joint transductive training on
+                ``(train_df, target_df)``. When omitted, reference data is stored
+                and transductive training runs upon ``predict(target_df)``.
+            feature_columns: Optional explicit ordered list of marker feature columns.
+            label_col: Optional column name overriding ``self.label_col``.
+
+        Returns:
+            Fitted ``STELLARPhenotyper`` instance.
         """
         self._train_df = train_df
         self._train_label_col = label_col or self.label_col

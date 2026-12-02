@@ -1,22 +1,8 @@
-"""
-IRIS Analyzer Cellular Neighborhoods & Spatial-LDA Engine
-==========================================================
-Headless-safe (pure NumPy/SciPy/scikit-learn, zero Qt/Napari/cvxpy imports)
-spatial microenvironment discovery supporting:
+"""IRIS Analyzer Cellular Neighborhoods and Spatial-LDA engine.
 
-1. Moving-Window Cellular Neighborhoods (Nolan Lab; Schuerch et al., Cell 2020):
-   - Per-sample k-NN or fixed-radius moving-window cell-type composition
-   - Clustering via MiniBatchKMeans, KMeans, or Leiden
-   - Log2 fold enrichment over global cell-type baseline proportions
-   - Sample-stratified Delaunay inter-CN coordination Z-score matrix
-   - Multi-CN Spatial Contexts across wider windows
-
-2. Spatial-LDA (Calico; Chen et al., PSB 2020 / JCB 2020):
-   - Per-sample bag-of-cell-types neighborhood count featurization
-   - Sample-isolated Delaunay spatial difference matrix D
-   - Variational EM (digamma updates) coupled with sparse ADMM spatial prior
-     smoothing via SuperLU factorization (splu) and edge soft-thresholding
-   - Cell-level topic probabilities, normalized transition entropy, and ELBO
+- ``run_moving_window_cn``: moving-window k-NN/radius compositions, ``K-Means`` (auto ``<=50k`` exact / ``>50k`` MiniBatch) or ``Leiden`` clustering, log2 enrichment, and Delaunay coordination Z-scores
+- ``run_spatial_lda``: variational EM with Jacobi-CG/SuperLU ADMM spatial prior smoothing over sample-isolated Delaunay graphs
+- ``compute_cn_replicates_df`` & ``compute_cn_cohort_stats``: sample-level CN abundance and FDR-adjusted cohort testing
 """
 from __future__ import annotations
 
@@ -34,7 +20,11 @@ from sklearn.cluster import KMeans, MiniBatchKMeans
 
 from iris_analyzer.graph import build_spatial_graph
 from iris_analyzer.interactions import _extract_cell_types, _resolve_cell_type_column
-from iris_common.engine.statistics import run_group_comparison
+from iris_common.engine.statistics import (
+    adjust_p_values,
+    format_significance,
+    run_group_comparison,
+)
 from iris_common.schema import (
     COL_SAMPLE,
     COL_X,
@@ -137,7 +127,14 @@ def _resolve_sample_slices(
     if resolved_sample is None or len(df) == 0:
         return resolved_sample, {"Sample_0": np.arange(len(df), dtype=np.int64)}
 
-    sample_vals = df[resolved_sample].fillna("Sample_0").astype(str).to_numpy()
+    raw_series = df[resolved_sample]
+    str_vals = raw_series.astype("string").str.strip()
+    is_missing = (
+        raw_series.isna()
+        | (str_vals == "")
+        | str_vals.str.lower().isin({"nan", "none", "<na>"})
+    )
+    sample_vals = str_vals.where(~is_missing, other="Sample_0").astype(str).to_numpy()
     slices: Dict[str, np.ndarray] = {}
     for pos, name in enumerate(sample_vals):
         slices.setdefault(name, []).append(pos)
@@ -247,6 +244,7 @@ def _build_delaunay_difference_matrix(
     df: pd.DataFrame,
     sample_col: Optional[str],
     microns_per_pixel: float,
+    max_edge_um: Optional[float] = None,
 ) -> Tuple[sp.csr_matrix, sp.csr_matrix, Dict[str, np.ndarray]]:
     """Build undirected Delaunay incidence matrix ``D`` ``(E, N)`` and adjacency ``A``."""
     n_cells = len(df)
@@ -259,6 +257,7 @@ def _build_delaunay_difference_matrix(
         df,
         mode="delaunay",
         hop=1,
+        max_edge_um=max_edge_um,
         microns_per_pixel=microns_per_pixel,
         sample_col=sample_col,
         symmetric=True,
@@ -320,10 +319,13 @@ def compute_cn_replicates_df(
                 .drop_duplicates()
                 .sort_values(cn_id_col)
             )
+            pairs = pairs[pd.to_numeric(pairs[cn_id_col], errors="coerce").fillna(-1) >= 0]
             ordered_ids = [int(v) for v in pairs[cn_id_col].tolist()]
             ordered_names = [str(v) for v in pairs[cn_col].tolist()]
         else:
-            ordered_names = sorted(df[cn_col].dropna().astype(str).unique().tolist())
+            ordered_names = sorted(
+                s for s in df[cn_col].dropna().astype(str).unique().tolist() if s != "Unassigned"
+            )
             ordered_ids = list(range(len(ordered_names)))
     else:
         ordered_names = [str(n) for n in cn_names]
@@ -332,13 +334,17 @@ def compute_cn_replicates_df(
     rows: List[Dict[str, Any]] = []
     for sample_name, idx in sample_slices.items():
         sub = df.iloc[idx]
-        total_cells = int(len(sub))
         if cn_id_col in sub.columns:
-            vc = pd.to_numeric(sub[cn_id_col], errors="coerce").value_counts().to_dict()
+            ids_num = pd.to_numeric(sub[cn_id_col], errors="coerce")
+            valid_ids = ids_num[ids_num >= 0]
+            vc = valid_ids.value_counts().to_dict()
             use_id = True
+            total_cells = int(len(valid_ids))
         else:
-            vc = sub[cn_col].astype(str).value_counts().to_dict()
+            valid_sub = sub[sub[cn_col].notna() & (sub[cn_col].astype(str) != "Unassigned")]
+            vc = valid_sub[cn_col].astype(str).value_counts().to_dict()
             use_id = False
+            total_cells = int(len(valid_sub))
 
         for cid, cname in zip(ordered_ids, ordered_names):
             cnt = int(vc.get(cid if use_id else cname, 0))
@@ -366,7 +372,7 @@ def compute_cn_cohort_stats(
     stat_test: str = "mann_whitney",
     correction: str = "fdr_bh",
 ) -> pd.DataFrame:
-    """Run sample-level statistical comparisons across groups for each CN."""
+    """Run sample-level group comparisons across all CNs with cross-CN multiple-testing adjustment."""
     if replicates_df is None or replicates_df.empty or not group_map:
         return pd.DataFrame()
 
@@ -400,7 +406,19 @@ def compute_cn_cohort_stats(
 
     if not stat_tables:
         return pd.DataFrame()
-    return pd.concat(stat_tables, ignore_index=True)
+    out_df = pd.concat(stat_tables, ignore_index=True)
+    if len(out_df) > 1 and correction.lower().strip() != "tukey":
+        adj_qs = adjust_p_values(
+            out_df["p_value"].to_numpy(dtype=float),
+            method=correction,
+        )
+        q_clean = np.where(np.isfinite(adj_qs), adj_qs, 1.0)
+        out_df["q_value"] = q_clean
+        out_df["significant"] = [bool(q < 0.05) for q in q_clean]
+        out_df["significance_label"] = [
+            format_significance(float(q), mode="stars") for q in q_clean
+        ]
+    return out_df
 
 
 def compute_inter_cn_coordination(
@@ -413,8 +431,17 @@ def compute_inter_cn_coordination(
     cn_names: Optional[Sequence[str]] = None,
     adjacency: Optional[sp.csr_matrix] = None,
     sample_slices: Optional[Dict[str, np.ndarray]] = None,
+    max_edge_um: Optional[float] = None,
 ) -> pd.DataFrame:
-    """Compute sample-stratified Delaunay contact Z-scores between CN labels."""
+    """Compute sample-stratified Delaunay contact Z-scores between CN labels.
+
+    Args:
+        microns_per_pixel: Coordinate scale factor (``um/px``).
+        max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+
+    Returns:
+        Symmetric ``(K, K)`` DataFrame of inter-CN coordination Z-scores.
+    """
     if df.empty or cn_col not in df.columns:
         return pd.DataFrame()
 
@@ -439,6 +466,7 @@ def compute_inter_cn_coordination(
             df,
             mode="delaunay",
             hop=1,
+            max_edge_um=max_edge_um,
             microns_per_pixel=microns_per_pixel,
             sample_col=sample_col,
             symmetric=True,
@@ -578,6 +606,9 @@ def _admm_update_xi(
     rho_cur = max(float(admm_rho), 0.1 * pen, 1e-4)
     n_admm = max(1, int(max_admm_iters))
     n_newton = 1 if n_cells > 800 else 2
+    use_cg = n_cells > 2500
+    dtd_csr = dtd.tocsr() if use_cg else None
+    dtd_diag = dtd.diagonal() if use_cg else None
 
     for _ in range(n_admm):
         for _ in range(n_newton):
@@ -588,9 +619,24 @@ def _admm_update_xi(
 
             step_mat = np.zeros_like(xi)
             for k in range(n_topics):
-                mat_k = sp.diags(h_dir[:, k], format="csc") + rho_cur * dtd
-                lu = spla.splu(mat_k)
-                step_mat[:, k] = lu.solve(g_tot[:, k])
+                if use_cg and dtd_csr is not None and dtd_diag is not None:
+                    diag = np.maximum(h_dir[:, k] + rho_cur * dtd_diag, 1e-12)
+                    m_jacobi = sp.diags(1.0 / diag, format="csr")
+                    mat_k_csr = sp.diags(h_dir[:, k], format="csr") + rho_cur * dtd_csr
+                    sol, info = spla.cg(
+                        mat_k_csr,
+                        g_tot[:, k],
+                        rtol=1e-5,
+                        maxiter=80,
+                        M=m_jacobi,
+                    )
+                    if info != 0 or not np.all(np.isfinite(sol)):
+                        sol = spla.splu(mat_k_csr.tocsc()).solve(g_tot[:, k])
+                    step_mat[:, k] = sol
+                else:
+                    mat_k = sp.diags(h_dir[:, k], format="csc") + rho_cur * dtd
+                    lu = spla.splu(mat_k)
+                    step_mat[:, k] = lu.solve(g_tot[:, k])
 
             step_size = 1.0
             for _ in range(8):
@@ -613,12 +659,13 @@ def _admm_update_xi(
         d_res = float(rho_cur * np.linalg.norm(diff_mat.T @ (z - z_old)))
         if p_res < 1e-4 and d_res < 1e-4:
             break
+        rho_prev = rho_cur
         if p_res > 4.0 * max(d_res, 1e-12):
             rho_cur = min(rho_cur * 2.0, 1e4)
-            u *= 0.5
         elif d_res > 4.0 * max(p_res, 1e-12):
             rho_cur = max(rho_cur * 0.5, 1e-4)
-            u *= 2.0
+        if rho_cur != rho_prev:
+            u *= rho_prev / rho_cur
 
     return xi
 
@@ -679,11 +726,14 @@ def run_spatial_lda(
     topic_prior_alpha: float = 0.1,
     word_prior_eta: float = 0.1,
     random_state: int = 42,
+    max_edge_um: Optional[float] = None,
 ) -> SpatialLDAResult:
     """Fit Spatial-LDA topic model with sparse ADMM spatial prior smoothing.
 
-    Uses pure NumPy/SciPy variational Bayes EM and SuperLU-backed ADMM fusion
-    over sample-isolated Delaunay adjacency edges (zero ``cvxpy`` dependency).
+    Args:
+        radius_um: Neighborhood radius in micrometers (``um``) when ``featurization_mode='radius'``.
+        microns_per_pixel: Coordinate scale factor (``um/px``).
+        max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
     """
     if int(n_topics) < 1:
         raise ValueError(f"n_topics must be >= 1, got {n_topics}.")
@@ -718,7 +768,10 @@ def run_spatial_lda(
         raise ValueError(f"No valid non-empty phenotype labels found in {resolved_ct!r}.")
 
     diff_mat, adj_delaunay, sample_slices = _build_delaunay_difference_matrix(
-        df, sample_col=sample_col, microns_per_pixel=microns_per_pixel
+        df,
+        sample_col=sample_col,
+        microns_per_pixel=microns_per_pixel,
+        max_edge_um=max_edge_um,
     )
     dtd = (diff_mat.T @ diff_mat).tocsc()
 
@@ -876,6 +929,7 @@ def run_spatial_lda(
         cn_names=topic_names,
         adjacency=adj_delaunay,
         sample_slices=sample_slices,
+        max_edge_um=max_edge_um,
     )
 
     diff_xi_l1 = float(np.sum(np.abs(diff_mat @ xi))) if (k_topics > 1 and diff_mat.shape[0] > 0) else 0.0
@@ -900,6 +954,7 @@ def run_spatial_lda(
             "radius_um": float(radius_um),
             "k_neighbors": int(k_neighbors) if k_neighbors is not None else None,
             "microns_per_pixel": float(microns_per_pixel),
+            "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
             "cn_names": topic_names,
             "baseline_proportions": baseline,
             "log2_enrichment": log2_enrich,
@@ -927,12 +982,7 @@ def _cluster_window_profiles(
         labels = _run_leiden_clustering(
             profiles, resolution=float(resolution), random_state=int(random_state)
         )
-    elif method_norm == "kmeans":
-        k_eff = max(1, min(int(n_niches), n_cells))
-        km = KMeans(n_clusters=k_eff, random_state=int(random_state), n_init=10)
-        labels = km.fit_predict(profiles).astype(np.int64)
-    else:
-        # Default Nolan Lab MiniBatchKMeans
+    elif method_norm == "minibatchkmeans":
         k_eff = max(1, min(int(n_niches), n_cells))
         batch_sz = min(1024, max(1, n_cells))
         mbk = MiniBatchKMeans(
@@ -942,6 +992,25 @@ def _cluster_window_profiles(
             batch_size=batch_sz,
         )
         labels = mbk.fit_predict(profiles).astype(np.int64)
+    elif method_norm == "exactkmeans":
+        k_eff = max(1, min(int(n_niches), n_cells))
+        km = KMeans(n_clusters=k_eff, random_state=int(random_state), n_init=10)
+        labels = km.fit_predict(profiles).astype(np.int64)
+    else:
+        # "K-Means" / "kmeans": exact KMeans for N <= 50k, MiniBatchKMeans above 50k
+        k_eff = max(1, min(int(n_niches), n_cells))
+        if n_cells <= 50_000:
+            km = KMeans(n_clusters=k_eff, random_state=int(random_state), n_init=10)
+            labels = km.fit_predict(profiles).astype(np.int64)
+        else:
+            batch_sz = min(1024, max(1, n_cells))
+            mbk = MiniBatchKMeans(
+                n_clusters=k_eff,
+                random_state=int(random_state),
+                n_init=5,
+                batch_size=batch_sz,
+            )
+            labels = mbk.fit_predict(profiles).astype(np.int64)
 
     # Relabel cleanly 0..K_actual-1 preserving deterministic ordering
     unique_raw = sorted(np.unique(labels).tolist())
@@ -1059,7 +1128,7 @@ def _compute_spatial_contexts(
         props = win_props[i]
         if props.sum() <= 0.0:
             cid = int(cn_ids[i])
-            contexts.append(cn_names[cid] if 0 <= cid < n_cns else "Unknown")
+            contexts.append(cn_names[cid] if 0 <= cid < n_cns else "Unassigned")
             continue
         order = np.argsort(-props, kind="mergesort")
         cum = 0.0
@@ -1072,10 +1141,12 @@ def _compute_spatial_contexts(
             cum += p
             if cum >= thresh - 1e-12:
                 break
+        selected_ids = sorted({c for c in selected_ids if 0 <= c < n_cns})
         if not selected_ids:
-            selected_ids = [int(cn_ids[i])]
-        selected_ids = sorted(set(selected_ids))
-        contexts.append(" + ".join(cn_names[cid] for cid in selected_ids))
+            cid = int(cn_ids[i])
+            contexts.append(cn_names[cid] if 0 <= cid < n_cns else "Unassigned")
+        else:
+            contexts.append(" + ".join(cn_names[cid] for cid in selected_ids))
     return contexts
 
 
@@ -1097,13 +1168,17 @@ def run_moving_window_cn(
     context_k: int = 40,
     context_threshold: float = 0.85,
     random_state: int = 42,
+    max_edge_um: Optional[float] = None,
 ) -> MovingWindowCNResult:
     """Identify Cellular Neighborhoods via moving-window cell-type compositions.
 
-    Implements Nolan Lab's moving-window composition clustering (Schuerch et al.,
-    *Cell* 2020), log2 fold enrichment over global tissue baseline, per-sample
-    replicate abundance tables, Delaunay inter-CN coordination Z-scores, and
-    wider-window Spatial Context labels.
+    Args:
+        window_mode: ``'knn'`` or ``'radius'``.
+        radius_um: Window radius in micrometers (``um``) for ``'radius'`` mode.
+        cluster_method: ``'K-Means'`` (auto exact ``<=50k`` / MiniBatch ``>50k``),
+            ``'MiniBatchKMeans'``, or ``'Leiden'``.
+        microns_per_pixel: Coordinate scale factor (``um/px``).
+        max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
     """
     resolved_ct = _resolve_cell_type_column(df, cell_type_col)
     if df.empty:
@@ -1151,13 +1226,21 @@ def run_moving_window_cn(
         where=row_sums > 0,
     )
 
-    cn_ids, centers = _cluster_window_profiles(
-        win_props,
-        n_niches=int(n_niches),
-        cluster_method=cluster_method,
-        resolution=float(resolution),
-        random_state=int(random_state),
-    )
+    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_px) & np.isfinite(y_px)
+    valid_idx = np.flatnonzero(valid_mask)
+    cn_ids = np.full(n_cells, -1, dtype=np.int64)
+    if valid_idx.size > 0:
+        valid_cn_ids, centers = _cluster_window_profiles(
+            win_props[valid_idx],
+            n_niches=int(n_niches),
+            cluster_method=cluster_method,
+            resolution=float(resolution),
+            random_state=int(random_state),
+        )
+        cn_ids[valid_idx] = valid_cn_ids
+    else:
+        centers = np.zeros((0, n_vocab), dtype=np.float64)
+
     n_actual_cns = centers.shape[0]
     cn_names = [f"CN {i}" for i in range(n_actual_cns)]
 
@@ -1170,10 +1253,17 @@ def run_moving_window_cn(
         baseline = np.full(n_vocab, 1.0 / float(n_vocab), dtype=np.float64)
 
     eps = 1e-4
-    log2_enrichment = np.log2((centers + eps) / (baseline[np.newaxis, :] + eps))
+    log2_enrichment = (
+        np.log2((centers + eps) / (baseline[np.newaxis, :] + eps))
+        if n_actual_cns > 0
+        else np.zeros((0, n_vocab), dtype=np.float64)
+    )
 
     updated_df = df.copy()
-    updated_df["Cellular_Neighborhood"] = [cn_names[int(cid)] for cid in cn_ids]
+    updated_df["Cellular_Neighborhood"] = [
+        cn_names[int(cid)] if 0 <= int(cid) < n_actual_cns else "Unassigned"
+        for cid in cn_ids
+    ]
     updated_df["Cellular_Neighborhood_ID"] = cn_ids
 
     spatial_contexts_summary: Dict[str, int] = {}
@@ -1209,6 +1299,7 @@ def run_moving_window_cn(
             n_permutations=int(n_permutations),
             random_state=int(random_state),
             cn_names=cn_names,
+            max_edge_um=max_edge_um,
         )
 
     return MovingWindowCNResult(
@@ -1222,6 +1313,7 @@ def run_moving_window_cn(
         metadata={
             "method": "Moving Window",
             "n_cells": n_cells,
+            "n_unassigned": int(n_cells - valid_idx.size),
             "n_samples": len(sample_slices),
             "n_niches": n_actual_cns,
             "cn_names": cn_names,
@@ -1232,6 +1324,7 @@ def run_moving_window_cn(
             "cluster_method": cluster_method,
             "resolution": float(resolution),
             "microns_per_pixel": float(microns_per_pixel),
+            "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
             "baseline_proportions": baseline,
             "spatial_contexts_summary": spatial_contexts_summary,
         },

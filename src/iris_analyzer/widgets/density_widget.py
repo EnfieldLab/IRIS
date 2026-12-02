@@ -1,60 +1,45 @@
-"""
-IRIS Cell Density Dock Widget & Figure Studio Dialog
-====================================================
-Interactive spatial ROI/hole definition (napari Shapes integration, concave hull,
-and intensity-based tissue/lumen masking), sample cohort assignment, calibrated
-cell density computation, and figure/workbook export.
+"""IRIS Cell Density Dock Widget and Figure Studio Dialog.
+
+- Tissue area modes: Auto Concave Hull, Viewer Boundary & QC Mask, Auto Intensity Mask, and Custom/JSON ROIs
+- Multi-sample TMA world-space ROI offset and scale synchronization
+- Shared phenotype color resolution from Viewer state, ColorService, and Legend
+- Multi-tab Figure Studio with sample overview, cell-type distribution, heatmap, and summary tables
 """
 from __future__ import annotations
 
 import json
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.axes
+import matplotlib.colors as mcolors
 import numpy as np
-import openpyxl
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    try:
-        from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-    except ImportError:
-        NavigationToolbar = None
-
 from matplotlib.figure import Figure
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
-    QSplitter,
+    QStackedWidget,
     QTableWidget,
-    QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from scipy.ndimage import binary_fill_holes
+from skimage import measure
 
+import iris_analyzer.density as _density_engine
 from iris_analyzer.density import (
     DensityResult,
     ROISpec,
@@ -66,15 +51,11 @@ from iris_analyzer.density import (
 from iris_common.logging import iris_log
 from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe, find_sample_column
 from iris_common.widgets.publication_studio import (
-    STUDIO_DARK_STYLESHEET,
     THEME_PRESETS,
     PlotStyleConfig,
-    PublicationStyleSidebar,
+    TabbedPublicationStudioDialog,
     apply_plot_style,
-    copy_figure_to_clipboard,
-    draw_significance_brackets,
-    export_publication_figure,
-    export_source_data_excel,
+    populate_table_widget,
     resolve_category_colors,
 )
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
@@ -82,13 +63,34 @@ from iris_common.widgets.theme import (
     BUTTON_CTA,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
-    configure_tab_widget,
+    configure_independent_window,
     create_section_card,
     style_section_header,
 )
 
 _SAMPLE_EXT_RE = re.compile(r"(?:\.ome)?\.tiff?$", re.IGNORECASE)
 _SAMPLE_ROLE_RE = re.compile(r"(?:_image|_mask)$", re.IGNORECASE)
+
+AREA_MODE_CHOICES: Tuple[str, ...] = (
+    "Auto Concave Hull",
+    "Viewer Boundary & QC Mask",
+    "Auto Intensity Mask",
+    "Custom Drawn / JSON ROIs",
+)
+
+CALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
+    ("cells/mm²", "mm2"),
+    ("cells/10^4 µm²", "1e4_um2"),
+    ("cells/µm²", "um2"),
+)
+
+UNCALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
+    ("cells/10^6 px²", "1e6_px2"),
+    ("cells/10^4 px²", "1e4_px2"),
+    ("cells/px²", "px2"),
+)
+
+DENSITY_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = CALIBRATED_UNIT_CHOICES
 
 
 def normalize_sample_key(value: object) -> str:
@@ -156,39 +158,280 @@ def filter_rois_for_samples(
             filtered.append(roi)
     return filtered
 
-STAT_TEST_CHOICES: Tuple[Tuple[str, str], ...] = (
-    ("Mann-Whitney U", "mann_whitney"),
-    ("Welch t-test", "welch_t"),
-    ("Student t-test", "student_t"),
-    ("Kruskal-Wallis", "kruskal"),
-    ("One-way ANOVA", "anova_oneway"),
-)
 
-CALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
-    ("cells/mm²", "mm2"),
-    ("cells/10^4 µm²", "1e4_um2"),
-    ("cells/µm²", "um2"),
-)
+def _safe_to_hex(color_val: Any) -> Optional[str]:
+    """Convert any valid color specification into a normalized hex string."""
+    if color_val is None or isinstance(color_val, bool):
+        return None
+    if isinstance(color_val, str):
+        clean = color_val.strip()
+        if not clean or clean.lower() == "transparent":
+            return None
+        try:
+            if mcolors.is_color_like(clean):
+                return mcolors.to_hex(clean)
+        except (ValueError, TypeError):
+            return None
+        return None
+    try:
+        if mcolors.is_color_like(color_val):
+            return mcolors.to_hex(color_val)
+    except (ValueError, TypeError):
+        return None
+    return None
 
-UNCALIBRATED_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = (
-    ("cells/10^6 px²", "1e6_px2"),
-    ("cells/10^4 px²", "1e4_px2"),
-    ("cells/px²", "px2"),
-)
 
-DENSITY_UNIT_CHOICES: Tuple[Tuple[str, str], ...] = CALIBRATED_UNIT_CHOICES
+def resolve_ctx_celltype_colors(
+    ctx: Any,
+    categories: Optional[Sequence[str]] = None,
+) -> Dict[str, str]:
+    """Resolve custom cell-type hex colors from legend_widget, color_svc, and state.
+
+    - Reads ``ctx.legend_widget.ref_ct_rows``, ``ctx.color_svc``, and ``ctx.state.celltype_colors``
+    - Returns ``{category: hex_color}`` for matched entries when *categories* is provided
+    """
+    if ctx is None:
+        return {}
+
+    lookup: Dict[str, str] = {}
+
+    def _store(name: object, color_val: Any) -> None:
+        clean = str(name or "").strip()
+        hex_c = _safe_to_hex(color_val)
+        if clean and hex_c:
+            lookup[clean] = hex_c
+            lookup[clean.lower()] = hex_c
+
+    legend_w = getattr(ctx, "legend_widget", None)
+    if legend_w is not None:
+        for row in getattr(legend_w, "ref_ct_rows", []) or ():
+            r_name = str(getattr(row, "name", "")).split(" [")[0].strip()
+            _store(r_name, getattr(row, "hex_color", None))
+
+    color_svc = getattr(ctx, "color_svc", None)
+    if color_svc is not None:
+        svc_map = getattr(color_svc, "celltype_colors", None)
+        if isinstance(svc_map, dict):
+            for k, v in svc_map.items():
+                _store(k, v)
+        get_fn = getattr(color_svc, "get_celltype_color", None)
+        if callable(get_fn) and categories is not None:
+            for cat in categories:
+                try:
+                    c = get_fn(str(cat), fallback="")
+                except TypeError:
+                    c = ""
+                if c:
+                    _store(cat, c)
+
+    state = getattr(ctx, "state", None)
+    if state is not None:
+        state_map = getattr(state, "celltype_colors", None)
+        if isinstance(state_map, dict):
+            for k, v in state_map.items():
+                _store(k, v)
+
+    if categories is None:
+        return lookup
+
+    resolved: Dict[str, str] = {}
+    for cat in categories:
+        s_cat = str(cat)
+        stripped = s_cat.strip()
+        val = (
+            lookup.get(s_cat)
+            or lookup.get(stripped)
+            or lookup.get(s_cat.lower())
+            or lookup.get(stripped.lower())
+        )
+        if val:
+            resolved[s_cat] = val
+    return resolved
 
 
-def stat_test_code_from_label(label: str) -> str:
-    """Translate UI statistical test display name into engine test identifier."""
-    mapping = dict(STAT_TEST_CHOICES)
-    return mapping.get(label, "mann_whitney")
+def build_styled_plot_config(
+    ctx: Any,
+    categories: Sequence[str] = (),
+    *,
+    config: Optional[PlotStyleConfig] = None,
+    **defaults: Any,
+) -> PlotStyleConfig:
+    """Create a ``PlotStyleConfig`` seeded with custom cell-type colors from *ctx*."""
+    cfg = config.copy() if config is not None else PlotStyleConfig(**defaults)
+    ctx_colors = resolve_ctx_celltype_colors(ctx, categories)
+    if ctx_colors:
+        merged = dict(ctx_colors)
+        merged.update(cfg.custom_colors)
+        cfg.custom_colors = merged
+    return cfg
+
+
+def _concave_hull_region_compat(
+    points_or_df: Union[pd.DataFrame, np.ndarray],
+    alpha_ratio: float = 0.3,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Return ``(inclusion_polygons, exclusion_polygons)`` using multi-island hull if present."""
+    region_fn = getattr(_density_engine, "generate_concave_hull_region", None)
+    if callable(region_fn):
+        return region_fn(points_or_df, alpha_ratio=alpha_ratio)
+    poly = generate_concave_hull_polygon(points_or_df, alpha_ratio=alpha_ratio)
+    return ([poly] if len(poly) >= 3 else []), []
+
+
+def _binary_mask_to_polygons(
+    binary_mask: np.ndarray,
+    min_area_px: float = 10.0,
+) -> List[np.ndarray]:
+    """Extract valid ``(K, 2)`` ``(Y, X)`` polygon contours from a 2D binary mask."""
+    mask = np.asarray(binary_mask)
+    if mask.ndim > 2:
+        mask = mask[0] if mask.shape[0] < mask.shape[-1] else mask[..., 0]
+    mask_bool = mask > 0
+    if not np.any(mask_bool):
+        return []
+
+    filled = binary_fill_holes(mask_bool)
+    padded = np.pad(filled.astype(np.float32), pad_width=1, mode="constant", constant_values=0)
+    contours = measure.find_contours(padded, level=0.5)
+    polys: List[Tuple[float, np.ndarray]] = []
+    for contour in contours:
+        pts = contour - 1.0
+        if len(pts) > 12:
+            pts = measure.approximate_polygon(pts, tolerance=0.5)
+        if len(pts) > 3 and np.allclose(pts[0], pts[-1]):
+            pts = pts[:-1]
+        if len(pts) < 3:
+            continue
+        _, area = build_shapely_region([pts])
+        if area >= min_area_px:
+            polys.append((float(area), np.asarray(pts, dtype=float)[:, :2]))
+    polys.sort(key=lambda item: item[0], reverse=True)
+    return [pts for _, pts in polys]
+
+
+def _layer_scale_and_translate(
+    layer: Any,
+    default_scale: float = 1.0,
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Return ``((scale_y, scale_x), (translate_y, translate_x))`` for a Napari layer."""
+    raw_sc = getattr(layer, "scale", None)
+    if raw_sc is not None and len(raw_sc) >= 2:
+        sy = float(raw_sc[-2]) if float(raw_sc[-2]) > 0 else float(default_scale)
+        sx = float(raw_sc[-1]) if float(raw_sc[-1]) > 0 else float(default_scale)
+    else:
+        sy = sx = float(default_scale)
+
+    raw_tr = getattr(layer, "translate", None)
+    if raw_tr is not None and len(raw_tr) >= 2:
+        ty, tx = float(raw_tr[-2]), float(raw_tr[-1])
+    else:
+        ty, tx = 0.0, 0.0
+    return (sy, sx), (ty, tx)
+
+
+def _collect_viewer_sample_bounds(
+    viewer: Any,
+    default_scale: float = 1.0,
+) -> Dict[str, Dict[str, Any]]:
+    """Collect ``Bounds - {sample}`` world bounding boxes and transforms from *viewer*."""
+    bounds: Dict[str, Dict[str, Any]] = {}
+    if viewer is None:
+        return bounds
+
+    for lyr in getattr(viewer, "layers", []):
+        lname = str(getattr(lyr, "name", "") or "").strip()
+        meta = getattr(lyr, "metadata", None)
+        ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+        if not (lname.startswith("Bounds - ") or ltype == "bounds"):
+            continue
+        sample_name = (
+            str(meta.get("sample_name")).strip()
+            if isinstance(meta, dict) and meta.get("sample_name")
+            else lname[len("Bounds - ") :].strip()
+        )
+        if not sample_name:
+            continue
+        (sy, sx), (ty, tx) = _layer_scale_and_translate(lyr, default_scale=default_scale)
+        data = getattr(lyr, "data", None)
+        bbox: Optional[Tuple[float, float, float, float]] = None
+        if data is not None and len(data) > 0:
+            pts = np.asarray(data[0], dtype=float)
+            if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                ys = pts[:, -2] * sy + ty
+                xs = pts[:, -1] * sx + tx
+                bbox = (
+                    float(np.min(ys)),
+                    float(np.max(ys)),
+                    float(np.min(xs)),
+                    float(np.max(xs)),
+                )
+        entry = {
+            "sample": sample_name,
+            "scale": (sy, sx),
+            "translate": (ty, tx),
+            "bbox": bbox,
+        }
+        bounds[sample_name] = entry
+        norm = normalize_sample_key(sample_name)
+        if norm and norm not in bounds:
+            bounds[norm] = entry
+    return bounds
+
+
+def _match_bounds_for_sample(
+    bounds_map: Dict[str, Dict[str, Any]],
+    sample_name: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Look up a sample bounds transform entry by exact or normalized sample key."""
+    if not bounds_map or not sample_name:
+        return None
+    if sample_name in bounds_map:
+        return bounds_map[sample_name]
+    return bounds_map.get(normalize_sample_key(sample_name))
+
+
+def _match_polygon_to_bounds(
+    poly_yx: np.ndarray,
+    layer_scale: Tuple[float, float],
+    layer_trans: Tuple[float, float],
+    unique_bounds: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Match a canvas-space polygon centroid to its enclosing or nearest TMA sample bounds."""
+    if not unique_bounds:
+        return None
+    cy_w = float(np.mean(poly_yx[:, 0])) * layer_scale[0] + layer_trans[0]
+    cx_w = float(np.mean(poly_yx[:, 1])) * layer_scale[1] + layer_trans[1]
+
+    for entry in unique_bounds:
+        bbox = entry.get("bbox")
+        if bbox is not None:
+            y0, y1, x0, x1 = bbox
+            if y0 <= cy_w <= y1 and x0 <= cx_w <= x1:
+                return entry
+
+    if len(unique_bounds) == 1:
+        return unique_bounds[0]
+
+    best_entry: Optional[Dict[str, Any]] = None
+    best_dist = float("inf")
+    for entry in unique_bounds:
+        bbox = entry.get("bbox")
+        if bbox is None:
+            continue
+        y0, y1, x0, x1 = bbox
+        my = 0.5 * (y0 + y1)
+        mx = 0.5 * (x0 + x1)
+        dist = (cy_w - my) ** 2 + (cx_w - mx) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best_entry = entry
+    return best_entry
 
 
 def extract_viewer_roi_polygons(
     viewer: Any,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-    """Safely extract inclusion and exclusion polygons from viewer Shapes ROI layers."""
+    """Safely extract raw inclusion and exclusion polygons from viewer Shapes ROI layers."""
     incl_polys: List[np.ndarray] = []
     excl_polys: List[np.ndarray] = []
     if viewer is None:
@@ -213,6 +456,126 @@ def extract_viewer_roi_polygons(
     return incl_polys, excl_polys
 
 
+def extract_viewer_rois_by_sample(
+    viewer: Any,
+    *,
+    default_scale: float = 1.0,
+    active_samples: Sequence[str] = (),
+    scope_mode: str = SCOPE_ALL,
+    current_sample: Optional[str] = None,
+) -> List[ROISpec]:
+    """Extract viewer ROI shapes into sample-local ``ROISpec`` entries using TMA bounds."""
+    if viewer is None:
+        return []
+
+    incl_lyr = None
+    excl_lyr = None
+    for lyr in getattr(viewer, "layers", []):
+        lname = getattr(lyr, "name", "")
+        if lname == "Density Inclusion ROIs":
+            incl_lyr = lyr
+        elif lname == "Density Exclusion Holes":
+            excl_lyr = lyr
+
+    incl_polys, excl_polys = extract_viewer_roi_polygons(viewer)
+    if not incl_polys:
+        return []
+
+    incl_sc, incl_tr = (
+        _layer_scale_and_translate(incl_lyr, default_scale)
+        if incl_lyr is not None
+        else ((default_scale, default_scale), (0.0, 0.0))
+    )
+    excl_sc, excl_tr = (
+        _layer_scale_and_translate(excl_lyr, default_scale)
+        if excl_lyr is not None
+        else (incl_sc, incl_tr)
+    )
+
+    bounds_map = _collect_viewer_sample_bounds(viewer, default_scale=default_scale)
+    seen_samples: set[str] = set()
+    unique_bounds: List[Dict[str, Any]] = []
+    for entry in bounds_map.values():
+        sname = entry["sample"]
+        if sname not in seen_samples:
+            seen_samples.add(sname)
+            unique_bounds.append(entry)
+
+    has_multi_or_offset = len(unique_bounds) > 1 or any(
+        abs(e["translate"][0]) > 1e-9 or abs(e["translate"][1]) > 1e-9
+        for e in unique_bounds
+    )
+
+    if has_multi_or_offset:
+        grouped_incl: Dict[str, List[np.ndarray]] = {}
+        grouped_excl: Dict[str, List[np.ndarray]] = {}
+        matched_entries: Dict[str, Dict[str, Any]] = {}
+
+        def _to_local(
+            poly: np.ndarray,
+            l_sc: Tuple[float, float],
+            l_tr: Tuple[float, float],
+            b_entry: Optional[Dict[str, Any]],
+        ) -> np.ndarray:
+            if b_entry is None:
+                return poly
+            b_sy, b_sx = b_entry["scale"]
+            b_ty, b_tx = b_entry["translate"]
+            out = np.empty_like(poly, dtype=float)
+            out[:, 0] = (poly[:, 0] * l_sc[0] + l_tr[0] - b_ty) / b_sy
+            out[:, 1] = (poly[:, 1] * l_sc[1] + l_tr[1] - b_tx) / b_sx
+            return out
+
+        for poly in incl_polys:
+            match = _match_polygon_to_bounds(poly, incl_sc, incl_tr, unique_bounds)
+            sname = match["sample"] if match is not None else (current_sample or "Sample")
+            if match is not None:
+                matched_entries[sname] = match
+            grouped_incl.setdefault(sname, []).append(_to_local(poly, incl_sc, incl_tr, match))
+
+        for hole in excl_polys:
+            match = _match_polygon_to_bounds(hole, excl_sc, excl_tr, unique_bounds)
+            sname = match["sample"] if match is not None else next(iter(grouped_incl.keys()))
+            grouped_excl.setdefault(sname, []).append(_to_local(hole, excl_sc, excl_tr, match))
+
+        return [
+            ROISpec(
+                name=f"{sname} Drawn ROI",
+                sample=sname,
+                inclusion_polygons=polys,
+                exclusion_polygons=grouped_excl.get(sname, []),
+                microns_per_pixel=None,
+            )
+            for sname, polys in grouped_incl.items()
+        ]
+
+    target_sample: Optional[str] = None
+    if len(active_samples) == 1:
+        if current_sample and normalize_sample_key(current_sample) == normalize_sample_key(
+            active_samples[0]
+        ):
+            target_sample = active_samples[0]
+        elif scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) or not current_sample:
+            target_sample = active_samples[0]
+        else:
+            target_sample = str(current_sample)
+    elif current_sample:
+        if not active_samples or normalize_sample_key(current_sample) in {
+            normalize_sample_key(s) for s in active_samples
+        }:
+            target_sample = str(current_sample)
+
+    return [
+        ROISpec(
+            name="Drawn ROI",
+            sample=target_sample,
+            inclusion_polygons=incl_polys,
+            exclusion_polygons=excl_polys,
+            microns_per_pixel=None,
+        )
+    ]
+
+
 def density_unit_code_from_label(label: str, calibrated: Optional[bool] = None) -> str:
     """Translate UI density unit display label into engine unit identifier."""
     mapping = {
@@ -225,585 +588,62 @@ def density_unit_code_from_label(label: str, calibrated: Optional[bool] = None) 
     return "1e6_px2" if calibrated is False else "mm2"
 
 
-def populate_table_widget(
-    table: QTableWidget,
-    df: Optional[pd.DataFrame],
-    empty_note: str = "No data available.",
-) -> None:
-    """Populate a ``QTableWidget`` from a DataFrame with clean numeric formatting."""
-    table.clear()
-    if df is None or df.empty:
-        table.setRowCount(1)
-        table.setColumnCount(1)
-        table.setHorizontalHeaderLabels(["Status"])
-        table.setItem(0, 0, QTableWidgetItem(empty_note))
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        return
-
-    work = df.copy()
-    if not isinstance(work.index, pd.RangeIndex) or work.index.name is not None:
-        idx_name = str(work.index.name) if work.index.name is not None else "Index"
-        if idx_name not in work.columns:
-            work = work.reset_index().rename(columns={"index": idx_name})
-
-    table.setRowCount(len(work))
-    table.setColumnCount(len(work.columns))
-    table.setHorizontalHeaderLabels([str(c) for c in work.columns])
-
-    for r_idx, row_vals in enumerate(work.itertuples(index=False, name=None)):
-        for c_idx, val in enumerate(row_vals):
-            if val is None or (isinstance(val, float) and not np.isfinite(val)):
-                text = ""
-            elif isinstance(val, (bool, np.bool_)):
-                text = str(bool(val))
-            elif isinstance(val, (int, np.integer)):
-                text = f"{int(val)}"
-            elif isinstance(val, (float, np.floating)):
-                text = f"{float(val):.4g}"
-            else:
-                text = str(val)
-            table.setItem(r_idx, c_idx, QTableWidgetItem(text))
-
-    header = table.horizontalHeader()
-    mode = QHeaderView.Stretch if len(work.columns) <= 6 else QHeaderView.Interactive
-    header.setSectionResizeMode(mode)
-
-
-def append_excel_sheets(
-    xlsx_path: Path,
-    extra_sheets: Dict[str, Optional[pd.DataFrame]],
-) -> Path:
-    """Append additional formatted DataFrame worksheets to a Source Data ``.xlsx`` file."""
-    valid_sheets = {
-        name: df for name, df in extra_sheets.items() if df is not None and not df.empty
-    }
-    if not valid_sheets:
-        return xlsx_path
-
-    wb = openpyxl.load_workbook(xlsx_path)
-    header_fill = PatternFill(start_color="E8EEF5", end_color="E8EEF5", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="111111")
-    body_font = Font(name="Calibri", size=10, color="111111")
-    header_border = Border(bottom=Side(style="thin", color="444444"))
-
-    for sheet_name, df in valid_sheets.items():
-        clean_name = sheet_name[:31]
-        if clean_name in wb.sheetnames:
-            del wb[clean_name]
-        ws = wb.create_sheet(clean_name)
-
-        clean_df = df.copy()
-        if not isinstance(clean_df.index, pd.RangeIndex) or clean_df.index.name is not None:
-            idx_name = str(clean_df.index.name) if clean_df.index.name is not None else "Category"
-            if idx_name not in clean_df.columns:
-                clean_df = clean_df.reset_index().rename(columns={"index": idx_name})
-
-        headers = [str(c) for c in clean_df.columns]
-        ws.append(headers)
-        for col_idx in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.border = header_border
-            cell.alignment = Alignment(horizontal="left", vertical="center")
-
-        for row_vals in clean_df.itertuples(index=False, name=None):
-            sanitized = []
-            for v in row_vals:
-                if v is None:
-                    sanitized.append("")
-                elif isinstance(v, (float, np.floating)):
-                    sanitized.append("" if not np.isfinite(float(v)) else float(v))
-                elif isinstance(v, (bool, np.bool_)):
-                    sanitized.append(bool(v))
-                elif isinstance(v, (int, np.integer)):
-                    sanitized.append(int(v))
-                else:
-                    sanitized.append(str(v))
-            ws.append(sanitized)
-
-        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=len(headers)):
-            for cell in row:
-                cell.font = body_font
-
-        ws.freeze_panes = "A2"
-        for col_idx, col_name in enumerate(headers, start=1):
-            col_letter = get_column_letter(col_idx)
-            max_len = len(col_name)
-            for r_idx in range(2, min(ws.max_row, 200) + 1):
-                val = ws.cell(row=r_idx, column=col_idx).value
-                if val is not None:
-                    max_len = max(max_len, len(str(val)))
-            ws.column_dimensions[col_letter].width = float(min(max(max_len + 4, 12), 48))
-
-    wb.save(str(xlsx_path))
-    return xlsx_path
-
-
-class SampleGroupAssignmentDialog(QDialog):
-    """Interactive dialog for assigning samples/FOVs to experimental cohort groups."""
-
-    def __init__(
-        self,
-        samples: Sequence[str],
-        group_map: Optional[Dict[str, str]] = None,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Assign Sample Cohort Groups")
-        self.resize(520, 420)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-
-        self._samples = list(dict.fromkeys(str(s) for s in samples))
-        self._group_map = dict(group_map or {})
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-
-        hint = QLabel(
-            "Assign each sample to an experimental group (e.g. Control, Treated) "
-            "for cohort-level statistical comparison."
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #BBBBBB;")
-        layout.addWidget(hint)
-
-        quick_row = QHBoxLayout()
-        self.edit_prefix_sep = QLineEdit("_")
-        self.edit_prefix_sep.setFixedWidth(50)
-        self.edit_prefix_sep.setToolTip("Delimiter used to infer group name from sample prefix")
-        btn_infer = QPushButton("Infer from Prefix")
-        btn_infer.clicked.connect(self._infer_from_prefix)
-        btn_clear = QPushButton("Clear Groups")
-        btn_clear.clicked.connect(self._clear_groups)
-        quick_row.addWidget(QLabel("Delimiter:"))
-        quick_row.addWidget(self.edit_prefix_sep)
-        quick_row.addWidget(btn_infer)
-        quick_row.addWidget(btn_clear)
-        quick_row.addStretch(1)
-        layout.addLayout(quick_row)
-
-        self.table = QTableWidget(len(self._samples), 2)
-        self.table.setHorizontalHeaderLabels(["Sample", "Cohort Group"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-
-        for r_idx, sample in enumerate(self._samples):
-            s_item = QTableWidgetItem(sample)
-            s_item.setFlags(s_item.flags() & ~Qt.ItemIsEditable)
-            self.table.setItem(r_idx, 0, s_item)
-            g_item = QTableWidgetItem(self._group_map.get(sample, ""))
-            self.table.setItem(r_idx, 1, g_item)
-
-        layout.addWidget(self.table, 1)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def _infer_from_prefix(self) -> None:
-        sep = self.edit_prefix_sep.text() or "_"
-        for r_idx, sample in enumerate(self._samples):
-            grp = sample.split(sep)[0] if sep in sample else sample
-            self.table.item(r_idx, 1).setText(grp)
-
-    def _clear_groups(self) -> None:
-        for r_idx in range(self.table.rowCount()):
-            self.table.item(r_idx, 1).setText("")
-
-    def get_group_map(self) -> Dict[str, str]:
-        """Return ``{sample: group}`` for all non-empty group assignments."""
-        out: Dict[str, str] = {}
-        for r_idx in range(self.table.rowCount()):
-            sample = self.table.item(r_idx, 0).text().strip()
-            grp = self.table.item(r_idx, 1).text().strip()
-            if sample and grp:
-                out[sample] = grp
-        return out
-
-
-class TabbedPublicationStudioDialog(QDialog):
-    """Reusable multi-tab Figure Studio window with live ``PublicationStyleSidebar``."""
-
-    def __init__(
-        self,
-        title: str,
-        *,
-        categories: Optional[Sequence[str]] = None,
-        config: Optional[PlotStyleConfig] = None,
-        log_submodule: str = "Figure Studio",
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(1320, 840)
-        self.setMinimumSize(940, 580)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
-        self.setStyleSheet(STUDIO_DARK_STYLESHEET)
-
-        self._log_submodule: str = log_submodule
-        self.config: PlotStyleConfig = config.copy() if config is not None else PlotStyleConfig()
-        self._categories: List[str] = list(categories or [])
-        self._plot_tabs: Dict[int, Dict[str, Any]] = {}
-        self._summary_df: pd.DataFrame = pd.DataFrame()
-        self._replicates_df: Optional[pd.DataFrame] = None
-        self._stats_df: Optional[pd.DataFrame] = None
-        self._metadata: Dict[str, Any] = {}
-        self._extra_excel_sheets: Dict[str, Optional[pd.DataFrame]] = {}
-
-        self._build_shell()
-
-    def _build_shell(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
-
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.tabs = QTabWidget()
-        configure_tab_widget(self.tabs)
-        self.tabs.currentChanged.connect(self._on_tab_changed)
-        self.splitter.addWidget(self.tabs)
-
-        self.sidebar = PublicationStyleSidebar(
-            config=self.config,
-            categories=self._categories,
-            parent=self,
-        )
-        self.sidebar.setMinimumWidth(310)
-        self.sidebar.styleChanged.connect(self._on_style_changed)
-        self.sidebar.copyClipboardRequested.connect(self.copy_to_clipboard)
-        self.sidebar.exportFigureRequested.connect(self.export_figure)
-        self.sidebar.exportSourceDataRequested.connect(self.export_source_data)
-        self.splitter.addWidget(self.sidebar)
-
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 1)
-        root.addWidget(self.splitter, 1)
-
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #9AA4B2; font-size: 11px; padding: 2px 4px;")
-        root.addWidget(self.lbl_status)
-
-    def add_plot_tab(
-        self,
-        title: str,
-        render_fn: Callable[[Figure, PlotStyleConfig], Optional[Sequence[matplotlib.axes.Axes]]],
-        header_widget: Optional[QWidget] = None,
-    ) -> int:
-        """Create a Matplotlib plot tab managed by the Figure Style Sidebar."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-
-        if header_widget is not None:
-            layout.addWidget(header_widget)
-
-        fig = Figure(figsize=self.config.size_inches, dpi=100)
-        preset = THEME_PRESETS.get(self.config.theme, THEME_PRESETS["IRIS Dark"])
-        fig.patch.set_facecolor(preset["figure_facecolor"])
-
-        canvas = FigureCanvas(fig)
-        canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-        if NavigationToolbar is not None:
-            toolbar = NavigationToolbar(canvas, tab)
-            toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
-                "spacing: 4px; padding: 2px; } "
-                "QToolButton { background-color: transparent; border: 1px solid transparent; "
-                "border-radius: 3px; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
-            )
-            layout.addWidget(toolbar)
-
-        layout.addWidget(canvas, 1)
-        idx = self.tabs.addTab(tab, title)
-        self._plot_tabs[idx] = {
-            "figure": fig,
-            "canvas": canvas,
-            "render_fn": render_fn,
-        }
-        return idx
-
-    def add_table_tab(self, title: str, widget: QWidget) -> int:
-        """Append a table/inspection tab to the studio window."""
-        return self.tabs.addTab(widget, title)
-
-    def set_export_payload(
-        self,
-        *,
-        summary_df: pd.DataFrame,
-        replicates_df: Optional[pd.DataFrame] = None,
-        stats_df: Optional[pd.DataFrame] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        extra_sheets: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
-        categories: Optional[Sequence[str]] = None,
-    ) -> None:
-        """Update Source Data workbook tables and sidebar categories."""
-        self._summary_df = summary_df
-        self._replicates_df = replicates_df
-        self._stats_df = stats_df
-        self._metadata = dict(metadata or {})
-        self._extra_excel_sheets = dict(extra_sheets or {})
-        if categories is not None:
-            self._categories = list(dict.fromkeys(str(c) for c in categories))
-            self.sidebar.set_categories(self._categories)
-
-    def active_figure(self) -> Figure:
-        """Return the active tab's Matplotlib ``Figure`` (or first plot tab's figure)."""
-        idx = self.tabs.currentIndex()
-        if idx in self._plot_tabs:
-            return self._plot_tabs[idx]["figure"]
-        if self._plot_tabs:
-            first_idx = min(self._plot_tabs.keys())
-            return self._plot_tabs[first_idx]["figure"]
-        return Figure()
-
-    def _render_tab_index(self, idx: int) -> None:
-        info = self._plot_tabs.get(idx)
-        if info is None:
-            return
-        fig: Figure = info["figure"]
-        canvas: FigureCanvas = info["canvas"]
-        render_fn = info["render_fn"]
-
-        fig.clear()
-        styled_axes = render_fn(fig, self.config)
-        apply_plot_style(
-            fig,
-            styled_axes if styled_axes is not None else fig.axes,
-            self.config,
-        )
-        if fig.axes and not fig.get_constrained_layout():
-            try:
-                fig.tight_layout()
-            except Exception:
-                pass
-        canvas.draw_idle()
-
-    def render_all_tabs(self) -> None:
-        """Re-render all figure tabs with the current ``PlotStyleConfig``."""
-        for idx in sorted(self._plot_tabs.keys()):
-            self._render_tab_index(idx)
-        self.lbl_status.setText(
-            f"{self.config.width_mm:.1f} x {self.config.height_mm:.1f} mm | "
-            f"{self.config.dpi} DPI | Theme: {self.config.theme} | "
-            f"Palette: {self.config.palette_name}"
-        )
-
-    def _on_tab_changed(self, idx: int) -> None:
-        if idx in self._plot_tabs:
-            self._render_tab_index(idx)
-
-    def _on_style_changed(self, new_config: PlotStyleConfig) -> None:
-        self.config = new_config.copy()
-        self.render_all_tabs()
-
-    def copy_to_clipboard(self) -> bool:
-        """Copy the active styled figure to the system clipboard."""
-        ok = copy_figure_to_clipboard(
-            self.active_figure(),
-            config=self.config,
-            dpi=self.config.dpi,
-        )
-        if ok:
-            self.lbl_status.setText(f"Copied figure to clipboard at {self.config.dpi} DPI.")
-        else:
-            self.lbl_status.setText("Clipboard unavailable in headless environment.")
-        return ok
-
-    def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export the active styled figure directly to *filepath*."""
-        out = export_publication_figure(self.active_figure(), filepath, self.config)
-        self.lbl_status.setText(f"Exported figure to {out.name}.")
-        iris_log("IRIS-Analyzer", self._log_submodule, f"Exported figure to {out}.", flush=True)
-        return out
-
-    def export_figure(self) -> Optional[Path]:
-        """Prompt user for a path and export the active styled figure."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Figure",
-            "iris_figure.pdf",
-            "Vector PDF (*.pdf);;Scalable Vector Graphics (*.svg);;"
-            "Encapsulated PostScript (*.eps);;LZW TIFF (*.tiff *.tif);;PNG (*.png)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_figure_to_path(filepath)
-            QMessageBox.information(self, "Export Complete", f"Figure saved to {out.name}.")
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export figure: {exc}")
-            return None
-
-    def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
-        """Export multi-sheet Source Data workbook directly to *filepath*."""
-        meta = dict(self._metadata)
-        meta.update({f"style.{k}": v for k, v in self.config.to_dict().items()})
-        out = export_source_data_excel(
-            filepath,
-            summary_df=self._summary_df,
-            replicates_df=self._replicates_df,
-            stats_df=self._stats_df,
-            metadata=meta,
-            include_empty_sheets=True,
-        )
-        append_excel_sheets(out, self._extra_excel_sheets)
-        self.lbl_status.setText(f"Exported Source Data workbook to {out.name}.")
-        iris_log(
-            "IRIS-Analyzer",
-            self._log_submodule,
-            f"Exported source data workbook to {out}.",
-            flush=True,
-        )
-        return out
-
-    def export_source_data(self) -> Optional[Path]:
-        """Prompt user for a path and export Source Data Excel workbook."""
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Source Data (.xlsx)",
-            "iris_source_data.xlsx",
-            "Excel Workbook (*.xlsx)",
-        )
-        if not filepath:
-            return None
-        try:
-            out = self.export_source_data_to_path(filepath)
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Source Data workbook saved to {out.name}.",
-            )
-            return out
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not export Source Data: {exc}")
-            return None
-
-    def closeEvent(self, event: Any) -> None:
-        """Clear matplotlib figures cleanly on close."""
-        for info in self._plot_tabs.values():
-            info["figure"].clear()
-        super().closeEvent(event)
-
-
-def _draw_grouped_bar_with_replicates(
+def _apply_auto_xtick_thinning(
     ax: matplotlib.axes.Axes,
-    rep_df: pd.DataFrame,
-    stats_df: pd.DataFrame,
+    labels: Sequence[str],
+    cfg: PlotStyleConfig,
     *,
-    value_col: str,
-    ylabel: str,
-    title: str,
-    config: PlotStyleConfig,
-    seed: int = 42,
+    max_ticks: int = 25,
+    target_ticks: int = 20,
 ) -> None:
-    """Plot cohort bar chart (mean +- SEM) with sample replicate dots and stat brackets."""
-    if rep_df.empty:
-        ax.text(0.5, 0.5, "No density measurements available.", ha="center", va="center")
+    """Thin dense sample x-tick labels cleanly while honoring PlotStyleConfig.tick_rotation."""
+    n = len(labels)
+    if n == 0:
         ax.set_xticks([])
-        ax.set_yticks([])
         return
+    if n > max_ticks:
+        step = max(1, int(np.ceil(float(n) / float(target_ticks))))
+        idx = np.arange(0, n, step, dtype=int)
+        shown_labels = [str(labels[i]) for i in idx]
+    else:
+        idx = np.arange(n, dtype=int)
+        shown_labels = [str(lbl) for lbl in labels]
 
-    sample_df = (
-        rep_df.groupby(["Group", COL_SAMPLE], observed=True, as_index=False)[value_col]
-        .mean()
-    )
-    groups = list(dict.fromkeys(sample_df["Group"].astype(str).tolist()))
-    colors = resolve_category_colors(groups, config)
-    preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
-    edge_col = "#FFFFFF" if preset["is_dark"] else "#000000"
-
-    x_positions: Dict[str, float] = {}
-    y_maxes: Dict[str, float] = {}
-    rng = np.random.default_rng(seed)
-
-    for idx, grp in enumerate(groups):
-        vals = sample_df.loc[sample_df["Group"].astype(str) == grp, value_col].to_numpy(dtype=float)
-        mean_v = float(np.mean(vals)) if vals.size else 0.0
-        sem_v = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
-        x_positions[grp] = float(idx)
-
-        ax.bar(
-            [idx],
-            [mean_v],
-            width=0.58,
-            yerr=[sem_v],
-            capsize=4,
-            color=colors[grp],
-            edgecolor=edge_col,
-            linewidth=0.8,
-            alpha=0.85,
-            label=grp,
-            error_kw={"ecolor": edge_col, "elinewidth": 1.0},
-            zorder=2,
-        )
-
-        if vals.size:
-            jitter = rng.uniform(-0.14, 0.14, size=vals.size) if vals.size > 1 else np.zeros(1)
-            ax.scatter(
-                np.full(vals.size, float(idx)) + jitter,
-                vals,
-                color=colors[grp],
-                edgecolor=edge_col,
-                linewidth=0.9,
-                s=34,
-                zorder=4,
-            )
-            y_maxes[grp] = float(max(np.max(vals), mean_v + sem_v))
-        else:
-            y_maxes[grp] = mean_v
-
-    ax.set_xticks(range(len(groups)))
-    ax.set_xticklabels(groups)
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-
-    max_val = max(y_maxes.values()) if y_maxes else 1.0
-    ax.set_ylim(0.0, max(max_val * 1.18, 1e-6))
-
-    if stats_df is not None and not stats_df.empty:
-        valid_pairs = stats_df[
-            stats_df["group1"].astype(str).isin(x_positions)
-            & stats_df["group2"].astype(str).isin(x_positions)
-        ]
-        if not valid_pairs.empty:
-            draw_significance_brackets(ax, valid_pairs, x_positions, y_maxes, config=config)
+    rot = cfg.tick_rotation if cfg.tick_rotation is not None else (35 if n > 4 else 0)
+    ha = "right" if rot and 0 < int(rot) < 90 else "center"
+    ax.set_xticks(idx)
+    ax.set_xticklabels(shown_labels, rotation=int(rot), ha=ha)
 
 
 class CellDensityStudioDialog(TabbedPublicationStudioDialog):
-    """Multi-tab Figure Studio window for calibrated cell density analysis."""
+    """Multi-tab Figure Studio window for calibrated spatial cell density analysis.
+
+    - Tab 0: Sample Density Overview (population selector, auto-thinned >25 sample ticks)
+    - Tab 1: Cell-Type Density Distribution (mean +- SEM + sample replicate dots)
+    - Tab 2: Sample x Cell-Type Heatmap (auto-thinned >30 sample rows)
+    - Tab 3: ROI Area & Summary Table
+    """
 
     def __init__(
         self,
         result: DensityResult,
         *,
         config: Optional[PlotStyleConfig] = None,
+        ctx: Any = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        categories = (
-            list(dict.fromkeys(result.replicates_df["Group"].astype(str).tolist()))
-            if not result.replicates_df.empty and "Group" in result.replicates_df.columns
-            else []
-        )
+        self._ctx: Any = ctx
+        styled_cfg = build_styled_plot_config(ctx, result.cell_types, config=config)
         super().__init__(
             "Cell Density \u2014 Figure Studio",
-            categories=categories,
-            config=config,
+            categories=result.cell_types,
+            config=styled_cfg,
             log_submodule="Cell Density",
             parent=parent,
         )
+        configure_independent_window(self)
         self.result: DensityResult = result
 
-        # Tab 0: Grouped Bar + Replicate Overlay + Significance Brackets
         tab0_header = QWidget()
         h0_layout = QHBoxLayout(tab0_header)
         h0_layout.setContentsMargins(0, 0, 0, 0)
@@ -813,49 +653,59 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
         h0_layout.addWidget(self.combo_focus_type)
         h0_layout.addStretch(1)
         self.add_plot_tab(
-            "Grouped Bar + Replicate Overlay + Significance Brackets",
-            self._plot_grouped_bar,
+            "Sample Density Overview",
+            self._plot_sample_overview,
             header_widget=tab0_header,
         )
 
-        # Tab 1: Cell-Type Density Comparison
         self.add_plot_tab(
-            "Cell-Type Density Comparison",
-            self._plot_celltype_comparison,
+            "Cell-Type Density Distribution",
+            self._plot_celltype_distribution,
         )
 
-        # Tab 2: ROI Area & Summary Table
-        tab2_widget = QWidget()
-        t2_layout = QVBoxLayout(tab2_widget)
-        t2_layout.setContentsMargins(6, 6, 6, 6)
-        t2_layout.setSpacing(6)
-        t2_layout.addWidget(QLabel("<b>ROI Areas & Cell Counts</b>"))
-        self.table_roi_areas = QTableWidget(0, 0)
-        self.table_roi_areas.setAlternatingRowColors(True)
-        self.table_roi_areas.setEditTriggers(QTableWidget.NoEditTriggers)
-        t2_layout.addWidget(self.table_roi_areas, 1)
-        t2_layout.addWidget(QLabel("<b>Cohort Density Summary</b>"))
-        self.table_summary = QTableWidget(0, 0)
-        self.table_summary.setAlternatingRowColors(True)
-        self.table_summary.setEditTriggers(QTableWidget.NoEditTriggers)
-        t2_layout.addWidget(self.table_summary, 1)
-        self.add_table_tab("ROI Area & Summary Table", tab2_widget)
+        tab2_header = QWidget()
+        h2_layout = QHBoxLayout(tab2_header)
+        h2_layout.setContentsMargins(0, 0, 0, 0)
+        self.chk_heatmap_log = QCheckBox("Log10(Density + 1)")
+        self.chk_heatmap_log.setChecked(False)
+        self.chk_heatmap_log.toggled.connect(lambda _: self._render_tab_index(2))
+        h2_layout.addWidget(self.chk_heatmap_log)
+        h2_layout.addStretch(1)
+        self.add_plot_tab(
+            "Sample x Cell-Type Heatmap",
+            self._plot_sample_heatmap,
+            header_widget=tab2_header,
+        )
 
-        # Tab 3: Statistical Tests Table
         tab3_widget = QWidget()
         t3_layout = QVBoxLayout(tab3_widget)
         t3_layout.setContentsMargins(6, 6, 6, 6)
-        self.table_stats = QTableWidget(0, 0)
-        self.table_stats.setAlternatingRowColors(True)
-        self.table_stats.setEditTriggers(QTableWidget.NoEditTriggers)
-        t3_layout.addWidget(self.table_stats)
-        self.add_table_tab("Statistical Tests", tab3_widget)
+        t3_layout.setSpacing(6)
+        t3_layout.addWidget(QLabel("<b>ROI Areas & Cell Counts</b>"))
+        self.table_roi_areas = QTableWidget(0, 0)
+        self.table_roi_areas.setAlternatingRowColors(True)
+        self.table_roi_areas.setEditTriggers(QTableWidget.NoEditTriggers)
+        t3_layout.addWidget(self.table_roi_areas, 1)
+        t3_layout.addWidget(QLabel("<b>Density Summary</b>"))
+        self.table_summary = QTableWidget(0, 0)
+        self.table_summary.setAlternatingRowColors(True)
+        self.table_summary.setEditTriggers(QTableWidget.NoEditTriggers)
+        t3_layout.addWidget(self.table_summary, 1)
+        self.add_table_tab("ROI Area & Summary Table", tab3_widget)
 
         self.update_data(result)
 
-    def update_data(self, result: DensityResult) -> None:
-        """Refresh studio plots, tables, and Source Data export payload."""
+    def update_data(self, result: DensityResult, *, ctx: Any = None) -> None:
+        """Refresh studio plots, tables, phenotype colors, and Source Data payload."""
+        if ctx is not None:
+            self._ctx = ctx
         self.result = result
+
+        ctx_colors = resolve_ctx_celltype_colors(self._ctx, result.cell_types)
+        if ctx_colors:
+            merged = dict(ctx_colors)
+            merged.update(self.config.custom_colors)
+            self.config.custom_colors = merged
 
         prev_focus = self.combo_focus_type.currentText()
         self.combo_focus_type.blockSignals(True)
@@ -876,157 +726,245 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
             result.summary_df,
             empty_note="No summary rows recorded.",
         )
-        populate_table_widget(
-            self.table_stats,
-            result.stats_df,
-            empty_note="Assign >= 2 sample groups to compute cohort statistics.",
-        )
 
-        groups = (
-            list(dict.fromkeys(result.replicates_df["Group"].astype(str).tolist()))
-            if not result.replicates_df.empty and "Group" in result.replicates_df.columns
-            else []
-        )
         self.set_export_payload(
             summary_df=result.summary_df,
             replicates_df=result.replicates_df,
-            stats_df=result.stats_df,
+            stats_df=None,
             metadata=result.metadata,
             extra_sheets={"ROI_Areas": result.roi_areas_df},
-            categories=groups,
+            categories=result.cell_types,
         )
         self.render_all_tabs()
 
-    def _plot_grouped_bar(self, fig: Figure, cfg: PlotStyleConfig) -> List[matplotlib.axes.Axes]:
+    def _plot_sample_overview(self, fig: Figure, cfg: PlotStyleConfig) -> List[matplotlib.axes.Axes]:
         ax = fig.add_subplot(111)
         focus = self.combo_focus_type.currentText() or "All Cells"
         rep = self.result.replicates_df
-        sub_rep = rep[rep["cell_type"] == focus] if not rep.empty else rep
-        sub_stats = (
-            self.result.stats_df[self.result.stats_df["cell_type"] == focus]
-            if not self.result.stats_df.empty
-            else pd.DataFrame()
+        sub_rep = rep[rep["cell_type"] == focus].copy() if not rep.empty else pd.DataFrame()
+        if not sub_rep.empty:
+            sub_rep["Density"] = pd.to_numeric(sub_rep["Density"], errors="coerce")
+            sub_rep = sub_rep[np.isfinite(sub_rep["Density"].to_numpy(dtype=float))]
+
+        if sub_rep.empty:
+            ax.text(0.5, 0.5, "No finite density measurements available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        has_multi_rois = "ROI" in sub_rep.columns and sub_rep["ROI"].nunique() > 1
+        unit_labels = (
+            (sub_rep[COL_SAMPLE].astype(str) + " | " + sub_rep["ROI"].astype(str)).tolist()
+            if has_multi_rois
+            else sub_rep[COL_SAMPLE].astype(str).tolist()
         )
-        _draw_grouped_bar_with_replicates(
-            ax,
-            sub_rep,
-            sub_stats,
-            value_col="Density",
-            ylabel=f"Cell Density ({self.result.unit_label})",
-            title=f"{focus} Spatial Density",
-            config=cfg,
+        vals = sub_rep["Density"].to_numpy(dtype=float)
+
+        if focus != "All Cells":
+            ct_colors = resolve_category_colors(self.result.cell_types, cfg)
+            bar_color = ct_colors.get(focus, "#3A6A9A")
+        else:
+            bar_color = resolve_category_colors(["All Cells"], cfg).get("All Cells", "#3A6A9A")
+
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        n_samples = len(unit_labels)
+        if n_samples > 25:
+            edge_col = "none"
+            lw = 0.0
+        else:
+            edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+            lw = 0.7
+
+        x = np.arange(n_samples, dtype=float)
+        ax.bar(
+            x,
+            vals,
+            width=0.72,
+            color=bar_color,
+            edgecolor=edge_col,
+            linewidth=lw,
+            alpha=0.88,
+            zorder=2,
         )
+
+        mean_val = float(np.mean(vals)) if vals.size else 0.0
+        ax.axhline(
+            mean_val,
+            color=preset["bracket_color"],
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.75,
+            label=f"Mean ({mean_val:.3g})",
+        )
+
+        _apply_auto_xtick_thinning(ax, unit_labels, cfg, max_ticks=25, target_ticks=20)
+        ax.set_ylabel(f"Cell Density ({self.result.unit_label})")
+        ax.set_title(f"{focus} Density Across Samples")
+        ax.set_ylim(0.0, max(float(np.max(vals)) * 1.16, 1e-6))
+        ax.legend(loc="upper right", frameon=True)
         return [ax]
 
-    def _plot_celltype_comparison(
+    def _plot_celltype_distribution(
         self,
         fig: Figure,
         cfg: PlotStyleConfig,
     ) -> List[matplotlib.axes.Axes]:
         ax = fig.add_subplot(111)
         rep = self.result.replicates_df
-        if rep.empty or not self.result.cell_types:
+        ctypes = list(self.result.cell_types)
+        if rep.empty or not ctypes:
             ax.text(0.5, 0.5, "No cell-type density data available.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
             return [ax]
 
-        sub = rep[rep["cell_type"].isin(self.result.cell_types)]
-        sample_df = (
-            sub.groupby(["Group", COL_SAMPLE, "cell_type"], observed=True, as_index=False)[
-                "Density"
-            ]
-            .mean()
-        )
-        groups = list(dict.fromkeys(sample_df["Group"].astype(str).tolist()))
-        ctypes = list(self.result.cell_types)
-        colors = resolve_category_colors(groups, cfg)
-        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
-        edge_col = "#FFFFFF" if preset["is_dark"] else "#000000"
+        sub = rep[rep["cell_type"].isin(ctypes)].copy()
+        sub["Density"] = pd.to_numeric(sub["Density"], errors="coerce")
+        sub = sub[np.isfinite(sub["Density"].to_numpy(dtype=float))]
+        if sub.empty:
+            ax.text(0.5, 0.5, "No finite cell-type density data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
 
-        n_groups = max(len(groups), 1)
-        bar_w = min(0.75 / n_groups, 0.36)
+        sample_df = (
+            sub.groupby([COL_SAMPLE, "cell_type"], observed=True, as_index=False)["Density"].mean()
+        )
+        colors = resolve_category_colors(ctypes, cfg)
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+
         x_base = np.arange(len(ctypes), dtype=float)
         rng = np.random.default_rng(17)
         cell_max_y = np.zeros(len(ctypes), dtype=float)
 
-        for g_idx, grp in enumerate(groups):
-            offset = (g_idx - (n_groups - 1) / 2.0) * bar_w
-            means = []
-            sems = []
-            xs = x_base + offset
-            for c_idx, ct in enumerate(ctypes):
-                vals = sample_df.loc[
-                    (sample_df["Group"].astype(str) == grp) & (sample_df["cell_type"] == ct),
-                    "Density",
-                ].to_numpy(dtype=float)
-                m = float(np.mean(vals)) if vals.size else 0.0
-                s = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
-                means.append(m)
-                sems.append(s)
-                if vals.size:
-                    jitter = rng.uniform(-bar_w * 0.22, bar_w * 0.22, size=vals.size)
-                    ax.scatter(
-                        np.full(vals.size, xs[c_idx]) + jitter,
-                        vals,
-                        color=colors[grp],
-                        edgecolor=edge_col,
-                        linewidth=0.7,
-                        s=20,
-                        zorder=4,
-                    )
-                    cell_max_y[c_idx] = max(cell_max_y[c_idx], float(np.max(vals)), m + s)
+        for c_idx, ct in enumerate(ctypes):
+            vals = sample_df.loc[sample_df["cell_type"] == ct, "Density"].to_numpy(dtype=float)
+            vals = vals[np.isfinite(vals)]
+            mean_v = float(np.mean(vals)) if vals.size else 0.0
+            sem_v = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
+            col = colors[ct]
 
             ax.bar(
-                xs,
-                means,
-                width=bar_w * 0.92,
-                yerr=sems,
-                capsize=2.5,
-                color=colors[grp],
+                [x_base[c_idx]],
+                [mean_v],
+                width=0.62,
+                yerr=[sem_v],
+                capsize=3.0,
+                color=col,
                 edgecolor=edge_col,
-                linewidth=0.6,
+                linewidth=0.7,
                 alpha=0.85,
-                label=grp,
-                error_kw={"ecolor": edge_col, "elinewidth": 0.9},
+                label=ct,
+                error_kw={"ecolor": edge_col, "elinewidth": 1.0},
                 zorder=2,
             )
+            if vals.size:
+                jitter = rng.uniform(-0.15, 0.15, size=vals.size) if vals.size > 1 else np.zeros(1)
+                ax.scatter(
+                    np.full(vals.size, x_base[c_idx]) + jitter,
+                    vals,
+                    color=col,
+                    edgecolor=edge_col,
+                    linewidth=0.75,
+                    s=24,
+                    zorder=4,
+                )
+                cell_max_y[c_idx] = max(float(np.max(vals)), mean_v + sem_v)
 
-        y_top = float(np.max(cell_max_y)) if cell_max_y.size else 1.0
-        if not self.result.stats_df.empty:
-            for c_idx, ct in enumerate(ctypes):
-                ct_stats = self.result.stats_df[self.result.stats_df["cell_type"] == ct]
-                if ct_stats.empty:
-                    continue
-                sig_rows = ct_stats[ct_stats["significant"].astype(bool)]
-                if sig_rows.empty:
-                    continue
-                best_row = sig_rows.sort_values("q_value").iloc[0]
-                lbl = str(best_row["significance_label"])
-                if lbl and lbl != "ns":
-                    ax.text(
-                        x_base[c_idx],
-                        cell_max_y[c_idx] + max(y_top * 0.04, 1e-6),
-                        lbl,
-                        ha="center",
-                        va="bottom",
-                        color=preset["bracket_color"],
-                        fontsize=float(cfg.stat_size),
-                        fontweight="bold",
-                    )
-
-        ax.set_xticks(x_base)
-        ax.set_xticklabels(ctypes, rotation=30 if len(ctypes) > 4 else 0, ha="right")
+        _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
         ax.set_ylabel(f"Cell Density ({self.result.unit_label})")
-        ax.set_title("Cell-Type Density Comparison Across Cohorts")
+        ax.set_title("Cell-Type Density Distribution (Mean +- SEM)")
+        y_top = float(np.max(cell_max_y)) if cell_max_y.size else 1.0
         ax.set_ylim(0.0, max(y_top * 1.18, 1e-6))
-        if len(groups) > 1 or groups != ["All"]:
-            ax.legend(loc="best", frameon=True)
+        return [ax]
+
+    def _plot_sample_heatmap(
+        self,
+        fig: Figure,
+        cfg: PlotStyleConfig,
+    ) -> List[matplotlib.axes.Axes]:
+        ax = fig.add_subplot(111)
+        rep = self.result.replicates_df
+        ctypes = list(self.result.cell_types)
+        if rep.empty or not ctypes:
+            ax.text(0.5, 0.5, "No heatmap density data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        sub = rep[rep["cell_type"].isin(ctypes)].copy()
+        sub["Density"] = pd.to_numeric(sub["Density"], errors="coerce")
+        has_multi_rois = "ROI" in sub.columns and sub["ROI"].nunique() > 1
+        unit_col = "_UnitLabel"
+        sub[unit_col] = (
+            sub[COL_SAMPLE].astype(str) + " | " + sub["ROI"].astype(str)
+            if has_multi_rois
+            else sub[COL_SAMPLE].astype(str)
+        )
+        ordered_units = list(dict.fromkeys(sub[unit_col].tolist()))
+        pivot = (
+            sub.pivot_table(
+                index=unit_col,
+                columns="cell_type",
+                values="Density",
+                aggfunc="mean",
+            )
+            .reindex(index=ordered_units, columns=ctypes)
+        )
+        vals = pivot.to_numpy(dtype=float)
+        use_log = self.chk_heatmap_log.isChecked()
+        plot_vals = np.log10(np.maximum(vals, 0.0) + 1.0) if use_log else vals
+
+        finite = plot_vals[np.isfinite(plot_vals)]
+        vmax = max(float(np.max(finite)), 1e-6) if finite.size else 1.0
+        cmap_name = (
+            cfg.cmap_name
+            if getattr(cfg, "cmap_name", "Auto") not in ("", "Auto")
+            else "YlOrRd"
+        )
+        im = ax.imshow(plot_vals, cmap=cmap_name, vmin=0.0, vmax=vmax, aspect="auto")
+
+        _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
+        n_rows = len(ordered_units)
+        if n_rows > 30:
+            step = max(1, int(np.ceil(float(n_rows) / 25.0)))
+            y_idx = np.arange(0, n_rows, step, dtype=int)
+            ax.set_yticks(y_idx)
+            ax.set_yticklabels([ordered_units[i] for i in y_idx])
+        else:
+            ax.set_yticks(np.arange(n_rows))
+            ax.set_yticklabels(ordered_units)
+
+        ax.set_xlabel("Cell Type")
+        ax.set_ylabel("Sample")
+        ax.set_title("Sample x Cell-Type Density Heatmap")
+
+        preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+        cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
+        cbar_lbl = (
+            f"log10(Density + 1) ({self.result.unit_label})"
+            if use_log
+            else f"Density ({self.result.unit_label})"
+        )
+        cbar.set_label(
+            cbar_lbl,
+            color=preset["text_color"],
+            fontsize=float(cfg.label_size),
+            fontfamily=cfg.font_family,
+        )
+        cbar.ax.tick_params(colors=preset["tick_color"], labelsize=float(cfg.tick_size))
         return [ax]
 
 
 class CellDensityWidget(QWidget):
-    """Dockable widget for ROI/tissue masking and calibrated cell density analysis."""
+    """Dockable widget for ROI/tissue area definition and calibrated cell density analysis.
+
+    - Supports 4 Tissue Area Modes: Auto Concave Hull, Viewer Boundary & QC Mask,
+      Auto Intensity Mask (named marker channel selector), and Custom Drawn / JSON ROIs
+    - Handles TMA multi-sample world-space ``Bounds - {sample}`` offsets and scale updates
+    - Syncs custom phenotype colors with Figure Studio and dock preview
+    """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1039,7 +977,8 @@ class CellDensityWidget(QWidget):
         self.scale_calibrated: bool = False
         self.ctx: Any = None
         self.rois: List[ROISpec] = []
-        self.group_map: Dict[str, str] = {}
+        self._roi_source_mode: Optional[str] = None
+        self._intensity_key: Optional[Tuple[Any, ...]] = None
         self.last_result: Optional[DensityResult] = None
         self.popup_dialog: Optional[CellDensityStudioDialog] = None
         self._bound_layers: set[int] = set()
@@ -1064,62 +1003,102 @@ class CellDensityWidget(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(12)
 
-        # ROI / Mask Generation Box
-        roi_box, roi_layout = create_section_card("Mask & ROI Generation")
+        roi_box, roi_layout = create_section_card("Tissue Area & ROI Definition")
 
-        draw_row = QHBoxLayout()
-        draw_row.setSpacing(8)
-        self.btn_draw_inclusion = QPushButton("Draw Inclusion Polygon")
-        self.btn_draw_inclusion.clicked.connect(self.draw_inclusion_polygon)
-        draw_row.addWidget(self.btn_draw_inclusion)
+        mode_form = QFormLayout()
+        mode_form.setSpacing(6)
+        self.combo_area_mode = QComboBox()
+        self.combo_area_mode.addItems(list(AREA_MODE_CHOICES))
+        self.combo_area_mode.currentTextChanged.connect(self._on_area_mode_changed)
+        mode_form.addRow("Tissue Area Mode:", self.combo_area_mode)
+        roi_layout.addLayout(mode_form)
 
-        self.btn_draw_exclusion = QPushButton("Draw Exclusion Hole")
-        self.btn_draw_exclusion.clicked.connect(self.draw_exclusion_hole)
-        draw_row.addWidget(self.btn_draw_exclusion)
-        roi_layout.addLayout(draw_row)
+        self.mode_controls_stack = QStackedWidget()
+        self.mode_controls_stack.setStyleSheet(
+            "QStackedWidget, QWidget#irisCardBody { background-color: transparent; }"
+        )
 
-        hull_row = QHBoxLayout()
+        hull_page = QWidget()
+        hull_page.setObjectName("irisCardBody")
+        hull_row = QHBoxLayout(hull_page)
+        hull_row.setContentsMargins(0, 0, 0, 0)
         hull_row.setSpacing(8)
-        self.btn_auto_hull = QPushButton("Auto Concave Hull")
-        self.btn_auto_hull.clicked.connect(self.run_auto_concave_hull)
-        hull_row.addWidget(self.btn_auto_hull, 1)
-
-        hull_row.addWidget(QLabel("alpha:"))
+        hull_row.addWidget(QLabel("Alpha:"))
         self.spin_alpha = QDoubleSpinBox()
         self.spin_alpha.setRange(0.0, 1.0)
         self.spin_alpha.setSingleStep(0.05)
         self.spin_alpha.setDecimals(2)
         self.spin_alpha.setValue(0.30)
         hull_row.addWidget(self.spin_alpha)
-        roi_layout.addLayout(hull_row)
+        self.btn_auto_hull = QPushButton("Preview Hull")
+        self.btn_auto_hull.setMinimumHeight(28)
+        self.btn_auto_hull.clicked.connect(self.run_auto_concave_hull)
+        hull_row.addWidget(self.btn_auto_hull, 1)
+        self.mode_controls_stack.addWidget(hull_page)
 
-        intensity_row = QHBoxLayout()
-        intensity_row.setSpacing(8)
-        self.btn_auto_tissue = QPushButton("Auto Tissue Mask (Intensity)")
-        self.btn_auto_tissue.clicked.connect(self.run_auto_tissue_mask)
-        intensity_row.addWidget(self.btn_auto_tissue, 1)
+        bnd_page = QWidget()
+        bnd_page.setObjectName("irisCardBody")
+        bnd_row = QHBoxLayout(bnd_page)
+        bnd_row.setContentsMargins(0, 0, 0, 0)
+        bnd_row.setSpacing(8)
+        self.chk_subtract_qc = QCheckBox("Subtract QC Mask")
+        self.chk_subtract_qc.setChecked(True)
+        bnd_row.addWidget(self.chk_subtract_qc)
+        self.btn_sync_boundary = QPushButton("Sync Boundary & QC")
+        self.btn_sync_boundary.setMinimumHeight(28)
+        self.btn_sync_boundary.clicked.connect(self.sync_viewer_boundary_rois)
+        bnd_row.addWidget(self.btn_sync_boundary, 1)
+        self.mode_controls_stack.addWidget(bnd_page)
 
+        int_page = QWidget()
+        int_page.setObjectName("irisCardBody")
+        int_row = QHBoxLayout(int_page)
+        int_row.setContentsMargins(0, 0, 0, 0)
+        int_row.setSpacing(6)
+        self.combo_channel = QComboBox()
+        self.combo_channel.setMinimumWidth(80)
+        int_row.addWidget(self.combo_channel, 1)
         self.combo_thresh = QComboBox()
         self.combo_thresh.addItems(["otsu", "triangle", "li"])
-        intensity_row.addWidget(self.combo_thresh)
+        int_row.addWidget(self.combo_thresh)
+        self.btn_auto_tissue = QPushButton("Generate Mask")
+        self.btn_auto_tissue.setMinimumHeight(28)
+        self.btn_auto_tissue.clicked.connect(self.run_auto_tissue_mask)
+        int_row.addWidget(self.btn_auto_tissue)
+        self.mode_controls_stack.addWidget(int_page)
 
-        self.spin_channel = QSpinBox()
-        self.spin_channel.setRange(0, 64)
-        self.spin_channel.setValue(0)
-        self.spin_channel.setPrefix("Ch ")
-        intensity_row.addWidget(self.spin_channel)
-        roi_layout.addLayout(intensity_row)
+        custom_page = QWidget()
+        custom_page.setObjectName("irisCardBody")
+        custom_row = QHBoxLayout(custom_page)
+        custom_row.setContentsMargins(0, 0, 0, 0)
+        custom_row.setSpacing(6)
+        self.btn_draw_inclusion = QPushButton("Draw ROI")
+        self.btn_draw_inclusion.setToolTip("Draw inclusion polygon in Napari")
+        self.btn_draw_inclusion.setMinimumHeight(28)
+        self.btn_draw_inclusion.clicked.connect(self.draw_inclusion_polygon)
+        custom_row.addWidget(self.btn_draw_inclusion)
 
-        json_row = QHBoxLayout()
-        json_row.setSpacing(8)
-        self.btn_import_json = QPushButton("Import Regions JSON")
+        self.btn_draw_exclusion = QPushButton("Draw Hole")
+        self.btn_draw_exclusion.setToolTip("Draw exclusion hole polygon in Napari")
+        self.btn_draw_exclusion.setMinimumHeight(28)
+        self.btn_draw_exclusion.clicked.connect(self.draw_exclusion_hole)
+        custom_row.addWidget(self.btn_draw_exclusion)
+
+        self.btn_import_json = QPushButton("Import JSON")
+        self.btn_import_json.setToolTip("Import ROI polygons from JSON")
+        self.btn_import_json.setMinimumHeight(28)
         self.btn_import_json.clicked.connect(self._prompt_import_json)
-        json_row.addWidget(self.btn_import_json, 1)
+        custom_row.addWidget(self.btn_import_json)
 
-        self.btn_clear_rois = QPushButton("Clear ROIs")
+        self.btn_clear_rois = QPushButton("Clear")
+        self.btn_clear_rois.setToolTip("Clear explicit ROIs")
+        self.btn_clear_rois.setMinimumHeight(28)
         self.btn_clear_rois.clicked.connect(self.clear_rois)
-        json_row.addWidget(self.btn_clear_rois)
-        roi_layout.addLayout(json_row)
+        custom_row.addWidget(self.btn_clear_rois)
+        self.mode_controls_stack.addWidget(custom_page)
+
+        self.mode_controls_stack.setMaximumHeight(36)
+        roi_layout.addWidget(self.mode_controls_stack)
 
         self.lbl_roi_status = QLabel("Active ROIs: Auto concave hull per sample")
         style_section_header(self.lbl_roi_status, subtitle=True)
@@ -1127,54 +1106,27 @@ class CellDensityWidget(QWidget):
         roi_layout.addWidget(self.lbl_roi_status)
         layout.addWidget(roi_box)
 
-        # Analysis Settings Box
-        cfg_box, cfg_layout = create_section_card("Density Parameters & Cohort")
+        cfg_box, cfg_layout = create_section_card("Density Parameters")
         form = QFormLayout()
         form.setSpacing(6)
-
-        group_row = QHBoxLayout()
-        group_row.setSpacing(8)
-        self.btn_assign_groups = QPushButton("Assign Cohort Groups...")
-        self.btn_assign_groups.clicked.connect(self.open_group_assignment_dialog)
-        group_row.addWidget(self.btn_assign_groups)
-        self.lbl_groups_status = QLabel("Ungrouped")
-        style_section_header(self.lbl_groups_status, subtitle=True)
-        group_row.addWidget(self.lbl_groups_status, 1)
-        form.addRow("Cohorts:", group_row)
 
         self.combo_unit = QComboBox()
         for label, code in UNCALIBRATED_UNIT_CHOICES:
             self.combo_unit.addItem(label, code)
         form.addRow("Density Unit:", self.combo_unit)
-
-        self.combo_stat_test = QComboBox()
-        self.combo_stat_test.addItems([label for label, _ in STAT_TEST_CHOICES])
-        form.addRow("Statistical Test:", self.combo_stat_test)
         cfg_layout.addLayout(form)
 
         self.btn_compute = QPushButton("Compute Density")
         self.btn_compute.setStyleSheet(BUTTON_CTA)
+        self.btn_compute.setMinimumHeight(28)
         self.btn_compute.clicked.connect(self.compute_density)
         cfg_layout.addWidget(self.btn_compute)
         layout.addWidget(cfg_box)
 
-        for btn in (
-            self.btn_draw_inclusion,
-            self.btn_draw_exclusion,
-            self.btn_auto_hull,
-            self.btn_auto_tissue,
-            self.btn_import_json,
-            self.btn_clear_rois,
-            self.btn_assign_groups,
-            self.btn_compute,
-        ):
-            btn.setMinimumHeight(28)
-
-        # Plot Preview Box
         plot_box, pb_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr = QHBoxLayout()
-        lbl_plot_title = QLabel("Sample-Level Cell Density")
+        lbl_plot_title = QLabel("Mean Cell-Type Density")
         style_section_header(lbl_plot_title, subtitle=False)
         hdr.addWidget(lbl_plot_title)
         hdr.addStretch(1)
@@ -1195,6 +1147,72 @@ class CellDensityWidget(QWidget):
         layout.addWidget(plot_box, 1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
+
+        self._populate_channel_combo()
+
+    def _select_area_mode_silent(self, mode_text: str) -> None:
+        idx = self.combo_area_mode.findText(mode_text)
+        if idx < 0:
+            return
+        self.combo_area_mode.blockSignals(True)
+        try:
+            self.combo_area_mode.setCurrentIndex(idx)
+            self.mode_controls_stack.setCurrentIndex(idx)
+        finally:
+            self.combo_area_mode.blockSignals(False)
+
+    def _on_area_mode_changed(self, mode_text: str) -> None:
+        idx = self.combo_area_mode.findText(mode_text)
+        if idx >= 0:
+            self.mode_controls_stack.setCurrentIndex(idx)
+        self._intensity_key = None
+        if self._roi_source_mode != "explicit":
+            self.rois = []
+            self._roi_source_mode = None
+            if self.ctx is not None:
+                self.ctx.density_rois = []
+        if mode_text == "Viewer Boundary & QC Mask" and self.ctx is not None:
+            self.sync_viewer_boundary_rois()
+            return
+        self._update_roi_status_label()
+
+    def _populate_channel_combo(self) -> None:
+        prev_text = self.combo_channel.currentText()
+        prev_idx = self.combo_channel.currentData()
+
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        markers = list(self.markers)
+        if not markers and state is not None:
+            markers = list(getattr(state, "markers", None) or [])
+
+        self.combo_channel.blockSignals(True)
+        try:
+            self.combo_channel.clear()
+            if markers:
+                dapi_idx: Optional[int] = None
+                for i, m in enumerate(markers):
+                    label = str(m).strip() or f"Ch {i}"
+                    self.combo_channel.addItem(label, i)
+                    low = label.lower()
+                    if dapi_idx is None and any(tok in low for tok in ("dapi", "dna", "hoechst")):
+                        dapi_idx = i
+                if prev_text and self.combo_channel.findText(prev_text) >= 0:
+                    self.combo_channel.setCurrentText(prev_text)
+                elif dapi_idx is not None:
+                    self.combo_channel.setCurrentIndex(dapi_idx)
+            else:
+                n_ch = 1
+                if state is not None:
+                    multi = getattr(state, "multi_sample_images", None) or {}
+                    sample_arr = next(iter(multi.values()), None) if multi else getattr(state, "raw_image", None)
+                    if sample_arr is not None and getattr(sample_arr, "ndim", 0) == 3:
+                        n_ch = max(1, int(sample_arr.shape[0]))
+                for i in range(n_ch):
+                    self.combo_channel.addItem(f"Ch {i}", i)
+                if isinstance(prev_idx, int) and 0 <= prev_idx < self.combo_channel.count():
+                    self.combo_channel.setCurrentIndex(prev_idx)
+        finally:
+            self.combo_channel.blockSignals(False)
 
     def set_sample_scope(
         self,
@@ -1224,7 +1242,7 @@ class CellDensityWidget(QWidget):
         return filter_rois_for_samples(rois, active)
 
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
-        """Update physical scale (µm/px) and toggle density units between px² and µm²/mm²."""
+        """Update physical scale (µm/px), density units, and viewer ROI layer scale."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
         self.scale_factor = sf
@@ -1244,6 +1262,16 @@ class CellDensityWidget(QWidget):
             finally:
                 self.combo_unit.blockSignals(False)
 
+        eff = self._effective_scale()
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is not None:
+            for lyr in getattr(viewer, "layers", []):
+                if getattr(lyr, "name", "") in (
+                    "Density Inclusion ROIs",
+                    "Density Exclusion Holes",
+                ) and hasattr(lyr, "scale"):
+                    lyr.scale = (eff, eff)
+
         self._update_roi_status_label()
 
     def set_data(
@@ -1255,7 +1283,7 @@ class CellDensityWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Bind single-cell table, calibration scale (µm/px), and optional viewer context."""
+        """Bind single-cell table, markers, calibration scale (µm/px), and viewer context."""
         if ctx is not None:
             self.ctx = ctx
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
@@ -1292,44 +1320,56 @@ class CellDensityWidget(QWidget):
         else:
             is_cal = bool(self.scale_calibrated)
 
+        self._populate_channel_combo()
         self.set_scale_calibration(sf, is_cal)
         self._render_preview()
 
-    def set_rois(self, rois: Sequence[ROISpec]) -> None:
+    def set_rois(
+        self,
+        rois: Sequence[ROISpec],
+        *,
+        source_mode: Optional[str] = "explicit",
+    ) -> None:
         """Programmatically set active ``ROISpec`` definitions."""
         self.rois = list(rois)
+        self._roi_source_mode = source_mode if self.rois else None
         if self.ctx is not None:
             self.ctx.density_rois = list(self.rois)
         self._update_roi_status_label()
 
     def clear_rois(self) -> None:
         """Clear explicit ROIs and revert to auto concave-hull tissue area estimation."""
-        self.set_rois([])
+        self._intensity_key = None
+        self.set_rois([], source_mode=None)
         iris_log("IRIS-Analyzer", "Cell Density", "Cleared explicit ROIs.", flush=True)
 
-    def set_group_map(self, group_map: Optional[Dict[str, str]]) -> None:
-        """Programmatically assign sample-to-cohort mappings."""
-        self.group_map = {str(k): str(v) for k, v in (group_map or {}).items() if str(v).strip()}
-        if self.group_map:
-            n_groups = len(set(self.group_map.values()))
-            self.lbl_groups_status.setText(
-                f"{len(self.group_map)} samples across {n_groups} groups"
-            )
-        else:
-            self.lbl_groups_status.setText("Ungrouped")
-
     def _update_roi_status_label(self) -> None:
+        mode = self.combo_area_mode.currentText()
         if not self.rois:
-            self.lbl_roi_status.setText("Active ROIs: Auto concave hull per sample")
+            if mode == "Viewer Boundary & QC Mask":
+                self.lbl_roi_status.setText("Active ROIs: Syncing Viewer Boundary & QC Mask")
+            elif mode == "Auto Intensity Mask":
+                ch_lbl = self.combo_channel.currentText() or "Ch 0"
+                self.lbl_roi_status.setText(f"Active ROIs: Auto Intensity Mask ({ch_lbl})")
+            elif mode == "Custom Drawn / JSON ROIs":
+                self.lbl_roi_status.setText("Active ROIs: Draw polygon or import JSON")
+            else:
+                self.lbl_roi_status.setText("Active ROIs: Auto concave hull per sample")
             return
+
         scoped_rois = self._filter_rois_for_scope(self.rois)
         rois_for_area = scoped_rois if scoped_rois else self.rois
+        eff = self._effective_scale()
         total_px = 0.0
         total_um2 = 0.0
         for roi in rois_for_area:
             _, px_area = build_shapely_region(roi.inclusion_polygons, roi.exclusion_polygons)
             total_px += px_area
-            sc = roi.microns_per_pixel if roi.microns_per_pixel != 1.0 else self.scale_factor
+            sc = (
+                float(roi.microns_per_pixel)
+                if (roi.microns_per_pixel is not None and self.scale_calibrated)
+                else eff
+            )
             total_um2 += px_area * (sc ** 2)
         area_txt = (
             f"total area {total_um2 / 1e6:.4f} mm²"
@@ -1373,6 +1413,10 @@ class CellDensityWidget(QWidget):
                 edge_width=2,
                 scale=(eff, eff),
             )
+        else:
+            eff = self._effective_scale()
+            if hasattr(layer, "scale"):
+                layer.scale = (eff, eff)
         self._bind_layer_events(layer)
         return layer
 
@@ -1393,48 +1437,25 @@ class CellDensityWidget(QWidget):
     def _sync_rois_from_viewer(self) -> None:
         if self.ctx is None or getattr(self.ctx, "viewer", None) is None:
             return
-        incl_polys, excl_polys = extract_viewer_roi_polygons(self.ctx.viewer)
-
-        if not incl_polys:
-            self.set_rois([])
-            return
-
-        active_samples = self._active_scope_samples()
-        target_sample: Optional[str] = None
         cur_sample = (
             getattr(self.ctx.state, "current_sample_name", None)
             if getattr(self.ctx, "state", None) is not None
             else None
         )
-        if len(active_samples) == 1:
-            if cur_sample and normalize_sample_key(cur_sample) == normalize_sample_key(
-                active_samples[0]
-            ):
-                target_sample = active_samples[0]
-            elif self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) or not cur_sample:
-                target_sample = active_samples[0]
-            else:
-                target_sample = str(cur_sample)
-        elif cur_sample:
-            if not active_samples or normalize_sample_key(cur_sample) in {
-                normalize_sample_key(s) for s in active_samples
-            }:
-                target_sample = str(cur_sample)
-
-        self.set_rois(
-            [
-                ROISpec(
-                    name="Drawn ROI",
-                    sample=target_sample,
-                    inclusion_polygons=incl_polys,
-                    exclusion_polygons=excl_polys,
-                    microns_per_pixel=self._effective_scale(),
-                )
-            ]
+        rois = extract_viewer_rois_by_sample(
+            self.ctx.viewer,
+            default_scale=self._effective_scale(),
+            active_samples=self._active_scope_samples(),
+            scope_mode=self._scope_mode,
+            current_sample=cur_sample,
         )
+        if rois:
+            self._select_area_mode_silent("Custom Drawn / JSON ROIs")
+        self.set_rois(rois, source_mode="Custom Drawn / JSON ROIs" if rois else None)
 
     def draw_inclusion_polygon(self) -> Any:
         """Activate polygon drawing on the ``Density Inclusion ROIs`` napari shapes layer."""
+        self._select_area_mode_silent("Custom Drawn / JSON ROIs")
         layer = self._get_or_create_shapes_layer(
             "Density Inclusion ROIs",
             edge_color="#00E5FF",
@@ -1442,7 +1463,7 @@ class CellDensityWidget(QWidget):
         )
         if layer is None:
             self.lbl_roi_status.setText(
-                "No napari viewer connected; use Auto Concave Hull or Import Regions JSON."
+                "No napari viewer connected; use Auto Concave Hull or Import JSON."
             )
             return None
         try:
@@ -1453,6 +1474,7 @@ class CellDensityWidget(QWidget):
 
     def draw_exclusion_hole(self) -> Any:
         """Activate polygon drawing on the ``Density Exclusion Holes`` napari shapes layer."""
+        self._select_area_mode_silent("Custom Drawn / JSON ROIs")
         layer = self._get_or_create_shapes_layer(
             "Density Exclusion Holes",
             edge_color="#FF5252",
@@ -1460,7 +1482,7 @@ class CellDensityWidget(QWidget):
         )
         if layer is None:
             self.lbl_roi_status.setText(
-                "No napari viewer connected; use Auto Tissue Mask or Import Regions JSON."
+                "No napari viewer connected; use Auto Intensity Mask or Import JSON."
             )
             return None
         try:
@@ -1472,35 +1494,79 @@ class CellDensityWidget(QWidget):
     def _push_rois_to_viewer(self, rois: Sequence[ROISpec]) -> None:
         if self.ctx is None or getattr(self.ctx, "viewer", None) is None:
             return
-        incl_all = [p for r in rois for p in r.inclusion_polygons]
-        excl_all = [p for r in rois for p in r.exclusion_polygons]
+        viewer = self.ctx.viewer
+        eff = self._effective_scale()
+        bounds_map = _collect_viewer_sample_bounds(viewer, default_scale=eff)
+
+        incl_lyr = None
+        excl_lyr = None
+        has_incl = any(r.inclusion_polygons for r in rois)
+        has_excl = any(r.exclusion_polygons for r in rois)
+
         self._syncing_viewer = True
         try:
-            if incl_all:
+            if has_incl:
                 incl_lyr = self._get_or_create_shapes_layer(
                     "Density Inclusion ROIs",
                     edge_color="#00E5FF",
                     face_color=[0.0, 0.9, 1.0, 0.15],
                 )
-                if incl_lyr is not None:
-                    incl_lyr.data = incl_all
-            if excl_all:
+            if has_excl:
                 excl_lyr = self._get_or_create_shapes_layer(
                     "Density Exclusion Holes",
                     edge_color="#FF5252",
                     face_color=[1.0, 0.32, 0.32, 0.20],
                 )
-                if excl_lyr is not None:
-                    excl_lyr.data = excl_all
-            else:
-                for lyr in getattr(self.ctx.viewer, "layers", []):
+
+            incl_sc, incl_tr = (
+                _layer_scale_and_translate(incl_lyr, eff)
+                if incl_lyr is not None
+                else ((eff, eff), (0.0, 0.0))
+            )
+            excl_sc, excl_tr = (
+                _layer_scale_and_translate(excl_lyr, eff)
+                if excl_lyr is not None
+                else ((eff, eff), (0.0, 0.0))
+            )
+
+            def _to_canvas(
+                poly: np.ndarray,
+                b_entry: Optional[Dict[str, Any]],
+                l_sc: Tuple[float, float],
+                l_tr: Tuple[float, float],
+            ) -> np.ndarray:
+                arr = np.asarray(poly, dtype=float)[:, :2]
+                if b_entry is None:
+                    return arr
+                b_sy, b_sx = b_entry["scale"]
+                b_ty, b_tx = b_entry["translate"]
+                out = np.empty_like(arr, dtype=float)
+                out[:, 0] = (arr[:, 0] * b_sy + b_ty - l_tr[0]) / l_sc[0]
+                out[:, 1] = (arr[:, 1] * b_sx + b_tx - l_tr[1]) / l_sc[1]
+                return out
+
+            incl_all: List[np.ndarray] = []
+            excl_all: List[np.ndarray] = []
+            for r in rois:
+                b_entry = _match_bounds_for_sample(bounds_map, r.sample)
+                for p in r.inclusion_polygons:
+                    incl_all.append(_to_canvas(p, b_entry, incl_sc, incl_tr))
+                for p in r.exclusion_polygons:
+                    excl_all.append(_to_canvas(p, b_entry, excl_sc, excl_tr))
+
+            if incl_lyr is not None:
+                incl_lyr.data = incl_all
+            if excl_lyr is not None:
+                excl_lyr.data = excl_all
+            elif not excl_all:
+                for lyr in getattr(viewer, "layers", []):
                     if getattr(lyr, "name", "") == "Density Exclusion Holes":
                         lyr.data = []
         finally:
             self._syncing_viewer = False
 
     def run_auto_concave_hull(self) -> List[ROISpec]:
-        """Generate concave-hull inclusion ROIs per sample from cell coordinates."""
+        """Generate concave-hull inclusion and hole ROIs per sample from cell coordinates."""
         if self.df is None or self.df.empty:
             return []
         s_col = find_sample_column(self.df) or COL_SAMPLE
@@ -1508,30 +1574,31 @@ class CellDensityWidget(QWidget):
         new_rois: List[ROISpec] = []
         if s_col in self.df.columns:
             for sample_name, sub in self.df.groupby(s_col, sort=False):
-                hull = generate_concave_hull_polygon(sub, alpha_ratio=alpha)
-                if len(hull) >= 3:
+                incl_polys, excl_polys = _concave_hull_region_compat(sub, alpha_ratio=alpha)
+                if incl_polys:
                     new_rois.append(
                         ROISpec(
                             name=f"{sample_name} Concave Hull",
                             sample=str(sample_name),
-                            inclusion_polygons=[hull],
-                            exclusion_polygons=[],
-                            microns_per_pixel=self._effective_scale(),
+                            inclusion_polygons=incl_polys,
+                            exclusion_polygons=excl_polys,
+                            microns_per_pixel=None,
                         )
                     )
         else:
-            hull = generate_concave_hull_polygon(self.df, alpha_ratio=alpha)
-            if len(hull) >= 3:
+            incl_polys, excl_polys = _concave_hull_region_compat(self.df, alpha_ratio=alpha)
+            if incl_polys:
                 new_rois.append(
                     ROISpec(
                         name="Tissue Concave Hull",
                         sample=None,
-                        inclusion_polygons=[hull],
-                        exclusion_polygons=[],
-                        microns_per_pixel=self._effective_scale(),
+                        inclusion_polygons=incl_polys,
+                        exclusion_polygons=excl_polys,
+                        microns_per_pixel=None,
                     )
                 )
-        self.set_rois(new_rois)
+        self._select_area_mode_silent("Auto Concave Hull")
+        self.set_rois(new_rois, source_mode="Auto Concave Hull")
         self._push_rois_to_viewer(new_rois)
         iris_log(
             "IRIS-Analyzer",
@@ -1539,6 +1606,97 @@ class CellDensityWidget(QWidget):
             f"Generated {len(new_rois)} concave-hull ROI(s) (alpha={alpha:.2f}).",
             flush=True,
         )
+        return new_rois
+
+    def sync_viewer_boundary_rois(self) -> List[ROISpec]:
+        """Build per-sample ROIs from Viewer ``Boundary - {sample}`` and QC exclusion masks."""
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+
+        boundary_map: Dict[str, List[np.ndarray]] = {}
+        boundary_raw_names: Dict[str, str] = {}
+        excl_mask_map: Dict[str, np.ndarray] = {}
+
+        if viewer is not None:
+            for lyr in getattr(viewer, "layers", []):
+                lname = str(getattr(lyr, "name", "") or "").strip()
+                meta = getattr(lyr, "metadata", None)
+                ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+                if lname.startswith("Boundary - ") or ltype == "tissue_boundary":
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else lname[len("Boundary - ") :].strip()
+                    )
+                    data = getattr(lyr, "data", None)
+                    if data is not None and len(data) > 0:
+                        polys = [
+                            np.asarray(p, dtype=float)[:, :2]
+                            for p in data
+                            if p is not None and np.asarray(p).ndim == 2 and len(p) >= 3
+                        ]
+                        if polys:
+                            nkey = normalize_sample_key(sname)
+                            boundary_map[nkey] = polys
+                            boundary_raw_names[nkey] = sname
+                elif lname.startswith("Artifact Exclusion Mask") or ltype == "artifact_exclusion":
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else lname.replace("Artifact Exclusion Mask - ", "").strip()
+                    )
+                    arr = getattr(lyr, "data", None)
+                    if arr is not None:
+                        excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
+
+        if state is not None and isinstance(getattr(state, "exclusion_masks", None), dict):
+            for sname, arr in state.exclusion_masks.items():
+                if arr is not None:
+                    excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
+
+        use_qc = bool(self.chk_subtract_qc.isChecked())
+        active_samples = self._active_scope_samples()
+        if not active_samples:
+            active_samples = list(boundary_raw_names.values())
+
+        new_rois: List[ROISpec] = []
+        alpha = float(self.spin_alpha.value())
+        s_col = find_sample_column(self.df) if self.df is not None and not self.df.empty else None
+
+        for sname in active_samples:
+            nkey = normalize_sample_key(sname)
+            incl_polys = list(boundary_map.get(nkey, []))
+            excl_polys: List[np.ndarray] = []
+            if use_qc and nkey in excl_mask_map:
+                excl_polys = _binary_mask_to_polygons(excl_mask_map[nkey])
+
+            if not incl_polys and excl_polys and self.df is not None and not self.df.empty:
+                if s_col and s_col in self.df.columns:
+                    sub = self.df[self.df[s_col].astype(str) == str(sname)]
+                else:
+                    sub = self.df
+                if len(sub) >= 3:
+                    hull_incl, hull_excl = _concave_hull_region_compat(sub, alpha_ratio=alpha)
+                    incl_polys = hull_incl
+                    excl_polys = list(hull_excl) + excl_polys
+
+            if incl_polys:
+                new_rois.append(
+                    ROISpec(
+                        name=f"{sname} Boundary",
+                        sample=sname,
+                        inclusion_polygons=incl_polys,
+                        exclusion_polygons=excl_polys,
+                        microns_per_pixel=None,
+                    )
+                )
+
+        self._select_area_mode_silent("Viewer Boundary & QC Mask")
+        self.set_rois(new_rois, source_mode="Viewer Boundary & QC Mask" if new_rois else None)
+        if not new_rois:
+            self.lbl_roi_status.setText(
+                "No Viewer Boundary or QC Mask found; fallback is Auto Concave Hull."
+            )
         return new_rois
 
     def run_auto_tissue_mask(self) -> List[ROISpec]:
@@ -1573,12 +1731,15 @@ class CellDensityWidget(QWidget):
 
         if not images:
             self.lbl_roi_status.setText(
-                "No raw image in state; use Auto Concave Hull or Import Regions JSON."
+                "No raw image in state; use Auto Concave Hull or Import JSON."
             )
             return []
 
         method = self.combo_thresh.currentText()
-        ch_idx = int(self.spin_channel.value())
+        ch_data = self.combo_channel.currentData()
+        ch_idx = int(ch_data) if ch_data is not None else max(0, self.combo_channel.currentIndex())
+        ch_label = self.combo_channel.currentText() or f"Ch {ch_idx}"
+
         new_rois: List[ROISpec] = []
         for sample_name, img in images.items():
             incl, excl = generate_intensity_tissue_polygons(
@@ -1593,15 +1754,17 @@ class CellDensityWidget(QWidget):
                         sample=sample_name,
                         inclusion_polygons=incl,
                         exclusion_polygons=excl,
-                        microns_per_pixel=self._effective_scale(),
+                        microns_per_pixel=None,
                     )
                 )
-        self.set_rois(new_rois)
+        self._select_area_mode_silent("Auto Intensity Mask")
+        self._intensity_key = (ch_idx, method, tuple(sorted(images.keys())))
+        self.set_rois(new_rois, source_mode="Auto Intensity Mask" if new_rois else None)
         self._push_rois_to_viewer(new_rois)
         iris_log(
             "IRIS-Analyzer",
             "Cell Density",
-            f"Generated {len(new_rois)} intensity tissue ROI(s) ({method}, ch={ch_idx}).",
+            f"Generated {len(new_rois)} intensity tissue ROI(s) ({method}, {ch_label}).",
             flush=True,
         )
         return new_rois
@@ -1633,7 +1796,7 @@ class CellDensityWidget(QWidget):
                     "sample": payload.get("sample_name"),
                     "inclusion_polygons": [payload["vertices"]],
                     "exclusion_polygons": payload.get("exclusion_polygons", []),
-                    "microns_per_pixel": payload.get("scale", self._effective_scale()),
+                    "microns_per_pixel": payload.get("scale"),
                 }
             ]
         else:
@@ -1642,6 +1805,8 @@ class CellDensityWidget(QWidget):
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
                 continue
+            raw_mpp = item.get("microns_per_pixel")
+            mpp = float(raw_mpp) if raw_mpp is not None else None
             loaded.append(
                 ROISpec(
                     name=str(item.get("name", f"ROI_{idx + 1}")),
@@ -1652,10 +1817,12 @@ class CellDensityWidget(QWidget):
                     exclusion_polygons=[
                         np.asarray(p, dtype=float) for p in item.get("exclusion_polygons", [])
                     ],
-                    microns_per_pixel=float(item.get("microns_per_pixel", self._effective_scale())),
+                    microns_per_pixel=mpp,
                 )
             )
-        self.set_rois(loaded)
+        if loaded:
+            self._select_area_mode_silent("Custom Drawn / JSON ROIs")
+        self.set_rois(loaded, source_mode="Custom Drawn / JSON ROIs" if loaded else None)
         self._push_rois_to_viewer(loaded)
         iris_log(
             "IRIS-Analyzer",
@@ -1665,21 +1832,8 @@ class CellDensityWidget(QWidget):
         )
         return loaded
 
-    def open_group_assignment_dialog(self) -> Optional[Dict[str, str]]:
-        """Open sample-to-cohort assignment dialog and store resulting group map."""
-        samples: List[str] = []
-        if self.df is not None and not self.df.empty:
-            s_col = find_sample_column(self.df) or COL_SAMPLE
-            if s_col in self.df.columns:
-                samples = sorted(self.df[s_col].dropna().astype(str).unique().tolist())
-        dlg = SampleGroupAssignmentDialog(samples, self.group_map, parent=self)
-        if dlg.exec_():
-            self.set_group_map(dlg.get_group_map())
-            return dict(self.group_map)
-        return None
-
     def compute_density(self) -> Optional[DensityResult]:
-        """Execute calibrated spatial density calculation and update preview/studio."""
+        """Execute calibrated spatial density calculation and update preview and Studio."""
         if self.df is None or self.df.empty:
             self._render_preview()
             return None
@@ -1693,22 +1847,37 @@ class CellDensityWidget(QWidget):
                 self.combo_unit.currentText(),
                 calibrated=self.scale_calibrated,
             )
-        test_code = stat_test_code_from_label(self.combo_stat_test.currentText())
-        effective_rois = self._filter_rois_for_scope(self.rois)
 
-        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
-        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
-        if not effective_rois and state is not None:
-            multi = getattr(state, "multi_sample_images", None) or {}
-            if multi:
-                image_shapes = {str(k): (v.shape[-2], v.shape[-1]) for k, v in multi.items()}
-            elif getattr(state, "raw_image", None) is not None:
-                s_name = getattr(state, "current_sample_name", None) or "Sample_1"
-                raw = state.raw_image
-                image_shapes = {str(s_name): (raw.shape[-2], raw.shape[-1])}
+        area_mode = self.combo_area_mode.currentText()
+        if self._roi_source_mode == "explicit" and self.rois:
+            effective_rois = self._filter_rois_for_scope(self.rois)
+        elif area_mode == "Viewer Boundary & QC Mask":
+            self.sync_viewer_boundary_rois()
+            effective_rois = self._filter_rois_for_scope(self.rois)
+        elif area_mode == "Auto Intensity Mask":
+            ch_data = self.combo_channel.currentData()
+            ch_idx = int(ch_data) if ch_data is not None else max(0, self.combo_channel.currentIndex())
+            method = self.combo_thresh.currentText()
+            cur_key = (ch_idx, method, tuple(sorted(self._active_scope_samples())))
+            if (
+                self._roi_source_mode != "Auto Intensity Mask"
+                or not self.rois
+                or self._intensity_key != cur_key
+            ):
+                self.run_auto_tissue_mask()
+            effective_rois = self._filter_rois_for_scope(self.rois)
+        elif area_mode == "Custom Drawn / JSON ROIs":
+            if not self.rois:
+                self._sync_rois_from_viewer()
+            effective_rois = self._filter_rois_for_scope(self.rois)
+        else:
+            if self._roi_source_mode == "Auto Concave Hull" and self.rois:
+                effective_rois = self._filter_rois_for_scope(self.rois)
+            else:
+                effective_rois = []
 
         eff_scale = self._effective_scale()
-        rois_arg = None
+        rois_arg: Optional[List[ROISpec]] = None
         if effective_rois:
             if self.scale_calibrated:
                 rois_arg = effective_rois
@@ -1729,10 +1898,9 @@ class CellDensityWidget(QWidget):
             cell_type_col=self.celltype_col,
             scale_factor=eff_scale,
             rois=rois_arg,
-            image_shapes=image_shapes,
-            group_map=self.group_map if self.group_map else None,
+            image_shapes=None,
+            group_map=None,
             unit=unit_code,
-            stat_test=test_code,
         )
         n_rois = int(self.last_result.metadata.get("n_rois", 0))
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
@@ -1740,20 +1908,20 @@ class CellDensityWidget(QWidget):
         iris_log(
             "IRIS-Analyzer",
             "Cell Density",
-            f"Computed density ({self.last_result.unit_label}, test={test_code}): "
+            f"Computed density ({self.last_result.unit_label}, mode={area_mode}): "
             f"{n_rois} ROI(s), {n_samples} sample(s), {n_cells:,} cells.",
             flush=True,
         )
         self._render_preview()
         if self.popup_dialog is not None and self.popup_dialog.isVisible():
-            self.popup_dialog.update_data(self.last_result)
+            self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
         return self.last_result
 
     def _render_preview(self) -> None:
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        cfg = PlotStyleConfig(theme="IRIS Dark")
         if self.last_result is None or self.last_result.replicates_df.empty:
+            cfg = PlotStyleConfig(theme="IRIS Dark")
             ax.set_facecolor("#14161d")
             ax.text(
                 0.5,
@@ -1770,46 +1938,41 @@ class CellDensityWidget(QWidget):
             self.canvas.draw_idle()
             return
 
-        rep = self.last_result.replicates_df
-        has_multi_groups = (
-            "Group" in rep.columns
-            and rep["Group"].nunique() >= 2
-            and not self.last_result.stats_df.empty
+        rep = self.last_result.replicates_df.copy()
+        rep["Density"] = pd.to_numeric(rep["Density"], errors="coerce")
+        sub_rep = rep[
+            rep["cell_type"].isin(self.last_result.cell_types)
+            & np.isfinite(rep["Density"].to_numpy(dtype=float))
+        ]
+        if sub_rep.empty:
+            cfg = PlotStyleConfig(theme="IRIS Dark")
+            ax.text(0.5, 0.5, "No finite density values.", color="#888888", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            apply_plot_style(self.figure, [ax], cfg)
+            self.canvas.draw_idle()
+            return
+
+        means = (
+            sub_rep.groupby("cell_type", observed=True)["Density"]
+            .mean()
+            .sort_values(ascending=False)
+            .head(8)
         )
-        if has_multi_groups:
-            sub_rep = rep[rep["cell_type"] == "All Cells"]
-            sub_stats = self.last_result.stats_df[
-                self.last_result.stats_df["cell_type"] == "All Cells"
-            ]
-            _draw_grouped_bar_with_replicates(
-                ax,
-                sub_rep,
-                sub_stats,
-                value_col="Density",
-                ylabel=self.last_result.unit_label,
-                title="Total Cell Density by Cohort",
-                config=cfg,
-            )
-        else:
-            sub_rep = rep[rep["cell_type"].isin(self.last_result.cell_types)]
-            means = (
-                sub_rep.groupby("cell_type", observed=True)["Density"]
-                .mean()
-                .sort_values(ascending=False)
-                .head(8)
-            )
-            colors = resolve_category_colors(list(means.index), cfg)
-            ax.bar(
-                list(means.index),
-                means.to_numpy(dtype=float),
-                color=[colors[c] for c in means.index],
-                edgecolor="#FFFFFF",
-                linewidth=0.7,
-            )
-            ax.set_xticks(range(len(means)))
-            ax.set_xticklabels(list(means.index), rotation=30, ha="right")
-            ax.set_ylabel(self.last_result.unit_label)
-            ax.set_title("Mean Cell-Type Density")
+        cats = list(means.index)
+        cfg = build_styled_plot_config(self.ctx, cats, theme="IRIS Dark")
+        colors = resolve_category_colors(cats, cfg)
+        ax.bar(
+            cats,
+            means.to_numpy(dtype=float),
+            color=[colors[c] for c in cats],
+            edgecolor="#FFFFFF",
+            linewidth=0.7,
+        )
+        ax.set_xticks(range(len(cats)))
+        ax.set_xticklabels(cats, rotation=30, ha="right")
+        ax.set_ylabel(self.last_result.unit_label)
+        ax.set_title("Mean Cell-Type Density")
 
         apply_plot_style(self.figure, [ax], cfg)
         try:
@@ -1833,10 +1996,11 @@ class CellDensityWidget(QWidget):
         if self.popup_dialog is None:
             self.popup_dialog = CellDensityStudioDialog(
                 self.last_result,
+                ctx=self.ctx,
                 parent=self.window(),
             )
         else:
-            self.popup_dialog.update_data(self.last_result)
+            self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
 
         self.popup_dialog.show()
         self.popup_dialog.raise_()
@@ -1852,15 +2016,18 @@ class CellDensityWidget(QWidget):
 
 
 __all__ = [
-    "STAT_TEST_CHOICES",
+    "AREA_MODE_CHOICES",
     "CALIBRATED_UNIT_CHOICES",
     "UNCALIBRATED_UNIT_CHOICES",
     "DENSITY_UNIT_CHOICES",
     "normalize_sample_key",
     "resolve_scoped_samples",
     "filter_rois_for_samples",
-    "SampleGroupAssignmentDialog",
-    "TabbedPublicationStudioDialog",
+    "resolve_ctx_celltype_colors",
+    "build_styled_plot_config",
+    "extract_viewer_roi_polygons",
+    "extract_viewer_rois_by_sample",
+    "density_unit_code_from_label",
     "CellDensityStudioDialog",
     "CellDensityWidget",
 ]

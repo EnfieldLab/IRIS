@@ -1,9 +1,7 @@
-"""
-Cohort Gating Assessment & Sample Impact Window
-==============================================
-Dedicated dialog for evaluating the yield and distribution of a gating strategy
-across multi-sample cohorts (e.g. per-sample retention rates, horizontal yield
-charts, statistical summary banners, and CSV export).
+"""Cohort Gating Assessment & Sample Impact Window.
+
+- Evaluates gating yields and percentages across multi-sample cohorts (scoped to parent population when sub-gating).
+- Provides per-sample bar charts, statistical summaries, and UTF-8 CSV exports.
 """
 from __future__ import annotations
 
@@ -38,11 +36,24 @@ from iris_common.widgets.sample_scope import (
 )
 from iris_common.widgets.theme import (
     BUTTON_CTA,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_CTA_HOVER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_STUDIO,
+    COLOR_TEXT_HEADER,
+    CONFIDENCE_HIGH_COLOR,
     DIALOG_DARK_THEME,
+    PUBLICATION_RC_PRESETS,
+    configure_independent_window,
     create_section_card,
     style_section_header,
 )
 from iris_viewer.widgets.phenotyping.thresholding import find_sample_column
+
+_IRIS_DARK_RC = PUBLICATION_RC_PRESETS["IRIS Dark"]
 
 _LEGACY_SCOPE_MAP = {
     "All Samples (Cohort)": SCOPE_ALL,
@@ -59,6 +70,16 @@ class _ScopeComboBox(QComboBox):
         return _LEGACY_SCOPE_MAP.get(text, text)
 
     def findText(self, text: str, *args, **kwargs) -> int:
+        """Find item index for canonical or legacy scope text.
+
+        Args:
+            text: Scope label to look up.
+            *args: Positional arguments forwarded to ``QComboBox.findText``.
+            **kwargs: Keyword arguments forwarded to ``QComboBox.findText``.
+
+        Returns:
+            Matching combo box item index, or ``-1`` if absent.
+        """
         idx = super().findText(text, *args, **kwargs)
         if idx < 0:
             mapped = self._normalize_label(text)
@@ -67,27 +88,39 @@ class _ScopeComboBox(QComboBox):
         return idx
 
     def setCurrentText(self, text: str) -> None:
+        """Select scope entry after normalizing legacy labels.
+
+        Args:
+            text: Scope label to select.
+        """
         super().setCurrentText(self._normalize_label(text))
 
 
 class SampleImpactDialog(QDialog):
-    """
-    Dedicated window for evaluating the impact of the current gating threshold
-    across samples (all cohort samples, selected samples, or actively loaded sample).
-    Displays a real-time horizontal distribution chart and breakdown table.
+    """Window evaluating the impact of the current gating threshold across samples.
+
+    Displays a real-time horizontal distribution chart and breakdown table for
+    cohort, selected, or actively loaded samples.
     """
     sampleSelected = Signal(str)
 
     def __init__(self, parent=None):
+        """Initialize the Cohort Gating Assessment dialog.
+
+        Args:
+            parent: Optional parent Qt widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Cohort Gating Assessment")
         self.resize(900, 640)
         self.setMinimumSize(750, 500)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
         self.setStyleSheet(DIALOG_DARK_THEME)
 
         self.last_df: Optional[pd.DataFrame] = None
         self.last_mask: Optional[np.ndarray] = None
+        self.last_parent_mask: Optional[np.ndarray] = None
+        self.last_parent_label: Optional[str] = None
         self.last_gate_label: str = "Active Gate"
         self.last_mx: str = "Marker X"
         self.last_my: str = "Marker Y"
@@ -97,7 +130,7 @@ class SampleImpactDialog(QDialog):
 
     def _build_ui(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(12, 10, 12, 12)
+        main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(10)
 
         # Top Control Row
@@ -129,11 +162,15 @@ class SampleImpactDialog(QDialog):
 
         row_kpi_vals = QHBoxLayout()
         self.lbl_gate_desc = QLabel("Active Gate: None")
-        self.lbl_gate_desc.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 12px;")
+        self.lbl_gate_desc.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 12px;"
+        )
         row_kpi_vals.addWidget(self.lbl_gate_desc)
 
         self.lbl_cohort_stats = QLabel("Cohort Total: 0 / 0 cells (0.0%)")
-        self.lbl_cohort_stats.setStyleSheet("color: #44AAFF; font-weight: bold; font-size: 12px;")
+        self.lbl_cohort_stats.setStyleSheet(
+            f"color: {COLOR_INFO}; font-weight: bold; font-size: 12px;"
+        )
         row_kpi_vals.addWidget(self.lbl_cohort_stats)
 
         self.lbl_sample_range = QLabel("Sample Range: 0.0% - 0.0% | Mean: 0.0%")
@@ -151,7 +188,7 @@ class SampleImpactDialog(QDialog):
         chart_box, bl_chart = create_section_card("Per-Sample Positive Distribution")
 
         self.figure = Figure(figsize=(5.5, 5.0), dpi=90)
-        self.figure.patch.set_facecolor("#14161d")
+        self.figure.patch.set_facecolor(_IRIS_DARK_RC["figure.facecolor"])
         self.canvas = FigureCanvas(self.figure)
         bl_chart.addWidget(self.canvas)
         splitter.addWidget(chart_box)
@@ -179,11 +216,27 @@ class SampleImpactDialog(QDialog):
         mx: str,
         my: str,
         selected_samples: Optional[List[str]] = None,
-        active_sample: Optional[str] = None
+        active_sample: Optional[str] = None,
+        parent_mask: Optional[np.ndarray] = None,
+        parent_label: Optional[str] = None,
     ):
-        """Updates cross-sample calculations and redrawn distributions."""
+        """Update cross-sample calculations and redraw distribution charts.
+
+        Args:
+            df: Feature table containing per-cell marker intensities and sample IDs.
+            positive_mask: Boolean mask selecting cells passing the current gate.
+            gate_label: Display label describing the active gate.
+            mx: Marker name plotted on the X axis.
+            my: Marker name plotted on the Y axis.
+            selected_samples: Optional list of selected sample names for scoped filtering.
+            active_sample: Optional currently active sample name.
+            parent_mask: Optional boolean mask restricting denominators to a parent gate.
+            parent_label: Optional parent gate label displayed in the summary banner.
+        """
         self.last_df = df
         self.last_mask = positive_mask
+        self.last_parent_mask = parent_mask
+        self.last_parent_label = parent_label
         self.last_gate_label = gate_label
         self.last_mx = mx
         self.last_my = my
@@ -204,21 +257,23 @@ class SampleImpactDialog(QDialog):
             sample_col = 'Sample'
 
         scope = self.combo_scope.currentText()
-        mask = self.last_mask
+        mask = np.asarray(self.last_mask, dtype=bool)
 
         filter_indices = np.ones(len(df), dtype=bool)
+        if self.last_parent_mask is not None and len(self.last_parent_mask) == len(df):
+            filter_indices = filter_indices & np.asarray(self.last_parent_mask, dtype=bool)
         if scope.startswith("Selected") and getattr(self, "selected_samples", None):
             norm_targets = {_normalize_sample_name(s) for s in self.selected_samples}
             exact_targets = {str(s).strip() for s in self.selected_samples}
             s_vals = df[sample_col].astype(str).str.strip()
-            filter_indices = (
+            filter_indices = filter_indices & (
                 s_vals.isin(exact_targets) | s_vals.map(_normalize_sample_name).isin(norm_targets)
             ).to_numpy()
         elif scope.startswith("Active") and getattr(self, "active_sample", None):
             act_str = str(self.active_sample).strip()
             act_norm = _normalize_sample_name(act_str)
             s_vals = df[sample_col].astype(str).str.strip()
-            filter_indices = (
+            filter_indices = filter_indices & (
                 (s_vals == act_str) | (s_vals.map(_normalize_sample_name) == act_norm)
             ).to_numpy()
 
@@ -268,7 +323,12 @@ class SampleImpactDialog(QDialog):
         min_p, max_p = (min(pct_list), max(pct_list)) if pct_list else (0.0, 0.0)
         mean_p = float(np.mean(pct_list)) if pct_list else 0.0
 
-        self.lbl_gate_desc.setText(f"Active Gate: {self.last_gate_label} ({self.last_mx}/{self.last_my})")
+        parent_suffix = (
+            f" | Parent: {self.last_parent_label}" if getattr(self, "last_parent_label", None) else ""
+        )
+        self.lbl_gate_desc.setText(
+            f"Active Gate: {self.last_gate_label} ({self.last_mx}/{self.last_my}){parent_suffix}"
+        )
         self.lbl_cohort_stats.setText(f"Cohort Total: {total_pos_all:,} / {total_cells_all:,} cells ({pct_all:.1f}%)")
         self.lbl_sample_range.setText(f"Samples: {len(sample_stats)} | Range: {min_p:.1f}% - {max_p:.1f}% | Mean: {mean_p:.1f}%")
 
@@ -291,24 +351,45 @@ class SampleImpactDialog(QDialog):
 
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor('#14161d')
+        ax.set_facecolor(_IRIS_DARK_RC["axes.facecolor"])
 
         chart_samples = sample_stats[:35]
         names = [s['sample'] for s in chart_samples][::-1]
         pcts = [s['pct_pos'] for s in chart_samples][::-1]
         y_pos = np.arange(len(names))
 
-        colors = ['#40916C' if p >= mean_p else '#2D5F8B' for p in pcts]
-        ax.barh(y_pos, pcts, color=colors, height=0.65, edgecolor='#14161d', alpha=0.85)
-        ax.axvline(mean_p, color='#E57373', linestyle='--', linewidth=1.5, label=f"Mean: {mean_p:.1f}%")
+        colors = [COLOR_CTA_HOVER if p >= mean_p else COLOR_STUDIO for p in pcts]
+        ax.barh(
+            y_pos,
+            pcts,
+            color=colors,
+            height=0.65,
+            edgecolor=_IRIS_DARK_RC["axes.facecolor"],
+            alpha=0.85,
+        )
+        ax.axvline(
+            mean_p,
+            color=COLOR_DANGER,
+            linestyle='--',
+            linewidth=1.5,
+            label=f"Mean: {mean_p:.1f}%",
+        )
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(names, fontsize=8, color='#CCC')
-        ax.set_xlabel("% Positive Cells", color='#DDD', fontsize=10)
+        ax.set_yticklabels(names, fontsize=8, color=COLOR_TEXT_HEADER)
+        ax.set_xlabel("% Positive Cells", color=COLOR_TEXT_HEADER, fontsize=10)
         ax.set_xlim(0, max(100.0, max_p * 1.05 if max_p > 0 else 100.0))
-        ax.tick_params(colors='#888', labelsize=8)
-        ax.grid(True, color='#262930', linestyle='--', linewidth=0.5, axis='x')
-        ax.legend(loc='lower right', facecolor='#1f232b', edgecolor='#444', labelcolor='#DDD', fontsize=8)
+        ax.tick_params(colors=COLOR_MUTED, labelsize=8)
+        for sp in ax.spines.values():
+            sp.set_color(COLOR_CARD_BORDER)
+        ax.grid(True, color=COLOR_CARD_BORDER, linestyle='--', linewidth=0.5, alpha=0.5, axis='x')
+        ax.legend(
+            loc='lower right',
+            facecolor=COLOR_CARD_BG,
+            edgecolor=COLOR_CARD_BORDER,
+            labelcolor=COLOR_TEXT_HEADER,
+            fontsize=8,
+        )
 
         self.figure.tight_layout()
         self.canvas.draw()
@@ -317,8 +398,10 @@ class SampleImpactDialog(QDialog):
         self.table.setRowCount(0)
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor('#14161d')
-        ax.text(0.5, 0.5, msg, color='#777', ha='center', va='center', fontsize=11)
+        ax.set_facecolor(_IRIS_DARK_RC["axes.facecolor"])
+        for sp in ax.spines.values():
+            sp.set_color(COLOR_CARD_BORDER)
+        ax.text(0.5, 0.5, msg, color=COLOR_MUTED, ha='center', va='center', fontsize=11)
         self.canvas.draw()
 
     def _export_csv(self):
@@ -327,5 +410,5 @@ class SampleImpactDialog(QDialog):
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export Sample Gating Distribution", "sample_gating_distribution.csv", "CSV (*.csv)")
         if path:
-            pd.DataFrame(self.current_stats).to_csv(path, index=False)
+            pd.DataFrame(self.current_stats).to_csv(path, index=False, encoding="utf-8")
             QMessageBox.information(self, "Export Complete", f"Saved sample statistics to {Path(path).name}")

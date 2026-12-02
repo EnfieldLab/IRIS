@@ -1,9 +1,4 @@
-"""
-IRIS Common Boundary Service
-============================
-Orchestrates tissue boundary auto-segmentation, manual vertex adjustment,
-polygon visualization in napari, and sidecar JSON persistence.
-"""
+"""Tissue boundary service for segmentation, polygon editing, and sidecar JSON persistence."""
 from __future__ import annotations
 
 import json

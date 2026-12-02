@@ -1,11 +1,7 @@
-"""
-IRIS-Viewer Batch Service
-Sequential multi-sample batch processing using the configured pipeline groups.
+"""Sequential multi-sample batch processing service.
 
-Runs all configured segmentation groups synchronously inside a single
-``thread_worker`` per sample (never accessing Qt widgets inside threads), selects
-the active/first group mask for feature extraction and mask export, and computes
-multi-model disagreement summaries + heatmaps when >= 2 groups succeed.
+- Executes configured pipeline groups inside per-sample worker threads
+- Exports masks/features CSV and computes >= 2 model disagreement reports
 """
 from __future__ import annotations
 
@@ -23,7 +19,11 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error
 from iris_viewer.engine.disagreement import compute_model_disagreement
 from iris_viewer.engine.feature_extraction import extract_cell_features
-from iris_viewer.engine.pipeline import SegmentationSequence, execute_group_sync
+from iris_viewer.engine.pipeline import (
+    SegmentationSequence,
+    _has_positive_labels,
+    execute_group_sync,
+)
 from iris_viewer.io.exporters import (
     export_batch_summary,
     export_disagreement_map,
@@ -313,8 +313,10 @@ class BatchService:
                 active_res = batch_seg[active_name]
                 nuc = active_res.get("nuclear")
                 cyto = active_res.get("cytoplasm")
-                primary_mask = nuc if nuc is not None else cyto
-                cyto_arg = cyto if nuc is not None else None
+                has_nuc = _has_positive_labels(nuc)
+                has_cyto = _has_positive_labels(cyto)
+                primary_mask = nuc if has_nuc else cyto
+                cyto_arg = cyto if (has_nuc and has_cyto) else None
 
                 features_df = extract_cell_features(
                     mask=primary_mask,

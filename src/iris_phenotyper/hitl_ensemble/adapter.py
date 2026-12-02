@@ -1,6 +1,5 @@
-"""
-IRIS Phenotyper Adapter for HITL Ensemble
-=========================================
+"""IRIS Phenotyper Adapter for HITL Ensemble.
+
 Wraps the 4-stage semi-automated Human-in-the-Loop ensemble phenotyping
 pipeline behind ``PhenotyperMethodBase`` and emits canonical
 ``PhenotypingPredictionResult`` objects.
@@ -61,13 +60,27 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         prior: Optional[Union[str, Path, pd.DataFrame, Sequence[Any]]] = None,
         config: Optional[HITLEnsembleConfig] = None,
         model_dir: Optional[Union[str, Path]] = None,
-        mode: str = "fast_preset",
+        mode: str = "optuna",
         run_outer_cv: bool = False,
         include_morphology: bool = True,
         enable_eb_alignment: bool = True,
         model_names: Optional[Sequence[str]] = None,
         **config_overrides: Any,
     ) -> None:
+        """Initialize the HITL ensemble phenotyper and optionally load saved models.
+
+        Args:
+            prior: Path, DataFrame, or rule sequence defining lineage markers.
+            config: Optional ``HITLEnsembleConfig`` instance overriding defaults.
+            model_dir: Optional directory containing saved Stage 2 model bundles.
+            mode: Stage 2 training mode (``"optuna"``, ``"fast_preset"``,
+                ``"random_search"``, or ``"grid_search"``).
+            run_outer_cv: Whether to run leak-free outer cross-validation during ``fit()``.
+            include_morphology: Whether to include morphological cell features.
+            enable_eb_alignment: Whether to apply Empirical-Bayes core alignment.
+            model_names: Optional subset of ensemble member names to train/evaluate.
+            **config_overrides: Extra field overrides merged into ``HITLEnsembleConfig``.
+        """
         if config is not None:
             cfg_dict = config.to_dict()
         else:
@@ -93,9 +106,16 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         self.convergence_df_: pd.DataFrame = pd.DataFrame()
 
         if self.model_dir is not None and self.model_dir.exists():
+            req_models = tuple(str(m) for m in model_names) if model_names is not None else None
             self.stage2_result_ = load_model_bundle(
-                self.model_dir, model_names=self.config.model_names
+                self.model_dir, model_names=req_models
             )
+            if model_names is None and self.stage2_result_.models:
+                self.config.model_names = tuple(self.stage2_result_.models.keys())
+            if self.cal_thresh_df_ is None and self.stage2_result_.cal_thresh_df is not None:
+                self.cal_thresh_df_ = self.stage2_result_.cal_thresh_df
+            if self.prior_ is None and self.stage2_result_.prior is not None:
+                self.prior_ = self.stage2_result_.prior
 
     def is_available(self) -> bool:
         """Return True if core scientific dependencies and selected backends are importable."""
@@ -149,10 +169,28 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         build_adata: bool = False,
         mode: Optional[str] = None,
         run_outer_cv: Optional[bool] = None,
-        progress_callback: Optional[Callable[[str, float, str], None]] = None,
+        progress_callback: Optional[Callable[[str, str, float], None]] = None,
         **kwargs: Any,
     ) -> "HITLEnsemblePhenotyper":
-        """Run Stage 1 seed selection and Stage 2 multi-model calibrated training."""
+        """Run Stage 1 seed selection and Stage 2 multi-model calibrated training.
+
+        Args:
+            df: Input single-cell measurement table.
+            prior: Optional prior matrix path, DataFrame, or rule sequence.
+            markers: Optional explicit list of protein marker columns.
+            sample_col: Optional column identifying tissue cores or FOVs.
+            gating_col: Optional ground-truth or manual gating label column.
+            functional_markers: Optional list of functional-state markers.
+            build_adata: Whether to construct an AnnData object during Stage 1.
+            mode: Optional training mode override for this ``fit()`` call.
+            run_outer_cv: Optional outer cross-validation flag override.
+            progress_callback: Optional callback invoked as
+                ``progress_callback(model_name, stage_label, fraction)``.
+            **kwargs: Additional keyword arguments (supports legacy ``rules`` alias).
+
+        Returns:
+            Fitted ``HITLEnsemblePhenotyper`` instance.
+        """
         if df is None or df.empty:
             raise ValueError("Cannot fit HITLEnsemblePhenotyper on an empty DataFrame.")
 
@@ -200,6 +238,7 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             run_outer_cv=eff_outer_cv,
             config=self.config,
             progress_callback=progress_callback,
+            cal_thresh_df=stage1_res.cal_thresh_df,
         )
 
         self.prior_ = resolved_prior
@@ -218,9 +257,32 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         verified_unassigned_ids: Optional[Set[int]] = None,
         **kwargs: Any,
     ) -> PhenotypingPredictionResult:
-        """Predict cell types, probabilities, and triage flags using the fitted ensemble."""
+        """Predict cell types, probabilities, and triage flags using the fitted ensemble.
+
+        Args:
+            df: Input single-cell measurement table.
+            sample_col: Optional column identifying tissue cores or FOVs.
+            gating_col: Optional reference label column retained in cleaned output.
+            al_support: Optional active-learning support state for Stage 3 gating.
+            verified_unassigned_ids: Optional set of cell IDs verified as unassigned.
+            **kwargs: Optional inference flags (``skip_eb_alignment``,
+                ``compute_evaluations``).
+
+        Returns:
+            Standardized ``PhenotypingPredictionResult`` with labels, probabilities,
+            confidence scores, novelty flags, and Stage 3 triage metadata.
+        """
         if self.stage2_result_ is None:
             raise RuntimeError("HITLEnsemblePhenotyper must be fitted or loaded before predict().")
+
+        if self.cal_thresh_df_ is None and self.stage2_result_.cal_thresh_df is not None:
+            self.cal_thresh_df_ = self.stage2_result_.cal_thresh_df
+        if self.prior_ is None and self.stage2_result_.prior is not None:
+            self.prior_ = self.stage2_result_.prior
+        if self.prior_ is None and self.prior_input is not None:
+            self.prior_ = self._resolve_prior(
+                self.prior_input, df, self.stage2_result_.phenotyping_markers
+            )
 
         object_ids = self.extract_object_ids(df)
         class_names = list(self.stage2_result_.class_names)

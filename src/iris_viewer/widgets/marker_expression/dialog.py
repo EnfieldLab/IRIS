@@ -1,10 +1,4 @@
-"""
-iris_viewer.widgets.marker_expression.dialog
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-High-resolution interactive pop-up window for exploring, reordering,
-hiding/showing, and exporting Marker Expression Profile heatmaps with dendrograms.
-"""
+"""Interactive marker expression profile heatmap dialog with dendrograms."""
 from __future__ import annotations
 
 import re
@@ -32,7 +26,6 @@ from qtpy.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -59,19 +52,26 @@ from iris_common.widgets.theme import (
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_STUDIO,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     DIALOG_DARK_THEME,
+    configure_independent_window,
     create_section_card,
-    style_section_header,
 )
 from iris_viewer.widgets.marker_expression.subset_dialog import SampleSubsetDialog
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
 
 
 class MarkerExpressionDialog(QDialog):
-    """
-    High-resolution interactive pop-up window for exploring, reordering,
-    hiding/showing, and exporting Marker Expression Profile heatmaps with dendrograms.
-    """
+    """High-resolution pop-out dialog for interactive marker expression heatmaps."""
 
     def __init__(
         self,
@@ -86,11 +86,26 @@ class MarkerExpressionDialog(QDialog):
         assignment_callback: Optional[Callable[[List[str], str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
+        """Initialize the Marker Expression Profile Heatmap dialog.
+
+        Args:
+            df: Single-cell DataFrame.
+            markers: Ordered marker column names.
+            celltype_col: Initial grouping column for heatmap rows.
+            current_dataset: Initial sample scope label.
+            current_mode: Initial display mode (``"Raw Mean Intensity"`` or
+                ``"Z-Score (Per Marker)"``).
+            current_cmap: Matplotlib colormap name.
+            selected_subset: Preselected sample subset names.
+            selected_samples: Active canvas sample names.
+            assignment_callback: Optional callback ``(rows, phenotype_label)``.
+            parent: Optional parent widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Marker Expression Profile Heatmap")
         self.resize(1300, 840)
         self.setMinimumSize(980, 600)
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        configure_independent_window(self)
 
         self.df = df
         self.markers = list(markers)
@@ -148,7 +163,8 @@ class MarkerExpressionDialog(QDialog):
         self.combo_dataset.currentIndexChanged.connect(self._on_dataset_changed)
         top_bar1.addWidget(self.combo_dataset)
 
-        self.btn_subset = QPushButton("Choose Samples...")
+        self.btn_subset = QPushButton("Choose Samples")
+        self.btn_subset.setStyleSheet(BUTTON_SECONDARY)
         self.btn_subset.setMinimumHeight(28)
         self.btn_subset.clicked.connect(self._open_subset_dialog)
         top_bar1.addWidget(self.btn_subset)
@@ -206,6 +222,10 @@ class MarkerExpressionDialog(QDialog):
         self.btn_toggle_drawer = QPushButton("Organize Rows/Cols")
         self.btn_toggle_drawer.setCheckable(True)
         self.btn_toggle_drawer.setChecked(True)
+        self.btn_toggle_drawer.setStyleSheet(
+            BUTTON_SECONDARY
+            + "\nQPushButton:checked { background-color: #3A6A9A; color: #FFFFFF; border-color: #4B82B5; }"
+        )
         self.btn_toggle_drawer.clicked.connect(self._toggle_organizer_panel)
         top_bar2.addWidget(self.btn_toggle_drawer)
 
@@ -215,20 +235,24 @@ class MarkerExpressionDialog(QDialog):
         top_bar2.addWidget(self.btn_cluster_both)
 
         self.btn_reset_order = QPushButton("Reset Order")
+        self.btn_reset_order.setStyleSheet(BUTTON_SECONDARY)
         self.btn_reset_order.clicked.connect(self._reset_order)
         top_bar2.addWidget(self.btn_reset_order)
 
         self.btn_zoom_in = QPushButton("Zoom In")
+        self.btn_zoom_in.setStyleSheet(BUTTON_SECONDARY)
         self.btn_zoom_in.setToolTip("Zoom in towards heatmap center (or use Mouse Wheel)")
         self.btn_zoom_in.clicked.connect(self.zoom_in)
         top_bar2.addWidget(self.btn_zoom_in)
 
         self.btn_zoom_out = QPushButton("Zoom Out")
+        self.btn_zoom_out.setStyleSheet(BUTTON_SECONDARY)
         self.btn_zoom_out.setToolTip("Zoom out from heatmap center (or use Mouse Wheel)")
         self.btn_zoom_out.clicked.connect(self.zoom_out)
         top_bar2.addWidget(self.btn_zoom_out)
 
         self.btn_reset_zoom = QPushButton("Reset View")
+        self.btn_reset_zoom.setStyleSheet(BUTTON_SECONDARY)
         self.btn_reset_zoom.setToolTip("Reset zoom and pan back to full heatmap view")
         self.btn_reset_zoom.clicked.connect(self.reset_view)
         top_bar2.addWidget(self.btn_reset_zoom)
@@ -236,14 +260,17 @@ class MarkerExpressionDialog(QDialog):
         top_bar2.addStretch(1)
 
         self.btn_copy = QPushButton("Copy Figure")
+        self.btn_copy.setStyleSheet(BUTTON_PRIMARY)
         self.btn_copy.clicked.connect(self.copy_to_clipboard)
         top_bar2.addWidget(self.btn_copy)
 
-        self.btn_save_fig = QPushButton("Export Figure...")
+        self.btn_save_fig = QPushButton("Export Figure")
+        self.btn_save_fig.setStyleSheet(BUTTON_CTA)
         self.btn_save_fig.clicked.connect(self.export_figure)
         top_bar2.addWidget(self.btn_save_fig)
 
-        self.btn_save_csv = QPushButton("Export CSV...")
+        self.btn_save_csv = QPushButton("Export CSV")
+        self.btn_save_csv.setStyleSheet(BUTTON_CTA)
         self.btn_save_csv.clicked.connect(self.export_csv)
         top_bar2.addWidget(self.btn_save_csv)
 
@@ -315,7 +342,9 @@ class MarkerExpressionDialog(QDialog):
         r_quick = QHBoxLayout()
         r_quick.setSpacing(4)
         btn_r_all = QPushButton("Select All")
+        btn_r_all.setStyleSheet(BUTTON_SECONDARY)
         btn_r_none = QPushButton("Select None")
+        btn_r_none.setStyleSheet(BUTTON_SECONDARY)
         btn_r_all.clicked.connect(lambda: self._set_all_checks(is_row=True, checked=True))
         btn_r_none.clicked.connect(lambda: self._set_all_checks(is_row=True, checked=False))
         r_quick.addWidget(btn_r_all)
@@ -333,8 +362,11 @@ class MarkerExpressionDialog(QDialog):
         r_btn_row = QHBoxLayout()
         r_btn_row.setSpacing(4)
         btn_r_up = QPushButton("Up")
+        btn_r_up.setStyleSheet(BUTTON_SECONDARY)
         btn_r_down = QPushButton("Down")
+        btn_r_down.setStyleSheet(BUTTON_SECONDARY)
         btn_r_az = QPushButton("A-Z")
+        btn_r_az.setStyleSheet(BUTTON_SECONDARY)
         btn_r_up.clicked.connect(lambda: self._move_item(self.list_rows, -1, is_row=True))
         btn_r_down.clicked.connect(lambda: self._move_item(self.list_rows, 1, is_row=True))
         btn_r_az.clicked.connect(lambda: self._sort_alphabetical(is_row=True))
@@ -352,7 +384,9 @@ class MarkerExpressionDialog(QDialog):
         c_quick = QHBoxLayout()
         c_quick.setSpacing(4)
         btn_c_all = QPushButton("Select All")
+        btn_c_all.setStyleSheet(BUTTON_SECONDARY)
         btn_c_none = QPushButton("Select None")
+        btn_c_none.setStyleSheet(BUTTON_SECONDARY)
         btn_c_all.clicked.connect(lambda: self._set_all_checks(is_row=False, checked=True))
         btn_c_none.clicked.connect(lambda: self._set_all_checks(is_row=False, checked=False))
         c_quick.addWidget(btn_c_all)
@@ -368,8 +402,11 @@ class MarkerExpressionDialog(QDialog):
         c_btn_row = QHBoxLayout()
         c_btn_row.setSpacing(4)
         btn_c_up = QPushButton("Left")
+        btn_c_up.setStyleSheet(BUTTON_SECONDARY)
         btn_c_down = QPushButton("Right")
+        btn_c_down.setStyleSheet(BUTTON_SECONDARY)
         btn_c_az = QPushButton("A-Z")
+        btn_c_az.setStyleSheet(BUTTON_SECONDARY)
         btn_c_up.clicked.connect(lambda: self._move_item(self.list_cols, -1, is_row=False))
         btn_c_down.clicked.connect(lambda: self._move_item(self.list_cols, 1, is_row=False))
         btn_c_az.clicked.connect(lambda: self._sort_alphabetical(is_row=False))
@@ -389,18 +426,11 @@ class MarkerExpressionDialog(QDialog):
         main_layout.addWidget(self.splitter, 1)
 
         # Directed Phenotype Assignment Studio
-        self.assign_bar = QGroupBox()
-        self.assign_bar.setStyleSheet(
-            "QGroupBox { border: 1px solid #3A6A9A; border-radius: 8px; "
-            "background-color: #232832; margin-top: 2px; padding: 6px; }"
+        self.assign_bar, ab_layout = create_section_card(
+            "Assign Phenotype from Expression Profile",
+            margins=(10, 8, 10, 8),
+            spacing=6,
         )
-        ab_layout = QVBoxLayout(self.assign_bar)
-        ab_layout.setContentsMargins(10, 8, 10, 8)
-        ab_layout.setSpacing(6)
-
-        lbl_assign_title = QLabel("Assign Phenotype from Expression Profile")
-        style_section_header(lbl_assign_title, subtitle=False)
-        ab_layout.addWidget(lbl_assign_title)
 
         # Row 1: Target Cluster Selection & Marker Profile Characterization
         row1 = QHBoxLayout()
@@ -413,11 +443,7 @@ class MarkerExpressionDialog(QDialog):
         self.btn_prev_row = QPushButton("◀")
         self.btn_prev_row.setToolTip("Previous Cluster / Row")
         self.btn_prev_row.setFixedWidth(28)
-        self.btn_prev_row.setStyleSheet(
-            "QPushButton { background-color: #2A2E39; color: #F0F2F5; font-weight: bold; "
-            "border: 1px solid #4B5364; border-radius: 4px; padding: 3px; font-size: 11px; } "
-            "QPushButton:hover { background-color: #3A6A9A; border-color: #4B82B5; }"
-        )
+        self.btn_prev_row.setStyleSheet(BUTTON_SECONDARY + "\nQPushButton { padding: 4px; }")
         self.btn_prev_row.clicked.connect(self._select_prev_row)
         row1.addWidget(self.btn_prev_row)
 
@@ -427,8 +453,8 @@ class MarkerExpressionDialog(QDialog):
             "Select the active cluster or click directly on any heatmap row"
         )
         self.combo_active_row.setStyleSheet(
-            "QComboBox { background-color: #2A2E39; color: #00E5FF; font-weight: bold; "
-            "border: 1px solid #3A6A9A; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
+            "QComboBox { background-color: #2A2E39; color: #44AAFF; font-weight: bold; "
+            "border: 1px solid #4B82B5; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
             "QComboBox QAbstractItemView { background-color: #2A2E39; color: #F0F2F5; "
             "selection-background-color: #3A6A9A; selection-color: #FFFFFF; }"
         )
@@ -438,11 +464,7 @@ class MarkerExpressionDialog(QDialog):
         self.btn_next_row = QPushButton("▶")
         self.btn_next_row.setToolTip("Next Cluster / Row")
         self.btn_next_row.setFixedWidth(28)
-        self.btn_next_row.setStyleSheet(
-            "QPushButton { background-color: #2A2E39; color: #F0F2F5; font-weight: bold; "
-            "border: 1px solid #4B5364; border-radius: 4px; padding: 3px; font-size: 11px; } "
-            "QPushButton:hover { background-color: #3A6A9A; border-color: #4B82B5; }"
-        )
+        self.btn_next_row.setStyleSheet(BUTTON_SECONDARY + "\nQPushButton { padding: 4px; }")
         self.btn_next_row.clicked.connect(self._select_next_row)
         row1.addWidget(self.btn_next_row)
 
@@ -451,13 +473,13 @@ class MarkerExpressionDialog(QDialog):
 
         self.lbl_active_cell_count = QLabel("")
         self.lbl_active_cell_count.setStyleSheet(
-            "color: #FFD54F; font-size: 11px; font-weight: bold; margin-left: 4px;"
+            f"color: {COLOR_WARNING}; font-size: 11px; font-weight: bold; margin-left: 4px;"
         )
         row1.addWidget(self.lbl_active_cell_count)
 
         self.lbl_enriched_profile = QLabel("")
         self.lbl_enriched_profile.setStyleSheet(
-            "color: #64B5F6; font-size: 11px; font-style: italic; margin-left: 6px;"
+            f"color: {COLOR_INFO}; font-size: 11px; font-style: italic; margin-left: 6px;"
         )
         row1.addWidget(self.lbl_enriched_profile, 1)
 
@@ -496,7 +518,9 @@ class MarkerExpressionDialog(QDialog):
         row2.addWidget(self.btn_dialog_assign)
 
         self.lbl_dialog_assign_feedback = QLabel("")
-        self.lbl_dialog_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px; margin-left: 4px;")
+        self.lbl_dialog_assign_feedback.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; margin-left: 4px;"
+        )
         row2.addWidget(self.lbl_dialog_assign_feedback)
 
         ab_layout.addLayout(row2)
@@ -733,7 +757,7 @@ class MarkerExpressionDialog(QDialog):
                     n_cols - 0.02,
                     0.98,
                     linewidth=2.5,
-                    edgecolor='#00E5FF',
+                    edgecolor=COLOR_INFO,
                     facecolor='none',
                     linestyle='-',
                     zorder=20,
@@ -741,11 +765,11 @@ class MarkerExpressionDialog(QDialog):
                 self.ax_heatmap.add_patch(rect)
                 self._active_row_patch = rect
 
-            # Highlight the matching y-tick label in cyan, others in white
+            # Highlight the matching y-tick label in info blue, others in white
             try:
                 for i, tick_label in enumerate(self.ax_heatmap.get_yticklabels()):
                     if i == r:
-                        tick_label.set_color('#00E5FF')
+                        tick_label.set_color(COLOR_INFO)
                         tick_label.set_fontweight('bold')
                     else:
                         tick_label.set_color('white')
@@ -768,19 +792,25 @@ class MarkerExpressionDialog(QDialog):
                 row_name = curr.text().strip()
         if not row_name:
             self.lbl_dialog_assign_feedback.setText("Select a cluster or row first.")
-            self.lbl_dialog_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_dialog_assign_feedback.setStyleSheet(
+                f"color: {COLOR_DANGER}; font-size: 11px;"
+            )
             return
 
         label_name = self.txt_dialog_pheno.text().strip() or self.txt_dialog_pheno.placeholderText().strip()
         if not label_name:
             self.lbl_dialog_assign_feedback.setText("Enter a phenotype name.")
-            self.lbl_dialog_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_dialog_assign_feedback.setStyleSheet(
+                f"color: {COLOR_DANGER}; font-size: 11px;"
+            )
             return
 
         if self.assignment_callback is not None:
             self.assignment_callback([row_name], label_name)
             self.lbl_dialog_assign_feedback.setText(f"Assigned {row_name} -> '{label_name}'")
-            self.lbl_dialog_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+            self.lbl_dialog_assign_feedback.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+            )
             iris_log(
                 "IRIS-Viewer",
                 "Marker Expression",
@@ -809,7 +839,9 @@ class MarkerExpressionDialog(QDialog):
                     self.df.loc[m, target_col] = label_name
                     n_assigned = int(m.sum())
                     self.lbl_dialog_assign_feedback.setText(f"Assigned {n_assigned:,} cells -> '{label_name}'")
-                    self.lbl_dialog_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+                    self.lbl_dialog_assign_feedback.setStyleSheet(
+                        f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+                    )
                     iris_log(
                         "IRIS-Viewer",
                         "Marker Expression",
@@ -1245,12 +1277,12 @@ class MarkerExpressionDialog(QDialog):
     def _render_empty_canvas(self, msg: str) -> None:
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor('#14161d')
-        ax.text(0.5, 0.5, msg, color='#888', ha='center', va='center', fontsize=12)
+        ax.set_facecolor(COLOR_WELL_BG)
+        ax.text(0.5, 0.5, msg, color=COLOR_MUTED, ha='center', va='center', fontsize=12)
         ax.set_xticks([])
         ax.set_yticks([])
         for spine in ax.spines.values():
-            spine.set_color('#333')
+            spine.set_color(COLOR_CARD_BORDER)
         self.canvas.draw()
 
     def render_heatmap(self) -> None:
@@ -1381,9 +1413,9 @@ class MarkerExpressionDialog(QDialog):
                 ax=ax_col_dendro,
                 no_labels=True,
                 color_threshold=0,
-                above_threshold_color='#64B5F6',
+                above_threshold_color=COLOR_INFO,
             )
-            ax_col_dendro.set_facecolor('#14161d')
+            ax_col_dendro.set_facecolor(COLOR_WELL_BG)
             ax_col_dendro.set_xlim(0, 10 * n_cols)
             ax_col_dendro.axis('off')
 
@@ -1395,9 +1427,9 @@ class MarkerExpressionDialog(QDialog):
                 ax=ax_row_dendro,
                 no_labels=True,
                 color_threshold=0,
-                above_threshold_color='#81C784',
+                above_threshold_color=CONFIDENCE_HIGH_COLOR,
             )
-            ax_row_dendro.set_facecolor('#14161d')
+            ax_row_dendro.set_facecolor(COLOR_WELL_BG)
             ax_row_dendro.set_ylim(10 * n_rows, 0)
             ax_row_dendro.axis('off')
 
@@ -1430,7 +1462,7 @@ class MarkerExpressionDialog(QDialog):
 
         ax.set_xticks(np.arange(-0.5, n_cols, 1), minor=True)
         ax.set_yticks(np.arange(-0.5, n_rows, 1), minor=True)
-        ax.grid(which='minor', color='#222630', linestyle='-', linewidth=0.75)
+        ax.grid(which='minor', color=COLOR_CARD_BG, linestyle='-', linewidth=0.75)
         ax.tick_params(which='minor', bottom=False, left=False)
 
         # Values overlay if toggled
@@ -1454,11 +1486,11 @@ class MarkerExpressionDialog(QDialog):
         cbar.set_label(cbar_label, color='white', fontsize=self.spin_font.value())
         cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
 
-        ax.set_xlabel("Markers", color='#DDD', fontsize=self.spin_font.value() + 1, fontweight='bold', labelpad=8)
-        ax.set_ylabel("Cell Types", color='#DDD', fontsize=self.spin_font.value() + 1, fontweight='bold', labelpad=8)
+        ax.set_xlabel("Markers", color=COLOR_TEXT_HEADER, fontsize=self.spin_font.value() + 1, fontweight='bold', labelpad=8)
+        ax.set_ylabel("Cell Types", color=COLOR_TEXT_HEADER, fontsize=self.spin_font.value() + 1, fontweight='bold', labelpad=8)
 
         for spine in ax.spines.values():
-            spine.set_color('#444')
+            spine.set_color(COLOR_CARD_BORDER)
 
         # Store metadata for hover interaction
         self.hover_info = {
@@ -1625,24 +1657,28 @@ class MarkerExpressionDialog(QDialog):
                 z_txt = f"{plot_v:+.2f}"
                 self.lbl_hover.setText(
                     f"<b>Cell Type:</b> {ct} &nbsp;|&nbsp; <b>Marker:</b> {m} &nbsp;|&nbsp; "
-                    f"<b>Z-Score:</b> <span style='color:#00E5FF;'>{z_txt}</span> (Raw Mean: {raw_v:.2f})"
+                    f"<b>Z-Score:</b> <span style='color:{COLOR_INFO};'>{z_txt}</span> (Raw Mean: {raw_v:.2f})"
                 )
             else:
                 self.lbl_hover.setText(
                     f"<b>Cell Type:</b> {ct} &nbsp;|&nbsp; <b>Marker:</b> {m} &nbsp;|&nbsp; "
-                    f"<b>Mean Intensity:</b> <span style='color:#66BB6A;'>{raw_v:.2f}</span>"
+                    f"<b>Mean Intensity:</b> <span style='color:{CONFIDENCE_HIGH_COLOR};'>{raw_v:.2f}</span>"
                 )
 
     def copy_to_clipboard(self) -> None:
+        """Copy the current heatmap canvas to the system clipboard."""
         try:
             pixmap = self.canvas.grab()
             QApplication.clipboard().setPixmap(pixmap)
             self.lbl_hover.setText("Copied heatmap figure to clipboard!")
-            self.lbl_hover.setStyleSheet("color: #66BB6A; font-size: 12px; font-weight: bold; padding: 2px 4px;")
+            self.lbl_hover.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 12px; font-weight: bold; padding: 2px 4px;"
+            )
         except Exception as exc:
             QMessageBox.warning(self, "Copy Failed", f"Could not copy to clipboard: {exc}")
 
     def export_figure(self) -> None:
+        """Save the heatmap figure to PDF, SVG, or PNG."""
         filepath, _ = QFileDialog.getSaveFileName(
             self,
             "Save Marker Heatmap Figure",
@@ -1660,6 +1696,7 @@ class MarkerExpressionDialog(QDialog):
             QMessageBox.information(self, "Export Complete", f"Figure saved to {Path(filepath).name}.")
 
     def export_csv(self) -> None:
+        """Export the visible marker expression matrix as CSV."""
         if self.cached_matrix is None:
             return
         filepath, _ = QFileDialog.getSaveFileName(
@@ -1797,7 +1834,7 @@ class MarkerExpressionDialog(QDialog):
                     b_ax.axis("off")
                     b_ax.set_facecolor(bg)
 
-                dendro_color = "#64B5F6" if preset.get("is_dark", True) else "#2B5B84"
+                dendro_color = COLOR_INFO if preset.get("is_dark", True) else COLOR_STUDIO
                 hierarchy.dendrogram(
                     col_link,
                     orientation="top",
@@ -1950,6 +1987,7 @@ class MarkerExpressionDialog(QDialog):
         celltype_col: str,
         selected_samples: Optional[List[str]] = None,
     ) -> None:
+        """Replace backing cohort DataFrame and refresh the heatmap."""
         self.df = df
         self.markers = list(markers)
         self.celltype_col = celltype_col

@@ -1,14 +1,14 @@
-"""
-IRIS Analyzer Unified Dockable Panel Widget
-===========================================
-Combines Spatial Cell Density, Compositional Proportions & Diversity,
-Pairwise Spatial Interactions, and Cellular Neighborhoods / Spatial-LDA
-behind a compact segmented navigation bar, shared sample scope selector,
-and dataset summary header.
+"""IRIS Analyzer Unified Dockable Panel Widget.
+
+- Combines Spatial Cell Density, Compositional Proportions and Diversity,
+  Pairwise Spatial Interactions, and Cellular Neighborhoods behind a segmented
+  navigation bar, shared sample scope selector, and dataset summary header.
+- Coordinates sample scoping, active phenotype column selection, and scale
+  calibration across all four analytics sub-panels.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from qtpy.QtCore import Signal
@@ -33,6 +33,7 @@ from iris_common.widgets.theme import (
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
+    segmented_nav_button_style,
 )
 
 
@@ -53,7 +54,6 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
-        self.group_map: Dict[str, str] = {}
 
         self._build_ui()
         state = getattr(self._ctx, "state", None) if self._ctx is not None else None
@@ -137,7 +137,7 @@ class IrisAnalyzerPanelWidget(QWidget):
         hb.addWidget(self.sample_scope_bar)
 
         self.lbl_summary = QLabel(
-            "Scope: All (0/0 samples) | No cells loaded | Scale: Uncalibrated (px) | Cohorts: Ungrouped"
+            "Scope: All (0/0 samples) | No cells loaded | Type: cell_type | Scale: Uncalibrated (px)"
         )
         self.lbl_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_summary.setWordWrap(True)
@@ -192,27 +192,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             btn.blockSignals(True)
             btn.setChecked(i == active_idx)
             btn.blockSignals(False)
-            if i == active_idx:
-                btn.setStyleSheet(
-                    """
-                    QPushButton {
-                        background-color: #3A6A9A; color: white; font-weight: bold;
-                        border: 1px solid #4B82B5; border-radius: 4px;
-                        padding: 4px 6px; font-size: 11px;
-                    }
-                    """
-                )
-            else:
-                btn.setStyleSheet(
-                    """
-                    QPushButton {
-                        background-color: #2A2E39; color: #9AA4B2; font-weight: bold;
-                        border: 1px solid #3c4352; border-radius: 4px;
-                        padding: 4px 6px; font-size: 11px;
-                    }
-                    QPushButton:hover { background-color: #343A48; color: #F0F2F5; }
-                    """
-                )
+            btn.setStyleSheet(segmented_nav_button_style(i == active_idx))
 
     def _collect_samples_from_data_and_ctx(self) -> Tuple[List[str], List[str]]:
         """Collect total available sample IDs and active canvas sample IDs."""
@@ -388,16 +368,6 @@ class IrisAnalyzerPanelWidget(QWidget):
             markers_updated=(markers is not None),
         )
 
-    def set_group_map(self, group_map: Optional[Dict[str, str]]) -> None:
-        """Assign a shared sample -> cohort group mapping across all 4 sub-panels."""
-        self.group_map = {
-            str(k): str(v) for k, v in (group_map or {}).items() if str(v).strip()
-        }
-        for child in self._child_widgets():
-            if hasattr(child, "set_group_map"):
-                child.set_group_map(self.group_map)
-        self._update_summary_header()
-
     def open_popup_window(self) -> Any:
         """Open the Figure Studio pop-up dialog for the active analytics sub-panel."""
         cur = self.stack.currentWidget()
@@ -434,28 +404,13 @@ class IrisAnalyzerPanelWidget(QWidget):
                 else f"Scope: {mode_short} (0/0 samples) | No cells loaded"
             )
 
-        effective_groups = self.group_map
-        if not effective_groups:
-            for child in self._child_widgets():
-                gmap = getattr(child, "group_map", None)
-                if gmap:
-                    effective_groups = gmap
-                    break
-
-        if effective_groups:
-            n_grp = len(set(effective_groups.values()))
-            cohort_txt = f"{len(effective_groups)} samples / {n_grp} groups"
-        else:
-            cohort_txt = "Ungrouped"
-
         scale_txt = (
             f"{self.scale_factor:.4f} \u00b5m/px"
             if self.scale_calibrated
             else "Uncalibrated (px)"
         )
         self.lbl_summary.setText(
-            f"{scope_txt} | Type: {self.celltype_col} | "
-            f"Scale: {scale_txt} | Cohorts: {cohort_txt}"
+            f"{scope_txt} | Type: {self.celltype_col} | Scale: {scale_txt}"
         )
 
     def closeEvent(self, event: Any) -> None:

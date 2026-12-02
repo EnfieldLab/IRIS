@@ -1,8 +1,6 @@
-"""
-iris_viewer.widgets.phenotyping.panel
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""Main dockable phenotyping panel widget orchestrating single-cell phenotyping workflows.
 
-Main dockable phenotyping panel widget orchestrating:
+Provides unified sub-panels for:
   - Manual biaxial/trivariate gating (ManualGatingWidget)
   - Unsupervised community detection & clustering (Leiden, PhenoGraph, KMeans)
   - ASTIR (probabilistic Bayesian variational inference)
@@ -13,10 +11,13 @@ Main dockable phenotyping panel widget orchestrating:
   - HITL Ensemble (4-stage self-calibrating ensemble with active-learning triage)
 """
 
+import os
 import re
+import sys
 import time
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -51,6 +52,19 @@ from iris_common.widgets.sample_scope import (
     SampleScopeBar,
     _normalize_sample_name,
 )
+from iris_common.widgets.theme import (
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_INPUT_BG,
+    COLOR_MUTED,
+    COLOR_STUDIO,
+    COLOR_STUDIO_BORDER,
+    COLOR_TEXT_HEADER,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
+    segmented_nav_button_style,
+)
 from iris_viewer.widgets.phenotyping.diagnostics_dialog import PhenotyperDiagnosticDialog
 from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
     combine_whole_cell_mask,
@@ -75,13 +89,79 @@ from iris_viewer.widgets.styles import (
     style_section_header,
 )
 
-_DEFAULT_NIMBUS_CHECKPOINT = Path(
-    "/Users/wwu/Documents/IRIS_Benchmarks/nimbus/upstream_repo/"
-    "src/nimbus_inference/assets/V1.pt"
-)
-_FALLBACK_NIMBUS_CHECKPOINT = Path(
-    "/Users/wwu/Documents/IRIS_Benchmarks/nimbus/checkpoints/V1.pt"
-)
+
+def _resolve_nimbus_checkpoint() -> str:
+    """Resolve the default Nimbus V1.pt checkpoint path across portable locations.
+
+    Searches ``IRIS_NIMBUS_CHECKPOINT``, ``IRIS_BENCHMARKS_DIR``, OS user cache
+    directories (``LOCALAPPDATA/iris`` on Windows, ``XDG_CACHE_HOME/iris``, and
+    ``~/.cache/iris``), and bounded relative workspace ancestors.
+
+    Returns:
+        First existing checkpoint path string, or an empty string if none exist.
+    """
+    env_ckpt = os.environ.get("IRIS_NIMBUS_CHECKPOINT", "").strip()
+    if env_ckpt:
+        ckpt_path = Path(env_ckpt).expanduser()
+        if ckpt_path.is_file():
+            return str(ckpt_path)
+
+    candidate_roots: List[Path] = []
+    if env_ckpt:
+        ckpt_dir = Path(env_ckpt).expanduser()
+        if ckpt_dir.is_dir():
+            candidate_roots.append(ckpt_dir)
+
+    env_dir = os.environ.get("IRIS_BENCHMARKS_DIR", "").strip()
+    if env_dir:
+        env_path = Path(env_dir).expanduser()
+        candidate_roots.extend([env_path / "nimbus", env_path])
+
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidate_roots.extend([
+                Path(local_app) / "iris" / "nimbus",
+                Path(local_app) / "iris",
+            ])
+
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        candidate_roots.extend([
+            Path(xdg_cache) / "iris" / "nimbus",
+            Path(xdg_cache) / "iris",
+        ])
+
+    home_cache = Path.home() / ".cache" / "iris"
+    candidate_roots.extend([home_cache / "nimbus", home_cache])
+
+    seen_parents: set[Path] = set()
+    for anchor in (Path.cwd().resolve(), Path(__file__).resolve()):
+        for parent in (anchor, *anchor.parents[:6]):
+            if parent in seen_parents:
+                continue
+            seen_parents.add(parent)
+            candidate_roots.extend([
+                parent / "checkpoints" / "nimbus",
+                parent / "checkpoints",
+                parent / "models" / "nimbus",
+                parent / "IRIS_Benchmarks" / "nimbus",
+            ])
+
+    rel_subpaths = (
+        Path("checkpoints") / "V1.pt",
+        Path("V1.pt"),
+        Path("upstream_repo") / "src" / "nimbus_inference" / "assets" / "V1.pt",
+        Path("upstream_repo") / "checkpoints" / "V1.pt",
+    )
+    for root in candidate_roots:
+        for rel in rel_subpaths:
+            candidate = root / rel
+            if candidate.is_file():
+                return str(candidate)
+    return ""
+
+
 _UNLABELED_SENTINELS = {"", "unassigned", "unknown", "unresolved", "nan", "none"}
 
 
@@ -99,6 +179,12 @@ class PhenotyperPanelWidget(QWidget):
     """Main dockable container for the Phenotyper tab."""
 
     def __init__(self, parent=None, ctx=None):
+        """Initialize the Phenotyper dock panel widget.
+
+        Args:
+            parent: Optional parent Qt widget.
+            ctx: Optional IRIS viewer context providing shared state and layers.
+        """
         super().__init__(parent)
         self._ctx = ctx
         self.diagnostics_dialog: Optional[PhenotyperDiagnosticDialog] = None
@@ -106,6 +192,8 @@ class PhenotyperPanelWidget(QWidget):
         self._connected_review_studio_id: Optional[int] = None
         self._syncing_dock_review: bool = False
         self._applying_hitl_predictions: bool = False
+        self._propagating_columns: bool = False
+        self._hitl_scoped_row_mask: Optional[np.ndarray] = None
         self._astir_yaml_path: Optional[str] = None
         self._astir_yaml_panel: Any = None
         self._astir_marker_config: Optional[Dict[str, Any]] = None
@@ -124,6 +212,7 @@ class PhenotyperPanelWidget(QWidget):
 
     @property
     def ctx(self):
+        """Current IRIS viewer context attached to this panel."""
         return self._ctx
 
     @ctx.setter
@@ -188,7 +277,7 @@ class PhenotyperPanelWidget(QWidget):
         ]
         for i, btn in enumerate(self.nav_buttons):
             btn.setCheckable(True)
-            btn.setMinimumHeight(26)
+            btn.setMinimumHeight(28)
             btn.clicked.connect(lambda checked, idx=i: self._switch_sub_panel(idx))
             nav_row1.addWidget(btn)
         cb.addLayout(nav_row1)
@@ -208,7 +297,7 @@ class PhenotyperPanelWidget(QWidget):
         ]
         for offset, btn in enumerate(self.dl_nav_buttons, start=4):
             btn.setCheckable(True)
-            btn.setMinimumHeight(26)
+            btn.setMinimumHeight(28)
             btn.clicked.connect(lambda checked, idx=offset: self._switch_sub_panel(idx))
             nav_row2.addWidget(btn)
         cb.addLayout(nav_row2)
@@ -294,11 +383,13 @@ class PhenotyperPanelWidget(QWidget):
         )
 
         row_yaml = QHBoxLayout()
-        row_yaml.addWidget(QLabel("Marker YAML:"))
+        row_yaml.addWidget(QLabel("Marker Rules:"))
         self.edit_astir_yaml = QLineEdit()
-        self.edit_astir_yaml.setPlaceholderText("Optional YAML (e.g. markers.yml)")
+        self.edit_astir_yaml.setPlaceholderText(
+            "Optional YAML / Excel / CSV (e.g. prior_marker_info.xlsx)"
+        )
         row_yaml.addWidget(self.edit_astir_yaml, 1)
-        self.btn_load_astir_yaml = QPushButton("Load Marker YAML...")
+        self.btn_load_astir_yaml = QPushButton("Load Marker Config")
         self.btn_load_astir_yaml.setMinimumHeight(28)
         self.btn_load_astir_yaml.clicked.connect(self._browse_astir_yaml)
         row_yaml.addWidget(self.btn_load_astir_yaml)
@@ -307,7 +398,7 @@ class PhenotyperPanelWidget(QWidget):
         self.lbl_astir_yaml_summary = QLabel(
             "Source: Gating hierarchy rules or detected marker panel"
         )
-        self.lbl_astir_yaml_summary.setStyleSheet("color: #90CAF9; font-size: 11px;")
+        self.lbl_astir_yaml_summary.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         bl_cfg.addWidget(self.lbl_astir_yaml_summary)
 
         row_epochs = QHBoxLayout()
@@ -334,13 +425,7 @@ class PhenotyperPanelWidget(QWidget):
         self.spin_astir_batch.setValue(128)
         self.spin_astir_batch.setSingleStep(32)
         row_batch.addWidget(self.spin_astir_batch)
-
-        row_batch.addWidget(QLabel("Prior Mode:"))
-        self.combo_astir_prior = QComboBox()
-        self.combo_astir_prior.addItems(
-            ["Unsupervised Empirical", "Hierarchical Informed", "Marker Correlation"]
-        )
-        row_batch.addWidget(self.combo_astir_prior)
+        row_batch.addStretch(1)
         bl_cfg.addLayout(row_batch)
 
         layout.addWidget(box_cfg)
@@ -447,7 +532,8 @@ class PhenotyperPanelWidget(QWidget):
         self.edit_maps_ckpt = QLineEdit()
         self.edit_maps_ckpt.setPlaceholderText("Path to trained MAPS .pt checkpoint...")
         row_ckpt.addWidget(self.edit_maps_ckpt, 1)
-        self.btn_maps_browse = QPushButton("Browse...")
+        self.btn_maps_browse = QPushButton("Browse")
+        self.btn_maps_browse.setStyleSheet(BUTTON_SECONDARY)
         self.btn_maps_browse.setMinimumHeight(28)
         self.btn_maps_browse.clicked.connect(self._browse_maps_ckpt)
         row_ckpt.addWidget(self.btn_maps_browse)
@@ -644,7 +730,8 @@ class PhenotyperPanelWidget(QWidget):
         self.edit_stellar_ckpt = QLineEdit()
         self.edit_stellar_ckpt.setPlaceholderText("Optional .pt weights path...")
         row_ckpt.addWidget(self.edit_stellar_ckpt, 1)
-        self.btn_stellar_browse = QPushButton("Browse...")
+        self.btn_stellar_browse = QPushButton("Browse")
+        self.btn_stellar_browse.setStyleSheet(BUTTON_SECONDARY)
         self.btn_stellar_browse.setMinimumHeight(28)
         self.btn_stellar_browse.clicked.connect(self._browse_stellar_ckpt)
         row_ckpt.addWidget(self.btn_stellar_browse)
@@ -718,7 +805,8 @@ class PhenotyperPanelWidget(QWidget):
         self.edit_cs_ckpt = QLineEdit()
         self.edit_cs_ckpt.setPlaceholderText("Path to CellSighter ensemble .pt...")
         row_ckpt.addWidget(self.edit_cs_ckpt, 1)
-        self.btn_cs_browse = QPushButton("Browse...")
+        self.btn_cs_browse = QPushButton("Browse")
+        self.btn_cs_browse.setStyleSheet(BUTTON_SECONDARY)
         self.btn_cs_browse.setMinimumHeight(28)
         self.btn_cs_browse.clicked.connect(self._browse_cs_ckpt)
         row_ckpt.addWidget(self.btn_cs_browse)
@@ -823,18 +911,15 @@ class PhenotyperPanelWidget(QWidget):
             spacing=8,
         )
 
-        default_ckpt = ""
-        if _DEFAULT_NIMBUS_CHECKPOINT.is_file():
-            default_ckpt = str(_DEFAULT_NIMBUS_CHECKPOINT)
-        elif _FALLBACK_NIMBUS_CHECKPOINT.is_file():
-            default_ckpt = str(_FALLBACK_NIMBUS_CHECKPOINT)
+        default_ckpt = _resolve_nimbus_checkpoint()
 
         row_ckpt = QHBoxLayout()
         row_ckpt.addWidget(QLabel("Checkpoint (.pt):"))
         self.edit_nimbus_ckpt = QLineEdit(default_ckpt)
         self.edit_nimbus_ckpt.setPlaceholderText("Path to Nimbus V1.pt checkpoint or 'latest'")
         row_ckpt.addWidget(self.edit_nimbus_ckpt, 1)
-        self.btn_nimbus_browse = QPushButton("Browse...")
+        self.btn_nimbus_browse = QPushButton("Browse")
+        self.btn_nimbus_browse.setStyleSheet(BUTTON_SECONDARY)
         self.btn_nimbus_browse.setMinimumHeight(28)
         self.btn_nimbus_browse.clicked.connect(self._browse_nimbus_ckpt)
         row_ckpt.addWidget(self.btn_nimbus_browse)
@@ -877,6 +962,19 @@ class PhenotyperPanelWidget(QWidget):
         self.combo_nimbus_mode.currentIndexChanged.connect(self._on_nimbus_mode_changed)
         row_mode.addWidget(self.combo_nimbus_mode, 1)
         bl_ds.addLayout(row_mode)
+
+        row_n_rules = QHBoxLayout()
+        row_n_rules.addWidget(QLabel("Panel Rules:"))
+        self.edit_nimbus_rules = QLineEdit()
+        self.edit_nimbus_rules.setPlaceholderText(
+            "Optional YAML / Excel / CSV (e.g. prior_marker_info.xlsx)"
+        )
+        row_n_rules.addWidget(self.edit_nimbus_rules, 1)
+        self.btn_nimbus_load_rules = QPushButton("Load Rules")
+        self.btn_nimbus_load_rules.setMinimumHeight(28)
+        self.btn_nimbus_load_rules.clicked.connect(self._browse_astir_yaml)
+        row_n_rules.addWidget(self.btn_nimbus_load_rules)
+        bl_ds.addLayout(row_n_rules)
 
         row_k = QHBoxLayout()
         row_k.addWidget(QLabel("n_clusters:"))
@@ -948,7 +1046,7 @@ class PhenotyperPanelWidget(QWidget):
             "Prior: Auto-populate from Manual Gating or load a prior file."
         )
         self.lbl_hitl_prior_status.setWordWrap(True)
-        self.lbl_hitl_prior_status.setStyleSheet("color: #90CAF9; font-size: 11px;")
+        self.lbl_hitl_prior_status.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         bl_prior.addWidget(self.lbl_hitl_prior_status)
 
         row_prior_btns = QHBoxLayout()
@@ -999,10 +1097,11 @@ class PhenotyperPanelWidget(QWidget):
         row_mode.addWidget(QLabel("Mode:"))
         self.combo_hitl_mode = QComboBox()
         self.combo_hitl_mode.addItems([
-            "Fast Calibrated Preset",
             "Optuna Bayesian HPO",
+            "Fast Calibrated Preset",
             "Load Saved Model Bundle",
         ])
+        self.combo_hitl_mode.setCurrentText("Optuna Bayesian HPO")
         self.combo_hitl_mode.currentIndexChanged.connect(self._on_hitl_mode_changed)
         row_mode.addWidget(self.combo_hitl_mode, 1)
         bl_exec.addLayout(row_mode)
@@ -1653,7 +1752,9 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_hitl_prior_status.setText(
                 f"Prior: {Path(filepath).name} ({n_types} types, {n_markers} markers)"
             )
-            self.lbl_hitl_prior_status.setStyleSheet("color: #66BB6A; font-size: 11px;")
+            self.lbl_hitl_prior_status.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 11px;"
+            )
             self._sync_hitl_telemetry_from_dialog(dlg)
             iris_log(
                 "IRIS-Phenotyper",
@@ -1662,7 +1763,7 @@ class PhenotyperPanelWidget(QWidget):
             )
         except Exception as exc:
             self.lbl_hitl_prior_status.setText(f"Prior load failed: {str(exc)[:60]}")
-            self.lbl_hitl_prior_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_hitl_prior_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
 
     def _seed_hitl_prior_from_gating(self) -> None:
         try:
@@ -1680,7 +1781,7 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_hitl_prior_status.setText(
                 f"Prior: Populated from Manual Gating ({n_types} types, {n_markers} markers)"
             )
-            self.lbl_hitl_prior_status.setStyleSheet("color: #90CAF9; font-size: 11px;")
+            self.lbl_hitl_prior_status.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
             self._sync_hitl_telemetry_from_dialog(dlg)
             iris_log(
                 "IRIS-Phenotyper",
@@ -1689,7 +1790,7 @@ class PhenotyperPanelWidget(QWidget):
             )
         except Exception as exc:
             self.lbl_hitl_prior_status.setText(f"Populate gating failed: {str(exc)[:60]}")
-            self.lbl_hitl_prior_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_hitl_prior_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
 
     def _browse_hitl_bundle(self) -> None:
         folder = QFileDialog.getExistingDirectory(
@@ -1708,7 +1809,13 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_hitl_status.setText("No active cell dataframe available.")
-            self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_hitl_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
+            return
+
+        row_mask, scoped_df, scope_desc, _resolved = self._resolve_scoped_rows_and_df(raw_df)
+        if scoped_df is None or scoped_df.empty or not np.any(row_mask):
+            self.lbl_hitl_status.setText(f"No cells match sample scope ({scope_desc}).")
+            self.lbl_hitl_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         mode_label = self.combo_hitl_mode.currentText()
@@ -1721,7 +1828,7 @@ class PhenotyperPanelWidget(QWidget):
                 self.lbl_hitl_status.setText(
                     "Select a valid saved HITL model bundle directory."
                 )
-                self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                self.lbl_hitl_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
             mode = "loaded"
         else:
@@ -1733,22 +1840,19 @@ class PhenotyperPanelWidget(QWidget):
 
         self.btn_run_hitl.setEnabled(False)
         self.lbl_hitl_status.setText(
-            f"Running HITL Ensemble ({mode_label}) -> '{target_col}'..."
+            f"Running HITL Ensemble ({mode_label}, scope={scope_desc}) -> '{target_col}'..."
         )
-        self.lbl_hitl_status.setStyleSheet("color: #44AAFF; font-size: 11px;")
+        self.lbl_hitl_status.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         iris_log(
             "IRIS-Phenotyper",
             "HITL Ensemble",
             (
                 f"Starting quick pipeline (mode={mode}, morph={include_morph}, "
-                f"eb={enable_eb}, target='{target_col}') on {len(raw_df):,} cells."
+                f"eb={enable_eb}, target='{target_col}', scope={scope_desc}) on {len(scoped_df):,} cells."
             ),
         )
         try:
-            had_dialog = self.ensemble_studio_dialog is not None
-            dlg = self._ensure_ensemble_studio_dialog(refresh=not had_dialog)
-            if had_dialog and getattr(dlg, "raw_df", None) is None:
-                dlg.refresh_from_iris(raw_df)
+            dlg = self._ensure_ensemble_studio_dialog(refresh=True)
             dlg.run_quick_pipeline(
                 mode=mode,
                 target_col=target_col,
@@ -1761,7 +1865,7 @@ class PhenotyperPanelWidget(QWidget):
                 self._on_studio_review_state_changed(dlg.get_review_state_snapshot())
         except Exception as exc:
             self.lbl_hitl_status.setText(f"HITL Ensemble error: {str(exc)[:80]}")
-            self.lbl_hitl_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_hitl_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log(
                 "IRIS-Phenotyper",
                 "HITL Ensemble",
@@ -1872,7 +1976,7 @@ class PhenotyperPanelWidget(QWidget):
                 f"({n_high:,} HIGH, {n_low:,} LOW)."
             )
             self.lbl_hitl_status.setStyleSheet(
-                "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
             )
         if hasattr(self, "lbl_hitl_queue_summary"):
             self.lbl_hitl_queue_summary.setText(
@@ -1927,30 +2031,59 @@ class PhenotyperPanelWidget(QWidget):
             return
         is_cluster = self.combo_nimbus_mode.currentText() == "Consensus Clustering"
         self.spin_nimbus_clusters.setEnabled(is_cluster)
+        if hasattr(self, "edit_nimbus_rules"):
+            self.edit_nimbus_rules.setEnabled(not is_cluster)
+        if hasattr(self, "btn_nimbus_load_rules"):
+            self.btn_nimbus_load_rules.setEnabled(not is_cluster)
 
     def _browse_astir_yaml(self) -> None:
         filepath, _ = QFileDialog.getOpenFileName(
             self,
-            "Select ASTIR Marker YAML",
+            "Select Marker Rules (YAML / Excel / CSV)",
             "",
-            "YAML Files (*.yml *.yaml);;All Files (*)",
+            "YAML / Excel / CSV (*.yml *.yaml *.xlsx *.xls *.csv);;All Files (*)",
         )
         if filepath:
             try:
                 self.load_astir_yaml(filepath)
             except Exception as exc:
-                self.lbl_astir_status.setText(f"Failed to load marker YAML: {str(exc)[:60]}")
-                self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                msg = f"Failed to load marker rules: {str(exc)[:60]}"
+                self.lbl_astir_status.setText(msg)
+                self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
+                if hasattr(self, "lbl_nimbus_status"):
+                    self.lbl_nimbus_status.setText(msg)
+                    self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
 
     def load_astir_yaml(self, path: str):
-        """Parse an ASTIR marker YAML file (supporting cell_types, cell_states, hierarchy)."""
+        """Parse a YAML/Excel/CSV marker file into ASTIR & Nimbus ``CellTypePanel`` rules.
+
+        Args:
+            path: Filesystem path to a YAML, Excel, CSV, or TSV marker rule table.
+
+        Returns:
+            Constructed ``CellTypePanel`` object synced to ASTIR and Nimbus controls.
+        """
         from iris_phenotyper.astir.pipeline import normalize_marker_config
         from iris_viewer.core.types import CellTypePanel, CellTypeRule
 
         yaml_path = Path(path)
         ct_dict, state_dict, hierarchy_dict = normalize_marker_config(yaml_path)
         if not ct_dict:
-            raise ValueError(f"No 'cell_types' marker entries found in {yaml_path.name}.")
+            raise ValueError(f"No cell-type marker entries found in {yaml_path.name}.")
+
+        neg_map: Dict[str, List[str]] = {}
+        if yaml_path.suffix.lower() in {".xlsx", ".xls", ".csv", ".tsv"}:
+            from iris_phenotyper.hitl_ensemble.schema_bridge import load_prior_marker_info
+
+            prior_df = load_prior_marker_info(yaml_path)
+            for ct_name, row in prior_df.iterrows():
+                neg_markers = [
+                    str(c).strip()
+                    for c, val in row.items()
+                    if pd.notna(val) and np.isfinite(float(val)) and float(val) < 0.5
+                ]
+                if neg_markers:
+                    neg_map[str(ct_name).strip()] = neg_markers
 
         parent_map: Dict[str, str] = {}
         if isinstance(hierarchy_dict, dict):
@@ -1963,6 +2096,7 @@ class PhenotyperPanelWidget(QWidget):
             CellTypeRule(
                 cell_type=str(ct),
                 markers_positive=[str(m) for m in markers],
+                markers_negative=neg_map.get(str(ct), []),
                 parent=parent_map.get(str(ct)),
             )
             for ct, markers in ct_dict.items()
@@ -1979,10 +2113,21 @@ class PhenotyperPanelWidget(QWidget):
         self._astir_yaml_panel = panel
         self._astir_marker_config = cfg_payload
         self.edit_astir_yaml.setText(str(yaml_path))
+        if hasattr(self, "edit_nimbus_rules"):
+            self.edit_nimbus_rules.setText(str(yaml_path))
         n_states = len(state_dict) if state_dict else 0
-        self.lbl_astir_yaml_summary.setText(
-            f"Loaded {len(rules)} cell types, {n_states} cell states from {yaml_path.name}"
+        summary_msg = f"Loaded {len(rules)} cell types, {n_states} cell states from {yaml_path.name}"
+        self.lbl_astir_yaml_summary.setText(summary_msg)
+        self.lbl_astir_yaml_summary.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 11px;"
         )
+        if hasattr(self, "lbl_nimbus_status"):
+            self.lbl_nimbus_status.setText(
+                f"Loaded panel rules ({len(rules)} types) from {yaml_path.name}"
+            )
+            self.lbl_nimbus_status.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-size: 11px;"
+            )
         return panel
 
     def _browse_maps_ckpt(self) -> None:
@@ -2058,10 +2203,17 @@ class PhenotyperPanelWidget(QWidget):
             if hasattr(self, "manual_gating")
             else None
         )
+        if raw_df is not None and not raw_df.empty:
+            row_mask, scoped_df, _scope_desc, _resolved = self._resolve_scoped_rows_and_df(raw_df)
+            self._hitl_scoped_row_mask = np.asarray(row_mask, dtype=bool)
+        else:
+            scoped_df = raw_df
+            self._hitl_scoped_row_mask = None
+
         if self.ensemble_studio_dialog is None:
             parent_win = self.window() if hasattr(self, "window") else None
             self.ensemble_studio_dialog = HITLEnsembleStudioDialog(
-                df=raw_df,
+                df=scoped_df,
                 ctx=self.ctx,
                 host_panel=self,
                 parent=parent_win,
@@ -2074,7 +2226,7 @@ class PhenotyperPanelWidget(QWidget):
             self.ensemble_studio_dialog.ctx = self.ctx
             self.ensemble_studio_dialog.host_panel = self
             if refresh:
-                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+                self.ensemble_studio_dialog.refresh_from_iris(scoped_df)
 
         dlg = self.ensemble_studio_dialog
         if (
@@ -2160,8 +2312,8 @@ class PhenotyperPanelWidget(QWidget):
         chk_btn_row.setSpacing(6)
         btn_chk_all = QPushButton("Select All")
         btn_chk_none = QPushButton("Select None")
-        btn_chk_all.setStyleSheet("background-color: #2D5F8B; color: white; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
-        btn_chk_none.setStyleSheet("background-color: #333; color: white; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
+        btn_chk_all.setStyleSheet(BUTTON_SECONDARY)
+        btn_chk_none.setStyleSheet(BUTTON_SECONDARY)
         btn_chk_all.clicked.connect(self._select_all_cluster_samples)
         btn_chk_none.clicked.connect(self._select_none_cluster_samples)
         chk_btn_row.addWidget(btn_chk_all)
@@ -2171,11 +2323,12 @@ class PhenotyperPanelWidget(QWidget):
 
         self.list_cluster_samples = QListWidget()
         self.list_cluster_samples.setFixedHeight(90)
-        self.list_cluster_samples.setStyleSheet("""
-            QListWidget {
-                background-color: #14161d; color: white; border: 1px solid #444;
+        self.list_cluster_samples.setStyleSheet(f"""
+            QListWidget {{
+                background-color: #1b1f27; color: {COLOR_TEXT_HEADER};
+                border: 1px solid {COLOR_CARD_BORDER};
                 border-radius: 3px; padding: 2px; font-size: 11px;
-            }
+            }}
         """)
         chk_lyt.addWidget(self.list_cluster_samples)
         self.box_cluster_checklist.setVisible(False)
@@ -2185,12 +2338,19 @@ class PhenotyperPanelWidget(QWidget):
         row_m_hdr = QHBoxLayout()
         row_m_hdr.addWidget(QLabel("Clustering Markers:"))
         self.lbl_cluster_marker_count = QLabel("All biological markers selected")
-        self.lbl_cluster_marker_count.setStyleSheet("color: #44AAFF; font-size: 11px;")
+        self.lbl_cluster_marker_count.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         row_m_hdr.addWidget(self.lbl_cluster_marker_count, 1)
         self.btn_toggle_cluster_markers = QPushButton("Customize Markers ▾")
         self.btn_toggle_cluster_markers.setCheckable(True)
         self.btn_toggle_cluster_markers.setChecked(False)
-        self.btn_toggle_cluster_markers.setStyleSheet("background-color: #262930; color: #DDD; border: 1px solid #444; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
+        self.btn_toggle_cluster_markers.setStyleSheet(
+            f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 3px; "
+            "padding: 2px 8px; font-size: 11px; } "
+            "QPushButton:hover { background-color: #343A48; color: #FFFFFF; } "
+            f"QPushButton:checked {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; "
+            f"border-color: {COLOR_STUDIO_BORDER}; }}"
+        )
         self.btn_toggle_cluster_markers.clicked.connect(self._toggle_cluster_markers_panel)
         row_m_hdr.addWidget(self.btn_toggle_cluster_markers)
         bl_alg.addLayout(row_m_hdr)
@@ -2205,10 +2365,10 @@ class PhenotyperPanelWidget(QWidget):
         btn_m_all = QPushButton("Select All")
         btn_m_pheno = QPushButton("Biological Only")
         btn_m_none = QPushButton("Clear All")
-        btn_m_all.setStyleSheet("background-color: #2D5F8B; color: white; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
-        btn_m_pheno.setStyleSheet("background-color: #2E7D32; color: white; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
+        btn_m_all.setStyleSheet(BUTTON_SECONDARY)
+        btn_m_pheno.setStyleSheet(BUTTON_SECONDARY)
         btn_m_pheno.setToolTip("Selects phenotypic markers and unchecks technical/nuclear channels (DAPI, Hoechst, TRITC, Cy5, FITC, etc.)")
-        btn_m_none.setStyleSheet("background-color: #333; color: white; border-radius: 3px; padding: 2px 8px; font-size: 11px;")
+        btn_m_none.setStyleSheet(BUTTON_SECONDARY)
         btn_m_all.clicked.connect(self._select_all_cluster_markers)
         btn_m_pheno.clicked.connect(self._select_phenotypic_cluster_markers)
         btn_m_none.clicked.connect(self._select_none_cluster_markers)
@@ -2220,17 +2380,22 @@ class PhenotyperPanelWidget(QWidget):
 
         self.txt_filter_cluster_markers = QLineEdit()
         self.txt_filter_cluster_markers.setPlaceholderText("Filter markers...")
-        self.txt_filter_cluster_markers.setStyleSheet("background-color: #14161d; color: white; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; font-size: 11px;")
+        self.txt_filter_cluster_markers.setStyleSheet(
+            f"background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 3px; "
+            "padding: 2px 6px; font-size: 11px;"
+        )
         self.txt_filter_cluster_markers.textChanged.connect(self._filter_cluster_markers_list)
         m_chk_lyt.addWidget(self.txt_filter_cluster_markers)
 
         self.list_cluster_markers = QListWidget()
         self.list_cluster_markers.setFixedHeight(105)
-        self.list_cluster_markers.setStyleSheet("""
-            QListWidget {
-                background-color: #14161d; color: white; border: 1px solid #444;
+        self.list_cluster_markers.setStyleSheet(f"""
+            QListWidget {{
+                background-color: #1b1f27; color: {COLOR_TEXT_HEADER};
+                border: 1px solid {COLOR_CARD_BORDER};
                 border-radius: 3px; padding: 2px; font-size: 11px;
-            }
+            }}
         """)
         self.list_cluster_markers.itemChanged.connect(self._on_cluster_marker_item_changed)
         m_chk_lyt.addWidget(self.list_cluster_markers)
@@ -2270,7 +2435,7 @@ class PhenotyperPanelWidget(QWidget):
         row_l.addWidget(self.spin_leiden_res)
         l_lyt.addLayout(row_l)
         lbl_l_hint = QLabel("Graph community detection. Higher resolution yields finer sub-populations.")
-        lbl_l_hint.setStyleSheet("color: #888; font-size: 10px; font-style: italic;")
+        lbl_l_hint.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 10px; font-style: italic;")
         l_lyt.addWidget(lbl_l_hint)
         self.stack_cluster_params.addWidget(page_leiden)
 
@@ -2353,22 +2518,24 @@ class PhenotyperPanelWidget(QWidget):
 
         # Profile Card for Selected Cluster
         self.card_cluster_profile = QFrame()
-        self.card_cluster_profile.setStyleSheet("""
-            QFrame {
-                background-color: #171a21; border: 1px solid #3c4352; border-radius: 4px;
-                padding: 4px;
-            }
+        self.card_cluster_profile.setStyleSheet(f"""
+            QFrame {{
+                background-color: {COLOR_WELL_BG}; border: 1px solid {COLOR_CARD_BORDER};
+                border-radius: 4px; padding: 4px;
+            }}
         """)
         cp_lyt = QVBoxLayout(self.card_cluster_profile)
         cp_lyt.setContentsMargins(6, 4, 6, 4)
         cp_lyt.setSpacing(2)
 
         self.lbl_profile_title = QLabel("Select cluster(s) above to inspect enriched markers.")
-        self.lbl_profile_title.setStyleSheet("color: #EEE; font-weight: bold; font-size: 11px;")
+        self.lbl_profile_title.setStyleSheet(
+            f"color: {COLOR_TEXT_HEADER}; font-weight: bold; font-size: 11px;"
+        )
         cp_lyt.addWidget(self.lbl_profile_title)
 
         self.lbl_profile_markers = QLabel("")
-        self.lbl_profile_markers.setStyleSheet("color: #00E5FF; font-size: 11px;")
+        self.lbl_profile_markers.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         self.lbl_profile_markers.setWordWrap(True)
         cp_lyt.addWidget(self.lbl_profile_markers)
         bl_sel.addWidget(self.card_cluster_profile)
@@ -2404,7 +2571,9 @@ class PhenotyperPanelWidget(QWidget):
         bl_assign.addWidget(self.btn_assign_cluster)
 
         self.lbl_cluster_assign_feedback = QLabel("")
-        self.lbl_cluster_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+        self.lbl_cluster_assign_feedback.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+        )
         bl_assign.addWidget(self.lbl_cluster_assign_feedback)
 
         layout.addWidget(box_assign)
@@ -2666,10 +2835,10 @@ class PhenotyperPanelWidget(QWidget):
         markers: Optional[Sequence[str]] = None,
         palette: Optional[Sequence[str]] = None,
     ) -> None:
-        """Propagate prediction columns across ViewerAppState, combo_ref, and manual_gating."""
+        """Propagate prediction columns across ViewerAppState, combo_ref, canvas, and explorers."""
         cols = [c for c in columns if c in raw_df.columns]
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         if self.ctx is not None:
-            state = getattr(self.ctx, "state", None)
             if state is not None:
                 for attr in ("master_df", "features_df", "current_mapped_df"):
                     target_df = getattr(state, attr, None)
@@ -2705,7 +2874,6 @@ class PhenotyperPanelWidget(QWidget):
                 cb.setCurrentText(primary_col)
                 cb.blockSignals(False)
 
-        if hasattr(self, "manual_gating") and unique_types:
             pal = list(
                 palette
                 or [
@@ -2721,34 +2889,94 @@ class PhenotyperPanelWidget(QWidget):
                     "#651FFF",
                 ]
             )
-            n_total = max(1, len(raw_df))
-            marker_tuple = tuple(markers or ())
-            for idx, ct_name in enumerate(unique_types):
-                m_pos = raw_df[primary_col] == ct_name
-                match_cnt = int(m_pos.sum())
-                self.manual_gating.on_gate_applied(
-                    {
-                        "label": ct_name,
-                        "color": pal[idx % len(pal)],
-                        "target_col": primary_col,
-                        "count": match_cnt,
-                        "pct": (match_cnt / n_total) * 100.0,
-                        "markers": marker_tuple,
-                        "mask": m_pos,
-                    }
-                )
-        elif (
-            self.ctx is not None
-            and getattr(self.ctx, "marker_widget", None) is not None
-        ):
+            multi_svc = getattr(self.ctx, "multi_sample_svc", None)
+            legend_widget = getattr(self.ctx, "legend_widget", None)
+            color_svc = getattr(self.ctx, "color_svc", None)
+            state_colors = (
+                state.celltype_colors
+                if state is not None
+                and hasattr(state, "celltype_colors")
+                and isinstance(state.celltype_colors, dict)
+                else None
+            )
+            svc_colors = (
+                color_svc.celltype_colors
+                if color_svc is not None
+                and hasattr(color_svc, "celltype_colors")
+                and isinstance(color_svc.celltype_colors, dict)
+                else None
+            )
+
+            if unique_types:
+                for idx, ct_name in enumerate(unique_types):
+                    ct_str = str(ct_name).strip()
+                    if not ct_str:
+                        continue
+                    ct_low = ct_str.lower()
+                    hex_c = pal[idx % len(pal)]
+                    if state_colors is not None:
+                        existing = state_colors.get(ct_low) or state_colors.get(ct_str)
+                        chosen_hex = existing or hex_c
+                        state_colors[ct_str] = chosen_hex
+                        state_colors[ct_low] = chosen_hex
+                    else:
+                        chosen_hex = hex_c
+                    if svc_colors is not None:
+                        svc_colors.setdefault(ct_str, chosen_hex)
+                        svc_colors.setdefault(ct_low, chosen_hex)
+                    if multi_svc is None and legend_widget is not None:
+                        try:
+                            legend_widget.add_ref_ct_row(None, ct_str, chosen_hex)
+                        except Exception:
+                            pass
+
+            self._propagating_columns = True
+            if hasattr(self, "manual_gating"):
+                self.manual_gating._updating_canvas = True
             try:
-                self.ctx.marker_widget.set_data(
-                    df=raw_df,
-                    markers=list(markers or ()),
-                    celltype_col=primary_col,
-                )
-            except Exception:
-                pass
+                if multi_svc is not None:
+                    try:
+                        multi_svc.update_phenotypes_on_canvas()
+                    except Exception:
+                        pass
+            finally:
+                self._propagating_columns = False
+                if hasattr(self, "manual_gating"):
+                    self.manual_gating._updating_canvas = False
+
+            eff_markers = (
+                list(markers)
+                if markers is not None
+                else list(getattr(state, "markers", None) or ())
+            )
+            marker_widget = getattr(self.ctx, "marker_widget", None)
+            if marker_widget is not None:
+                try:
+                    marker_widget.set_data(
+                        df=raw_df,
+                        markers=eff_markers,
+                        celltype_col=primary_col,
+                    )
+                except Exception:
+                    pass
+
+            analyzer_panel = getattr(self.ctx, "analyzer_panel", None)
+            if analyzer_panel is not None:
+                try:
+                    scale_val = (
+                        float(self._scale_factor)
+                        if getattr(self, "_scale_calibrated", False) and self._scale_factor > 0
+                        else float(getattr(state, "scale_factor", 1.0) or 1.0)
+                    )
+                    analyzer_panel.set_data(
+                        df=raw_df,
+                        markers=eff_markers,
+                        celltype_col=primary_col,
+                        scale_factor=scale_val,
+                        ctx=self.ctx,
+                    )
+                except Exception:
+                    pass
 
         self._sync_reference_columns(raw_df)
         if self.diagnostics_dialog is not None and self.diagnostics_dialog.isVisible():
@@ -2762,7 +2990,9 @@ class PhenotyperPanelWidget(QWidget):
             and self.ensemble_studio_dialog.isVisible()
         ):
             try:
-                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+                row_mask, scoped_df, _desc, _res = self._resolve_scoped_rows_and_df(raw_df)
+                self._hitl_scoped_row_mask = np.asarray(row_mask, dtype=bool)
+                self.ensemble_studio_dialog.refresh_from_iris(scoped_df)
             except Exception:
                 pass
 
@@ -2876,6 +3106,18 @@ class PhenotyperPanelWidget(QWidget):
                 level="WARN",
             )
             return False
+
+        dlg = getattr(self, "ensemble_studio_dialog", None)
+        if dlg is not None:
+            ctrl = getattr(dlg, "canvas_grid_ctrl", None)
+            if ctrl is not None and getattr(ctrl, "is_active", False):
+                try:
+                    if hasattr(dlg, "exit_iris_canvas_grid"):
+                        dlg.exit_iris_canvas_grid()
+                    else:
+                        ctrl.exit_grid()
+                except Exception:
+                    pass
 
         req_sample = str(sample_name).strip() if sample_name is not None else ""
         smap = getattr(state, "sample_layers_map", None) or {}
@@ -3009,6 +3251,44 @@ class PhenotyperPanelWidget(QWidget):
                 if np.all((idx_arr >= 0) & (idx_arr < n_raw)) and len(np.unique(idx_arr)) == n_raw:
                     row_mask[:] = True
                     return row_mask, np.argsort(idx_arr)
+
+        scoped_mask = getattr(self, "_hitl_scoped_row_mask", None)
+        if (
+            scoped_mask is not None
+            and len(scoped_mask) == n_raw
+            and int(np.sum(scoped_mask)) == n_pred
+            and n_pred > 0
+        ):
+            raw_scol = find_sample_column(raw_df)
+            pred_scol = find_sample_column(pred_df) or (
+                "file" if "file" in pred_df.columns else None
+            )
+            samples_match = True
+            if raw_scol is not None and pred_scol is not None:
+                raw_norms = {
+                    _normalize_sample_name(s) or str(s).strip()
+                    for s in raw_df.loc[scoped_mask, raw_scol].dropna().astype(str)
+                }
+                pred_norms = {
+                    _normalize_sample_name(s) or str(s).strip()
+                    for s in pred_df[pred_scol].dropna().astype(str)
+                }
+                if raw_norms and pred_norms and raw_norms != pred_norms:
+                    samples_match = False
+            if samples_match:
+                scoped_indices = np.flatnonzero(scoped_mask)
+                if "_source_row_idx" in pred_df.columns:
+                    src_idx = pd.to_numeric(pred_df["_source_row_idx"], errors="coerce")
+                    if src_idx.notna().all():
+                        idx_arr = src_idx.to_numpy(dtype=np.int64)
+                        if (
+                            np.all((idx_arr >= 0) & (idx_arr < n_pred))
+                            and len(np.unique(idx_arr)) == n_pred
+                        ):
+                            row_mask[scoped_indices] = True
+                            return row_mask, np.argsort(idx_arr)
+                row_mask[scoped_indices] = True
+                return row_mask, np.arange(n_pred, dtype=int)
 
         def _match_by_keys(
             raw_id_series: pd.Series,
@@ -3550,6 +3830,7 @@ class PhenotyperPanelWidget(QWidget):
         sample_name: str,
         *,
         img_path: Optional[Path] = None,
+        df_override: Optional[pd.DataFrame] = None,
     ) -> Optional[int]:
         """Return expected cell count for *sample_name* from active IRIS dataframe."""
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
@@ -3570,8 +3851,8 @@ class PhenotyperPanelWidget(QWidget):
                 if isinstance(sub, pd.DataFrame) and not sub.empty:
                     return int(len(sub))
 
-        df: Optional[pd.DataFrame] = None
-        if hasattr(self, "manual_gating"):
+        df: Optional[pd.DataFrame] = df_override
+        if (df is None or df.empty) and hasattr(self, "manual_gating"):
             try:
                 df = self.manual_gating.get_active_dataframe()
             except Exception:
@@ -3946,8 +4227,9 @@ class PhenotyperPanelWidget(QWidget):
                 return arr.transpose((2, 0, 1)) if is_lazy else np.moveaxis(arr, -1, 0)
         return arr
 
+    @classmethod
     def _extract_sample_mem_mask(
-        self,
+        cls,
         state: Any,
         sample_name: str,
     ) -> Optional[np.ndarray]:
@@ -3955,22 +4237,22 @@ class PhenotyperPanelWidget(QWidget):
         masks_map = getattr(state, "masks_map", None) or {}
         batch_res = getattr(state, "batch_results", None) or {}
         active_method = getattr(state, "active_segmentation_method", None)
-        masks_entry = self._lookup_dict_by_sample(masks_map, sample_name)
-        batch_entry = self._lookup_dict_by_sample(batch_res, sample_name)
+        masks_entry = cls._lookup_dict_by_sample(masks_map, sample_name)
+        batch_entry = cls._lookup_dict_by_sample(batch_res, sample_name)
         if isinstance(masks_entry, dict) or (
             masks_entry is not None and np.ndim(masks_entry) >= 3
         ):
-            m_val = self._extract_mask_from_batch(
+            m_val = cls._extract_mask_from_batch(
                 masks_entry, preferred_method=active_method
             )
             if m_val is not None:
                 return m_val
-        b_val = self._extract_mask_from_batch(
+        b_val = cls._extract_mask_from_batch(
             batch_entry, preferred_method=active_method
         )
         if b_val is not None:
             return b_val
-        return self._extract_mask_from_batch(
+        return cls._extract_mask_from_batch(
             masks_entry, preferred_method=active_method
         )
 
@@ -4029,15 +4311,17 @@ class PhenotyperPanelWidget(QWidget):
                     return True
         return False
 
-    def _load_fov_for_sample(
-        self,
+    @classmethod
+    def _load_fov_from_state(
+        cls,
         sample_name: Optional[str],
         state: Any,
         *,
         load_from_disk: bool = True,
         require_mask: bool = True,
+        expected_cell_count: Optional[int] = None,
     ) -> Optional[Tuple[Optional[str], Any, Optional[np.ndarray]]]:
-        """Resolve (sample_name, (C, H, W) image (lazy if Dask), (H, W) mask or None)."""
+        """Resolve ``(sample_name, (C, H, W) image, (H, W) mask or None)`` from a state object."""
         raw_img = getattr(state, "raw_image", None)
         cur_name = getattr(state, "current_sample_name", None)
         multi_imgs = getattr(state, "multi_sample_images", None) or {}
@@ -4046,13 +4330,15 @@ class PhenotyperPanelWidget(QWidget):
         def _load_disk_mask_for(sname: Optional[str]) -> Optional[np.ndarray]:
             if not load_from_disk or sname is None:
                 return None
-            fpath = self._lookup_dict_by_sample(file_map, sname)
+            fpath = cls._lookup_dict_by_sample(file_map, sname)
             if fpath is None:
                 return None
             img_path = Path(fpath)
             if not img_path.is_file():
                 return None
-            mask_path = self._find_companion_mask_path(sname, img_path)
+            mask_path = cls._find_companion_mask_path(
+                sname, img_path, expected_cell_count=expected_cell_count
+            )
             if mask_path is None:
                 return None
             from iris_viewer.io.loaders import load_existing_mask
@@ -4063,20 +4349,20 @@ class PhenotyperPanelWidget(QWidget):
         if raw_img is not None and (
             sample_name is None
             or cur_name is None
-            or self._sample_names_match(sample_name, cur_name)
+            or cls._sample_names_match(sample_name, cur_name)
         ):
             lookup_name = sample_name or (str(cur_name) if cur_name is not None else None)
-            mask = self._extract_active_mask(state)
+            mask = cls._extract_active_mask(state)
             if mask is None and lookup_name is not None:
-                mask = self._extract_sample_mem_mask(state, lookup_name)
+                mask = cls._extract_sample_mem_mask(state, lookup_name)
             if mask is None:
                 mask = _load_disk_mask_for(lookup_name)
             if mask is not None or not require_mask:
-                mask_hw = self._coerce_2d_mask(mask) if mask is not None else None
+                mask_hw = cls._coerce_2d_mask(mask) if mask is not None else None
                 img_in = raw_img if hasattr(raw_img, "compute") else np.asarray(raw_img)
                 return (
                     sample_name or cur_name,
-                    self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                    cls._coerce_chw_image(img_in, mask_hw=mask_hw),
                     mask_hw,
                 )
 
@@ -4084,23 +4370,23 @@ class PhenotyperPanelWidget(QWidget):
             return None
 
         # 2. Check multi_sample_images + masks_map / batch_results
-        img_in_mem = self._lookup_dict_by_sample(multi_imgs, sample_name)
-        mask_in_mem = self._extract_sample_mem_mask(state, sample_name)
+        img_in_mem = cls._lookup_dict_by_sample(multi_imgs, sample_name)
+        mask_in_mem = cls._extract_sample_mem_mask(state, sample_name)
         if img_in_mem is not None:
             if mask_in_mem is None:
                 mask_in_mem = _load_disk_mask_for(sample_name)
             if mask_in_mem is not None or not require_mask:
-                mask_hw = self._coerce_2d_mask(mask_in_mem) if mask_in_mem is not None else None
+                mask_hw = cls._coerce_2d_mask(mask_in_mem) if mask_in_mem is not None else None
                 img_in = img_in_mem if hasattr(img_in_mem, "compute") else np.asarray(img_in_mem)
                 return (
                     sample_name,
-                    self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                    cls._coerce_chw_image(img_in, mask_hw=mask_hw),
                     mask_hw,
                 )
 
-        # 3. Load from disk via ctx.state.file_map (lazy Dask image + companion/curated mask)
+        # 3. Load from disk via file_map (lazy Dask image + companion/curated mask)
         if load_from_disk:
-            fpath = self._lookup_dict_by_sample(file_map, sample_name)
+            fpath = cls._lookup_dict_by_sample(file_map, sample_name)
             if fpath is not None:
                 img_path = Path(fpath)
                 if img_path.is_file():
@@ -4111,19 +4397,212 @@ class PhenotyperPanelWidget(QWidget):
 
                     msk = mask_in_mem
                     if msk is None:
-                        mask_path = self._find_companion_mask_path(sample_name, img_path)
+                        mask_path = cls._find_companion_mask_path(
+                            sample_name, img_path, expected_cell_count=expected_cell_count
+                        )
                         if mask_path is not None:
                             msk = load_existing_mask(mask_path)
                     if msk is not None or not require_mask:
                         da_img, _ = load_multichannel_tiff(img_path)
-                        mask_hw = self._coerce_2d_mask(msk) if msk is not None else None
+                        mask_hw = cls._coerce_2d_mask(msk) if msk is not None else None
                         img_in = da_img if hasattr(da_img, "compute") else np.asarray(da_img)
                         return (
                             sample_name,
-                            self._coerce_chw_image(img_in, mask_hw=mask_hw),
+                            cls._coerce_chw_image(img_in, mask_hw=mask_hw),
                             mask_hw,
                         )
         return None
+
+    def _load_fov_for_sample(
+        self,
+        sample_name: Optional[str],
+        state: Any,
+        *,
+        load_from_disk: bool = True,
+        require_mask: bool = True,
+    ) -> Optional[Tuple[Optional[str], Any, Optional[np.ndarray]]]:
+        """Resolve (sample_name, (C, H, W) image (lazy if Dask), (H, W) mask or None)."""
+        expected_count: Optional[int] = None
+        if sample_name is not None:
+            file_map = getattr(state, "file_map", None) or {}
+            fpath = self._lookup_dict_by_sample(file_map, sample_name)
+            img_path = Path(fpath) if fpath is not None else None
+            expected_count = self._expected_cell_count_for_sample(sample_name, img_path=img_path)
+        return self._load_fov_from_state(
+            sample_name,
+            state,
+            load_from_disk=load_from_disk,
+            require_mask=require_mask,
+            expected_cell_count=expected_count,
+        )
+
+    def _snapshot_fov_state(
+        self,
+        df_snap: Optional[pd.DataFrame],
+        target_samples: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Capture an immutable FOV state snapshot on the Qt main thread before worker launch."""
+        samples = list(target_samples) if target_samples is not None else []
+        if not samples and hasattr(self, "sample_scope_bar") and self.sample_scope_bar._all_samples:
+            samples = list(self.sample_scope_bar.resolve_samples())
+
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if "_resolve_active_fovs" in self.__dict__:
+            prefetched_fovs = self._resolve_active_fovs(
+                target_samples=target_samples, load_from_disk=True
+            )
+            state_markers = list(getattr(state, "markers", []) or []) if state is not None else []
+            panel_markers = self._resolve_panel_markers(df_snap) if df_snap is not None else []
+            prefetched_channels = (
+                self._resolve_channel_names_for_image(df_snap, int(prefetched_fovs[0][1].shape[0]))
+                if prefetched_fovs
+                and df_snap is not None
+                and "_resolve_channel_names_for_image" in self.__dict__
+                else None
+            )
+            return {
+                "prefetched_fovs": list(prefetched_fovs),
+                "prefetched_channel_names": prefetched_channels,
+                "state_markers": state_markers,
+                "panel_markers": panel_markers,
+            }
+
+        if state is None:
+            return {"state": None, "samples": samples, "expected_counts": {}}
+
+        raw_img = getattr(state, "raw_image", None)
+        cur_name = getattr(state, "current_sample_name", None)
+        active_mask = self._extract_active_mask(state)
+        multi_imgs = dict(getattr(state, "multi_sample_images", None) or {})
+        masks_map = dict(getattr(state, "masks_map", None) or {})
+        batch_res = dict(getattr(state, "batch_results", None) or {})
+        file_map = {
+            str(k): str(v) for k, v in (getattr(state, "file_map", None) or {}).items()
+        }
+        active_method = getattr(state, "active_segmentation_method", None)
+        state_markers = list(getattr(state, "markers", []) or [])
+        panel_markers = self._resolve_panel_markers(df_snap) if df_snap is not None else []
+
+        candidate_samples: List[str] = []
+        for s in [*samples, cur_name, *multi_imgs.keys(), *file_map.keys()]:
+            if s and str(s) not in candidate_samples:
+                candidate_samples.append(str(s))
+
+        expected_counts: Dict[str, Optional[int]] = {}
+        for sname in candidate_samples:
+            fpath = self._lookup_dict_by_sample(file_map, sname)
+            img_path = Path(fpath) if fpath is not None else None
+            expected_counts[sname] = self._expected_cell_count_for_sample(
+                sname, img_path=img_path, df_override=df_snap
+            )
+
+        state_snap = SimpleNamespace(
+            raw_image=raw_img,
+            current_sample_name=cur_name,
+            nuclear_mask=active_mask,
+            current_mask=active_mask,
+            cytoplasm_mask=None,
+            segmentation_results={},
+            multi_sample_images=multi_imgs,
+            masks_map=masks_map,
+            batch_results=batch_res,
+            file_map=file_map,
+            active_segmentation_method=active_method,
+            markers=state_markers,
+        )
+        return {
+            "state": state_snap,
+            "samples": samples,
+            "expected_counts": expected_counts,
+            "state_markers": state_markers,
+            "panel_markers": panel_markers,
+        }
+
+    @classmethod
+    def _resolve_fovs_from_snapshot(
+        cls,
+        snapshot: Dict[str, Any],
+        *,
+        load_from_disk: bool = True,
+    ) -> List[Tuple[Optional[str], np.ndarray, np.ndarray]]:
+        """Resolve ``(sample_name, (C, H, W) image, (H, W) mask)`` purely from a state snapshot."""
+        if "prefetched_fovs" in snapshot:
+            return list(snapshot["prefetched_fovs"])
+        state = snapshot.get("state")
+        if state is None:
+            return []
+
+        expected_counts: Dict[str, Optional[int]] = snapshot.get("expected_counts") or {}
+        samples: List[str] = list(snapshot.get("samples") or [])
+
+        def _materialize_fov(
+            item: Tuple[Optional[str], Any, Optional[np.ndarray]],
+        ) -> Tuple[Optional[str], np.ndarray, np.ndarray]:
+            sname, img_arr, msk_arr = item
+            img_np = np.asarray(img_arr.compute() if hasattr(img_arr, "compute") else img_arr)
+            return (sname, img_np, msk_arr)
+
+        if samples:
+            fovs: List[Tuple[Optional[str], np.ndarray, np.ndarray]] = []
+            for sname in samples:
+                loaded = cls._load_fov_from_state(
+                    sname,
+                    state,
+                    load_from_disk=load_from_disk,
+                    expected_cell_count=expected_counts.get(sname),
+                )
+                if loaded is not None:
+                    fovs.append(_materialize_fov(loaded))
+            if fovs:
+                return fovs
+            if getattr(state, "raw_image", None) is not None and len(samples) == 1:
+                loaded = cls._load_fov_from_state(
+                    None,
+                    state,
+                    load_from_disk=load_from_disk,
+                    expected_cell_count=expected_counts.get(samples[0]),
+                )
+                if loaded is not None:
+                    _, img_np, msk_np = _materialize_fov(loaded)
+                    return [(samples[0], img_np, msk_np)]
+            return fovs
+
+        cur_name = getattr(state, "current_sample_name", None)
+        loaded_single = cls._load_fov_from_state(
+            cur_name,
+            state,
+            load_from_disk=load_from_disk,
+            expected_cell_count=expected_counts.get(str(cur_name)) if cur_name else None,
+        )
+        if loaded_single is not None:
+            return [_materialize_fov(loaded_single)]
+
+        fovs = []
+        multi_imgs = getattr(state, "multi_sample_images", None) or {}
+        for sname in multi_imgs.keys():
+            loaded = cls._load_fov_from_state(
+                sname,
+                state,
+                load_from_disk=load_from_disk,
+                expected_cell_count=expected_counts.get(str(sname)),
+            )
+            if loaded is not None:
+                fovs.append(_materialize_fov(loaded))
+        if fovs:
+            return fovs
+
+        if load_from_disk:
+            file_map = getattr(state, "file_map", None) or {}
+            for sname in file_map.keys():
+                loaded = cls._load_fov_from_state(
+                    sname,
+                    state,
+                    load_from_disk=True,
+                    expected_cell_count=expected_counts.get(str(sname)),
+                )
+                if loaded is not None:
+                    fovs.append(_materialize_fov(loaded))
+        return fovs
 
     def _resolve_active_fovs(
         self,
@@ -4134,70 +4613,24 @@ class PhenotyperPanelWidget(QWidget):
         """Resolve scoped (sample_name, (C, H, W) image, (H, W) mask) tuples from ctx.state."""
         if self.ctx is None or getattr(self.ctx, "state", None) is None:
             return []
-        state = self.ctx.state
+        snapshot = self._snapshot_fov_state(None, target_samples=target_samples)
+        return self._resolve_fovs_from_snapshot(snapshot, load_from_disk=load_from_disk)
 
-        def _materialize_fov(
-            item: Tuple[Optional[str], Any, Optional[np.ndarray]],
-        ) -> Tuple[Optional[str], np.ndarray, np.ndarray]:
-            sname, img_arr, msk_arr = item
-            img_np = np.asarray(
-                img_arr.compute() if hasattr(img_arr, "compute") else img_arr
-            )
-            return (sname, img_np, msk_arr)
-
-        samples = list(target_samples) if target_samples is not None else []
-        if not samples and hasattr(self, "sample_scope_bar") and self.sample_scope_bar._all_samples:
-            samples = self.sample_scope_bar.resolve_samples()
-
-        if samples:
-            fovs: List[Tuple[Optional[str], np.ndarray, np.ndarray]] = []
-            for sname in samples:
-                loaded = self._load_fov_for_sample(
-                    sname, state, load_from_disk=load_from_disk
-                )
-                if loaded is not None:
-                    fovs.append(_materialize_fov(loaded))
-            if fovs:
-                return fovs
-            # Fallback when single unnamed raw_image is loaded and sample name wasn't matched
-            if getattr(state, "raw_image", None) is not None and len(samples) == 1:
-                loaded = self._load_fov_for_sample(
-                    None, state, load_from_disk=load_from_disk
-                )
-                if loaded is not None:
-                    sname_f, img_np, msk_np = _materialize_fov(loaded)
-                    return [(samples[0], img_np, msk_np)]
-            return fovs
-
-        # Unscoped fallback: single raw_image, else multi_sample_images, else file_map
-        loaded_single = self._load_fov_for_sample(
-            getattr(state, "current_sample_name", None),
-            state,
-            load_from_disk=load_from_disk,
-        )
-        if loaded_single is not None:
-            return [_materialize_fov(loaded_single)]
-
-        fovs = []
-        multi_imgs = getattr(state, "multi_sample_images", None) or {}
-        for sname in multi_imgs.keys():
-            loaded = self._load_fov_for_sample(
-                sname, state, load_from_disk=load_from_disk
-            )
-            if loaded is not None:
-                fovs.append(_materialize_fov(loaded))
-        if fovs:
-            return fovs
-
-        if load_from_disk:
-            file_map = getattr(state, "file_map", None) or {}
-            for sname in file_map.keys():
-                loaded = self._load_fov_for_sample(
-                    sname, state, load_from_disk=True
-                )
-                if loaded is not None:
-                    fovs.append(_materialize_fov(loaded))
-        return fovs
+    @staticmethod
+    def _channel_names_from_snapshot(
+        state_markers: Sequence[str],
+        panel_markers: Sequence[str],
+        n_channels: int,
+    ) -> List[str]:
+        markers_list = list(state_markers)
+        if len(markers_list) == n_channels:
+            return markers_list
+        panel_list = list(panel_markers)
+        if len(panel_list) == n_channels:
+            return panel_list
+        if markers_list and len(markers_list) > n_channels:
+            return markers_list[:n_channels]
+        return [f"Marker_{i}" for i in range(n_channels)]
 
     def _resolve_channel_names_for_image(
         self,
@@ -4206,14 +4639,169 @@ class PhenotyperPanelWidget(QWidget):
     ) -> List[str]:
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         state_markers = list(getattr(state, "markers", []) or [])
-        if len(state_markers) == n_channels:
-            return state_markers
         panel_markers = self._resolve_panel_markers(raw_df)
-        if len(panel_markers) == n_channels:
-            return panel_markers
-        if state_markers and len(state_markers) > n_channels:
-            return state_markers[:n_channels]
-        return [f"Marker_{i}" for i in range(n_channels)]
+        return self._channel_names_from_snapshot(state_markers, panel_markers, n_channels)
+
+    @staticmethod
+    def _resolve_fov_mask_ids_for_rows(
+        sub_df: pd.DataFrame,
+        msk_2d: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Resolve per-row mask IDs onto *msk_2d* via ID overlap, coordinates, and centroids."""
+        n_rows = len(sub_df)
+        if n_rows == 0:
+            return np.empty(0, dtype=np.int64)
+
+        mask = combine_whole_cell_mask(msk_2d) if msk_2d is not None else None
+        if mask is None or getattr(mask, "ndim", 0) != 2:
+            for col in ("ObjectNumber", "Cell_ID", "_orig_object_number", "cell_id"):
+                if col in sub_df.columns:
+                    vals = pd.to_numeric(sub_df[col], errors="coerce").to_numpy(dtype=np.float64)
+                    return np.where(
+                        np.isfinite(vals) & (vals > 0), np.rint(vals).astype(np.int64), 0
+                    )
+            return np.arange(1, n_rows + 1, dtype=np.int64)
+
+        mask_arr = np.asarray(mask)
+        unique_ids = np.unique(mask_arr)
+        pos_mask_ids = unique_ids[unique_ids > 0].astype(np.int64)
+        if pos_mask_ids.size == 0:
+            return np.zeros(n_rows, dtype=np.int64)
+        pos_mask_set = set(int(v) for v in pos_mask_ids.tolist())
+
+        lower_cols = {str(c).strip().lower(): str(c) for c in sub_df.columns}
+        x_col = next(
+            (
+                lower_cols[k]
+                for k in ("voron_x", "pos_x", "centroid_x", "x_cent", "centroid-1", "x")
+                if k in lower_cols and pd.api.types.is_numeric_dtype(sub_df[lower_cols[k]])
+            ),
+            None,
+        )
+        y_col = next(
+            (
+                lower_cols[k]
+                for k in ("voron_y", "pos_y", "centroid_y", "y_cent", "centroid-0", "y")
+                if k in lower_cols and pd.api.types.is_numeric_dtype(sub_df[lower_cols[k]])
+            ),
+            None,
+        )
+
+        direct_ids = np.zeros(n_rows, dtype=np.int64)
+        xs = np.empty(0, dtype=np.float64)
+        ys = np.empty(0, dtype=np.float64)
+        has_coords = x_col is not None and y_col is not None
+        h, w = int(mask_arr.shape[0]), int(mask_arr.shape[1])
+        if has_coords:
+            xs = pd.to_numeric(sub_df[x_col], errors="coerce").to_numpy(dtype=np.float64)
+            ys = pd.to_numeric(sub_df[y_col], errors="coerce").to_numpy(dtype=np.float64)
+            finite_xy = np.isfinite(xs) & np.isfinite(ys)
+            if np.any(finite_xy):
+                ix = np.rint(xs[finite_xy]).astype(np.int64)
+                iy = np.rint(ys[finite_xy]).astype(np.int64)
+                in_bounds = (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+                valid_idx = np.flatnonzero(finite_xy)[in_bounds]
+                if valid_idx.size > 0:
+                    direct_ids[valid_idx] = mask_arr[iy[in_bounds], ix[in_bounds]].astype(
+                        np.int64
+                    )
+
+        for id_cand in ("ObjectNumber", "Cell_ID", "_orig_object_number", "cell_id"):
+            if id_cand not in sub_df.columns:
+                continue
+            vals = pd.to_numeric(sub_df[id_cand], errors="coerce").to_numpy(dtype=np.float64)
+            pos_valid = np.isfinite(vals) & (vals > 0)
+            if not np.any(pos_valid):
+                continue
+            int_vals = np.where(pos_valid, np.rint(vals).astype(np.int64), 0)
+            pos_ints = int_vals[pos_valid]
+            overlap = sum(1 for v in pos_ints.tolist() if v in pos_mask_set) / len(pos_ints)
+            if overlap <= 0.50:
+                continue
+            if id_cand == "cell_id" and has_coords and np.sum(direct_ids > 0) > 0.50 * n_rows:
+                coord_agree = int(np.sum((int_vals == direct_ids) & (direct_ids > 0)))
+                if coord_agree <= 0.10 * n_rows:
+                    continue
+            return int_vals
+
+        if not has_coords:
+            if n_rows == pos_mask_ids.size:
+                return pos_mask_ids.copy()
+            return np.zeros(n_rows, dtype=np.int64)
+
+        resolved = direct_ids.copy()
+        for i in np.flatnonzero(resolved <= 0).tolist():
+            if not (np.isfinite(xs[i]) and np.isfinite(ys[i])):
+                continue
+            ix = int(round(float(xs[i])))
+            iy = int(round(float(ys[i])))
+            y0, y1 = max(0, iy - 6), min(h, iy + 7)
+            x0, x1 = max(0, ix - 6), min(w, ix + 7)
+            if y1 <= y0 or x1 <= x0:
+                continue
+            ys_rel, xs_rel = np.nonzero(mask_arr[y0:y1, x0:x1] > 0)
+            if ys_rel.size > 0:
+                yy = (ys_rel + y0).astype(np.float64)
+                xx = (xs_rel + x0).astype(np.float64)
+                d2 = (yy - float(ys[i])) ** 2 + (xx - float(xs[i])) ** 2
+                min_idx = int(np.argmin(d2))
+                if d2[min_idx] <= 36.0 + 1e-9:
+                    resolved[i] = int(mask_arr[int(yy[min_idx]), int(xx[min_idx])])
+
+        pos_hits = resolved[resolved > 0]
+        needs_1to1 = (pos_hits.size < n_rows) or (np.unique(pos_hits).size < n_rows)
+        if needs_1to1 and n_rows == pos_mask_ids.size:
+            from scipy.optimize import linear_sum_assignment
+            from skimage.measure import regionprops_table
+
+            props = regionprops_table(mask_arr.astype(np.int32), properties=("label", "centroid"))
+            centroid_map = {
+                int(lbl): (float(cx), float(cy))
+                for lbl, cy, cx in zip(props["label"], props["centroid-0"], props["centroid-1"])
+            }
+            id_to_rows: Dict[int, List[int]] = {}
+            for row_i, mid in enumerate(resolved.tolist()):
+                if mid > 0:
+                    id_to_rows.setdefault(int(mid), []).append(row_i)
+            for mid, row_list in id_to_rows.items():
+                if len(row_list) <= 1:
+                    continue
+                cx_m, cy_m = centroid_map.get(mid, (0.0, 0.0))
+                best_row = min(
+                    row_list,
+                    key=lambda r: (
+                        (float(xs[r]) - cx_m) ** 2 + (float(ys[r]) - cy_m) ** 2
+                        if (np.isfinite(xs[r]) and np.isfinite(ys[r]))
+                        else float("inf")
+                    ),
+                )
+                for r in row_list:
+                    if r != best_row:
+                        resolved[r] = 0
+
+            assigned = {int(v) for v in resolved.tolist() if v > 0}
+            unused_ids = [int(mid) for mid in pos_mask_ids.tolist() if int(mid) not in assigned]
+            unmatched_rows = np.flatnonzero(resolved <= 0)
+            if unmatched_rows.size > 0 and unmatched_rows.size == len(unused_ids):
+                row_xy = np.column_stack(
+                    (
+                        np.nan_to_num(xs[unmatched_rows], nan=0.0),
+                        np.nan_to_num(ys[unmatched_rows], nan=0.0),
+                    )
+                )
+                mask_xy = np.asarray(
+                    [centroid_map.get(mid, (0.0, 0.0)) for mid in unused_ids],
+                    dtype=np.float64,
+                )
+                cost = (
+                    (row_xy[:, None, 0] - mask_xy[None, :, 0]) ** 2
+                    + (row_xy[:, None, 1] - mask_xy[None, :, 1]) ** 2
+                )
+                r_ind, c_ind = linear_sum_assignment(cost)
+                unused_arr = np.asarray(unused_ids, dtype=np.int64)
+                resolved[unmatched_rows[r_ind]] = unused_arr[c_ind]
+
+        return resolved
 
     @staticmethod
     def _align_series_to_mask(
@@ -4221,12 +4809,27 @@ class PhenotyperPanelWidget(QWidget):
         row_mask: np.ndarray,
         series: pd.Series,
         default_val: Any,
+        *,
+        msk_2d: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Align an ObjectNumber-indexed Series onto rows matching *row_mask*."""
+        """Align a mask-ID-indexed Series onto rows matching *row_mask*."""
         n_sub = int(np.sum(row_mask))
         out = np.full(n_sub, default_val, dtype=object if isinstance(default_val, str) else float)
         if series.empty or n_sub == 0:
             return out
+
+        lookup = {int(k): v for k, v in series.items()}
+        if msk_2d is not None:
+            sub_ids = PhenotyperPanelWidget._resolve_fov_mask_ids_for_rows(
+                raw_df.loc[row_mask], msk_2d
+            )
+            matched = 0
+            for i, cid in enumerate(sub_ids):
+                if int(cid) > 0 and int(cid) in lookup:
+                    out[i] = lookup[int(cid)]
+                    matched += 1
+            if matched > 0:
+                return out
 
         id_col = next(
             (c for c in ("ObjectNumber", "Cell_ID", "cell_id") if c in raw_df.columns),
@@ -4234,7 +4837,6 @@ class PhenotyperPanelWidget(QWidget):
         )
         if id_col is not None:
             sub_ids = pd.to_numeric(raw_df.loc[row_mask, id_col], errors="coerce").to_numpy()
-            lookup = {int(k): v for k, v in series.items()}
             matched = 0
             for i, cid in enumerate(sub_ids):
                 if np.isfinite(cid) and int(cid) in lookup:
@@ -4255,13 +4857,13 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_astir_status.setText("No active cell dataframe available.")
-            self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         row_mask, scoped_df, scope_desc, _resolved = self._resolve_scoped_rows_and_df(raw_df)
         if scoped_df is None or scoped_df.empty or not np.any(row_mask):
             self.lbl_astir_status.setText(f"No cells match sample scope ({scope_desc}).")
-            self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         yaml_text = self.edit_astir_yaml.text().strip() if hasattr(self, "edit_astir_yaml") else ""
@@ -4270,13 +4872,12 @@ class PhenotyperPanelWidget(QWidget):
                 self.load_astir_yaml(yaml_text)
             except Exception as exc:
                 self.lbl_astir_status.setText(f"ASTIR YAML error: {str(exc)[:60]}")
-                self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
 
         epochs = self.spin_astir_epochs.value()
         lr = self.spin_astir_lr.value()
         batch_size = self.spin_astir_batch.value()
-        prior_mode = self.combo_astir_prior.currentText()
         col = self.txt_astir_col.text().strip() or "ASTIR_CellType"
         cutoff = self.spin_astir_cutoff.value()
         unk_cutoff = self.spin_astir_unk.value()
@@ -4284,7 +4885,7 @@ class PhenotyperPanelWidget(QWidget):
         markers = self._resolve_panel_markers(scoped_df)
         if not markers:
             self.lbl_astir_status.setText("ASTIR failed: No numeric marker columns detected.")
-            self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         from iris_viewer.core.types import CellTypePanel, CellTypeRule, MarkerPanel
@@ -4298,6 +4899,11 @@ class PhenotyperPanelWidget(QWidget):
                     cell_type=r.cell_type,
                     markers_positive=[
                         m for m in r.markers_positive if resolve_marker_col(scoped_df, m) is not None
+                    ],
+                    markers_negative=[
+                        m
+                        for m in getattr(r, "markers_negative", [])
+                        if resolve_marker_col(scoped_df, m) is not None
                     ],
                     parent=r.parent,
                 )
@@ -4335,7 +4941,9 @@ class PhenotyperPanelWidget(QWidget):
 
         all_panel_markers = list(
             dict.fromkeys(
-                markers + [m for r in panel.rules for m in r.markers_positive]
+                markers
+                + [m for r in panel.rules for m in r.markers_positive]
+                + [m for r in panel.rules for m in getattr(r, "markers_negative", [])]
             )
         )
         valid_markers = [m for m in all_panel_markers if resolve_marker_col(scoped_df, m) is not None]
@@ -4351,7 +4959,7 @@ class PhenotyperPanelWidget(QWidget):
         iris_log(
             "IRIS-Phenotyper",
             "ASTIR",
-            f"Starting ASTIR ({prior_mode}, epochs={epochs}, lr={lr}) on {len(df_input):,} cells (scope={scope_desc}).",
+            f"Starting ASTIR (epochs={epochs}, lr={lr}) on {len(df_input):,} cells (scope={scope_desc}).",
         )
 
         def _compute():
@@ -4436,7 +5044,7 @@ class PhenotyperPanelWidget(QWidget):
                     f"({scope_desc}) into {len(unique_cts)} types -> '{col}'."
                 )
                 self.lbl_astir_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -4450,7 +5058,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_astir.setEnabled(True)
             self.lbl_astir_status.setText(f"ASTIR execution error: {str(exc)[:60]}")
-            self.lbl_astir_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_astir_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "ASTIR", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -4469,13 +5077,13 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_maps_status.setText("No active cell dataframe available.")
-            self.lbl_maps_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_maps_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         row_mask, scoped_df, scope_desc, _resolved = self._resolve_scoped_rows_and_df(raw_df)
         if scoped_df is None or scoped_df.empty or not np.any(row_mask):
             self.lbl_maps_status.setText(f"No cells match sample scope ({scope_desc}).")
-            self.lbl_maps_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_maps_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if self.combo_maps_ref_col.count() == 0:
@@ -4494,12 +5102,12 @@ class PhenotyperPanelWidget(QWidget):
         markers = self._resolve_panel_markers(scoped_df)
         if not markers:
             self.lbl_maps_status.setText("MAPS failed: No marker columns detected.")
-            self.lbl_maps_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_maps_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if mode == "Load Checkpoint (.pt)" and (not ckpt_path or not Path(ckpt_path).is_file()):
             self.lbl_maps_status.setText("Please select a valid MAPS checkpoint (.pt) file.")
-            self.lbl_maps_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_maps_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         from iris_viewer.core.types import CellTypePanel, CellTypeRule
@@ -4623,7 +5231,7 @@ class PhenotyperPanelWidget(QWidget):
                     f"({scope_desc}) classified into {len(unique_cts)} types -> '{col}'."
                 )
                 self.lbl_maps_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -4637,7 +5245,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_maps.setEnabled(True)
             self.lbl_maps_status.setText(f"MAPS error: {str(exc)[:60]}")
-            self.lbl_maps_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_maps_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "MAPS", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -4656,7 +5264,7 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_stellar_status.setText("No active cell dataframe available.")
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if self.combo_stellar_ref_col.count() == 0:
@@ -4669,7 +5277,7 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_stellar_status.setText(
                 "Select a valid Reference Label Column for STELLAR."
             )
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         markers = self._resolve_panel_markers(raw_df)
@@ -4681,7 +5289,7 @@ class PhenotyperPanelWidget(QWidget):
         ]
         if not feat_cols:
             self.lbl_stellar_status.setText("STELLAR failed: No numeric marker columns found.")
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         ui_dist = float(self.spin_stellar_dist.value())
@@ -4750,11 +5358,11 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_stellar_status.setText(
                 f"No labeled reference cells found in '{ref_col}' for selected reference samples."
             )
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
         if not np.any(target_mask):
             self.lbl_stellar_status.setText(f"No target cells selected in scope ({scope_desc}).")
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         train_df = raw_df.loc[train_mask].copy()
@@ -4888,7 +5496,7 @@ class PhenotyperPanelWidget(QWidget):
                     f"({n_novel:,} novel flagged) -> '{col}'."
                 )
                 self.lbl_stellar_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -4902,7 +5510,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_stellar.setEnabled(True)
             self.lbl_stellar_status.setText(f"STELLAR error: {str(exc)[:60]}")
-            self.lbl_stellar_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "STELLAR", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -4921,13 +5529,13 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_cs_status.setText("No active cell dataframe available.")
-            self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         row_mask, scoped_df, scope_desc, resolved_samples = self._resolve_scoped_rows_and_df(raw_df)
         if scoped_df is None or scoped_df.empty or not np.any(row_mask):
             self.lbl_cs_status.setText(f"No cells match sample scope ({scope_desc}).")
-            self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if self.combo_cs_ref_col.count() == 0:
@@ -4937,7 +5545,7 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_cs_status.setText(
                 "CellSighter requires an active or saved image and segmentation mask."
             )
-            self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         mode = self.combo_cs_mode.currentText()
@@ -4952,7 +5560,7 @@ class PhenotyperPanelWidget(QWidget):
 
         if mode == "Load Ensemble (.pt)" and (not ckpt_path or not Path(ckpt_path).is_file()):
             self.lbl_cs_status.setText("Please select a valid CellSighter checkpoint (.pt) file.")
-            self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if mode == "Train on Reference Column":
@@ -4960,7 +5568,7 @@ class PhenotyperPanelWidget(QWidget):
                 self.lbl_cs_status.setText(
                     "Select a valid Reference Label Column for CellSighter training."
                 )
-                self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
             lbl_ser = scoped_df[ref_col].astype(str).str.strip()
             n_valid_lbl = int(
@@ -4970,14 +5578,10 @@ class PhenotyperPanelWidget(QWidget):
                 self.lbl_cs_status.setText(
                     f"Need at least 2 labeled cells in '{ref_col}' within scope ({scope_desc})."
                 )
-                self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
 
         scol = find_sample_column(raw_df)
-        id_col = next(
-            (c for c in ("ObjectNumber", "Cell_ID", "cell_id") if c in raw_df.columns),
-            None,
-        )
 
         self.btn_run_cs.setEnabled(False)
         self.lbl_cs_status.setText(f"Running CellSighter ({mode}, scope={scope_desc})...")
@@ -4988,52 +5592,63 @@ class PhenotyperPanelWidget(QWidget):
             f"Starting CellSighter ({mode}, epochs={epochs}) on {len(scoped_df):,} cells (scope={scope_desc}).",
         )
 
+        df_snap = scoped_df.copy()
+        n_raw_rows = len(raw_df)
+        scoped_indices = np.flatnonzero(row_mask)
+        fov_snapshot = self._snapshot_fov_state(df_snap, target_samples=resolved_samples)
+
         def _compute():
             t0 = time.perf_counter()
             from iris_phenotyper.cellsighter import CellSighterPhenotyper
 
-            fovs = self._resolve_active_fovs(
-                target_samples=resolved_samples, load_from_disk=True
+            fovs = PhenotyperPanelWidget._resolve_fovs_from_snapshot(
+                fov_snapshot, load_from_disk=True
             )
             if not fovs:
                 raise RuntimeError("No matching image and mask FOVs found for selected sample scope.")
 
             first_img = fovs[0][1]
-            channel_names = self._resolve_channel_names_for_image(raw_df, int(first_img.shape[0]))
+            channel_names = fov_snapshot.get("prefetched_channel_names")
+            if channel_names is None:
+                channel_names = PhenotyperPanelWidget._channel_names_from_snapshot(
+                    fov_snapshot.get("state_markers") or (),
+                    fov_snapshot.get("panel_markers") or (),
+                    int(first_img.shape[0]),
+                )
 
             fov_specs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[int, str]]] = []
             for sname, img, msk in fovs:
-                if sname and scol is not None:
-                    s_vals = raw_df[scol].astype(str).str.strip()
+                if sname and scol is not None and scol in df_snap.columns:
+                    s_vals = df_snap[scol].astype(str).str.strip()
                     sname_norm = _normalize_sample_name(sname)
-                    m_s = (
+                    sub_mask = (
                         (s_vals == str(sname).strip())
                         | (s_vals.map(_normalize_sample_name) == sname_norm)
                     ).to_numpy()
-                    fov_row_mask = row_mask & m_s
-                    if not np.any(fov_row_mask) and len(fovs) == 1 and raw_df[scol].nunique(dropna=True) <= 1:
-                        fov_row_mask = row_mask
+                    if not np.any(sub_mask) and len(fovs) == 1 and df_snap[scol].nunique(dropna=True) <= 1:
+                        sub_mask = np.ones(len(df_snap), dtype=bool)
                 else:
-                    fov_row_mask = row_mask
+                    sub_mask = np.ones(len(df_snap), dtype=bool)
 
-                if not np.any(fov_row_mask):
+                if not np.any(sub_mask):
                     continue
 
+                fov_row_mask = np.zeros(n_raw_rows, dtype=bool)
+                fov_row_mask[scoped_indices[sub_mask]] = True
+
                 lbl_dict: Dict[int, str] = {}
-                if mode == "Train on Reference Column" and ref_col in raw_df.columns:
-                    sub = raw_df.loc[fov_row_mask]
-                    for idx_r, (r_idx, r_val) in enumerate(sub[ref_col].items()):
+                if mode == "Train on Reference Column" and ref_col in df_snap.columns:
+                    sub = df_snap.loc[sub_mask]
+                    resolved_ids = PhenotyperPanelWidget._resolve_fov_mask_ids_for_rows(sub, msk)
+                    for row_pos, (_r_idx, r_val) in enumerate(sub[ref_col].items()):
                         if pd.isna(r_val):
                             continue
                         s_val = str(r_val).strip()
                         if s_val.lower() in _UNLABELED_SENTINELS:
                             continue
-                        cid_val = (
-                            int(sub.at[r_idx, id_col])
-                            if id_col is not None
-                            else int(idx_r + 1)
-                        )
-                        lbl_dict[cid_val] = s_val
+                        cid_val = int(resolved_ids[row_pos])
+                        if cid_val > 0:
+                            lbl_dict[cid_val] = s_val
                 fov_specs.append((fov_row_mask, img, msk, lbl_dict))
 
             if not fov_specs:
@@ -5073,7 +5688,7 @@ class PhenotyperPanelWidget(QWidget):
             per_fov_results = []
             for fov_row_mask, img, msk, _ in fov_specs:
                 res = cs.predict(img, msk, channel_names=channel_names)
-                per_fov_results.append((fov_row_mask, res))
+                per_fov_results.append((fov_row_mask, msk, res))
             elapsed = time.perf_counter() - t0
             return per_fov_results, channel_names, elapsed
 
@@ -5082,13 +5697,13 @@ class PhenotyperPanelWidget(QWidget):
                 per_fov_results, channel_names, elapsed = result
                 conf_col = f"{col}_Confidence"
                 written_mask = np.zeros(len(raw_df), dtype=bool)
-                for fov_row_mask, res in per_fov_results:
+                for fov_row_mask, msk, res in per_fov_results:
                     self._assign_scoped_column(
                         raw_df,
                         fov_row_mask,
                         col,
                         self._align_series_to_mask(
-                            raw_df, fov_row_mask, res.labels.astype(str), "Unassigned"
+                            raw_df, fov_row_mask, res.labels.astype(str), "Unassigned", msk_2d=msk
                         ),
                         default_value="Unassigned",
                     )
@@ -5097,7 +5712,7 @@ class PhenotyperPanelWidget(QWidget):
                         fov_row_mask,
                         conf_col,
                         self._align_series_to_mask(
-                            raw_df, fov_row_mask, res.confidence.astype(float), np.nan
+                            raw_df, fov_row_mask, res.confidence.astype(float), np.nan, msk_2d=msk
                         ),
                         default_value=np.nan,
                     )
@@ -5121,7 +5736,7 @@ class PhenotyperPanelWidget(QWidget):
                     f"({scope_desc}) into {len(unique_cts)} types -> '{col}'."
                 )
                 self.lbl_cs_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -5135,7 +5750,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_cs.setEnabled(True)
             self.lbl_cs_status.setText(f"CellSighter error: {str(exc)[:60]}")
-            self.lbl_cs_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "CellSighter", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -5154,26 +5769,26 @@ class PhenotyperPanelWidget(QWidget):
         )
         if raw_df is None or raw_df.empty:
             self.lbl_nimbus_status.setText("No active cell dataframe available.")
-            self.lbl_nimbus_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         row_mask, scoped_df, scope_desc, resolved_samples = self._resolve_scoped_rows_and_df(raw_df)
         if scoped_df is None or scoped_df.empty or not np.any(row_mask):
             self.lbl_nimbus_status.setText(f"No cells match sample scope ({scope_desc}).")
-            self.lbl_nimbus_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if not self._can_resolve_fovs(resolved_samples):
             self.lbl_nimbus_status.setText(
                 "Nimbus requires an active or saved image and segmentation mask."
             )
-            self.lbl_nimbus_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         ckpt_text = self.edit_nimbus_ckpt.text().strip()
         if ckpt_text and ckpt_text != "latest" and not Path(ckpt_text).is_file():
             self.lbl_nimbus_status.setText("Specified Nimbus checkpoint (.pt) does not exist.")
-            self.lbl_nimbus_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         quantile = self.spin_nimbus_quantile.value()
@@ -5187,6 +5802,19 @@ class PhenotyperPanelWidget(QWidget):
         panel_preset = None
         if ds_mode == "Panel Marker Rules":
             from iris_viewer.core.types import CellTypePanel, CellTypeRule
+
+            rules_text = (
+                self.edit_nimbus_rules.text().strip()
+                if hasattr(self, "edit_nimbus_rules")
+                else ""
+            ) or (self.edit_astir_yaml.text().strip() if hasattr(self, "edit_astir_yaml") else "")
+            if rules_text and Path(rules_text).is_file() and rules_text != self._astir_yaml_path:
+                try:
+                    self.load_astir_yaml(rules_text)
+                except Exception as exc:
+                    self.lbl_nimbus_status.setText(f"Panel rules error: {str(exc)[:60]}")
+                    self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
+                    return
 
             if self._astir_yaml_panel is not None:
                 panel_preset = self._astir_yaml_panel
@@ -5213,19 +5841,30 @@ class PhenotyperPanelWidget(QWidget):
             f"Starting Nimbus ({ds_mode}, TTA={tta}, q={quantile}) on {len(scoped_df):,} cells (scope={scope_desc}).",
         )
 
+        df_snap = scoped_df.copy()
+        n_raw_rows = len(raw_df)
+        scoped_indices = np.flatnonzero(row_mask)
+        fov_snapshot = self._snapshot_fov_state(df_snap, target_samples=resolved_samples)
+
         def _compute():
             t0 = time.perf_counter()
             from iris_phenotyper.nimbus import NimbusPhenotyper
             from iris_viewer.core.types import CellTypePanel, CellTypeRule
 
-            fovs = self._resolve_active_fovs(
-                target_samples=resolved_samples, load_from_disk=True
+            fovs = PhenotyperPanelWidget._resolve_fovs_from_snapshot(
+                fov_snapshot, load_from_disk=True
             )
             if not fovs:
                 raise RuntimeError("No matching image and mask FOVs found for selected sample scope.")
 
             first_img = fovs[0][1]
-            channel_names = self._resolve_channel_names_for_image(raw_df, int(first_img.shape[0]))
+            channel_names = fov_snapshot.get("prefetched_channel_names")
+            if channel_names is None:
+                channel_names = PhenotyperPanelWidget._channel_names_from_snapshot(
+                    fov_snapshot.get("state_markers") or (),
+                    fov_snapshot.get("panel_markers") or (),
+                    int(first_img.shape[0]),
+                )
             panel = panel_preset
             if ds_mode == "Panel Marker Rules" and panel is None:
                 panel = CellTypePanel(
@@ -5237,19 +5876,20 @@ class PhenotyperPanelWidget(QWidget):
 
             fov_masks_map: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             for sname, img, msk in fovs:
-                if sname and scol is not None:
-                    s_vals = raw_df[scol].astype(str).str.strip()
+                if sname and scol is not None and scol in df_snap.columns:
+                    s_vals = df_snap[scol].astype(str).str.strip()
                     sname_norm = _normalize_sample_name(sname)
-                    m_s = (
+                    sub_mask = (
                         (s_vals == str(sname).strip())
                         | (s_vals.map(_normalize_sample_name) == sname_norm)
                     ).to_numpy()
-                    fov_row_mask = row_mask & m_s
-                    if not np.any(fov_row_mask) and len(fovs) == 1 and raw_df[scol].nunique(dropna=True) <= 1:
-                        fov_row_mask = row_mask
+                    if not np.any(sub_mask) and len(fovs) == 1 and df_snap[scol].nunique(dropna=True) <= 1:
+                        sub_mask = np.ones(len(df_snap), dtype=bool)
                 else:
-                    fov_row_mask = row_mask
-                if np.any(fov_row_mask):
+                    sub_mask = np.ones(len(df_snap), dtype=bool)
+                if np.any(sub_mask):
+                    fov_row_mask = np.zeros(n_raw_rows, dtype=bool)
+                    fov_row_mask[scoped_indices[sub_mask]] = True
                     fov_masks_map.append((fov_row_mask, img, msk))
 
             if not fov_masks_map:
@@ -5280,7 +5920,7 @@ class PhenotyperPanelWidget(QWidget):
                     channel_names=channel_names,
                     cell_type_panel=panel,
                 )
-                per_fov_results.append((fov_row_mask, res))
+                per_fov_results.append((fov_row_mask, msk, res))
             elapsed = time.perf_counter() - t0
             return per_fov_results, channel_names, elapsed
 
@@ -5290,13 +5930,13 @@ class PhenotyperPanelWidget(QWidget):
                 conf_col = f"{col}_Confidence"
                 pos_cols_written: List[str] = []
                 written_mask = np.zeros(len(raw_df), dtype=bool)
-                for fov_row_mask, res in per_fov_results:
+                for fov_row_mask, msk, res in per_fov_results:
                     self._assign_scoped_column(
                         raw_df,
                         fov_row_mask,
                         col,
                         self._align_series_to_mask(
-                            raw_df, fov_row_mask, res.labels.astype(str), "Unassigned"
+                            raw_df, fov_row_mask, res.labels.astype(str), "Unassigned", msk_2d=msk
                         ),
                         default_value="Unassigned",
                     )
@@ -5305,7 +5945,7 @@ class PhenotyperPanelWidget(QWidget):
                         fov_row_mask,
                         conf_col,
                         self._align_series_to_mask(
-                            raw_df, fov_row_mask, res.confidence.astype(float), np.nan
+                            raw_df, fov_row_mask, res.confidence.astype(float), np.nan, msk_2d=msk
                         ),
                         default_value=np.nan,
                     )
@@ -5321,6 +5961,7 @@ class PhenotyperPanelWidget(QWidget):
                                     fov_row_mask,
                                     res.marker_positivity[marker_name].astype(float),
                                     np.nan,
+                                    msk_2d=msk,
                                 ),
                                 default_value=np.nan,
                             )
@@ -5346,7 +5987,7 @@ class PhenotyperPanelWidget(QWidget):
                     f"({len(pos_cols_written)} positivity markers)."
                 )
                 self.lbl_nimbus_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -5360,7 +6001,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_nimbus.setEnabled(True)
             self.lbl_nimbus_status.setText(f"Nimbus error: {str(exc)[:60]}")
-            self.lbl_nimbus_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_nimbus_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "Nimbus", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -5436,13 +6077,54 @@ class PhenotyperPanelWidget(QWidget):
     def _is_technical_channel(m: str) -> bool:
         low = str(m).lower().strip()
         tech_stems = (
-            "dapi", "hoechst", "dna", "nuclear", "nucleus", "tritc", "cy5", "cy3",
-            "fitc", "alexa488", "alexa555", "alexa647", "af488", "af555", "af647",
-            "autofluorescence", "af", "brightfield", "bf", "area", "eccentricity",
-            "solidity", "perimeter", "objectnumber", "cell_id", "pos_x", "pos_y"
+            "dapi",
+            "hoechst",
+            "dna",
+            "dna_amount",
+            "integrated_dna",
+            "nuclear",
+            "nuclear_area",
+            "nucleus",
+            "cyto_area",
+            "dilated_area",
+            "annular_area",
+            "tritc",
+            "cy5",
+            "cy3",
+            "fitc",
+            "alexa488",
+            "alexa555",
+            "alexa647",
+            "af488",
+            "af555",
+            "af647",
+            "autofluorescence",
+            "af",
+            "brightfield",
+            "bf",
+            "area",
+            "eccentricity",
+            "solidity",
+            "perimeter",
+            "circularity",
+            "sphericity",
+            "elongation",
+            "roundness",
+            "objectnumber",
+            "cell_id",
+            "pos_x",
+            "pos_y",
+            "voron_x",
+            "voron_y",
         )
         for stem in tech_stems:
-            if low == stem or low.startswith(f"{stem}_") or low.endswith(f"_{stem}") or low.startswith(f"{stem} ") or f"_{stem}_" in low:
+            if (
+                low == stem
+                or low.startswith(f"{stem}_")
+                or low.endswith(f"_{stem}")
+                or low.startswith(f"{stem} ")
+                or f"_{stem}_" in low
+            ):
                 return True
         return False
 
@@ -5503,9 +6185,9 @@ class PhenotyperPanelWidget(QWidget):
         checked = len(self._get_checked_clustering_markers())
         self.lbl_cluster_marker_count.setText(f"{checked} / {total} markers selected")
         if checked == 0:
-            self.lbl_cluster_marker_count.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_marker_count.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
         else:
-            self.lbl_cluster_marker_count.setStyleSheet("color: #44AAFF; font-size: 11px;")
+            self.lbl_cluster_marker_count.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
 
     def _toggle_cluster_markers_panel(self):
         is_open = self.btn_toggle_cluster_markers.isChecked()
@@ -5585,7 +6267,7 @@ class PhenotyperPanelWidget(QWidget):
             raw_df = self.manual_gating.get_active_dataframe()
         if raw_df is None or raw_df.empty:
             self.lbl_cluster_status.setText("No active cell dataframe available.")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         # Determine sample cohort mask from shared sample scope (or Custom Sample Checklist)
@@ -5595,7 +6277,7 @@ class PhenotyperPanelWidget(QWidget):
             checked_samples = self._get_checked_clustering_samples()
             if not checked_samples:
                 self.lbl_cluster_status.setText("Please check at least one sample in the checklist.")
-                self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+                self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
             if scol:
                 s_vals = raw_df[scol].astype(str).str.strip()
@@ -5621,7 +6303,7 @@ class PhenotyperPanelWidget(QWidget):
 
         if not marker_pairs:
             self.lbl_cluster_status.setText("Please select at least one marker for clustering.")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         display_markers = [m for m, _ in marker_pairs]
@@ -5631,7 +6313,7 @@ class PhenotyperPanelWidget(QWidget):
         n_subset = int(mask_cells.sum())
         if n_subset < 2:
             self.lbl_cluster_status.setText(f"Insufficient cells ({n_subset}) in {scope_desc}.")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         method = self.combo_cluster_method.currentText()
@@ -5648,7 +6330,7 @@ class PhenotyperPanelWidget(QWidget):
             f"Clustering {n_subset:,} cells across {scope_desc} "
             f"using {len(display_markers)} markers with {method}..."
         )
-        self.lbl_cluster_status.setStyleSheet("color: #44AAFF; font-size: 11px;")
+        self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_INFO}; font-size: 11px;")
         iris_log(
             "IRIS-Phenotyper",
             "Clustering",
@@ -5657,131 +6339,114 @@ class PhenotyperPanelWidget(QWidget):
 
         def _compute():
             t0 = time.perf_counter()
+            from iris_phenotyper.clustering import (
+                run_leiden,
+                run_minibatch_kmeans,
+                run_phenograph,
+            )
+
             X = arcsinh_transform(sub_df.fillna(0).to_numpy())
             fallback_msg = None
 
             if "Leiden" in method:
                 try:
-                    import anndata as ad
-                    import scanpy as sc
-
-                    adata = ad.AnnData(X=X)
-                    sc.pp.neighbors(adata, n_neighbors=min(knn, max(2, len(X) - 1)))
-                    try:
-                        sc.tl.leiden(
-                            adata,
-                            resolution=res,
-                            flavor="igraph",
-                            n_iterations=2,
-                            directed=False,
-                        )
-                    except (TypeError, ValueError, Exception):
-                        sc.tl.leiden(adata, resolution=res)
-                    labels = adata.obs["leiden"].astype(int).to_numpy()
-                except Exception as sc_err:
-                    from sklearn.cluster import MiniBatchKMeans
-
-                    k_est = max(2, min(int(round(res * 10)), 30, len(X)))
-                    model = MiniBatchKMeans(
-                        n_clusters=k_est,
+                    labels = run_leiden(
+                        X,
+                        n_neighbors=min(knn, max(2, len(X) - 1)),
+                        resolution=float(res),
                         random_state=42,
-                        batch_size=min(1024, len(X)),
                     )
-                    labels = model.fit_predict(X)
+                except Exception as sc_err:
+                    k_est = max(2, min(int(round(res * 10)), 30, len(X)))
+                    labels = run_minibatch_kmeans(
+                        X,
+                        n_clusters=k_est,
+                        batch_size=min(1024, len(X)),
+                        random_state=42,
+                    )
                     fallback_msg = (
-                        f"Leiden fallback (Scanpy unavailable: {str(sc_err)[:30]}). "
-                        f"Fitted k={k_est}."
+                        f"Leiden fallback ({str(sc_err)[:30]}). Fitted k={k_est}."
                     )
 
             elif "PhenoGraph" in method:
                 try:
-                    import phenograph
-
-                    communities, _graph, _q = phenograph.cluster(
+                    labels = run_phenograph(
                         X,
                         k=min(k_val, max(2, len(X) - 1)),
                         min_cluster_size=min_size,
-                    )
-                    labels = np.asarray(communities)
-                except ImportError:
-                    try:
-                        import anndata as ad
-                        import scanpy as sc
-
-                        adata = ad.AnnData(X=X)
-                        sc.pp.neighbors(adata, n_neighbors=min(k_val, max(2, len(X) - 1)))
-                        try:
-                            sc.tl.leiden(
-                                adata,
-                                resolution=1.0,
-                                flavor="igraph",
-                                n_iterations=2,
-                                directed=False,
-                            )
-                        except (TypeError, ValueError, Exception):
-                            sc.tl.leiden(adata, resolution=1.0)
-                        labels = adata.obs["leiden"].astype(int).to_numpy()
-                        fallback_msg = (
-                            "PhenoGraph fallback (pkg not installed). Used graph Leiden."
-                        )
-                    except Exception:
-                        from sklearn.cluster import MiniBatchKMeans
-
-                        model = MiniBatchKMeans(
-                            n_clusters=min(8, len(X)),
-                            random_state=42,
-                            batch_size=min(1024, len(X)),
-                        )
-                        labels = model.fit_predict(X)
-                except Exception:
-                    from sklearn.cluster import MiniBatchKMeans
-
-                    model = MiniBatchKMeans(
-                        n_clusters=min(8, len(X)),
+                        resolution=1.0,
                         random_state=42,
-                        batch_size=min(1024, len(X)),
                     )
-                    labels = model.fit_predict(X)
+                except Exception as pg_err:
+                    labels = run_minibatch_kmeans(
+                        X,
+                        n_clusters=min(8, len(X)),
+                        batch_size=min(1024, len(X)),
+                        random_state=42,
+                    )
+                    fallback_msg = f"PhenoGraph fallback ({str(pg_err)[:30]})."
 
             else:  # KMeans
-                from sklearn.cluster import MiniBatchKMeans
-
-                batch_val = min(kmeans_batch, len(X))
-                model = MiniBatchKMeans(
+                labels = run_minibatch_kmeans(
+                    X,
                     n_clusters=min(kmeans_k, len(X)),
-                    batch_size=batch_val,
+                    batch_size=min(kmeans_batch, len(X)),
                     random_state=42,
                 )
-                labels = model.fit_predict(X)
 
+            labels_arr = np.asarray(labels, dtype=np.int32)
+            norm_labels = np.where(labels_arr >= 0, labels_arr, -1)
             formatted_labels = [
-                f"Cluster {c}" if c >= 0 else "Noise / Outlier" for c in labels
+                f"Cluster {int(c)}" if c >= 0 else "Noise / Outlier" for c in norm_labels
             ]
 
-            sub_renamed = sub_df.copy()
-            sub_renamed.columns = display_markers
-            m_means = sub_renamed.mean()
-            m_stds = sub_renamed.std().replace(0, 1.0) + 1e-6
-            z_df = (sub_renamed - m_means) / m_stds
+            raw_mat = sub_df.to_numpy(dtype=np.float64, copy=False)
+            n_rows_sub, n_cols_sub = raw_mat.shape
+            ddof = 1 if n_rows_sub > 1 else 0
+            if np.isnan(raw_mat).any():
+                m_means = np.nanmean(raw_mat, axis=0)
+                m_means = np.where(np.isfinite(m_means), m_means, 0.0)
+                m_stds = np.nanstd(raw_mat, axis=0, ddof=ddof)
+                m_stds = np.where(np.isfinite(m_stds) & (m_stds != 0.0), m_stds, 1.0) + 1e-6
+            else:
+                m_means = raw_mat.mean(axis=0)
+                m_stds = raw_mat.std(axis=0, ddof=ddof)
+                m_stds = np.where(m_stds == 0.0, 1.0, m_stds) + 1e-6
+            z_mat = (raw_mat - m_means) / m_stds
 
-            unique_c = sorted(
-                [str(x) for x in np.unique(formatted_labels) if str(x) != "Noise / Outlier"],
-                key=lambda s: (
-                    (0, int(re.search(r"\d+", s).group()))
-                    if re.search(r"\d+", s)
-                    else (1, s)
-                ),
-            )
-            if "Noise / Outlier" in formatted_labels:
-                unique_c.append("Noise / Outlier")
+            uniq_codes, inv_idx = np.unique(norm_labels, return_inverse=True)
+            code_counts = np.bincount(inv_idx, minlength=len(uniq_codes))
+            n_groups = len(uniq_codes)
+            group_means = np.empty((n_groups, n_cols_sub), dtype=np.float64)
+            has_nan_z = bool(np.isnan(z_mat).any())
+            for j in range(n_cols_sub):
+                col_z = z_mat[:, j]
+                if has_nan_z:
+                    valid = np.isfinite(col_z)
+                    sums = np.bincount(
+                        inv_idx[valid], weights=col_z[valid], minlength=n_groups
+                    )
+                    cnts = np.bincount(inv_idx[valid], minlength=n_groups)
+                    group_means[:, j] = np.where(cnts > 0, sums / np.maximum(cnts, 1), np.nan)
+                else:
+                    sums = np.bincount(inv_idx, weights=col_z, minlength=n_groups)
+                    group_means[:, j] = sums / np.maximum(code_counts, 1)
 
-            profiles = {}
-            label_arr = np.array(formatted_labels)
-            for c in unique_c:
-                c_mask = label_arr == c
-                c_cnt = int(c_mask.sum())
-                c_pct = (c_cnt / len(formatted_labels)) * 100.0
-                c_mean_z = z_df[c_mask].mean()
+            code_to_row = {int(code): g_idx for g_idx, code in enumerate(uniq_codes)}
+            ordered_codes = sorted([int(c) for c in uniq_codes if c >= 0])
+            if -1 in code_to_row:
+                ordered_codes.append(-1)
+
+            unique_c: List[str] = []
+            profiles: Dict[str, Dict[str, Any]] = {}
+            total_cells = len(norm_labels)
+            for code in ordered_codes:
+                c_name = f"Cluster {code}" if code >= 0 else "Noise / Outlier"
+                unique_c.append(c_name)
+                g_row = code_to_row[code]
+                c_cnt = int(code_counts[g_row])
+                c_pct = (c_cnt / total_cells) * 100.0
+                c_mean_z = pd.Series(group_means[g_row], index=display_markers)
                 top_z = c_mean_z.sort_values(ascending=False).head(4)
                 pos_markers = [m for m, val in top_z.items() if val > 0.35]
                 if not pos_markers:
@@ -5790,8 +6455,8 @@ class PhenotyperPanelWidget(QWidget):
                     [f"{m}+ (z={c_mean_z[m]:+.1f})" for m in pos_markers[:3]]
                 )
                 short_names = [f"{m}+" for m in pos_markers[:2]]
-                profiles[c] = {
-                    "name": c,
+                profiles[c_name] = {
+                    "name": c_name,
                     "count": c_cnt,
                     "pct": c_pct,
                     "profile_desc": profile_desc,
@@ -5799,7 +6464,7 @@ class PhenotyperPanelWidget(QWidget):
                     "suggested_label": (
                         f"{' '.join(short_names)} Population"
                         if short_names
-                        else f"{c} Population"
+                        else f"{c_name} Population"
                     ),
                     "top_z": c_mean_z.to_dict(),
                 }
@@ -5866,7 +6531,7 @@ class PhenotyperPanelWidget(QWidget):
                         f"across {scope_desc} ({n_subset:,} cells)."
                     )
                 self.lbl_cluster_status.setStyleSheet(
-                    "color: #66BB6A; font-weight: bold; font-size: 11px;"
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
                 )
                 iris_log(
                     "IRIS-Phenotyper",
@@ -5894,7 +6559,7 @@ class PhenotyperPanelWidget(QWidget):
         def _on_error(exc: Exception):
             self.btn_run_cluster.setEnabled(True)
             self.lbl_cluster_status.setText(f"Clustering failed: {str(exc)[:45]}")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             iris_log("IRIS-Phenotyper", "Clustering", f"Execution error: {exc}", level="ERROR")
 
         self._dispatch_heavy_task(
@@ -5909,12 +6574,12 @@ class PhenotyperPanelWidget(QWidget):
         raw_df = self.manual_gating.get_active_dataframe() if hasattr(self, 'manual_gating') else None
         if raw_df is None or raw_df.empty:
             self.lbl_cluster_status.setText("No active cell dataframe available.")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         if 'Cluster' not in raw_df.columns:
             self.lbl_cluster_status.setText("Run clustering first to generate cluster phenotypes.")
-            self.lbl_cluster_status.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         # Use the specific markers selected for clustering
@@ -5961,18 +6626,18 @@ class PhenotyperPanelWidget(QWidget):
         selected_items = self.list_clusters.selectedItems()
         if not selected_items:
             self.lbl_cluster_assign_feedback.setText("Select one or more clusters first.")
-            self.lbl_cluster_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_assign_feedback.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
         label_name = self.txt_cluster_pheno.text().strip() or self.txt_cluster_pheno.placeholderText().strip()
         if not label_name:
             self.lbl_cluster_assign_feedback.setText("Enter a phenotype label name.")
-            self.lbl_cluster_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_assign_feedback.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         raw_df = self.manual_gating.get_active_dataframe() if hasattr(self, 'manual_gating') else None
         if raw_df is None or 'Cluster' not in raw_df.columns:
             self.lbl_cluster_assign_feedback.setText("Run clustering before assigning.")
-            self.lbl_cluster_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_assign_feedback.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         c_targets = [str(item.data(Qt.UserRole)).strip() for item in selected_items]
@@ -5993,7 +6658,7 @@ class PhenotyperPanelWidget(QWidget):
         cnt = int(mask.sum())
         if cnt == 0:
             self.lbl_cluster_assign_feedback.setText("No cells matched selected cluster(s).")
-            self.lbl_cluster_assign_feedback.setStyleSheet("color: #E57373; font-size: 11px;")
+            self.lbl_cluster_assign_feedback.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
         target_col = "CellType"
@@ -6024,7 +6689,9 @@ class PhenotyperPanelWidget(QWidget):
             f"Assigned {cnt:,} cells from {c_targets} -> '{label_name}' ({target_col}).",
         )
         self.lbl_cluster_assign_feedback.setText(f"Assigned {cnt:,} cells from {c_targets} to '{label_name}'.")
-        self.lbl_cluster_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+        self.lbl_cluster_assign_feedback.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+        )
 
     def _on_phenotype_assigned_from_heatmap(self, cluster_names: List[str], label_name: str):
         raw_df = self.manual_gating.get_active_dataframe() if hasattr(self, 'manual_gating') else None
@@ -6074,7 +6741,9 @@ class PhenotyperPanelWidget(QWidget):
             f"Assigned {cnt:,} cells from heatmap {cluster_names} -> '{label_name}' ({target_col}).",
         )
         self.lbl_cluster_assign_feedback.setText(f"Assigned {cnt:,} cells from {cluster_names} to '{label_name}'.")
-        self.lbl_cluster_assign_feedback.setStyleSheet("color: #66BB6A; font-weight: bold; font-size: 11px;")
+        self.lbl_cluster_assign_feedback.setStyleSheet(
+            f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+        )
 
     def _switch_sub_panel(self, idx: int):
         self.stack.setCurrentIndex(idx)
@@ -6098,25 +6767,7 @@ class PhenotyperPanelWidget(QWidget):
             btn.blockSignals(True)
             btn.setChecked(i == active_idx)
             btn.blockSignals(False)
-            if i == active_idx:
-                btn.setStyleSheet(
-                    """
-                    QPushButton {
-                        background-color: #3A6A9A; color: white; font-weight: bold;
-                        border: 1px solid #5A8FCA; border-radius: 4px; padding: 5px; font-size: 11px;
-                    }
-                    """
-                )
-            else:
-                btn.setStyleSheet(
-                    """
-                    QPushButton {
-                        background-color: #262930; color: #AAA; font-weight: bold;
-                        border: 1px solid #444; border-radius: 4px; padding: 5px; font-size: 11px;
-                    }
-                    QPushButton:hover { background-color: #2D3748; color: #FFF; }
-                    """
-                )
+            btn.setStyleSheet(segmented_nav_button_style(i == active_idx))
 
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Update physical scale (µm/px) and rescale STELLAR spatial distance threshold."""
@@ -6151,6 +6802,16 @@ class PhenotyperPanelWidget(QWidget):
         self._scale_calibrated = is_cal
 
     def set_data(self, df: Optional[pd.DataFrame] = None, markers: Optional[List[str]] = None):
+        """Update child phenotyping sub-panels and scope controls for new cell data.
+
+        Args:
+            df: Optional single-cell feature DataFrame.
+            markers: Optional ordered marker channel names.
+        """
+        if getattr(self, "_propagating_columns", False) or (
+            hasattr(self, "manual_gating") and getattr(self.manual_gating, "_updating_canvas", False)
+        ):
+            return
         if hasattr(self, "manual_gating"):
             self.manual_gating.set_data(df, markers)
         self.sync_sample_scope(df)
@@ -6172,12 +6833,18 @@ class PhenotyperPanelWidget(QWidget):
             and self.ensemble_studio_dialog.isVisible()
         ):
             try:
-                self.ensemble_studio_dialog.refresh_from_iris(raw_df)
+                _, scoped_ensemble_df, _, _ = self._resolve_scoped_rows_and_df(raw_df)
+                self.ensemble_studio_dialog.refresh_from_iris(scoped_ensemble_df)
             except Exception:
                 pass
         self._refresh_hitl_dock_summary_from_df(raw_df)
 
     def closeEvent(self, event) -> None:
+        """Close child diagnostics and studio windows and tear down canvas patch grids.
+
+        Args:
+            event: Qt close event instance.
+        """
         if getattr(self, "ensemble_studio_dialog", None) is not None:
             dlg = self.ensemble_studio_dialog
             try:

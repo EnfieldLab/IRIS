@@ -51,6 +51,19 @@ from iris_common.widgets.theme import (
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     BUTTON_STUDIO,
+    COLOR_CARD_BG,
+    COLOR_CARD_BORDER,
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_PRIMARY_HOVER,
+    COLOR_STUDIO,
+    COLOR_STUDIO_BORDER,
+    COLOR_TEXT_HEADER,
+    COLOR_WARNING,
+    COLOR_WELL_BG,
+    CONFIDENCE_HIGH_COLOR,
     DEFAULT_CELLTYPE_PALETTE,
     DEFAULT_MARKER_COLORS,
     POPOUT_BUTTON_STYLE,
@@ -262,17 +275,29 @@ def resolve_patch_mask_and_target_id(
     cy = min(max(py - pr0, 0), sub_mask.shape[0] - 1)
     cx = min(max(px - pc0, 0), sub_mask.shape[1] - 1)
 
+    center_id = int(sub_mask[cy, cx])
     target_id = -1
     if target_cell_id is not None:
         try:
             cand_id = int(target_cell_id)
         except (TypeError, ValueError):
             cand_id = -1
-        if cand_id > 0 and np.any(sub_mask == cand_id):
-            target_id = cand_id
+        if cand_id > 0:
+            cand_ys, cand_xs = np.nonzero(sub_mask == cand_id)
+            if cand_ys.size > 0:
+                if center_id <= 0 or center_id == cand_id:
+                    target_id = cand_id
+                else:
+                    snap_limit = max(float(max_snap_px), 6.0)
+                    min_dist2 = float(
+                        np.min(
+                            (cand_ys.astype(np.float64) - float(cy)) ** 2
+                            + (cand_xs.astype(np.float64) - float(cx)) ** 2
+                        )
+                    )
+                    target_id = cand_id if min_dist2 <= snap_limit ** 2 + 1e-9 else center_id
 
     if target_id <= 0:
-        center_id = int(sub_mask[cy, cx])
         if center_id > 0:
             target_id = center_id
         elif float(max_snap_px) > 0.0:
@@ -415,32 +440,26 @@ def render_composite_patch(
 ) -> np.ndarray:
     """Render a multi-channel composite RGB patch centered at ``(pos_x, pos_y)`` with contours.
 
-    Parameters
-    ----------
-    img_chw : np.ndarray
-        Input image array in ``(C, H, W)``, ``(H, W, C)``, or ``(H, W)`` layout.
-    mask_hw : Optional[np.ndarray]
-        Optional 2D segmentation label mask ``(H, W)``.
-    ch_names : Sequence[str]
-        Ordered channel names corresponding to the channel axis.
-    pos_x, pos_y : float
-        Center cell coordinates in image pixel space.
-    target_cell_id : Optional[int]
-        Mask ID for the target cell; falls back to the mask label at ``(pos_y, pos_x)``.
-    radius : int
-        Half-width of the square patch around ``(pos_x, pos_y)``.
-    active_channels : Optional[Sequence[Union[int, str]]]
-        Channel names or indices to composite (defaults to first 4 channels).
-    local_contrast : bool
-        Apply per-patch 1st-99.5th percentile contrast stretching.
-    contour_thickness : float
-        Contour width control (`0.0` disables contours; `> 1.2` dilates target contour ring).
-    target_contour_color, neighbor_contour_color : Tuple[float, float, float]
-        Normalized RGB colors in `[0, 1]` for target and neighboring cell contours.
-    channel_colors : Optional[Dict[str, Tuple[float, float, float]]]
-        Optional per-channel RGB color overrides keyed by channel name.
-    return_uint8 : bool
-        When True, return ``uint8`` in `[0, 255]`; otherwise ``float32`` in `[0, 1]`.
+    Args:
+        img_chw: Input image array in ``(C, H, W)``, ``(H, W, C)``, or ``(H, W)`` layout.
+        mask_hw: Optional 2D segmentation label mask ``(H, W)``.
+        ch_names: Ordered channel names corresponding to the channel axis.
+        pos_x: Center cell X coordinate in image pixel space.
+        pos_y: Center cell Y coordinate in image pixel space.
+        target_cell_id: Mask ID for the target cell; falls back to the mask label at ``(pos_y, pos_x)``.
+        radius: Half-width of the square patch around ``(pos_x, pos_y)``.
+        active_channels: Channel names or indices to composite (defaults to first 4 channels).
+        local_contrast: Whether to apply per-patch 1st-99.5th percentile contrast stretching.
+        state: Optional IRIS viewer state providing per-channel colors and contrast settings.
+        contour_thickness: Contour width control (``0.0`` disables contours; ``> 1.2`` dilates target ring).
+        target_contour_color: Normalized RGB color in ``[0, 1]`` for target cell contour.
+        neighbor_contour_color: Normalized RGB color in ``[0, 1]`` for neighboring cell contours.
+        channel_colors: Optional per-channel RGB color overrides keyed by channel name.
+        contrast_limits: Optional per-channel ``(vmin, vmax)`` intensity bounds keyed by name or index.
+        return_uint8: When True, return ``uint8`` in ``[0, 255]``; otherwise ``float32`` in ``[0, 1]``.
+
+    Returns:
+        Composited RGB patch array in ``(H, W, 3)`` layout.
     """
     mask_2d = _coerce_mask_2d(mask_hw)
     img = _coerce_patch_image_chw(img_chw, mask_2d)
@@ -631,9 +650,9 @@ def draw_quantitative_profile_figure(
     Supports both single-cell records (``pd.Series`` / ``dict``) and micro-cluster
     subsets (``pd.DataFrame``, rendered as mean +/- SD error bars).
     """
-    bg = "#14161d" if is_dark else "#FFFFFF"
-    fg = "#E0E0E0" if is_dark else "#111111"
-    sub_fg = "#9AA4B2" if is_dark else "#444444"
+    bg = COLOR_WELL_BG if is_dark else "#FFFFFF"
+    fg = COLOR_TEXT_HEADER if is_dark else "#111111"
+    sub_fg = COLOR_MUTED if is_dark else "#444444"
     err_color = "#CFD8DC" if is_dark else "#333333"
     fig.clear()
     fig.patch.set_facecolor(bg)
@@ -653,7 +672,7 @@ def draw_quantitative_profile_figure(
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
-            sp.set_color("#3c4352" if is_dark else "#CCCCCC")
+            sp.set_color(COLOR_CARD_BORDER if is_dark else "#CCCCCC")
         return
 
     is_cluster = isinstance(data, pd.DataFrame)
@@ -725,13 +744,13 @@ def draw_quantitative_profile_figure(
         if prior_lookup is not None:
             p_entry = _prior_state_key(prior_lookup.get(m, np.nan))
             if p_entry == "express":
-                bar_colors.append("#2196F3")
+                bar_colors.append(COLOR_PRIMARY_HOVER)
             elif p_entry == "exclude":
-                bar_colors.append("#EF5350")
+                bar_colors.append(COLOR_DANGER)
             else:
-                bar_colors.append("#78909C")
+                bar_colors.append(COLOR_MUTED)
         else:
-            bar_colors.append("#42A5F5")
+            bar_colors.append(COLOR_INFO)
 
     x_pos = np.arange(len(marker_list))
     if marker_list:
@@ -755,7 +774,7 @@ def draw_quantitative_profile_figure(
                     tv,
                     idx - 0.36,
                     idx + 0.36,
-                    colors="#00E5FF",
+                    colors=COLOR_INFO,
                     linestyles="--",
                     linewidth=1.6,
                     label="Pos Threshold (tau_z)" if not tau_plotted else None,
@@ -766,7 +785,7 @@ def draw_quantitative_profile_figure(
                     ev,
                     idx - 0.36,
                     idx + 0.36,
-                    colors="#FFB300",
+                    colors=COLOR_WARNING,
                     linestyles=":",
                     linewidth=1.6,
                     label="Excl Anchor (excl_z)" if not excl_plotted else None,
@@ -779,9 +798,9 @@ def draw_quantitative_profile_figure(
         if prior_lookup is not None:
             legend_handles.extend(
                 [
-                    Patch(facecolor="#2196F3", label="Prior: 1 (Pos)"),
-                    Patch(facecolor="#EF5350", label="Prior: 0 (Neg)"),
-                    Patch(facecolor="#78909C", label="Prior: Ignore"),
+                    Patch(facecolor=COLOR_PRIMARY_HOVER, label="Prior: 1 (Pos)"),
+                    Patch(facecolor=COLOR_DANGER, label="Prior: 0 (Neg)"),
+                    Patch(facecolor=COLOR_MUTED, label="Prior: Ignore"),
                 ]
             )
         if legend_handles or tau_plotted or excl_plotted:
@@ -818,7 +837,7 @@ def draw_quantitative_profile_figure(
     for sp in ("top", "right"):
         ax_m.spines[sp].set_visible(False)
     for sp in ("left", "bottom"):
-        ax_m.spines[sp].set_color("#4A5162" if is_dark else "#222222")
+        ax_m.spines[sp].set_color(COLOR_CARD_BORDER if is_dark else "#222222")
 
     # Panel (b): Ensemble probabilities or model vote breakdown
     plotted_b = False
@@ -835,7 +854,7 @@ def draw_quantitative_profile_figure(
             disp_probs = [float(mean_p[i]) * 100.0 for i in order][::-1]
             disp_sds = [float(sd_p[i]) * 100.0 for i in order][::-1]
             cls_colors = [
-                "#42A5F5" if i == 0 else ("#FFA726" if i == 1 else "#607D8B")
+                COLOR_INFO if i == 0 else (COLOR_WARNING if i == 1 else COLOR_MUTED)
                 for i in range(len(order))
             ][::-1]
             y_pos = np.arange(len(disp_classes))
@@ -863,11 +882,11 @@ def draw_quantitative_profile_figure(
             cls_colors = []
             for cname in disp_classes:
                 if cname == cand:
-                    cls_colors.append("#42A5F5")
+                    cls_colors.append(COLOR_INFO)
                 elif len(order) > 1 and cname == class_names[int(order[1])]:
-                    cls_colors.append("#FFA726")
+                    cls_colors.append(COLOR_WARNING)
                 else:
-                    cls_colors.append("#607D8B")
+                    cls_colors.append(COLOR_MUTED)
             y_pos = np.arange(len(disp_classes))
             ax_p.barh(y_pos, disp_probs, color=cls_colors, height=0.64, alpha=0.92)
             for y_i, p_val in enumerate(disp_probs):
@@ -933,7 +952,7 @@ def draw_quantitative_profile_figure(
                 xerr=(disp_err if has_err else None),
                 capsize=(3 if has_err else 0),
                 error_kw={"elinewidth": 1.1, "ecolor": err_color, "alpha": 0.85},
-                color="#42A5F5",
+                color=COLOR_INFO,
                 height=0.64,
                 alpha=0.92,
             )
@@ -964,7 +983,10 @@ def draw_quantitative_profile_figure(
                 disp_lbls = [k for k, _ in sorted_votes]
                 disp_vals = [100.0 * v / total_votes for _, v in sorted_votes]
                 y_pos = np.arange(len(disp_lbls))
-                colors_v = ["#42A5F5" if i == len(disp_lbls) - 1 else "#607D8B" for i in range(len(disp_lbls))]
+                colors_v = [
+                    COLOR_INFO if i == len(disp_lbls) - 1 else COLOR_MUTED
+                    for i in range(len(disp_lbls))
+                ]
                 ax_p.barh(y_pos, disp_vals, color=colors_v, height=0.64, alpha=0.92)
                 for y_i, p_val in enumerate(disp_vals):
                     ax_p.text(min(p_val + 1.5, 98.0), y_i, f"{p_val:.1f}%", va="center", ha="left", color=fg, fontsize=8)
@@ -1013,7 +1035,7 @@ def draw_quantitative_profile_figure(
     for sp in ("top", "right"):
         ax_p.spines[sp].set_visible(False)
     for sp in ("left", "bottom"):
-        ax_p.spines[sp].set_color("#4A5162" if is_dark else "#222222")
+        ax_p.spines[sp].set_color(COLOR_CARD_BORDER if is_dark else "#222222")
 
     if title:
         fig.suptitle(title, color=fg, fontsize=10.5, fontweight="bold", y=0.98)
@@ -1052,7 +1074,7 @@ class QuantitativeProfileWidget(QWidget):
         root.addLayout(top_bar)
 
         self.fig = Figure(figsize=(6.4, 4.2), dpi=100)
-        self.fig.patch.set_facecolor("#14161d")
+        self.fig.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.fig)
         self.canvas.setMinimumHeight(230)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1061,27 +1083,31 @@ class QuantitativeProfileWidget(QWidget):
         if NavigationToolbar is not None:
             self.toolbar = NavigationToolbar(self.canvas, self)
             self.toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
+                f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "
                 "QToolButton { background-color: transparent; border: none; padding: 2px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
+                f"QToolButton:hover {{ background-color: {COLOR_PRIMARY}; border: 1px solid {COLOR_STUDIO_BORDER}; }}"
             )
             root.addWidget(self.toolbar)
         root.addWidget(self.canvas, 1)
 
     def clear(self, message: str = "Select a cell or micro-cluster to inspect marker & vote profile.") -> None:
-        """Reset plot canvas to a dark informational placeholder."""
+        """Reset plot canvas to a dark informational placeholder.
+
+        Args:
+            message: Placeholder text displayed centered inside the cleared axes.
+        """
         self._last_args = None
         self.btn_figure_studio.setEnabled(False)
         self.lbl_profile_title.setText("Quantitative Marker & Vote Profile")
         self.fig.clear()
         ax = self.fig.add_subplot(111)
-        ax.set_facecolor("#14161d")
-        ax.text(0.5, 0.5, message, color="#9AA4B2", ha="center", va="center", fontsize=10.5, wrap=True)
+        ax.set_facecolor(COLOR_WELL_BG)
+        ax.text(0.5, 0.5, message, color=COLOR_MUTED, ha="center", va="center", fontsize=10.5, wrap=True)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
-            sp.set_color("#3c4352")
+            sp.set_color(COLOR_CARD_BORDER)
         self.canvas.draw_idle()
 
     def update_profile(
@@ -1675,8 +1701,8 @@ class SingleCellEvidenceWidget(QWidget):
         self.telemetry_frame = QFrame()
         self.telemetry_frame.setObjectName("hitlTelemetryCard")
         self.telemetry_frame.setStyleSheet(
-            "QFrame#hitlTelemetryCard { background-color: #171a21; "
-            "border: 1px solid #3c4352; border-radius: 6px; padding: 6px; }"
+            f"QFrame#hitlTelemetryCard {{ background-color: {COLOR_WELL_BG}; "
+            f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 6px; padding: 6px; }}"
         )
         t_lyt = QVBoxLayout(self.telemetry_frame)
         t_lyt.setContentsMargins(8, 6, 8, 6)
@@ -1684,7 +1710,8 @@ class SingleCellEvidenceWidget(QWidget):
 
         self.lbl_telem_primary = QLabel("No cell selected.")
         self.lbl_telem_primary.setStyleSheet(
-            "color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent;"
+            f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold; "
+            "background-color: transparent;"
         )
         self.lbl_telem_primary.setWordWrap(True)
         t_lyt.addWidget(self.lbl_telem_primary)
@@ -1693,14 +1720,15 @@ class SingleCellEvidenceWidget(QWidget):
             "Select a flagged cell from the triage queue to inspect multi-modal evidence."
         )
         self.lbl_telem_secondary.setStyleSheet(
-            "color: #9AA4B2; font-size: 11px; background-color: transparent;"
+            f"color: {COLOR_MUTED}; font-size: 11px; background-color: transparent;"
         )
         self.lbl_telem_secondary.setWordWrap(True)
         t_lyt.addWidget(self.lbl_telem_secondary)
 
         self.lbl_telem_conflicts = QLabel("")
         self.lbl_telem_conflicts.setStyleSheet(
-            "color: #EF9A9A; font-size: 11px; font-weight: bold; background-color: transparent;"
+            f"color: {COLOR_DANGER}; font-size: 11px; font-weight: bold; "
+            "background-color: transparent;"
         )
         self.lbl_telem_conflicts.setWordWrap(True)
         self.lbl_telem_conflicts.setVisible(False)
@@ -1768,7 +1796,7 @@ class SingleCellEvidenceWidget(QWidget):
         crop_lyt.addWidget(pills_scroll)
 
         self.fig_crop = Figure(figsize=(5.2, 2.8), dpi=100)
-        self.fig_crop.patch.set_facecolor("#14161d")
+        self.fig_crop.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas_crop = FigureCanvas(self.fig_crop)
         self.canvas_crop.setMinimumHeight(170)
         self.canvas_crop.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1797,13 +1825,18 @@ class SingleCellEvidenceWidget(QWidget):
         root.addWidget(splitter, 1)
 
     def set_canvas_jump_status(self, msg: str, ok: bool = True) -> None:
-        """Display non-blocking status feedback for IRIS canvas jump actions."""
+        """Display non-blocking status feedback for IRIS canvas jump actions.
+
+        Args:
+            msg: Status text to show; clears banner when empty.
+            ok: Whether the feedback indicates success rather than failure.
+        """
         cleaned = str(msg or "").strip()
         if not cleaned:
             self.lbl_canvas_jump_status.clear()
             self.lbl_canvas_jump_status.setVisible(False)
             return
-        color = "#81C784" if ok else "#EF9A9A"
+        color = CONFIDENCE_HIGH_COLOR if ok else COLOR_DANGER
         self.lbl_canvas_jump_status.setStyleSheet(
             f"color: {color}; font-size: 11px; font-weight: bold; background-color: transparent;"
         )
@@ -1814,12 +1847,12 @@ class SingleCellEvidenceWidget(QWidget):
     def _draw_canvas_message(fig: Figure, canvas: FigureCanvas, message: str) -> None:
         fig.clear()
         ax = fig.add_subplot(111)
-        ax.set_facecolor("#14161d")
+        ax.set_facecolor(COLOR_WELL_BG)
         ax.text(
             0.5,
             0.5,
             message,
-            color="#9AA4B2",
+            color=COLOR_MUTED,
             ha="center",
             va="center",
             fontsize=10.5,
@@ -1828,7 +1861,7 @@ class SingleCellEvidenceWidget(QWidget):
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
-            sp.set_color("#3c4352")
+            sp.set_color(COLOR_CARD_BORDER)
         canvas.draw_idle()
 
     def clear(self, message: str = "Select a cell from the triage queue to inspect.") -> None:
@@ -1880,10 +1913,10 @@ class SingleCellEvidenceWidget(QWidget):
             pill.setChecked(idx in active_set)
             pill.setMinimumHeight(24)
             pill.setStyleSheet(
-                f"QPushButton {{ background-color: #232832; color: #E0E0E0; "
-                f"border: 1px solid #3c4352; border-left: 4px solid {hex_c}; "
+                f"QPushButton {{ background-color: {COLOR_CARD_BG}; color: {COLOR_TEXT_HEADER}; "
+                f"border: 1px solid {COLOR_CARD_BORDER}; border-left: 4px solid {hex_c}; "
                 "border-radius: 4px; padding: 2px 8px; font-size: 11px; } "
-                f"QPushButton:checked {{ background-color: #2D3D52; color: #FFFFFF; "
+                f"QPushButton:checked {{ background-color: {COLOR_STUDIO}; color: #FFFFFF; "
                 f"border: 1px solid {hex_c}; border-left: 4px solid {hex_c}; }}"
             )
             pill.toggled.connect(self._on_channel_pill_toggled)
@@ -2084,7 +2117,7 @@ class SingleCellEvidenceWidget(QWidget):
 
         self.fig_crop.clear()
         ax = self.fig_crop.add_subplot(111)
-        ax.set_facecolor("#14161d")
+        ax.set_facecolor(COLOR_WELL_BG)
         ax.imshow(rgb, origin="upper", interpolation="nearest")
 
         target_polylines, neighbor_polylines = extract_patch_contour_polylines(
@@ -2137,13 +2170,13 @@ class SingleCellEvidenceWidget(QWidget):
 
         ax.set_xlim(-0.5, (pc1 - pc0) - 0.5)
         ax.set_ylim((pr1 - pr0) - 0.5, -0.5)
-        ax.tick_params(colors="#CCCCCC", labelsize=7)
+        ax.tick_params(colors=COLOR_MUTED, labelsize=7)
         for sp in ax.spines.values():
-            sp.set_color("#4A5162")
+            sp.set_color(COLOR_CARD_BORDER)
         ax.set_title(
             f"{self.current_sample} | cell_id={self.current_cell_id} "
             f"(X={self.current_pos_x:.1f}, Y={self.current_pos_y:.1f})",
-            color="#E0E0E0",
+            color=COLOR_TEXT_HEADER,
             fontsize=9.5,
             fontweight="bold",
         )

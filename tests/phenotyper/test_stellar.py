@@ -1,6 +1,5 @@
 """
 Unit and Integration Tests for IRIS STELLAR Phenotyper
-====================================================
 Covers spatial graph construction, PyG numerical equivalence, supervised +
 unsupervised training, cross-region label transfer, novel cell-type discovery,
 and ``PhenotyperMethodBase`` / ``PhenotypingPredictionResult`` compliance.

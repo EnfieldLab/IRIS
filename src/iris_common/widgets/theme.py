@@ -1,9 +1,8 @@
-"""
-IRIS Common Shared Themes & Publication Presets
-===============================================
-Consistent dark UI tokens matching the Control panel reference geometry,
-independent window configuration helpers, and Matplotlib rcParams presets
-shared across IRIS widgets.
+"""IRIS shared dark Qt themes, color tokens, and Matplotlib publication presets.
+
+- ``SHARED_DARK_THEME`` / ``DIALOG_DARK_THEME``: unified Control-geometry dark QSS palettes
+- ``PUBLICATION_RC_PRESETS``: Matplotlib rcParams presets for dark and white journal themes
+- ``configure_independent_window`` / ``configure_tab_widget`` / ``create_section_card``: Qt window and card helpers
 """
 from __future__ import annotations
 
@@ -292,6 +291,7 @@ COLOR_CTA_HOVER = "#40916C"
 COLOR_DANGER = "#CC4444"
 COLOR_DANGER_BASE = "#8B3A3A"
 COLOR_SUCCESS = "#2D6A4F"
+COLOR_INFO = "#44AAFF"
 COLOR_WARNING = "#CCAA44"
 COLOR_MUTED = "#9AA4B2"
 COLOR_CARD_BG = "#232832"
@@ -498,7 +498,7 @@ PUBLICATION_RC_PRESETS: Dict[str, Dict[str, Any]] = {
         "axes.spines.top": True,
         "axes.spines.right": True,
         "font.family": "sans-serif",
-        "font.sans-serif": ["Helvetica", "Arial", "DejaVu Sans"],
+        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
         "font.size": 8,
         "axes.labelsize": 8,
         "axes.titlesize": 9,
@@ -529,6 +529,26 @@ PUBLICATION_RC_PRESETS: Dict[str, Dict[str, Any]] = {
         "savefig.dpi": 300,
     },
 }
+
+
+def segmented_nav_button_style(active: bool) -> str:
+    """Return canonical 28px-height segmented sub-tab button QSS for *active* state."""
+    if active:
+        return (
+            "QPushButton { "
+            f"background-color: {COLOR_PRIMARY}; color: #FFFFFF; font-weight: bold; "
+            f"border: 1px solid {COLOR_STUDIO_BORDER}; border-radius: 4px; "
+            "padding: 4px 6px; min-height: 18px; font-size: 11px; "
+            "}"
+        )
+    return (
+        "QPushButton { "
+        f"background-color: {COLOR_INPUT_BG}; color: {COLOR_MUTED}; font-weight: bold; "
+        f"border: 1px solid {COLOR_CARD_BORDER}; border-radius: 4px; "
+        "padding: 4px 6px; min-height: 18px; font-size: 11px; "
+        "} "
+        "QPushButton:hover { background-color: #343A48; color: #F0F2F5; }"
+    )
 
 
 def configure_independent_window(dialog: Any) -> Any:
@@ -607,6 +627,7 @@ __all__ = [
     "COLOR_DANGER",
     "COLOR_DANGER_BASE",
     "COLOR_SUCCESS",
+    "COLOR_INFO",
     "COLOR_WARNING",
     "COLOR_MUTED",
     "COLOR_CARD_BG",
@@ -627,6 +648,7 @@ __all__ = [
     "BUTTON_SUCCESS",
     "DEFAULT_MARKER_COLORS",
     "DEFAULT_CELLTYPE_PALETTE",
+    "segmented_nav_button_style",
     "configure_independent_window",
     "configure_tab_widget",
     "style_section_header",

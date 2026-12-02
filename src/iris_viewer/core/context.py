@@ -1,8 +1,4 @@
-"""
-iris_viewer.core.context
-========================
-Typed application context namespace coordinating state, viewer, widgets, and services.
-"""
+"""Typed application context namespace coordinating state, viewer, widgets, and services."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -14,11 +10,10 @@ from iris_viewer.core.state import ViewerAppState
 
 @dataclass
 class AppContext(SimpleNamespace):
-    """Central application context namespace.
+    """Typed application context namespace coordinating state, UI, and services.
 
-    Provides typed access to viewer, state, control panels, widgets, and services,
-    while subclassing SimpleNamespace for 100% backward compatibility with dynamic
-    attribute assignment and hasattr checks across services and tests.
+    - Stores viewer, state, widget docks, shared worker/flag tracking, and services
+    - Subclasses SimpleNamespace for dynamic attributes and hasattr compatibility
     """
     viewer: Any = None
     state: Optional[ViewerAppState] = None
@@ -31,7 +26,6 @@ class AppContext(SimpleNamespace):
     analyzer_panel: Any = None
     legend_widget: Any = None
     comparison_widget: Any = None
-    neighborhood_widget: Any = None
     marker_widget: Any = None
     expression_widget: Any = None
 
@@ -51,7 +45,6 @@ class AppContext(SimpleNamespace):
     multi_sample_svc: Any = None
     curation_svc: Any = None
     boundary_svc: Any = None
-    neighborhood_svc: Any = None
 
     @property
     def _active_workers(self) -> List[Any]:

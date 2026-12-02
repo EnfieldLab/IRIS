@@ -1,14 +1,7 @@
-"""
-IRIS-Viewer Application State
-==============================
-Holds all mutable runtime data for one Viewer session.
+"""Runtime application state container and JSON session serializer.
 
-Mutable collections (dicts, lists) are never replaced — always mutated
-in place so that any service holding a reference to them sees updates
-automatically.
-
-Session save/restore serialises only lightweight scalars to JSON;
-large numpy arrays (images, masks) must be reloaded from disk.
+- Holds shared in-place collections for images, masks, QC, and features
+- Serializes lightweight scalars to session JSON without storing large arrays
 """
 from __future__ import annotations
 
@@ -190,11 +183,7 @@ class ViewerAppState:
     # Session Persistence
 
     def to_session_dict(self, disagreement_threshold: float = 0.65) -> dict:
-        """Serialise recoverable session fields to a JSON-compatible dict.
-
-        Large numpy arrays (masks, images, heatmaps) are excluded — they are
-        re-generated or reloaded from disk when the session is restored.
-        """
+        """Serialize recoverable session scalar/config fields to a JSON-safe dict."""
         return {
             "version": 2,
             "image_dir": str(self.image_dir) if self.image_dir else None,
@@ -268,15 +257,7 @@ class ViewerAppState:
 
     @classmethod
     def load_session(cls, path: Path) -> tuple:
-        """Load session from a JSON file on disk.
-
-        Returns
-        -------
-        state : ViewerAppState
-            Restored state object (arrays are not restored — reload from disk).
-        raw_data : dict
-            Raw JSON dict so callers can read extra fields (e.g. ``disagreement_threshold``).
-        """
+        """Load saved session JSON from *path* and return ``(ViewerAppState, raw_data)``."""
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         return cls.from_session_dict(data), data
