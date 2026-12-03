@@ -1,7 +1,9 @@
 """On-canvas floating legend overlay for visible Napari layers."""
 from __future__ import annotations
 
+import matplotlib.colors as mcolors
 import napari
+import numpy as np
 from qtpy.QtCore import QEvent, Qt
 from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -37,6 +39,7 @@ def _resolve_mask_group_info(layer):
         "Bounds" in raw_name
         or raw_name.startswith("Boundary -")
         or raw_name.startswith("Patch Grid - ")
+        or raw_name.startswith("Cell Outer Contour")
         or layer_type
         in (
             "artifact_annotations",
@@ -45,6 +48,7 @@ def _resolve_mask_group_info(layer):
             "roi_preview",
             "review_bbox",
             "disagreement_isolation",
+            "outer_mask_contour",
             "patch_grid_frame",
             "patch_grid_contour",
             "patch_split_channel",
@@ -58,6 +62,7 @@ def _resolve_mask_group_info(layer):
             "Active Disagreement Isolation",
             "Tissue Boundary",
             "Tissue Boundaries",
+            "Cell Outer Contour",
         )
         or effective_base
         in (
@@ -68,6 +73,7 @@ def _resolve_mask_group_info(layer):
             "Active Disagreement Isolation",
             "Tissue Boundary",
             "Tissue Boundaries",
+            "Cell Outer Contour",
         )
     )
 
@@ -92,6 +98,57 @@ def _resolve_mask_group_info(layer):
     }
 
 
+def _color_value_to_hex(color_val, *, min_alpha: float = 0.01):
+    """Convert an RGBA/color scalar or per-item color array to a hex string."""
+    if color_val is None:
+        return None
+    try:
+        if isinstance(color_val, np.ndarray):
+            arr = color_val
+            if arr.size == 0:
+                return None
+            if arr.ndim >= 2:
+                if arr.shape[1] >= 4:
+                    opaque = arr[arr[:, 3] >= min_alpha]
+                    sample = opaque[0] if len(opaque) > 0 else arr[0]
+                else:
+                    sample = arr[0]
+            else:
+                sample = arr
+            rgba = mcolors.to_rgba(sample)
+        elif isinstance(color_val, (list, tuple)) and color_val and isinstance(
+            color_val[0], (list, tuple, np.ndarray)
+        ):
+            rgba = mcolors.to_rgba(color_val[0])
+        else:
+            rgba = mcolors.to_rgba(color_val)
+        if rgba[3] < min_alpha:
+            return None
+        return mcolors.to_hex(rgba, keep_alpha=False)
+    except Exception:
+        return None
+
+
+def _color_alpha(color_val) -> float:
+    """Return representative alpha channel in [0, 1] for a color value or array."""
+    if color_val is None:
+        return 0.0
+    try:
+        if isinstance(color_val, np.ndarray):
+            arr = color_val
+            if arr.size == 0:
+                return 0.0
+            sample = arr[0] if arr.ndim >= 2 else arr
+            return float(mcolors.to_rgba(sample)[3])
+        if isinstance(color_val, (list, tuple)) and color_val and isinstance(
+            color_val[0], (list, tuple, np.ndarray)
+        ):
+            return float(mcolors.to_rgba(color_val[0])[3])
+        return float(mcolors.to_rgba(color_val)[3])
+    except Exception:
+        return 0.0
+
+
 def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_type) -> str:
     """Resolve display swatch hex color for a Napari layer in Active Legend."""
     if (
@@ -101,24 +158,87 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
     ):
         return "#FFFFFF"
 
-    color_hex = "#FFFFFF"
+    meta = getattr(layer, "metadata", None)
+    if isinstance(meta, dict) and meta.get("legend_color"):
+        meta_hex = _color_value_to_hex(meta.get("legend_color"), min_alpha=0.0)
+        if meta_hex:
+            return meta_hex
+
+    if hasattr(layer, "face_color") and not hasattr(layer, "shape_type"):
+        pts_hex = _color_value_to_hex(getattr(layer, "face_color", None))
+        if not pts_hex:
+            pts_hex = _color_value_to_hex(getattr(layer, "current_face_color", None))
+        if pts_hex:
+            return pts_hex
+
+    if hasattr(layer, "shape_type"):
+        shape_types = {str(st).lower() for st in (getattr(layer, "shape_type", None) or [])}
+        shapes_style = meta.get("shapes_style") if isinstance(meta, dict) else None
+        is_line = (shapes_style == "line") or (
+            bool(shape_types) and shape_types <= {"line", "path"}
+        )
+        if is_line:
+            line_hex = _color_value_to_hex(getattr(layer, "edge_color", None))
+            if not line_hex:
+                line_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None))
+            if line_hex:
+                return line_hex
+        elif shapes_style == "filled_polygon":
+            fill_hex = _color_value_to_hex(getattr(layer, "face_color", None))
+            if not fill_hex:
+                fill_hex = _color_value_to_hex(getattr(layer, "current_face_color", None))
+            if fill_hex:
+                return fill_hex
+        else:
+            face_val = getattr(layer, "face_color", None)
+            if _color_alpha(face_val) >= 0.15:
+                fill_hex = _color_value_to_hex(face_val)
+                if fill_hex:
+                    return fill_hex
+            edge_hex = _color_value_to_hex(getattr(layer, "edge_color", None))
+            if not edge_hex:
+                edge_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None))
+            if edge_hex:
+                return edge_hex
+
     if hasattr(layer, "colormap"):
-        try:
-            colors = layer.colormap.colors
-            c = colors[-1]
-            r, g, b = int(c[0] * 255), int(c[1] * 255), int(c[2] * 255)
-            color_hex = f"#{r:02x}{g:02x}{b:02x}"
-        except Exception:
-            pass
-    elif hasattr(layer, "color"):
-        try:
-            if isinstance(layer.color, dict) and 1 in layer.color:
-                c = layer.color[1]
-                r, g, b = int(c[0] * 255), int(c[1] * 255), int(c[2] * 255)
-                color_hex = f"#{r:02x}{g:02x}{b:02x}"
-        except Exception:
-            pass
-    return color_hex
+        cmap = layer.colormap
+        color_dict = getattr(cmap, "color_dict", None)
+        is_direct = type(cmap).__name__ == "DirectLabelColormap" or isinstance(color_dict, dict)
+        if is_direct and isinstance(color_dict, dict):
+            positive_keys = sorted(
+                (k for k in color_dict.keys() if k is not None and k != 0),
+                key=lambda k: (0, int(k)) if isinstance(k, (int, np.integer)) else (1, str(k)),
+            )
+            for key in positive_keys:
+                key_hex = _color_value_to_hex(color_dict[key])
+                if key_hex:
+                    return key_hex
+            return "#FFFFFF"
+        if not is_direct:
+            try:
+                colors = cmap.colors
+                if colors is not None and len(colors) > 0:
+                    cmap_hex = _color_value_to_hex(colors[-1], min_alpha=0.0)
+                    if cmap_hex:
+                        return cmap_hex
+            except Exception:
+                pass
+
+    if hasattr(layer, "color") and isinstance(layer.color, dict):
+        if 1 in layer.color:
+            c1_hex = _color_value_to_hex(layer.color[1])
+            if c1_hex:
+                return c1_hex
+        for key in sorted(
+            (k for k in layer.color.keys() if k is not None and k != 0),
+            key=lambda k: (0, int(k)) if isinstance(k, (int, np.integer)) else (1, str(k)),
+        ):
+            ck_hex = _color_value_to_hex(layer.color[key])
+            if ck_hex:
+                return ck_hex
+
+    return "#FFFFFF"
 
 
 def _format_sample_qualified_name(effective_base: str, base_name: str, sample_name) -> str:
@@ -214,19 +334,25 @@ class CanvasLegendOverlay(QWidget):
             self._update_legend()
 
     def _on_layers_changed(self, event):
-        # We need to bind to visibility/colormap/data changes for new layers
+        # We need to bind to visibility/colormap/data/color changes for new layers
         for layer in self.viewer.layers:
-            if not hasattr(layer, '_legend_bound'):
+            if not hasattr(layer, "_legend_bound"):
                 layer.events.visible.connect(self._update_legend)
-                if hasattr(layer, 'events'):
-                    if hasattr(layer.events, 'colormap'):
-                        layer.events.colormap.connect(self._update_legend)
-                    if hasattr(layer.events, 'color'):
-                        layer.events.color.connect(self._update_legend)
-                    if hasattr(layer.events, 'name'):
-                        layer.events.name.connect(self._update_legend)
-                    if hasattr(layer.events, 'data'):
-                        layer.events.data.connect(self._update_legend)
+                events = getattr(layer, "events", None)
+                if events is not None:
+                    for ev_name in (
+                        "colormap",
+                        "color",
+                        "name",
+                        "data",
+                        "face_color",
+                        "edge_color",
+                        "current_face_color",
+                        "current_edge_color",
+                    ):
+                        ev = getattr(events, ev_name, None)
+                        if ev is not None and hasattr(ev, "connect"):
+                            ev.connect(self._update_legend)
                 layer._legend_bound = True
         self._update_legend()
 
@@ -317,6 +443,12 @@ class CanvasLegendOverlay(QWidget):
             ):
                 for m_name, m_hex in meta["method_colors"].items():
                     _append_legend_row(f"{m_name} (QC)", str(m_hex))
+                continue
+
+            niche_colors = meta.get("niche_colors") if isinstance(meta, dict) else None
+            if isinstance(niche_colors, dict) and niche_colors:
+                for cn_name, cn_hex in niche_colors.items():
+                    _append_legend_row(str(cn_name), str(cn_hex))
                 continue
 
             if info["is_consolidatable"]:

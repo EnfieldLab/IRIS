@@ -38,7 +38,14 @@ from iris_analyzer.density import ROISpec
 from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_analyzer.proportion import ProportionResult, compute_cell_proportions
 from iris_analyzer.widgets.density_widget import (
+    GEOMETRY_AUTO,
+    GEOMETRY_CENTROID,
+    GEOMETRY_MASK,
+    GEOMETRY_VORONOI,
+    RENDER_GEOMETRY_CHOICES,
     _apply_auto_xtick_thinning,
+    _GeometryComboBox,
+    _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
     extract_viewer_rois_by_sample,
@@ -46,9 +53,13 @@ from iris_analyzer.widgets.density_widget import (
     hex_colors_to_rgba,
     make_transparent_scroll_area,
     map_values_to_rgba,
+    normalize_render_geometry,
     normalize_sample_key,
     register_spatial_overlay_layer,
+    render_binary_mask_layer,
+    resolve_cell_mask_ids,
     resolve_ctx_celltype_colors,
+    resolve_sample_nuclear_mask,
     resolve_scoped_samples,
     resolve_spatial_canvas_context,
 )
@@ -793,12 +804,20 @@ class CellProportionWidget(QWidget):
         cv_form.setSpacing(6)
         self.combo_canvas_overlay = QComboBox()
         self.combo_canvas_overlay.addItems(
-            ["Voronoi Phenotype Tessellation", "ROI Compartment Proportion"]
+            [
+                "Cell-Type Composition",
+                "Voronoi Phenotype Tessellation",
+                "ROI Compartment Proportion",
+            ]
         )
         self.combo_canvas_overlay.currentTextChanged.connect(
             self._sync_canvas_overlay_visibility
         )
         cv_form.addRow("Overlay:", self.combo_canvas_overlay)
+
+        self.combo_render_geometry = _GeometryComboBox()
+        self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        cv_form.addRow("Geometry:", self.combo_render_geometry)
 
         self.lbl_canvas_focus = QLabel("Focus Cell Type:")
         self.combo_canvas_focus = QComboBox()
@@ -843,7 +862,7 @@ class CellProportionWidget(QWidget):
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(260)
         self.canvas.setToolTip("Double-click to open Cell Proportions Figure Studio")
-        self.canvas.mouseDoubleClickEvent = lambda _event: self.open_popup_window()
+        self.canvas.mouseDoubleClickEvent = self._on_canvas_double_click
         pb_layout.addWidget(self.canvas, 1)
 
         layout.addWidget(plot_box, 1)
@@ -1150,10 +1169,10 @@ class CellProportionWidget(QWidget):
         return clear_canvas_overlays(self.ctx, "proportion")
 
     def show_overlay_on_canvas(self) -> List[Any]:
-        """Render Voronoi phenotype tessellation or ROI proportion polygons onto Napari."""
+        """Render cell-type composition (mask/Voronoi/centroid) or ROI proportions onto Napari."""
         self.clear_canvas_overlays()
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
-        if viewer is None or not hasattr(viewer, "add_shapes") or self.df is None or self.df.empty:
+        if viewer is None or self.df is None or self.df.empty:
             return []
 
         canvas_ctx = resolve_spatial_canvas_context(
@@ -1166,13 +1185,40 @@ class CellProportionWidget(QWidget):
         )
         mode = self.combo_canvas_overlay.currentText()
         if mode == "ROI Compartment Proportion":
-            return self._render_roi_proportion_overlay(viewer, canvas_ctx)
-        return self._render_voronoi_phenotype_overlay(viewer, canvas_ctx)
+            created = self._render_roi_proportion_overlay(viewer, canvas_ctx)
+        elif mode == "Voronoi Phenotype Tessellation":
+            geom = (
+                normalize_render_geometry(self.combo_render_geometry.currentText())
+                if hasattr(self, "combo_render_geometry")
+                else GEOMETRY_VORONOI
+            )
+            eff_geom = GEOMETRY_MASK if geom == GEOMETRY_MASK else GEOMETRY_VORONOI
+            created = self._render_composition_overlay(viewer, canvas_ctx, geometry=eff_geom)
+        else:
+            eff_geom = (
+                normalize_render_geometry(self.combo_render_geometry.currentText())
+                if hasattr(self, "combo_render_geometry")
+                else GEOMETRY_AUTO
+            )
+            created = self._render_composition_overlay(viewer, canvas_ctx, geometry=eff_geom)
+
+        if created:
+            _refresh_outer_contours_if_present(self.ctx)
+        return created
 
     def _render_voronoi_phenotype_overlay(
         self,
         viewer: Any,
         canvas_ctx: Any,
+    ) -> List[Any]:
+        return self._render_composition_overlay(viewer, canvas_ctx, geometry=GEOMETRY_VORONOI)
+
+    def _render_composition_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+        *,
+        geometry: str = GEOMETRY_AUTO,
     ) -> List[Any]:
         work_df = self.df.copy()
         s_col = find_sample_column(work_df) or COL_SAMPLE
@@ -1195,7 +1241,8 @@ class CellProportionWidget(QWidget):
             labels = work_df[ct_col].fillna("Unknown").astype(str).str.strip().tolist()
         else:
             labels = ["Cell"] * len(work_df)
-        unique_types = sorted({lbl or "Unknown" for lbl in labels})
+        labels_arr = np.asarray([lbl or "Unknown" for lbl in labels], dtype=object)
+        unique_types = sorted({str(lbl) for lbl in labels_arr})
         ctx_colors = resolve_ctx_celltype_colors(self.ctx, unique_types)
         color_map: Dict[str, str] = {}
         for idx, ct in enumerate(unique_types):
@@ -1203,62 +1250,172 @@ class CellProportionWidget(QWidget):
                 ct, DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
             )
 
-        vor = compute_clipped_voronoi_cells(
-            work_df,
-            sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
-            x_col=COL_X,
-            y_col=COL_Y,
-            pixel_size_um=float(canvas_ctx.scale_val),
-            calibrated=bool(canvas_ctx.calibrated),
-            max_cell_radius_um=50.0,
-            clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
-            image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
-        )
+        if s_col in work_df.columns:
+            sample_slices: Dict[str, np.ndarray] = {}
+            s_vals = work_df[s_col].fillna("Sample_0").astype(str).str.strip()
+            s_vals = s_vals.replace("", "Sample_0")
+            for s_name in dict.fromkeys(s_vals.tolist()):
+                sample_slices[s_name] = np.flatnonzero((s_vals == s_name).to_numpy())
+        else:
+            sample_slices = {"Sample_0": np.arange(len(work_df), dtype=np.int64)}
 
+        geom = normalize_render_geometry(geometry)
+        vor = None
         created: List[Any] = []
-        multi = len(vor.sample_slices) > 1
-        for s_name, idx_arr in vor.sample_slices.items():
-            polys: List[np.ndarray] = []
-            cell_hexes: List[str] = []
-            for idx in idx_arr:
-                poly = vor.polygons_yx[int(idx)]
-                if poly is None or len(poly) < 3:
-                    continue
-                ct = labels[int(idx)] or "Unknown"
-                polys.append(poly)
-                cell_hexes.append(color_map.get(ct, "#888888"))
-            if not polys:
-                continue
+        n_samples = len(sample_slices)
+        multi = n_samples > 1
 
-            rgba = hex_colors_to_rgba(cell_hexes, alpha=0.68)
-            layer_name = f"Proportion Voronoi - {s_name}" if multi else "Proportion Voronoi"
+        for s_name, idx_arr in sample_slices.items():
+            sub_df = work_df.iloc[idx_arr]
+            sub_labels = labels_arr[idx_arr]
             trans = canvas_ctx.translation_for(s_name)
-            lyr = viewer.add_shapes(
-                polys,
-                shape_type="polygon",
-                face_color=rgba,
-                edge_color="#1F232B",
-                edge_width=0.5,
-                opacity=0.78,
-                name=layer_name,
-                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
-                translate=trans,
+
+            if geom in (GEOMETRY_AUTO, GEOMETRY_MASK) and hasattr(viewer, "add_image"):
+                mask_2d = resolve_sample_nuclear_mask(
+                    self.ctx, s_name, total_candidates=max(1, n_samples)
+                )
+                if mask_2d is not None:
+                    obj_ids = resolve_cell_mask_ids(mask_2d, sub_df)
+                    if np.any(obj_ids > 0):
+                        mask_layers_added = False
+                        for ct in unique_types:
+                            ct_mask = (sub_labels == ct) & (obj_ids > 0)
+                            if not np.any(ct_mask):
+                                continue
+                            hex_c = color_map[ct]
+                            base_name = f"Composition: {ct}"
+                            layer_name = f"{base_name} - {s_name}" if multi else base_name
+                            lyr = render_binary_mask_layer(
+                                viewer,
+                                mask_2d,
+                                obj_ids[ct_mask],
+                                name=layer_name,
+                                hex_color=hex_c,
+                                opacity=0.78,
+                                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                                translate=trans,
+                            )
+                            if lyr is not None:
+                                register_spatial_overlay_layer(
+                                    self.ctx,
+                                    lyr,
+                                    sample_name=s_name,
+                                    tab_key="proportion",
+                                    base_name=base_name,
+                                    legend_color=hex_c,
+                                    layer_type="image",
+                                    extra_metadata={
+                                        "cell_type": ct,
+                                        "geometry": GEOMETRY_MASK,
+                                    },
+                                )
+                                created.append(lyr)
+                                mask_layers_added = True
+                        if mask_layers_added:
+                            continue
+                if geom == GEOMETRY_MASK:
+                    continue
+
+            if geom in (GEOMETRY_AUTO, GEOMETRY_VORONOI) and hasattr(viewer, "add_shapes"):
+                if vor is None:
+                    vor = compute_clipped_voronoi_cells(
+                        work_df,
+                        sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
+                        x_col=COL_X,
+                        y_col=COL_Y,
+                        pixel_size_um=float(canvas_ctx.scale_val),
+                        calibrated=bool(canvas_ctx.calibrated),
+                        max_cell_radius_um=50.0,
+                        clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+                        image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                    )
+                vor_idx = vor.sample_slices.get(s_name, idx_arr)
+                polys: List[np.ndarray] = []
+                cell_hexes: List[str] = []
+                for idx in vor_idx:
+                    poly = vor.polygons_yx[int(idx)]
+                    if poly is None or len(poly) < 3:
+                        continue
+                    ct = str(labels_arr[int(idx)]) or "Unknown"
+                    polys.append(poly)
+                    cell_hexes.append(color_map.get(ct, "#888888"))
+                if polys:
+                    rgba = hex_colors_to_rgba(cell_hexes, alpha=0.68)
+                    layer_name = (
+                        f"Proportion Voronoi - {s_name}" if multi else "Proportion Voronoi"
+                    )
+                    lyr = viewer.add_shapes(
+                        polys,
+                        shape_type="polygon",
+                        face_color=rgba,
+                        edge_color="#1F232B",
+                        edge_width=0.5,
+                        opacity=0.78,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=s_name,
+                        tab_key="proportion",
+                        base_name="Proportion Voronoi",
+                        legend_color="#4DBBD5",
+                        layer_type="shapes",
+                        extra_metadata={"geometry": GEOMETRY_VORONOI},
+                    )
+                    created.append(lyr)
+                    continue
+                if geom == GEOMETRY_VORONOI:
+                    continue
+
+            if (
+                geom in (GEOMETRY_AUTO, GEOMETRY_CENTROID)
+                and hasattr(viewer, "add_points")
+                and {COL_X, COL_Y}.issubset(sub_df.columns)
+            ):
+                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+                pt_ok = np.isfinite(xs) & np.isfinite(ys)
+                if np.any(pt_ok):
+                    pts_yx = np.column_stack([ys[pt_ok], xs[pt_ok]])
+                    pt_hexes = [color_map.get(str(ct), "#888888") for ct in sub_labels[pt_ok]]
+                    rgba = hex_colors_to_rgba(pt_hexes, alpha=0.88)
+                    layer_name = (
+                        f"Proportion Centroids - {s_name}" if multi else "Proportion Centroids"
+                    )
+                    lyr = viewer.add_points(
+                        pts_yx,
+                        face_color=rgba,
+                        size=8.0,
+                        opacity=0.88,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=s_name,
+                        tab_key="proportion",
+                        base_name="Proportion Centroids",
+                        legend_color="#4DBBD5",
+                        layer_type="points",
+                        extra_metadata={"geometry": GEOMETRY_CENTROID},
+                    )
+                    created.append(lyr)
+
+        if not created and geom == GEOMETRY_MASK:
+            self.lbl_roi_info.setText(
+                "No nuclear segmentation mask available for selected sample(s)."
             )
-            register_spatial_overlay_layer(
-                self.ctx,
-                lyr,
-                sample_name=s_name,
-                tab_key="proportion",
-                base_name="Proportion Voronoi",
-                legend_color="#4DBBD5",
-                layer_type="shapes",
-            )
-            created.append(lyr)
+            return []
 
         iris_log(
             "IRIS-Analyzer",
             "Cell Proportion",
-            f"Rendered Voronoi Phenotype Tessellation across {len(created)} sample(s).",
+            f"Rendered Cell-Type Composition (geometry={geom}) across {len(created)} layer(s).",
             flush=True,
         )
         return created
@@ -1268,6 +1425,8 @@ class CellProportionWidget(QWidget):
         viewer: Any,
         canvas_ctx: Any,
     ) -> List[Any]:
+        if viewer is None or not hasattr(viewer, "add_shapes"):
+            return []
         self.sync_rois_from_context()
         scoped_rois = self._filter_rois_for_scope(self.rois)
         if not scoped_rois:
@@ -1397,6 +1556,10 @@ class CellProportionWidget(QWidget):
             flush=True,
         )
         return created
+
+    def _on_canvas_double_click(self, _event: Any) -> None:
+        """Open Figure Studio on canvas double-click without returning a Qt value."""
+        self.open_popup_window()
 
     def open_popup_window(self) -> Optional[CellProportionStudioDialog]:
         """Open or focus the interactive ``CellProportionStudioDialog`` Figure Studio window."""

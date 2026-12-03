@@ -851,10 +851,17 @@ class PhenotyperPanelWidget(QWidget):
         )
 
         row_crop = QHBoxLayout()
-        row_crop.addWidget(QLabel("Crop Size:"))
-        self.spin_cs_crop_size = QSpinBox()
-        self.spin_cs_crop_size.setRange(8, 512)
-        self.spin_cs_crop_size.setValue(128)
+        self.lbl_cs_crop_size = QLabel("Crop Size:")
+        row_crop.addWidget(self.lbl_cs_crop_size)
+        self.spin_cs_crop_size = QDoubleSpinBox()
+        self.spin_cs_crop_size.setDecimals(0)
+        self.spin_cs_crop_size.setRange(8.0, 512.0)
+        self.spin_cs_crop_size.setSingleStep(8.0)
+        self.spin_cs_crop_size.setValue(128.0)
+        self.spin_cs_crop_size.setSuffix(" px")
+        self.spin_cs_crop_size.setToolTip(
+            "CellSighter patch crop window size around each cell (converted to px on run)."
+        )
         row_crop.addWidget(self.spin_cs_crop_size)
 
         row_crop.addWidget(QLabel("Input Size:"))
@@ -2259,6 +2266,8 @@ class PhenotyperPanelWidget(QWidget):
                 self.ensemble_studio_dialog.refresh_from_iris(scoped_df)
 
         dlg = self.ensemble_studio_dialog
+        if hasattr(dlg, "set_scale_calibration"):
+            dlg.set_scale_calibration(self._scale_factor, self._scale_calibrated)
         if (
             hasattr(dlg, "reviewStateChanged")
             and getattr(self, "_connected_review_studio_id", None) != id(dlg)
@@ -5602,8 +5611,8 @@ class PhenotyperPanelWidget(QWidget):
         mode = self.combo_cs_mode.currentText()
         ref_col = self.combo_cs_ref_col.currentText().strip()
         ckpt_path = self.edit_cs_ckpt.text().strip()
-        crop_size = self.spin_cs_crop_size.value()
-        crop_input_size = min(crop_size, self.spin_cs_crop_input_size.value())
+        crop_size = self._get_cs_crop_size_px()
+        crop_input_size = min(crop_size, int(self.spin_cs_crop_input_size.value()))
         normalization = self.combo_cs_norm.currentText()
         epochs = self.spin_cs_epochs.value()
         lr = self.spin_cs_lr.value()
@@ -6820,8 +6829,17 @@ class PhenotyperPanelWidget(QWidget):
             btn.blockSignals(False)
             btn.setStyleSheet(segmented_nav_button_style(i == active_idx))
 
+    def _get_cs_crop_size_px(self) -> int:
+        """Return CellSighter crop window size converted to integer pixels."""
+        eff = (
+            float(self._scale_factor)
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        return max(8, int(round(float(self.spin_cs_crop_size.value()) / eff)))
+
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
-        """Update physical scale (µm/px) and rescale STELLAR spatial distance threshold."""
+        """Update physical scale (µm/px) and rescale spatial thresholds and child dialogs."""
         sf = (
             float(scale_factor)
             if (
@@ -6849,8 +6867,34 @@ class PhenotyperPanelWidget(QWidget):
             finally:
                 self.spin_stellar_dist.blockSignals(False)
 
+        if hasattr(self, "spin_cs_crop_size"):
+            self.spin_cs_crop_size.blockSignals(True)
+            try:
+                val = float(self.spin_cs_crop_size.value())
+                px_val = val / prev_eff if prev_eff > 0.0 else val
+                new_val = px_val * new_eff
+                if not is_cal:
+                    new_val = float(round(new_val))
+                min_val = round(8.0 * new_eff, 1) if is_cal else 8.0
+                if min_val <= 0.0:
+                    min_val = 0.1
+                max_val = max(512.0, round(512.0 * new_eff, 1)) if is_cal else 512.0
+                self.spin_cs_crop_size.setRange(min_val, max_val)
+                self.spin_cs_crop_size.setDecimals(1 if is_cal else 0)
+                self.spin_cs_crop_size.setSingleStep(
+                    round(max(0.5, 8.0 * new_eff), 1) if is_cal else 8.0
+                )
+                self.spin_cs_crop_size.setSuffix(" \u00b5m" if is_cal else " px")
+                self.spin_cs_crop_size.setValue(max(min_val, min(max_val, new_val)))
+            finally:
+                self.spin_cs_crop_size.blockSignals(False)
+
         self._scale_factor = sf
         self._scale_calibrated = is_cal
+        for child_attr in ("patch_gallery", "ensemble_studio_dialog", "iris_grid_dialog"):
+            child = getattr(self, child_attr, None)
+            if child is not None and hasattr(child, "set_scale_calibration"):
+                child.set_scale_calibration(sf, is_cal)
 
     def set_data(self, df: Optional[pd.DataFrame] = None, markers: Optional[List[str]] = None):
         """Update child phenotyping sub-panels and scope controls for new cell data.

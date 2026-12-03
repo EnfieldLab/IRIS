@@ -7,11 +7,13 @@ Signals:
 """
 from __future__ import annotations
 
+import math
 from typing import List, Optional
 
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,7 +22,6 @@ from qtpy.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +47,8 @@ class MultiSampleComparisonWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
 
         outer = QVBoxLayout(self)
@@ -105,10 +108,13 @@ class MultiSampleComparisonWidget(QWidget):
 
         row_gap = QHBoxLayout()
         row_gap.setSpacing(8)
-        row_gap.addWidget(QLabel("Grid gap (px):"))
-        self.spin_gap = QSpinBox()
-        self.spin_gap.setRange(0, 5000)
-        self.spin_gap.setValue(10)
+        self.lbl_grid_gap = QLabel("Grid gap (px):")
+        row_gap.addWidget(self.lbl_grid_gap)
+        self.spin_gap = QDoubleSpinBox()
+        self.spin_gap.setDecimals(0)
+        self.spin_gap.setRange(0.0, 50000.0)
+        self.spin_gap.setSingleStep(1.0)
+        self.spin_gap.setValue(10.0)
         self.spin_gap.setToolTip(
             "Spacing in image pixels between samples on the canvas.\n"
             "TMA grids are laid out using the _rxcx_ pattern in sample names."
@@ -182,8 +188,61 @@ class MultiSampleComparisonWidget(QWidget):
         self.btn_add.setEnabled(True)
         self.btn_add.setText("Add Selected Samples to Canvas")
 
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Switch grid gap units between px and µm while preserving pixel spacing."""
+        try:
+            sf = float(scale_factor)
+        except (TypeError, ValueError):
+            sf = 1.0
+        if not math.isfinite(sf) or sf <= 0.0:
+            sf = 1.0
+        new_cal = bool(calibrated)
+        prev_eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        new_eff = sf if new_cal else 1.0
+        ratio = (new_eff / prev_eff) if prev_eff > 0.0 else 1.0
+
+        self._scale_factor = sf
+        self._scale_calibrated = new_cal
+        self.lbl_grid_gap.setText("Grid gap (µm):" if new_cal else "Grid gap (px):")
+        self.spin_gap.setToolTip(
+            "Spacing in micrometers (µm) between samples on the canvas.\n"
+            "TMA grids are laid out using the _rxcx_ pattern in sample names."
+            if new_cal
+            else "Spacing in image pixels between samples on the canvas.\n"
+            "TMA grids are laid out using the _rxcx_ pattern in sample names."
+        )
+
+        cur_val = float(self.spin_gap.value())
+        new_val = (cur_val * ratio) if abs(ratio - 1.0) > 1e-12 else cur_val
+        if not new_cal:
+            new_val = float(round(new_val))
+        max_val = max(50000.0, round(50000.0 * new_eff, 1)) if new_cal else 50000.0
+
+        self.spin_gap.blockSignals(True)
+        try:
+            self.spin_gap.setRange(0.0, max_val)
+            self.spin_gap.setDecimals(1 if new_cal else 0)
+            self.spin_gap.setSingleStep(0.5 if new_cal else 1.0)
+            self.spin_gap.setValue(max(0.0, min(max_val, new_val)))
+        finally:
+            self.spin_gap.blockSignals(False)
+
+    def get_grid_gap(self) -> int:
+        """Return the configured canvas grid gap in exact integer pixels."""
+        eff = (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+        return max(0, int(round(float(self.spin_gap.value()) / eff)))
+
     def get_gap(self) -> int:
-        return self.spin_gap.value()
+        """Return the configured canvas grid gap in exact integer pixels."""
+        return self.get_grid_gap()
 
     def selected_samples(self) -> List[str]:
         return [

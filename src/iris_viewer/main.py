@@ -1,19 +1,52 @@
-"""CLI entry point for the IRIS spatial-omics viewer.
+"""CLI entry point and headless diagnostics for the IRIS spatial-omics viewer.
 
 - Configures cross-platform OpenMP, UTF-8 streams, Qt binding, and cache paths
-- Launches the napari desktop viewer and optionally restores a saved session JSON
+- Provides headless ``iris info`` and ``iris inspect`` commands without importing Qt or napari
+- Launches the napari desktop viewer and applies CLI workspace/logging startup flags
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
+import importlib.metadata
 import importlib.util
+import math
 import multiprocessing
 import os
+import platform
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
 
+from iris_common.logging import (
+    VALID_VERBOSITY_LEVELS,
+    get_log_file,
+    get_log_verbosity,
+    log_error,
+    log_warn,
+    set_log_file,
+    set_log_verbosity,
+)
 from iris_viewer import __version__
+
+_TIFF_SUFFIXES: Tuple[str, ...] = (".ome.tiff", ".ome.tif", ".qptiff", ".tiff", ".tif")
+_TABLE_SUFFIXES: Tuple[str, ...] = (".csv", ".tsv", ".xlsx", ".xls", ".xlsm", ".parquet")
+_VALUE_OPTIONS = frozenset(
+    {
+        "--verbosity",
+        "--log-file",
+        "--image-dir",
+        "--sample",
+        "--mask",
+        "--mask-dir",
+        "--annotation",
+        "--marker-colors",
+        "--celltype-colors",
+        "--scale",
+        "--device",
+        "--inspect",
+    }
+)
 
 
 def _setenv(var: str, default: Path) -> None:
@@ -74,17 +107,647 @@ def _configure_runtime_env() -> None:
     _setenv("HF_HOME", user_cache_dir / "huggingface")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Parse CLI arguments and launch the IRIS viewer application."""
-    multiprocessing.freeze_support()
+def _cli_write(text: str, *, stream: Optional[TextIO] = None) -> None:
+    """Write a line to stdout or stderr without invoking bare ``print()``."""
+    target = sys.stdout if stream is None else stream
+    line = f"{text}\n"
+    try:
+        target.write(line)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        try:
+            safe = line.encode(enc, errors="replace").decode(enc, errors="replace")
+        except LookupError:
+            safe = line.encode("ascii", errors="replace").decode("ascii")
+        target.write(safe)
+    flush_fn = getattr(target, "flush", None)
+    if callable(flush_fn):
+        flush_fn()
 
+
+def _detect_total_ram_gb() -> Optional[float]:
+    """Return total physical RAM in GiB via psutil, Windows API, or POSIX sysconf."""
+    try:
+        if sys.modules.get("psutil", object()) is not None:
+            import psutil  # type: ignore[import-untyped]
+
+            total = float(psutil.virtual_memory().total)
+            if total > 0:
+                return total / float(1024**3)
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return float(stat.ullTotalPhys) / float(1024**3)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return float(pages * page_size) / float(1024**3)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_optional_package(
+    module_names: Sequence[str],
+    dist_names: Sequence[str],
+) -> Tuple[bool, Optional[str]]:
+    """Inspect package availability and version without importing GUI/heavy modules."""
+    if module_names and all(
+        mod in sys.modules and sys.modules[mod] is None for mod in module_names
+    ):
+        return False, None
+
+    found = False
+    for mod in module_names:
+        if mod in sys.modules and sys.modules[mod] is not None:
+            found = True
+            break
+        if mod in sys.modules and sys.modules[mod] is None:
+            continue
+        try:
+            if importlib.util.find_spec(mod) is not None:
+                found = True
+                break
+        except Exception:
+            continue
+
+    version_str: Optional[str] = None
+    for dist in dist_names:
+        try:
+            version_str = importlib.metadata.version(dist)
+            break
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        except Exception:
+            continue
+
+    if not found and version_str is None:
+        return False, None
+    return True, version_str
+
+
+def collect_runtime_info() -> Dict[str, Any]:
+    """Collect headless runtime, hardware, PyTorch, package, and cache diagnostics."""
+    _configure_runtime_env()
+
+    os_name = {
+        "darwin": "macOS",
+        "win32": "Windows",
+        "linux": "Linux",
+    }.get(sys.platform, platform.system() or sys.platform)
+
+    torch_info: Dict[str, Any] = {
+        "available": False,
+        "version": None,
+        "cuda_available": False,
+        "cuda_device_name": "",
+        "mps_available": False,
+    }
+    if not ("torch" in sys.modules and sys.modules["torch"] is None):
+        try:
+            import torch
+
+            cuda_avail = bool(torch.cuda.is_available())
+            cuda_name = ""
+            if cuda_avail:
+                try:
+                    cuda_name = str(torch.cuda.get_device_name(0) or "")
+                except Exception:
+                    cuda_name = ""
+            mps_mod = getattr(getattr(torch, "backends", None), "mps", None)
+            mps_avail = bool(mps_mod is not None and mps_mod.is_available())
+            torch_info = {
+                "available": True,
+                "version": str(getattr(torch, "__version__", "") or "unknown"),
+                "cuda_available": cuda_avail,
+                "cuda_device_name": cuda_name,
+                "mps_available": mps_avail,
+            }
+        except Exception:
+            pass
+
+    package_specs = (
+        ("napari", ("napari",), ("napari",)),
+        ("cellpose", ("cellpose",), ("cellpose",)),
+        ("stardist", ("stardist",), ("stardist",)),
+        ("instanseg", ("instanseg",), ("instanseg-torch", "instanseg")),
+        ("cellsam", ("cellSAM", "cellsam"), ("cellSAM", "cellsam")),
+        ("astir", ("astir",), ("astir",)),
+        ("torch_geometric (stellar)", ("torch_geometric",), ("torch_geometric", "torch-geometric")),
+        ("nimbus_inference", ("nimbus_inference",), ("nimbus-inference", "nimbus_inference")),
+    )
+    packages: Dict[str, Tuple[bool, Optional[str]]] = {}
+    for label, mod_names, dist_names in package_specs:
+        packages[label] = _probe_optional_package(mod_names, dist_names)
+
+    cache_dirs = {
+        "CELLPOSE_LOCAL_MODELS_PATH": os.environ.get("CELLPOSE_LOCAL_MODELS_PATH", ""),
+        "INSTANSEG_MODEL_PATH": os.environ.get("INSTANSEG_MODEL_PATH", ""),
+        "INSTANSEG_BIOIMAGEIO_PATH": os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", ""),
+        "TORCH_HOME": os.environ.get("TORCH_HOME", ""),
+        "HF_HOME": os.environ.get("HF_HOME", ""),
+    }
+    if "IRIS_DATA_DIR" in os.environ:
+        cache_dirs["IRIS_DATA_DIR"] = os.environ["IRIS_DATA_DIR"]
+
+    return {
+        "version": __version__,
+        "os_name": os_name,
+        "os_release": platform.release(),
+        "arch": platform.machine() or "unknown",
+        "python_version": platform.python_version(),
+        "cpu_cores": os.cpu_count(),
+        "ram_gb": _detect_total_ram_gb(),
+        "torch": torch_info,
+        "packages": packages,
+        "cache_dirs": cache_dirs,
+        "qt_api": os.environ.get("QT_API", ""),
+        "compute_device": os.environ.get("IRIS_COMPUTE_DEVICE", "auto"),
+        "log_verbosity": get_log_verbosity(),
+        "log_file": get_log_file(),
+    }
+
+
+def _run_iris_info() -> int:
+    """Print headless runtime, compute, package, and cache diagnostics and return 0."""
+    info = collect_runtime_info()
+    ram_gb = info["ram_gb"]
+    ram_txt = f"{ram_gb:.1f} GB" if ram_gb is not None else "Unknown"
+    cpu_txt = str(info["cpu_cores"]) if info["cpu_cores"] is not None else "Unknown"
+
+    _cli_write(f"IRIS {info['version']} Runtime Info")
+    _cli_write(
+        f"System: {info['os_name']} {info['os_release']} ({info['arch']}) | "
+        f"Python {info['python_version']}"
+    )
+    _cli_write(f"Hardware: {cpu_txt} CPU cores | RAM {ram_txt}")
+
+    t_info = info["torch"]
+    if t_info["available"]:
+        cuda_txt = (
+            f"available ({t_info['cuda_device_name'] or 'GPU'})"
+            if t_info["cuda_available"]
+            else "unavailable"
+        )
+        mps_txt = "available" if t_info["mps_available"] else "unavailable"
+        _cli_write(
+            f"PyTorch: {t_info['version']} | CUDA: {cuda_txt} | MPS: {mps_txt} | "
+            f"Device Pref: {info['compute_device']}"
+        )
+    else:
+        _cli_write(f"PyTorch: not installed | Device Pref: {info['compute_device']}")
+
+    log_file_txt = str(info["log_file"]) if info["log_file"] is not None else "none"
+    _cli_write(
+        f"Runtime: QT_API={info['qt_api']} | Log Verbosity={info['log_verbosity']} | "
+        f"Log File={log_file_txt}"
+    )
+
+    _cli_write("Optional Packages:")
+    for pkg_label, (avail, ver) in info["packages"].items():
+        if avail:
+            status = f"installed ({ver})" if ver else "installed"
+        else:
+            status = "not installed"
+        _cli_write(f"  - {pkg_label}: {status}")
+
+    _cli_write("Cache Directories:")
+    for env_key, dir_val in info["cache_dirs"].items():
+        _cli_write(f"  - {env_key}: {dir_val}")
+
+    return 0
+
+
+def _detect_phenotype_columns(df: Any, markers: Sequence[str]) -> List[str]:
+    """Identify candidate categorical phenotype columns in a normalized table."""
+    import pandas as pd
+
+    from iris_viewer.io.data_adapter import (
+        _CELLTYPE_ALIASES,
+        _COORD_X_ALIASES,
+        _COORD_Y_ALIASES,
+        _ID_ALIASES,
+        _MORPH_COLS,
+        _SAMPLE_ALIASES,
+    )
+
+    excluded_exact = (
+        _COORD_X_ALIASES
+        | _COORD_Y_ALIASES
+        | _ID_ALIASES
+        | _SAMPLE_ALIASES
+        | _MORPH_COLS
+        | {"dna_amount", "integrated_dna", "unnamed: 0", "index", "annotated_region"}
+    )
+    excluded_tokens = (
+        "_confidence",
+        "_prob",
+        "_probability",
+        "_nimbus_positivity",
+        "nimbus_pos_",
+        "_mean",
+        "_median",
+        "_min",
+        "_max",
+        "_sum",
+        "_nuc_",
+        "_cyto_",
+        "_mem_",
+        "_nc_ratio",
+    )
+    priority_cols = (
+        "cell_type",
+        "Verified_CellType",
+        "CellType",
+        "GROUP",
+        "Phenotype",
+        "Label",
+        "HITLEnsemble",
+        "HITLEnsemble_OpenWorld",
+        "HITLEnsemble_PriorOnly",
+        "MAPS",
+        "STELLAR",
+        "ASTIR",
+        "Nimbus",
+        "Manual_Gate",
+        "Cellular_Neighborhood",
+    )
+    marker_lower = {str(m).strip().lower() for m in markers}
+    candidates: List[str] = []
+    for col in df.columns:
+        col_str = str(col)
+        cl = col_str.strip().lower()
+        if cl in excluded_exact or cl in marker_lower or cl.startswith("unnamed"):
+            continue
+        if cl in {"cellular_neighborhood", "manual_gate", "verified_celltype", "cell_type", "group"}:
+            candidates.append(col_str)
+            continue
+        if any(tok in cl for tok in excluded_tokens):
+            continue
+        series = df[col]
+        if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
+            continue
+        if pd.api.types.is_integer_dtype(series):
+            if cl in _CELLTYPE_ALIASES or "celltype" in cl or "cluster" in cl or "niche" in cl:
+                candidates.append(col_str)
+            continue
+        candidates.append(col_str)
+
+    def _rank(col_name: str, idx: int) -> Tuple[int, int]:
+        cl = col_name.lower()
+        for p_idx, p_name in enumerate(priority_cols):
+            if cl == p_name.lower():
+                return (0, p_idx)
+        if cl.startswith("hitlensemble") or cl.startswith("hitl_ensemble"):
+            return (1, idx)
+        if any(cl.startswith(p) for p in ("maps", "stellar", "astir", "nimbus")):
+            return (2, idx)
+        if cl in _CELLTYPE_ALIASES or "celltype" in cl or "phenotype" in cl:
+            return (3, idx)
+        return (4, idx)
+
+    ranked = sorted(enumerate(candidates), key=lambda item: _rank(item[1], item[0]))
+    return [col_name for _, col_name in ranked]
+
+
+def _format_preview_list(items: Sequence[str], *, max_items: int = 20) -> str:
+    """Format a bounded comma-separated list for CLI inspection summaries."""
+    if not items:
+        return "none"
+    if len(items) <= max_items:
+        return ", ".join(items)
+    shown = ", ".join(items[:max_items])
+    return f"{shown}, ... (+{len(items) - max_items} more)"
+
+
+def _inspect_table_target(target_path: Path) -> int:
+    """Inspect a CSV/TSV/XLSX/Parquet spatial table via ``IrisDataAdapter``."""
+    import pandas as pd
+
+    from iris_viewer.io.data_adapter import _NULL_STRINGS, IrisDataAdapter
+
+    suffix = target_path.suffix.lower()
+    try:
+        try:
+            adapter = IrisDataAdapter.from_file(target_path)
+        except ValueError as exc:
+            if "Unsupported file format" in str(exc) and suffix == ".tsv":
+                adapter = IrisDataAdapter(pd.read_csv(target_path, sep="\t"))
+            elif "Unsupported file format" in str(exc) and suffix == ".parquet":
+                adapter = IrisDataAdapter(pd.read_parquet(target_path))
+            else:
+                raise
+    except Exception as exc:
+        _cli_write(f"Error: Failed to parse table '{target_path}': {exc}", stream=sys.stderr)
+        return 1
+
+    df = adapter.normalised
+    n_cells = len(df)
+    if "Image" in df.columns:
+        samples = [
+            s
+            for s in df["Image"].dropna().astype(str).str.strip().unique().tolist()
+            if s and s.lower() not in _NULL_STRINGS
+        ]
+    else:
+        samples = []
+
+    markers = [str(m) for m in (adapter.markers or [])]
+    pheno_cols = _detect_phenotype_columns(df, markers)
+
+    _cli_write(f"Target: {target_path}")
+    _cli_write(f"Format: {suffix.lstrip('.').upper()} table")
+    _cli_write(f"Cells: {n_cells:,}")
+    _cli_write(f"Samples ({len(samples)}): {_format_preview_list(samples)}")
+    _cli_write(f"Markers ({len(markers)}): {_format_preview_list(markers)}")
+    _cli_write(f"Phenotype Columns ({len(pheno_cols)}): {_format_preview_list(pheno_cols)}")
+
+    if pheno_cols:
+        primary_col = pheno_cols[0]
+        raw_vals = df[primary_col].where(df[primary_col].notna(), "").astype(str).str.strip()
+        clean_vals = raw_vals[~raw_vals.str.lower().isin(_NULL_STRINGS)]
+        counts = clean_vals.value_counts().head(10)
+        _cli_write(f"Top Cell Types ({primary_col}):")
+        if counts.empty:
+            _cli_write("  - none")
+        else:
+            for label, cnt in counts.items():
+                _cli_write(f"  - {label}: {int(cnt):,}")
+    return 0
+
+
+def _find_direct_companion_masks(image_path: Path, sample_stem: str) -> List[Path]:
+    """Return companion mask paths directly alongside *image_path*."""
+    found: List[Path] = []
+    seen: set[Path] = set()
+    stems = [sample_stem]
+    raw_stem = image_path.stem
+    if raw_stem and raw_stem not in stems:
+        stems.append(raw_stem)
+    for stem in stems:
+        for sfx in (
+            "_mask.tiff",
+            "_mask.tif",
+            "_segmentation_mask.tiff",
+            "_segmentation_mask.tif",
+        ):
+            cand = image_path.with_name(f"{stem}{sfx}")
+            if cand.is_file():
+                try:
+                    resolved = cand.resolve()
+                except OSError:
+                    resolved = cand
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(cand)
+    return found
+
+
+def _format_companion_mask_labels(
+    saved_entry: Optional[Dict[str, Path]],
+    image_path: Path,
+    sample_stem: str,
+) -> List[str]:
+    """Build deduplicated companion and saved-pipeline mask labels for a sample."""
+    labels: List[str] = []
+    seen_paths: set[Path] = set()
+
+    if saved_entry:
+        for label, mpath in saved_entry.items():
+            path_obj = Path(mpath)
+            try:
+                resolved = path_obj.resolve()
+            except OSError:
+                resolved = path_obj
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            display = path_obj.name if label == "Saved Mask" else str(label)
+            if display not in labels:
+                labels.append(display)
+
+    for cand in _find_direct_companion_masks(image_path, sample_stem):
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        if cand.name not in labels:
+            labels.append(cand.name)
+
+    return labels
+
+
+def _inspect_directory_target(target_path: Path) -> int:
+    """Inspect a cohort/image directory using headless sample and mask discovery."""
+    from iris_viewer.io.loaders import (
+        _probe_tiff_shape_and_channels,
+        discover_sample_sources,
+        probe_panel_metadata,
+    )
+    from iris_viewer.io.mask_store import discover_saved_masks_in_directory
+
+    sources = discover_sample_sources(target_path)
+    if not sources:
+        _cli_write(
+            f"Error: No supported TIFF/QPTIFF samples found in directory: {target_path}",
+            stream=sys.stderr,
+        )
+        return 1
+
+    sample_names = list(sources.keys())
+    saved_masks = discover_saved_masks_in_directory(target_path, sample_names=sample_names)
+
+    _cli_write(f"Target: {target_path}")
+    _cli_write(f"Samples ({len(sample_names)}): {_format_preview_list(sample_names)}")
+
+    for sample_name in sample_names:
+        src = sources[sample_name]
+        inspect_path = (
+            src.channel_paths[0]
+            if (src.channel_paths and not src.is_standardized)
+            else src.primary_path
+        )
+        probed = _probe_tiff_shape_and_channels(inspect_path)
+        meta = probe_panel_metadata(src, directory=target_path)
+        n_ch = int(meta.get("num_channels") or (len(src.channel_paths) if src.channel_paths else 1))
+        ch_names = [str(c) for c in (meta.get("channel_names") or [])]
+        px_um = meta.get("pixel_size_um")
+
+        if probed is not None:
+            hw = probed[1]
+            shape_txt = f"{n_ch} x {hw[0]} x {hw[1]}"
+        else:
+            shape_txt = f"{n_ch} ch (unknown HxW)"
+
+        mask_labels = _format_companion_mask_labels(
+            saved_masks.get(sample_name),
+            src.primary_path,
+            sample_name,
+        )
+        mask_txt = f"yes ({', '.join(mask_labels)})" if mask_labels else "no"
+        ch_txt = _format_preview_list(ch_names, max_items=12) if ch_names else "unnamed"
+        px_txt = f" | {float(px_um):.4g} um/px" if px_um else ""
+        _cli_write(
+            f"  - {sample_name}: shape={shape_txt} | channels={n_ch} ({ch_txt}){px_txt} | "
+            f"companion_mask={mask_txt}"
+        )
+
+    return 0
+
+
+def _inspect_tiff_target(target_path: Path) -> int:
+    """Inspect a single TIFF, OME-TIFF, or QPTIFF image file."""
+    from iris_viewer.io.loaders import (
+        _probe_tiff_shape_and_channels,
+        _strip_image_suffix,
+        probe_panel_metadata,
+    )
+    from iris_viewer.io.mask_store import discover_saved_masks_in_directory
+
+    probed = _probe_tiff_shape_and_channels(target_path)
+    if probed is None:
+        _cli_write(
+            f"Error: Invalid or unreadable TIFF/QPTIFF file: {target_path}",
+            stream=sys.stderr,
+        )
+        return 1
+
+    n_ch, (height, width) = probed
+    meta = probe_panel_metadata(target_path, directory=target_path.parent)
+    sample_stem = _strip_image_suffix(target_path.name)
+    saved_masks = discover_saved_masks_in_directory(
+        target_path.parent, sample_names=[sample_stem]
+    )
+
+    mask_labels = _format_companion_mask_labels(
+        saved_masks.get(sample_stem),
+        target_path,
+        sample_stem,
+    )
+
+    ch_names = [str(c) for c in (meta.get("channel_names") or [])]
+    px_um = meta.get("pixel_size_um")
+    num_ch = int(meta.get("num_channels") or n_ch)
+
+    _cli_write(f"Target: {target_path}")
+    _cli_write(f"Sample: {sample_stem}")
+    _cli_write(f"Shape: {num_ch} x {height} x {width} (C x H x W)")
+    _cli_write(
+        f"Channels ({num_ch}): {_format_preview_list(ch_names) if ch_names else 'unnamed'}"
+    )
+    _cli_write(f"Pixel Size: {float(px_um):.4g} um/px" if px_um else "Pixel Size: uncalibrated")
+    _cli_write(
+        f"Companion Mask: {'yes (' + ', '.join(mask_labels) + ')' if mask_labels else 'no'}"
+    )
+    return 0
+
+
+def _run_iris_inspect(target: Optional[str]) -> int:
+    """Inspect a dataset directory, TIFF/QPTIFF image, or tabular annotation file."""
+    if not target or not str(target).strip():
+        _cli_write("Error: Missing target path for inspect.", stream=sys.stderr)
+        return 1
+
+    target_path = Path(str(target).strip()).expanduser()
+    if not target_path.exists():
+        _cli_write(f"Error: Path does not exist: {target_path}", stream=sys.stderr)
+        return 1
+
+    if target_path.is_dir():
+        return _inspect_directory_target(target_path)
+
+    if target_path.is_file():
+        lower = target_path.name.lower()
+        suffix = target_path.suffix.lower()
+        if suffix in _TABLE_SUFFIXES:
+            return _inspect_table_target(target_path)
+        if lower.endswith(_TIFF_SUFFIXES):
+            return _inspect_tiff_target(target_path)
+        _cli_write(
+            f"Error: Unsupported file type for inspect: {target_path}",
+            stream=sys.stderr,
+        )
+        return 1
+
+    _cli_write(f"Error: Invalid target path: {target_path}", stream=sys.stderr)
+    return 1
+
+
+def _normalize_cli_argv(raw_argv: Sequence[str]) -> List[str]:
+    """Translate ``info`` and ``inspect`` subcommands into flag options cleanly."""
+    normalized: List[str] = []
+    expect_value = False
+    subcommand_done = False
+
+    for token in raw_argv:
+        if subcommand_done:
+            normalized.append(token)
+            continue
+        if token == "--":
+            normalized.append(token)
+            subcommand_done = True
+            continue
+        if expect_value:
+            normalized.append(token)
+            expect_value = False
+            continue
+        if token in _VALUE_OPTIONS:
+            normalized.append(token)
+            expect_value = True
+            continue
+        if token.startswith("-"):
+            normalized.append(token)
+            continue
+        if token == "info":
+            normalized.append("--info")
+            subcommand_done = True
+            continue
+        if token == "inspect":
+            normalized.append("--inspect")
+            subcommand_done = True
+            continue
+        normalized.append(token)
+        subcommand_done = True
+
+    return normalized
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Create the IRIS CLI argument parser supporting headless commands and GUI flags."""
     parser = argparse.ArgumentParser(
         prog="iris",
         description=(
             "IRIS (Interactive Research viewer for Integrated Spatial-omics) "
-            "desktop application for multiplex imaging segmentation, phenotyping, "
-            "and spatial analysis."
+            "desktop application and headless dataset diagnostics."
         ),
+        epilog=(
+            "Headless Commands:\n"
+            "  iris info              Inspect OS, CPU, RAM, PyTorch/MPS/CUDA, packages, and caches\n"
+            "  iris inspect <target>  Inspect an image directory, TIFF/QPTIFF, or CSV/TSV/XLSX/Parquet"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--version",
@@ -92,11 +755,495 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         version=f"IRIS {__version__}",
     )
     parser.add_argument(
-        "session",
-        nargs="?",
-        help="Optional path to a saved IRIS session .json file to load on startup.",
+        "--info",
+        action="store_true",
+        help="Print headless runtime, compute, package, and cache diagnostics and exit.",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--inspect",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TARGET",
+        help="Inspect a dataset directory, TIFF/QPTIFF image, or cell table and exit.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional session .json file, image directory, or TIFF/QPTIFF file to load on startup.",
+    )
+    parser.add_argument(
+        "--verbosity",
+        choices=VALID_VERBOSITY_LEVELS,
+        default=None,
+        help="Set terminal log verbosity level.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Set terminal log verbosity to 'warn'.",
+    )
+    parser.add_argument(
+        "--concise",
+        action="store_true",
+        help="Set terminal log verbosity to 'concise'.",
+    )
+    parser.add_argument(
+        "--silent",
+        action="store_true",
+        help="Suppress all terminal and file logging.",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help="Append terminal logs to UTF-8 file PATH.",
+    )
+    parser.add_argument(
+        "--image-dir",
+        default=None,
+        metavar="DIR",
+        help="Image directory to discover and load on startup.",
+    )
+    parser.add_argument(
+        "--sample",
+        action="append",
+        default=None,
+        metavar="NAME[,NAME2]",
+        help="Sample name (or comma-separated list) to display on startup.",
+    )
+    parser.add_argument(
+        "--mask",
+        default=None,
+        metavar="FILE",
+        help="Segmentation mask TIFF file to load on startup.",
+    )
+    parser.add_argument(
+        "--mask-dir",
+        default=None,
+        metavar="DIR",
+        help="Saved or external masks directory to load on startup.",
+    )
+    parser.add_argument(
+        "--annotation",
+        default=None,
+        metavar="FILE",
+        help="Cell annotation CSV/XLSX/Parquet file to load on startup.",
+    )
+    parser.add_argument(
+        "--marker-colors",
+        default=None,
+        metavar="FILE",
+        help="Marker color map CSV/XLSX file to apply on startup.",
+    )
+    parser.add_argument(
+        "--celltype-colors",
+        default=None,
+        metavar="FILE",
+        help="Cell-type color map CSV/XLSX file to apply on startup.",
+    )
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        help="Physical pixel scale (um/px) to apply on startup.",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "mps", "cuda", "cpu"),
+        default=None,
+        help="Preferred compute device for segmentation and phenotyping.",
+    )
+    return parser
+
+
+def _resolve_cli_verbosity(args: Any) -> Optional[str]:
+    """Resolve effective verbosity override from parsed CLI arguments."""
+    explicit = getattr(args, "verbosity", None)
+    if explicit is not None:
+        return str(explicit)
+    if getattr(args, "silent", False):
+        return "silent"
+    if getattr(args, "quiet", False):
+        return "warn"
+    if getattr(args, "concise", False):
+        return "concise"
+    return None
+
+
+def _apply_cli_logging_options(args: Any) -> None:
+    """Apply terminal verbosity and log-file CLI flags before GUI construction."""
+    verbosity = _resolve_cli_verbosity(args)
+    if verbosity is not None:
+        set_log_verbosity(verbosity)
+    log_file = getattr(args, "log_file", None)
+    if log_file:
+        set_log_file(log_file)
+
+
+def _parse_sample_names(raw_sample_arg: Any) -> List[str]:
+    """Normalize comma-separated or repeated ``--sample`` values into unique names."""
+    if not raw_sample_arg:
+        return []
+    items = [raw_sample_arg] if isinstance(raw_sample_arg, str) else list(raw_sample_arg)
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            name = part.strip()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+    return out
+
+
+def _call_optional_show_dialog(fn: Any, filepath: str) -> None:
+    """Invoke a service loader with ``show_dialog=False``, falling back for 1-arg mocks."""
+    try:
+        fn(filepath, show_dialog=False)
+    except TypeError:
+        fn(filepath)
+
+
+def _cancel_pending_workers(controller: Any) -> None:
+    """Disconnect and stop in-flight single-sample workers before sample switching."""
+    workers = getattr(controller, "_active_workers", None)
+    if not isinstance(workers, list) or not workers:
+        return
+    for worker in list(workers):
+        for sig_name in ("returned", "errored"):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+        if hasattr(worker, "quit"):
+            try:
+                worker.quit()
+            except Exception:
+                pass
+    workers.clear()
+
+
+def _reset_partial_single_sample_state(controller: Any) -> None:
+    """Clear partial single-sample layers/state before loading a multi-sample canvas."""
+    viewer = getattr(controller, "viewer", None)
+    if viewer is not None and hasattr(viewer, "layers") and hasattr(viewer.layers, "clear"):
+        viewer.layers.clear()
+
+    lw = getattr(controller, "legend_widget", None)
+    if lw is not None and hasattr(lw, "clear"):
+        lw.clear()
+
+    added_entries = getattr(controller, "added_legend_entries", None)
+    if hasattr(added_entries, "clear"):
+        added_entries.clear()
+
+    multi_svc = getattr(controller, "multi_sample_svc", None)
+    added_master = getattr(multi_svc, "_added_master_legends", None)
+    if hasattr(added_master, "clear"):
+        added_master.clear()
+
+    state = getattr(controller, "state", None)
+    if state is not None:
+        for attr in ("sample_layers_map", "masks_map", "segmentation_results"):
+            coll = getattr(state, attr, None)
+            if hasattr(coll, "clear"):
+                coll.clear()
+        for attr in ("current_mask", "cytoplasm_mask", "raw_image"):
+            if hasattr(state, attr):
+                setattr(state, attr, None)
+
+
+def _prepopulate_markers_from_dir(controller: Any, image_dir: Path) -> None:
+    """Populate empty state markers from panel metadata so CLI launch avoids modal dialogs."""
+    state = getattr(controller, "state", None)
+    if state is None or getattr(state, "markers", None):
+        return
+    try:
+        from iris_viewer.io.loaders import (
+            deduplicate_marker_names,
+            discover_sample_sources,
+            probe_panel_metadata,
+        )
+
+        sources = discover_sample_sources(image_dir)
+        if not sources:
+            return
+        first_key = sorted(sources.keys())[0]
+        meta = probe_panel_metadata(sources[first_key], directory=image_dir)
+        probed = [str(m) for m in (meta.get("channel_names") or []) if str(m).strip()]
+        if probed:
+            state.markers = deduplicate_marker_names(probed)
+        else:
+            n_ch = max(1, int(meta.get("num_channels") or 1))
+            state.markers = [f"Ch_{idx + 1}" for idx in range(n_ch)]
+    except Exception:
+        pass
+
+
+def _resolve_sample_for_tiff(controller: Any, tiff_path: Path) -> str:
+    """Resolve the discovered sample name matching *tiff_path*, or strip its suffix."""
+    state = getattr(controller, "state", None)
+    try:
+        resolved_target = tiff_path.resolve()
+    except OSError:
+        resolved_target = tiff_path
+
+    if state is not None:
+        sources = getattr(state, "sample_sources", None)
+        if isinstance(sources, dict):
+            for sample_name, src in sources.items():
+                primary = getattr(src, "primary_path", None)
+                if primary is not None:
+                    try:
+                        if Path(primary).resolve() == resolved_target:
+                            return str(sample_name)
+                    except OSError:
+                        if Path(primary) == tiff_path:
+                            return str(sample_name)
+
+        file_map = getattr(state, "file_map", None)
+        if isinstance(file_map, dict):
+            for sample_name, path_val in file_map.items():
+                try:
+                    if Path(path_val).resolve() == resolved_target:
+                        return str(sample_name)
+                except OSError:
+                    if Path(path_val) == tiff_path:
+                        return str(sample_name)
+
+    from iris_viewer.io.loaders import _strip_image_suffix
+
+    return _strip_image_suffix(tiff_path.name)
+
+
+def _apply_scale_option(controller: Any, scale_val: float) -> None:
+    """Apply physical micrometer scale calibration across state, control widget, and layers."""
+    if not math.isfinite(scale_val) or scale_val <= 0.0:
+        log_warn("IRIS-Viewer", "CLI", f"Ignoring invalid scale factor: {scale_val!r}")
+        return
+    state = getattr(controller, "state", None)
+    if state is not None:
+        if hasattr(state, "set_scale_calibration"):
+            state.set_scale_calibration(scale_val, True)
+        else:
+            state.scale_factor = scale_val
+            state.scale_calibrated = True
+
+    cw = getattr(controller, "control_widget", None)
+    if cw is not None and hasattr(cw, "set_scale_calibration"):
+        cw.set_scale_calibration(scale_val, True, emit=True)
+    elif hasattr(controller, "_propagate_scale_calibration"):
+        controller._propagate_scale_calibration(scale_val, True)
+    elif hasattr(controller, "image_svc") and hasattr(controller.image_svc, "update_scale"):
+        controller.image_svc.update_scale(scale_val)
+
+
+def _apply_device_option(controller: Any, device: str) -> None:
+    """Apply compute device preference into environment, state, and control widget."""
+    norm = str(device or "auto").strip().lower()
+    os.environ["IRIS_COMPUTE_DEVICE"] = norm
+    state = getattr(controller, "state", None)
+    if state is not None and hasattr(state, "compute_device"):
+        state.compute_device = norm
+    if hasattr(controller, "_on_compute_device_changed"):
+        controller._on_compute_device_changed(norm)
+    cw = getattr(controller, "control_widget", None)
+    if cw is not None and hasattr(cw, "set_compute_device"):
+        try:
+            cw.set_compute_device(norm, emit=False)
+        except TypeError:
+            cw.set_compute_device(norm)
+
+
+def apply_cli_launch_options(controller: Any, args: Any) -> None:
+    """Apply parsed CLI workspace and logging options onto *controller* deterministically."""
+    _apply_cli_logging_options(args)
+
+    device = getattr(args, "device", None)
+    if device:
+        _apply_device_option(controller, str(device))
+
+    implied_image_dir: Optional[Path] = None
+    implied_tiff_path: Optional[Path] = None
+    implied_annotation: Optional[Path] = None
+
+    raw_target = getattr(args, "target", None) or getattr(args, "session", None)
+    if raw_target:
+        target_path = Path(str(raw_target)).expanduser()
+        lower_name = target_path.name.lower()
+        if target_path.is_file() and target_path.suffix.lower() == ".json":
+            try:
+                controller._load_session(target_path)
+            except Exception as exc:
+                log_error("IRIS-Viewer", "CLI", f"Failed to load session '{target_path}': {exc}")
+        elif target_path.is_dir():
+            implied_image_dir = target_path
+        elif target_path.is_file() and lower_name.endswith(_TIFF_SUFFIXES):
+            implied_image_dir = target_path.parent
+            implied_tiff_path = target_path
+        elif target_path.is_file() and target_path.suffix.lower() in _TABLE_SUFFIXES:
+            implied_annotation = target_path
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Launch target not found or unsupported: {target_path}")
+
+    raw_scale = getattr(args, "scale", None)
+    if raw_scale is not None:
+        _apply_scale_option(controller, float(raw_scale))
+
+    marker_colors_arg = getattr(args, "marker_colors", None)
+    if marker_colors_arg:
+        mc_path = Path(str(marker_colors_arg)).expanduser()
+        if mc_path.is_file():
+            color_svc = getattr(controller, "color_svc", None)
+            if color_svc is not None and hasattr(color_svc, "load_channel_colors"):
+                _call_optional_show_dialog(color_svc.load_channel_colors, str(mc_path))
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Marker colors file not found: {mc_path}")
+
+    celltype_colors_arg = getattr(args, "celltype_colors", None)
+    if celltype_colors_arg:
+        cc_path = Path(str(celltype_colors_arg)).expanduser()
+        if cc_path.is_file():
+            color_svc = getattr(controller, "color_svc", None)
+            if color_svc is not None and hasattr(color_svc, "load_celltype_colors"):
+                _call_optional_show_dialog(color_svc.load_celltype_colors, str(cc_path))
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Cell-type colors file not found: {cc_path}")
+
+    raw_image_dir = getattr(args, "image_dir", None) or implied_image_dir
+    if raw_image_dir:
+        img_dir_path = Path(str(raw_image_dir)).expanduser()
+        if img_dir_path.is_dir():
+            _prepopulate_markers_from_dir(controller, img_dir_path)
+            cw = getattr(controller, "control_widget", None)
+            if cw is not None and hasattr(cw, "lbl_dir_path"):
+                cw.lbl_dir_path.setText(str(img_dir_path))
+            image_svc = getattr(controller, "image_svc", None)
+            if image_svc is not None and hasattr(image_svc, "on_load_directory"):
+                image_svc.on_load_directory(str(img_dir_path))
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Image directory not found: {img_dir_path}")
+
+    mask_dir_arg = getattr(args, "mask_dir", None)
+    if mask_dir_arg:
+        mask_dir_path = Path(str(mask_dir_arg)).expanduser()
+        if mask_dir_path.is_dir():
+            if hasattr(controller, "_on_load_saved_masks_requested"):
+                controller._on_load_saved_masks_requested(mask_dir_path)
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Mask directory not found: {mask_dir_path}")
+
+    raw_annotation = getattr(args, "annotation", None) or implied_annotation
+    if raw_annotation:
+        anno_path = Path(str(raw_annotation)).expanduser()
+        if anno_path.is_file():
+            anno_svc = getattr(controller, "annotation_svc", None)
+            if anno_svc is not None and hasattr(anno_svc, "load_annotation_file"):
+                _call_optional_show_dialog(anno_svc.load_annotation_file, str(anno_path))
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Annotation file not found: {anno_path}")
+
+    requested_samples = _parse_sample_names(getattr(args, "sample", None))
+    if not requested_samples and implied_tiff_path is not None:
+        requested_samples = [_resolve_sample_for_tiff(controller, implied_tiff_path)]
+
+    if requested_samples:
+        state = getattr(controller, "state", None)
+        file_map = getattr(state, "file_map", None) if state is not None else None
+        if isinstance(file_map, dict) and file_map:
+            valid_samples = [s for s in requested_samples if s in file_map]
+            missing_samples = [s for s in requested_samples if s not in file_map]
+            if missing_samples:
+                log_warn(
+                    "IRIS-Viewer",
+                    "CLI",
+                    f"Requested sample(s) not found in image directory: {', '.join(missing_samples)}",
+                )
+        else:
+            valid_samples = list(requested_samples)
+
+        if len(valid_samples) > 1:
+            _cancel_pending_workers(controller)
+            if not getattr(state, "multi_sample_images", None):
+                _reset_partial_single_sample_state(controller)
+            if state is not None and hasattr(state, "active_canvas_samples"):
+                state.active_canvas_samples = list(valid_samples)
+            comp = getattr(controller, "comparison_widget", None)
+            if comp is not None and hasattr(comp, "list_samples"):
+                n_items = comp.list_samples.count()
+                if isinstance(n_items, int) and n_items > 0:
+                    try:
+                        from qtpy.QtCore import Qt
+
+                        target_set = set(valid_samples)
+                        comp.list_samples.blockSignals(True)
+                        for idx in range(n_items):
+                            item = comp.list_samples.item(idx)
+                            item.setCheckState(
+                                Qt.Checked if item.text() in target_set else Qt.Unchecked
+                            )
+                        comp.list_samples.blockSignals(False)
+                    except Exception:
+                        pass
+            sp = getattr(controller, "segmentation_panel", None)
+            if (
+                sp is not None
+                and hasattr(sp, "sync_sample_scope")
+                and isinstance(file_map, dict)
+                and file_map
+            ):
+                sp.sync_sample_scope(sorted(file_map.keys()), active_samples=valid_samples)
+            multi_svc = getattr(controller, "multi_sample_svc", None)
+            if multi_svc is not None and hasattr(multi_svc, "add_samples_to_canvas"):
+                multi_svc.add_samples_to_canvas(valid_samples)
+        elif len(valid_samples) == 1:
+            target_sample = valid_samples[0]
+            current_sample = getattr(state, "current_sample_name", None) if state is not None else None
+            if current_sample != target_sample:
+                _cancel_pending_workers(controller)
+                cw = getattr(controller, "control_widget", None)
+                if cw is not None and hasattr(cw, "combo_sample"):
+                    idx = cw.combo_sample.findText(target_sample)
+                    if isinstance(idx, int) and idx >= 0:
+                        cw.combo_sample.blockSignals(True)
+                        cw.combo_sample.setCurrentIndex(idx)
+                        cw.combo_sample.blockSignals(False)
+                image_svc = getattr(controller, "image_svc", None)
+                if image_svc is not None and hasattr(image_svc, "on_sample_selected"):
+                    image_svc.on_sample_selected(target_sample)
+
+    mask_arg = getattr(args, "mask", None)
+    if mask_arg:
+        mask_path = Path(str(mask_arg)).expanduser()
+        if mask_path.is_file():
+            image_svc = getattr(controller, "image_svc", None)
+            if image_svc is not None and hasattr(image_svc, "on_load_existing_mask"):
+                image_svc.on_load_existing_mask(str(mask_path))
+        else:
+            log_warn("IRIS-Viewer", "CLI", f"Mask file not found: {mask_path}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Parse CLI arguments, handle headless commands, or launch the IRIS viewer."""
+    multiprocessing.freeze_support()
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_cli_parser()
+    args = parser.parse_args(_normalize_cli_argv(raw_argv))
+
+    _apply_cli_logging_options(args)
+
+    if args.info:
+        return _run_iris_info()
+
+    if args.inspect is not None:
+        inspect_target = args.inspect if args.inspect else args.target
+        return _run_iris_inspect(inspect_target)
 
     _configure_runtime_env()
 
@@ -105,14 +1252,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from iris_viewer.app.controller import ViewerController
 
     controller = ViewerController()
-
-    if args.session:
-        session_path = Path(args.session)
-        if session_path.is_file() and session_path.suffix.lower() == ".json":
-            try:
-                controller._load_session(session_path)
-            except Exception:
-                pass
+    apply_cli_launch_options(controller, args)
 
     napari.run()
     return 0

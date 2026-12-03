@@ -167,6 +167,8 @@ from iris_viewer.widgets.phenotyping.patch_gallery_widget import (
     PriorMarkerMatrixDialog,
     QuantitativeProfileDialog,
     _FlowLayout,
+    _rescale_radius_spinbox,
+    _resolve_radius_px,
     _solid_swatch_qss,
 )
 
@@ -680,14 +682,31 @@ class HITLEnsembleStudioDialog(QDialog):
         self.channel_roles_dialog: Optional[ChannelRolesDialog] = None
         self.prior_matrix_dialog: Optional[PriorMarkerMatrixDialog] = None
         self.quant_profile_dialog: Optional[QuantitativeProfileDialog] = None
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
 
         self.stage2Progress.connect(self._on_stage2_progress_update)
         self.stage4Progress.connect(self._on_stage4_progress_update)
 
         self._build_ui()
+        self._sync_scale_calibration_from_context()
         self._bind_review_shortcuts()
         self.show_stage_tab(0)
         self.refresh_from_iris(df)
+
+    def _sync_scale_calibration_from_context(self) -> None:
+        if self._host_panel is not None and hasattr(self._host_panel, "_scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(self._host_panel, "_scale_factor", 1.0),
+                bool(getattr(self._host_panel, "_scale_calibrated", False)),
+            )
+            return
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(state, "scale_factor", 1.0),
+                bool(getattr(state, "scale_calibrated", False)),
+            )
 
     @property
     def ctx(self) -> Any:
@@ -700,6 +719,8 @@ class HITLEnsembleStudioDialog(QDialog):
         ctrl = getattr(self, "canvas_grid_ctrl", None)
         if ctrl is not None:
             ctrl.set_ctx(value)
+        if hasattr(self, "spin_patch_radius"):
+            self._sync_scale_calibration_from_context()
 
     @property
     def host_panel(self) -> Optional[Any]:
@@ -713,6 +734,8 @@ class HITLEnsembleStudioDialog(QDialog):
         prov = getattr(self, "_patch_provider", None)
         if prov is not None and value is not prev:
             prov.set_host_panel(value)
+        if hasattr(self, "spin_patch_radius"):
+            self._sync_scale_calibration_from_context()
 
     # UI setup
 
@@ -1922,11 +1945,13 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_grid_cols.valueChanged.connect(self._on_grid_dims_changed)
         cv_row1.addWidget(self.spin_grid_cols)
 
-        cv_row1.addWidget(QLabel("Radius:"))
-        self.spin_patch_radius = QSpinBox()
-        self.spin_patch_radius.setRange(20, 120)
-        self.spin_patch_radius.setSingleStep(5)
-        self.spin_patch_radius.setValue(45)
+        self.lbl_patch_radius = QLabel("Radius:")
+        cv_row1.addWidget(self.lbl_patch_radius)
+        self.spin_patch_radius = QDoubleSpinBox()
+        self.spin_patch_radius.setDecimals(0)
+        self.spin_patch_radius.setRange(20.0, 120.0)
+        self.spin_patch_radius.setSingleStep(5.0)
+        self.spin_patch_radius.setValue(45.0)
         self.spin_patch_radius.setSuffix(" px")
         self.spin_patch_radius.setMinimumHeight(26)
         self.spin_patch_radius.valueChanged.connect(self._on_patch_radius_changed)
@@ -4184,7 +4209,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.canvas_grid_ctrl.set_ctx(self.ctx)
         self.canvas_grid_ctrl.page_idx = 0
         if hasattr(self, "spin_patch_radius"):
-            self.canvas_grid_ctrl.radius = int(self.spin_patch_radius.value())
+            self.canvas_grid_ctrl.radius = self._get_patch_radius_px()
         self._apply_contour_style_to_ctrl()
         self._active_canvas_source = "stage2"
         self._projected_queue_signature = None
@@ -5161,7 +5186,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self._sync_patch_provider_counts()
         self.canvas_grid_ctrl.set_ctx(self.ctx)
         self.canvas_grid_ctrl.page_idx = 0
-        self.canvas_grid_ctrl.radius = int(self.spin_patch_radius.value())
+        self.canvas_grid_ctrl.radius = self._get_patch_radius_px()
         self._apply_contour_style_to_ctrl()
 
         items_df, active_pos, markers, title = self._build_stage4_canvas_payload(mode)
@@ -6108,8 +6133,37 @@ class HITLEnsembleStudioDialog(QDialog):
             self._update_stage4_canvas_nav()
         self._emit_review_state()
 
-    def _on_patch_radius_changed(self, val: int) -> None:
-        self.canvas_grid_ctrl.radius = int(val)
+    def _get_patch_radius_px(self) -> int:
+        """Return the configured IRIS Canvas patch crop radius in integer pixels."""
+        return _resolve_radius_px(
+            self.spin_patch_radius, self._scale_factor, self._scale_calibrated
+        )
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Rescale patch crop radius between px and µm units and sync grid radius."""
+        sf, is_cal = _rescale_radius_spinbox(
+            self.spin_patch_radius,
+            self._scale_factor,
+            self._scale_calibrated,
+            scale_factor,
+            calibrated,
+            base_min_px=20.0,
+            base_max_px=120.0,
+            base_step_px=5.0,
+        )
+        self._scale_factor = sf
+        self._scale_calibrated = is_cal
+        if getattr(self, "canvas_grid_ctrl", None) is not None and hasattr(
+            self, "spin_patch_radius"
+        ):
+            self.canvas_grid_ctrl.radius = self._get_patch_radius_px()
+        for child_attr in ("patch_gallery", "iris_grid_dialog"):
+            child = getattr(self, child_attr, None)
+            if child is not None and hasattr(child, "set_scale_calibration"):
+                child.set_scale_calibration(sf, is_cal)
+
+    def _on_patch_radius_changed(self, _val: float) -> None:
+        self.canvas_grid_ctrl.radius = self._get_patch_radius_px()
         if self.canvas_grid_ctrl.is_active and self.chk_auto_sync_canvas.isChecked():
             if self._active_canvas_source == "stage2":
                 self._project_stage2_canvas(reset_camera=False, rebuild_pool=False)

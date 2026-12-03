@@ -16,6 +16,7 @@ import napari
 import numpy as np
 import pandas as pd
 from napari.qt import thread_worker
+from napari.utils.colormaps import Colormap
 from qtpy.QtCore import QObject, QSize, Qt, QTimer
 from qtpy.QtGui import QMovie
 from qtpy.QtWidgets import (
@@ -52,6 +53,7 @@ from iris_viewer.core import (
     get_layer_sample_name,
     get_layer_type,
 )
+from iris_viewer.core.layers import bind_napari_layer_property_sync
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     QC_CLASS_COLORS,
@@ -148,6 +150,7 @@ class ViewerController:
         self._syncing_artifact_shapes: bool = False
         self._bound_artifact_shapes_layers: set[int] = set()
         self._last_propagated_scale_cal: Optional[Tuple[float, bool]] = None
+        self._syncing_napari_style: bool = False
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
@@ -278,6 +281,8 @@ class ViewerController:
         self._ctx.track_worker = self.track_worker
         self._ctx.sync_segmentation_sources = self._sync_segmentation_sources
         self._ctx.sync_welcome_overlay = self._sync_iris_welcome_overlay
+        self._ctx.refresh_outer_contours = self._refresh_outer_contour_layers
+        self._ctx.on_napari_layer_style_changed = self._on_napari_layer_style_changed
         self._ctx.artifact_qc_panel = self.artifact_qc_panel
         self._ctx._has_controller_artifact_qc_sync = True
         self.legend_widget.ctx = self._ctx
@@ -386,6 +391,9 @@ class ViewerController:
 
         self.viewer.layers.events.inserted.connect(self._sync_iris_welcome_overlay)
         self.viewer.layers.events.removed.connect(self._sync_iris_welcome_overlay)
+        for existing_lyr in getattr(self.viewer, "layers", []):
+            self._bind_napari_layer_property_sync(existing_lyr)
+        self.viewer.layers.events.inserted.connect(self._bind_napari_layer_property_sync)
 
         # Init
         self._ensure_hotspot_marker_sync_timer()
@@ -688,6 +696,8 @@ class ViewerController:
             getattr(self, "phenotyper_widget", None),
             getattr(self, "analyzer_panel", None),
             getattr(self, "analyzer_widget", None),
+            getattr(self, "comparison_widget", None),
+            getattr(self, "legend_widget", None),
         ]
         seen_ids: set[int] = set()
         for target in targets:
@@ -890,6 +900,10 @@ class ViewerController:
                 self, "_on_centroid_size_changed"
             ):
                 lw.centroidSizeChanged.connect(self._on_centroid_size_changed)
+            if hasattr(lw, "outerContourChanged") and hasattr(
+                self, "_on_outer_contour_changed"
+            ):
+                lw.outerContourChanged.connect(self._on_outer_contour_changed)
 
         viewer = getattr(self, "viewer", None)
         if viewer is not None and hasattr(self, "_bind_layer_hotspot_marker_sync"):
@@ -900,14 +914,29 @@ class ViewerController:
             if inserted_ev is not None and hasattr(inserted_ev, "connect"):
                 inserted_ev.connect(self._bind_layer_hotspot_marker_sync)
 
-    def _on_centroid_size_changed(self, size: int) -> None:
+    def _on_centroid_size_changed(self, size: float) -> None:
         """Resize all active maskless centroid phenotype Points layers."""
+        state = getattr(self, "state", None)
+        is_cal = bool(getattr(state, "scale_calibrated", False))
         try:
-            pt_size = max(1, min(40, int(size)))
+            sf = float(getattr(state, "scale_factor", 1.0) or 1.0)
         except (TypeError, ValueError):
-            pt_size = 6
-        if hasattr(self, "state") and hasattr(self.state, "centroid_point_size"):
-            self.state.centroid_point_size = pt_size
+            sf = 1.0
+        eff = sf if (is_cal and np.isfinite(sf) and sf > 0.0) else 1.0
+        try:
+            px_val = float(size) / eff
+        except (TypeError, ValueError):
+            px_val = 6.0
+        if not np.isfinite(px_val):
+            px_val = 6.0
+        clamped = max(1.0, min(200.0, px_val))
+        pt_size: Union[int, float] = (
+            int(round(clamped))
+            if abs(clamped - round(clamped)) < 1e-6
+            else round(clamped, 3)
+        )
+        if state is not None and hasattr(state, "centroid_point_size"):
+            state.centroid_point_size = pt_size
         viewer = getattr(self, "viewer", None)
         if viewer is None:
             return
@@ -919,14 +948,493 @@ class ViewerController:
                 and meta.get("representation") == "centroid"
             )
             if is_centroid_pheno and hasattr(lyr, "size"):
+                prev_sync = getattr(lyr, "_iris_prop_syncing", False)
+                lyr._iris_prop_syncing = True
                 try:
                     if hasattr(lyr, "current_size"):
-                        lyr.current_size = pt_size
+                        lyr.current_size = float(clamped)
                     data = getattr(lyr, "data", None)
                     if data is None or len(data) > 0:
-                        lyr.size = pt_size
+                        lyr.size = float(clamped)
                 except Exception:
                     pass
+                finally:
+                    lyr._iris_prop_syncing = prev_sync
+
+    def _bind_napari_layer_property_sync(self, event: Any) -> None:
+        """Bind two-way native Napari Points/Shapes property sync on inserted layers."""
+        lyr = getattr(event, "value", event)
+        if lyr is not None:
+            bind_napari_layer_property_sync(
+                lyr, on_style_changed=self._on_napari_layer_style_changed
+            )
+
+    @staticmethod
+    def _extract_layer_style_hex(layer: Any, prop_name: str) -> Optional[str]:
+        """Extract representative hex color for a layer after a face or edge update."""
+        meta = getattr(layer, "metadata", None)
+        shape_types = {
+            str(st).lower() for st in (getattr(layer, "shape_type", None) or [])
+        }
+        shapes_style = meta.get("shapes_style") if isinstance(meta, dict) else None
+        is_line = (shapes_style == "line") or (
+            bool(shape_types) and shape_types <= {"line", "path"}
+        )
+
+        raw_color: Any = None
+        if prop_name == "face_color":
+            raw_color = getattr(layer, "face_color", None)
+            if raw_color is None or (
+                isinstance(raw_color, np.ndarray) and raw_color.size == 0
+            ):
+                raw_color = getattr(layer, "current_face_color", None)
+        elif prop_name == "edge_color":
+            if hasattr(layer, "shape_type") and not is_line:
+                face_arr = getattr(layer, "face_color", None)
+                try:
+                    fa = np.asarray(face_arr, dtype=float)
+                    sample_a = (
+                        float(fa[0, 3])
+                        if (fa.ndim >= 2 and fa.shape[0] > 0 and fa.shape[1] >= 4)
+                        else (float(fa[3]) if (fa.ndim == 1 and fa.shape[0] >= 4) else 0.0)
+                    )
+                except Exception:
+                    sample_a = 0.0
+                if shapes_style == "filled_polygon" or sample_a >= 0.15:
+                    return None
+            raw_color = getattr(layer, "edge_color", None)
+            if raw_color is None or (
+                isinstance(raw_color, np.ndarray) and raw_color.size == 0
+            ):
+                raw_color = getattr(layer, "current_edge_color", None)
+
+        if raw_color is not None:
+            try:
+                if isinstance(raw_color, np.ndarray):
+                    if raw_color.size == 0:
+                        return None
+                    sample = raw_color[0] if raw_color.ndim >= 2 else raw_color
+                    rgba = mcolors.to_rgba(sample)
+                elif isinstance(raw_color, (list, tuple)) and raw_color and isinstance(
+                    raw_color[0], (list, tuple, np.ndarray)
+                ):
+                    rgba = mcolors.to_rgba(raw_color[0])
+                else:
+                    rgba = mcolors.to_rgba(raw_color)
+                if rgba[3] > 0.0:
+                    return mcolors.to_hex(rgba, keep_alpha=False)
+            except (ValueError, TypeError, IndexError):
+                pass
+        if isinstance(meta, dict) and meta.get("legend_color"):
+            try:
+                return mcolors.to_hex(meta["legend_color"], keep_alpha=False)
+            except (ValueError, TypeError):
+                pass
+        return None
+
+    def _refresh_canvas_legend(self) -> None:
+        """Refresh the on-canvas floating legend overlay when attached."""
+        cw = getattr(self, "control_widget", None)
+        if cw is None:
+            return
+        seen: set[int] = set()
+        for attr in ("canvas_legend", "custom_legend", "legend_overlay"):
+            overlay = getattr(cw, attr, None)
+            if overlay is None or id(overlay) in seen:
+                continue
+            seen.add(id(overlay))
+            if hasattr(overlay, "refresh") and callable(overlay.refresh):
+                overlay.refresh()
+            elif hasattr(overlay, "_update_legend") and callable(overlay._update_legend):
+                overlay._update_legend()
+
+    def _sync_legend_swatch_for_layer(self, layer: Any, hex_c: str) -> None:
+        """Propagate layer color updates back to Legend rows, color_svc, and sibling layers."""
+        lw = getattr(self, "legend_widget", None)
+        lbase = get_layer_base_name(layer)
+        lname = str(getattr(layer, "name", "") or "")
+        ltype = get_layer_type(layer)
+        meta = getattr(layer, "metadata", None)
+        meta_base = (
+            str(meta.get("base_name", "")).strip()
+            if isinstance(meta, dict) and meta.get("base_name")
+            else ""
+        )
+        cand_names = {n for n in (lbase, lname, meta_base) if n}
+        seg_names = set(cand_names)
+        if ltype == "bounds" or lname.startswith("Bounds - "):
+            seg_names.add("Sample Bounds")
+        elif ltype == "tissue_boundary" or lname.startswith("Boundary - "):
+            seg_names.add("Tissue Boundaries")
+
+        if lw is not None:
+            for row_list, target_names in (
+                (getattr(lw, "ref_ct_rows", []), cand_names),
+                (getattr(lw, "cn_rows", []), cand_names),
+                (getattr(lw, "seg_rows", []), seg_names),
+            ):
+                for row in row_list:
+                    if getattr(row, "name", None) in target_names and hasattr(
+                        row, "update_swatch_display"
+                    ):
+                        row.update_swatch_display(hex_c)
+            sample_name = get_layer_sample_name(layer)
+            s_groups = getattr(lw, "sample_group_widgets", {}) or {}
+            if sample_name and sample_name in s_groups:
+                sg = s_groups[sample_name]
+                for disp_name, child_row in getattr(sg, "child_rows", {}).items():
+                    if (
+                        getattr(child_row, "_bound_layer", None) is layer
+                        or disp_name in cand_names
+                    ):
+                        child_row.update_swatch_display(hex_c)
+
+        if ltype == "phenotype" and lbase:
+            state = getattr(self, "state", None)
+            if state is not None and hasattr(state, "celltype_colors"):
+                state.celltype_colors[lbase] = hex_c
+                state.celltype_colors[lbase.lower()] = hex_c
+            csvc = getattr(self, "color_svc", None)
+            if csvc is not None and hasattr(csvc, "celltype_colors"):
+                csvc.celltype_colors[lbase.lower()] = hex_c
+            msvc = getattr(self, "multi_sample_svc", None)
+            if msvc is not None and hasattr(msvc, "CELLTYPE_COLORS"):
+                msvc.CELLTYPE_COLORS[lbase.lower()] = hex_c
+
+            viewer = getattr(self, "viewer", None)
+            if viewer is not None:
+                for sib in getattr(viewer, "layers", []):
+                    if (
+                        sib is layer
+                        or get_layer_type(sib) != "phenotype"
+                        or get_layer_base_name(sib) != lbase
+                    ):
+                        continue
+                    prev_sync = getattr(sib, "_iris_prop_syncing", False)
+                    sib._iris_prop_syncing = True
+                    try:
+                        if hasattr(sib, "face_color") and not hasattr(sib, "shape_type"):
+                            if hasattr(sib, "current_face_color"):
+                                sib.current_face_color = hex_c
+                            sdata = getattr(sib, "data", None)
+                            if sdata is None or len(sdata) > 0:
+                                sib.face_color = hex_c
+                            smeta = getattr(sib, "metadata", None)
+                            if isinstance(smeta, dict):
+                                smeta["legend_color"] = hex_c
+                    except Exception:
+                        pass
+                    finally:
+                        sib._iris_prop_syncing = prev_sync
+
+    def _on_napari_layer_style_changed(self, layer: Any, prop_name: str) -> None:
+        """Handle two-way style updates triggered from native Napari layer controls."""
+        if layer is None or getattr(self, "_syncing_napari_style", False):
+            return
+        self._syncing_napari_style = True
+        try:
+            meta = getattr(layer, "metadata", None)
+            ltype = get_layer_type(layer)
+            lbase = get_layer_base_name(layer)
+            is_centroid_pheno = (
+                ltype == "phenotype"
+                and isinstance(meta, dict)
+                and meta.get("representation") == "centroid"
+            )
+
+            if prop_name == "size" and is_centroid_pheno:
+                try:
+                    raw_sz = float(np.mean(getattr(layer, "size", 6.0)))
+                except (TypeError, ValueError):
+                    raw_sz = 6.0
+                if not np.isfinite(raw_sz) or raw_sz <= 0.0:
+                    return
+                clamped = max(1.0, min(200.0, raw_sz))
+                pt_val: Union[int, float] = (
+                    int(round(clamped))
+                    if abs(clamped - round(clamped)) < 1e-6
+                    else round(clamped, 3)
+                )
+                if hasattr(self, "state") and hasattr(self.state, "centroid_point_size"):
+                    self.state.centroid_point_size = pt_val
+
+                viewer = getattr(self, "viewer", None)
+                if viewer is not None and lbase:
+                    for sib in getattr(viewer, "layers", []):
+                        sib_meta = getattr(sib, "metadata", None)
+                        if (
+                            sib is layer
+                            or get_layer_type(sib) != "phenotype"
+                            or get_layer_base_name(sib) != lbase
+                            or not isinstance(sib_meta, dict)
+                            or sib_meta.get("representation") != "centroid"
+                        ):
+                            continue
+                        prev_sync = getattr(sib, "_iris_prop_syncing", False)
+                        sib._iris_prop_syncing = True
+                        try:
+                            if hasattr(sib, "current_size"):
+                                sib.current_size = clamped
+                            sdata = getattr(sib, "data", None)
+                            if (sdata is None or len(sdata) > 0) and hasattr(sib, "size"):
+                                sib.size = clamped
+                        except Exception:
+                            pass
+                        finally:
+                            sib._iris_prop_syncing = prev_sync
+
+                lw = getattr(self, "legend_widget", None)
+                if lw is not None:
+                    if hasattr(lw, "set_centroid_size_px") and callable(
+                        lw.set_centroid_size_px
+                    ):
+                        lw.set_centroid_size_px(clamped, emit=False)
+                    elif hasattr(lw, "spin_centroid_size"):
+                        lw.spin_centroid_size.blockSignals(True)
+                        try:
+                            lw.spin_centroid_size.setValue(clamped)
+                        finally:
+                            lw.spin_centroid_size.blockSignals(False)
+                return
+
+            if prop_name in ("face_color", "edge_color"):
+                hex_c = self._extract_layer_style_hex(layer, prop_name)
+                if hex_c:
+                    self._sync_legend_swatch_for_layer(layer, hex_c)
+                self._refresh_canvas_legend()
+                return
+
+            if prop_name in ("border_color", "symbol") and is_centroid_pheno and lbase:
+                viewer = getattr(self, "viewer", None)
+                if viewer is None:
+                    return
+                for sib in getattr(viewer, "layers", []):
+                    sib_meta = getattr(sib, "metadata", None)
+                    if (
+                        sib is layer
+                        or get_layer_type(sib) != "phenotype"
+                        or get_layer_base_name(sib) != lbase
+                        or not isinstance(sib_meta, dict)
+                        or sib_meta.get("representation") != "centroid"
+                    ):
+                        continue
+                    prev_sync = getattr(sib, "_iris_prop_syncing", False)
+                    sib._iris_prop_syncing = True
+                    try:
+                        sdata = getattr(sib, "data", None)
+                        has_pts = sdata is None or len(sdata) > 0
+                        if prop_name == "border_color" and hasattr(sib, "border_color"):
+                            if hasattr(sib, "border_width"):
+                                sib.border_width = getattr(layer, "border_width", 0.05)
+                            cur_bc = getattr(layer, "current_border_color", None)
+                            if cur_bc is not None and hasattr(sib, "current_border_color"):
+                                sib.current_border_color = cur_bc
+                            if has_pts:
+                                sib.border_color = getattr(layer, "border_color", cur_bc)
+                        elif prop_name == "symbol" and hasattr(sib, "symbol"):
+                            cur_sym = getattr(layer, "current_symbol", None)
+                            if cur_sym is not None and hasattr(sib, "current_symbol"):
+                                sib.current_symbol = cur_sym
+                            if has_pts and cur_sym is not None:
+                                sib.symbol = cur_sym
+                    except Exception:
+                        pass
+                    finally:
+                        sib._iris_prop_syncing = prev_sync
+        finally:
+            self._syncing_napari_style = False
+
+    def _on_outer_contour_changed(
+        self, enabled: bool, color: str, width: int
+    ) -> None:
+        """Update outer segmentation contour settings in state and refresh canvas."""
+        state = getattr(self, "state", None)
+        if state is not None:
+            state.outer_contour_enabled = bool(enabled)
+            state.outer_contour_color = str(color or "#111111").strip() or "#111111"
+            try:
+                state.outer_contour_width = max(1, min(5, int(width)))
+            except (TypeError, ValueError):
+                state.outer_contour_width = 1
+        self._refresh_outer_contour_layers()
+
+    def _resolve_outer_contour_mask_2d(
+        self, sample_name: str, active_count: int
+    ) -> Optional[np.ndarray]:
+        """Resolve the active 2D nuclear/primary segmentation mask for *sample_name*."""
+        state = getattr(self, "state", None)
+        viewer = getattr(self, "viewer", None)
+        cand: Any = None
+        if state is not None:
+            cand = getattr(state, "masks_map", {}).get(sample_name)
+            if cand is None and (
+                sample_name == getattr(state, "current_sample_name", None)
+                or active_count == 1
+            ):
+                nuc, cyto = state.get_active_masks()
+                if _has_positive_labels(nuc):
+                    cand = nuc
+                elif _has_positive_labels(cyto):
+                    cand = cyto
+                else:
+                    cand = getattr(state, "current_mask", None)
+
+        if cand is None and viewer is not None:
+            fallback_lyr: Any = None
+            for lyr in getattr(viewer, "layers", []):
+                if type(lyr).__name__ != "Labels" and get_layer_type(lyr) != "segmentation":
+                    continue
+                if get_layer_type(lyr) in ("annotated_regions", "artifact_exclusion"):
+                    continue
+                lsample = get_layer_sample_name(lyr)
+                if lsample != sample_name and not (active_count == 1 and lsample is None):
+                    continue
+                lname = str(getattr(lyr, "name", "") or "").lower()
+                if "cyto" not in lname and getattr(lyr, "visible", False):
+                    fallback_lyr = lyr
+                    break
+                if fallback_lyr is None:
+                    fallback_lyr = lyr
+            if fallback_lyr is not None:
+                cand = getattr(fallback_lyr, "data", None)
+
+        if cand is None:
+            return None
+        arr = np.asarray(cand)
+        if arr.ndim == 3:
+            arr = arr[0]
+        if arr.ndim != 2 or not _has_positive_labels(arr):
+            return None
+        return arr
+
+    def _refresh_outer_contour_layers(self) -> None:
+        """Rebuild or remove independent outer cell contour overlay layers."""
+        viewer = getattr(self, "viewer", None)
+        state = getattr(self, "state", None)
+        if viewer is None or state is None:
+            return
+
+        to_remove = [
+            lyr
+            for lyr in list(getattr(viewer, "layers", []))
+            if get_layer_type(lyr) == "outer_mask_contour"
+            or str(getattr(lyr, "name", "")).startswith("Cell Outer Contour")
+        ]
+        sample_layers_map = getattr(state, "sample_layers_map", None) or {}
+        for lyr in to_remove:
+            try:
+                viewer.layers.remove(lyr)
+            except Exception:
+                pass
+            for s_list in sample_layers_map.values():
+                if lyr in s_list:
+                    s_list.remove(lyr)
+
+        if not getattr(state, "outer_contour_enabled", False):
+            return
+
+        if sample_layers_map:
+            active_samples = list(sample_layers_map.keys())
+        elif getattr(state, "current_sample_name", None):
+            active_samples = [str(state.current_sample_name)]
+        else:
+            nuc, cyto = state.get_active_masks()
+            if _has_positive_labels(nuc) or _has_positive_labels(cyto):
+                active_samples = ["Sample"]
+            else:
+                active_samples = []
+
+        if not active_samples:
+            return
+
+        from skimage.segmentation import find_boundaries
+
+        try:
+            rgb = list(mcolors.to_rgb(getattr(state, "outer_contour_color", "#111111")))
+        except Exception:
+            rgb = list(mcolors.to_rgb("#111111"))
+        cmap = Colormap(
+            np.array([[0.0, 0.0, 0.0, 0.0], rgb + [1.0]], dtype=np.float32),
+            name="iris_outer_contour",
+        )
+        width = max(1, min(5, int(getattr(state, "outer_contour_width", 1) or 1)))
+        is_multi = len(active_samples) > 1 or bool(
+            getattr(state, "multi_sample_images", None)
+        )
+        default_scale = self._get_scale_val()
+
+        for sample_name in active_samples:
+            mask_2d = self._resolve_outer_contour_mask_2d(
+                sample_name, len(active_samples)
+            )
+            if mask_2d is None:
+                continue
+
+            borders = find_boundaries(mask_2d, connectivity=1, mode="outer")
+            if width > 1:
+                from skimage.morphology import binary_dilation
+
+                borders = binary_dilation(
+                    borders, footprint=np.ones((width, width), dtype=bool)
+                )
+            border_u8 = borders.astype(np.uint8)
+
+            s_layers = sample_layers_map.get(sample_name, [])
+            ref_lyr = next(
+                (
+                    l
+                    for l in s_layers
+                    if getattr(l, "name", "") == f"Bounds - {sample_name}"
+                ),
+                None,
+            ) or (s_layers[0] if s_layers else None)
+            if ref_lyr is None:
+                ref_lyr = next(
+                    (
+                        l
+                        for l in getattr(viewer, "layers", [])
+                        if get_layer_sample_name(l) == sample_name
+                    ),
+                    None,
+                )
+
+            layer_scale = (
+                tuple(getattr(ref_lyr, "scale", (default_scale, default_scale)))
+                if ref_lyr is not None
+                else (default_scale, default_scale)
+            )
+            layer_translate = (
+                tuple(getattr(ref_lyr, "translate", (0.0, 0.0)))
+                if ref_lyr is not None
+                else (0.0, 0.0)
+            )
+            layer_name = (
+                f"Cell Outer Contour - {sample_name}"
+                if is_multi
+                else "Cell Outer Contour"
+            )
+            contour_lyr = viewer.add_image(
+                border_u8,
+                name=layer_name,
+                blending="translucent",
+                colormap=cmap,
+                contrast_limits=[0, 1],
+                opacity=1.0,
+                visible=True,
+                scale=layer_scale,
+                translate=layer_translate,
+                metadata={
+                    "sample_name": sample_name,
+                    "base_name": "Cell Outer Contour",
+                    "layer_type": "outer_mask_contour",
+                },
+            )
+            try:
+                contour_lyr.translate = layer_translate
+            except Exception:
+                pass
+            if sample_name in sample_layers_map:
+                sample_layers_map[sample_name].append(contour_lyr)
 
     def _ensure_hotspot_marker_sync_timer(self) -> QTimer:
         timer = getattr(self, "_hotspot_marker_sync_timer", None)
@@ -1002,6 +1510,7 @@ class ViewerController:
             "artifact_annotations",
             "annotated_regions",
             "artifact_exclusion",
+            "outer_mask_contour",
         }:
             return
         if get_layer_base_name(layer) in {
@@ -1015,6 +1524,7 @@ class ViewerController:
             "Artifact QC Annotations",
             "Annotated Regions Mask",
             "Artifact Exclusion Mask",
+            "Cell Outer Contour",
         }:
             return
         events = getattr(layer, "events", None)
@@ -1668,6 +2178,8 @@ class ViewerController:
                     primary = cyto_cand
             if primary is not None:
                 self.state.masks_map[self.state.current_sample_name] = primary
+        if hasattr(self, "_refresh_outer_contour_layers"):
+            self._refresh_outer_contour_layers()
 
     def _resolve_sample_scope_lists(self) -> Tuple[List[str], List[str]]:
         """Return ``(all_samples, active_samples)`` from ViewerAppState."""
@@ -1833,6 +2345,15 @@ class ViewerController:
             cyto,
             source_pipeline=FINAL_CURATED_MASK_NAME,
         )
+        primary = (
+            nuc
+            if _has_positive_labels(nuc)
+            else (cyto if _has_positive_labels(cyto) else nuc)
+        )
+        if primary is not None:
+            self.state.masks_map[cur_sample] = primary
+        if hasattr(self, "_refresh_outer_contour_layers"):
+            self._refresh_outer_contour_layers()
 
     def _load_saved_masks_into_sample(
         self,
@@ -2039,6 +2560,8 @@ class ViewerController:
                 self.state.current_mask = primary_act
             if cyto_act is not None:
                 self.state.cytoplasm_mask = cyto_act
+        if hasattr(self, "_refresh_outer_contour_layers"):
+            self._refresh_outer_contour_layers()
 
     def _resolve_pipeline_sequences(self, groups: dict) -> Dict[str, SegmentationSequence]:
         """Convert group dict to SegmentationSequence objects, keeping UI sequence options."""
@@ -2119,6 +2642,8 @@ class ViewerController:
                 if not cur_active or cur_active not in feature_methods:
                     cur_active = feature_methods[0]
                 fp.update_mask_sources(feature_methods, active=cur_active)
+            if hasattr(self, "_refresh_outer_contour_layers"):
+                self._refresh_outer_contour_layers()
             return
 
         cell_counts = {
@@ -4137,22 +4662,38 @@ class ViewerController:
                 elif hasattr(comp, "get_cols") and callable(comp.get_cols):
                     self.state.canvas_grid_cols = int(comp.get_cols())
             if hasattr(self.state, "canvas_grid_gap"):
-                if hasattr(comp, "spin_gap"):
-                    self.state.canvas_grid_gap = int(comp.spin_gap.value())
-                elif hasattr(comp, "get_gap") and callable(comp.get_gap):
+                if hasattr(comp, "get_gap") and callable(comp.get_gap):
                     self.state.canvas_grid_gap = int(comp.get_gap())
+                elif hasattr(comp, "spin_gap"):
+                    self.state.canvas_grid_gap = int(round(float(comp.spin_gap.value())))
 
         if hasattr(self.state, "selected_phenotype_col") and hasattr(
             self, "_resolve_active_phenotype_col"
         ):
             self.state.selected_phenotype_col = self._resolve_active_phenotype_col()
 
-        if (
-            lw is not None
-            and hasattr(lw, "spin_centroid_size")
-            and hasattr(self.state, "centroid_point_size")
-        ):
-            self.state.centroid_point_size = int(lw.spin_centroid_size.value())
+        if lw is not None and hasattr(self.state, "centroid_point_size"):
+            if hasattr(lw, "get_centroid_size_px") and callable(lw.get_centroid_size_px):
+                px_sz = float(lw.get_centroid_size_px())
+                self.state.centroid_point_size = (
+                    int(round(px_sz))
+                    if abs(px_sz - round(px_sz)) < 1e-6
+                    else round(px_sz, 3)
+                )
+            elif hasattr(lw, "spin_centroid_size"):
+                self.state.centroid_point_size = int(round(float(lw.spin_centroid_size.value())))
+
+        if lw is not None and hasattr(self.state, "outer_contour_enabled"):
+            if hasattr(lw, "chk_outer_contour"):
+                self.state.outer_contour_enabled = bool(lw.chk_outer_contour.isChecked())
+            if hasattr(lw, "_outer_contour_color"):
+                self.state.outer_contour_color = str(
+                    lw._outer_contour_color or "#111111"
+                )
+            if hasattr(lw, "spin_outer_contour_width"):
+                self.state.outer_contour_width = max(
+                    1, min(5, int(lw.spin_outer_contour_width.value()))
+                )
 
         orig_persistent = getattr(self.state, "persistent_settings", None)
         if isinstance(orig_persistent, dict):
@@ -4165,6 +4706,7 @@ class ViewerController:
                     "roi_preview",
                     "review_bbox",
                     "disagreement_isolation",
+                    "outer_mask_contour",
                 }
                 for lyr in getattr(viewer, "layers", []):
                     ltype = get_layer_type(lyr)
@@ -4271,13 +4813,43 @@ class ViewerController:
             ):
                 lw.set_channel_groups(self.state.channel_groups, emit=False)
 
-            restored_pt_size = int(getattr(restored, "centroid_point_size", 6) or 6)
+            raw_pt_size = getattr(restored, "centroid_point_size", 6) or 6
+            try:
+                pt_f = max(1.0, min(200.0, float(raw_pt_size)))
+                restored_pt_size: Union[int, float] = (
+                    int(round(pt_f)) if abs(pt_f - round(pt_f)) < 1e-6 else round(pt_f, 3)
+                )
+            except (TypeError, ValueError):
+                restored_pt_size = 6
             if hasattr(self.state, "centroid_point_size"):
                 self.state.centroid_point_size = restored_pt_size
-            if lw is not None and hasattr(lw, "spin_centroid_size"):
-                lw.spin_centroid_size.blockSignals(True)
-                lw.spin_centroid_size.setValue(max(1, min(40, restored_pt_size)))
-                lw.spin_centroid_size.blockSignals(False)
+            if lw is not None:
+                if hasattr(lw, "set_centroid_size_px") and callable(lw.set_centroid_size_px):
+                    lw.set_centroid_size_px(float(restored_pt_size), emit=False)
+                elif hasattr(lw, "spin_centroid_size"):
+                    lw.spin_centroid_size.blockSignals(True)
+                    lw.spin_centroid_size.setValue(max(1, min(200, int(round(float(restored_pt_size))))))
+                    lw.spin_centroid_size.blockSignals(False)
+
+            restored_oc_enabled = bool(getattr(restored, "outer_contour_enabled", False))
+            restored_oc_color = str(getattr(restored, "outer_contour_color", "#111111") or "#111111")
+            try:
+                restored_oc_width = max(1, min(5, int(getattr(restored, "outer_contour_width", 1) or 1)))
+            except (TypeError, ValueError):
+                restored_oc_width = 1
+            if hasattr(self.state, "outer_contour_enabled"):
+                self.state.outer_contour_enabled = restored_oc_enabled
+            if hasattr(self.state, "outer_contour_color"):
+                self.state.outer_contour_color = restored_oc_color
+            if hasattr(self.state, "outer_contour_width"):
+                self.state.outer_contour_width = restored_oc_width
+            if lw is not None and hasattr(lw, "set_outer_contour_state"):
+                lw.set_outer_contour_state(
+                    restored_oc_enabled,
+                    restored_oc_color,
+                    restored_oc_width,
+                    emit=False,
+                )
 
             restored_dev = str(getattr(restored, "compute_device", "auto") or "auto")
             if hasattr(self.state, "compute_device"):
@@ -4393,6 +4965,19 @@ class ViewerController:
                     self.state.scale_factor,
                     self.state.scale_calibrated,
                 )
+
+            if lw is not None and hasattr(lw, "set_centroid_size_px"):
+                lw.set_centroid_size_px(float(restored_pt_size), emit=False)
+            if comp is not None and hasattr(comp, "set_scale_calibration"):
+                if hasattr(comp, "spin_gap"):
+                    eff_gap = (
+                        float(self.state.scale_factor)
+                        if (self.state.scale_calibrated and self.state.scale_factor > 0.0)
+                        else 1.0
+                    )
+                    comp.spin_gap.blockSignals(True)
+                    comp.spin_gap.setValue(restored_gap * eff_gap if self.state.scale_calibrated else restored_gap)
+                    comp.spin_gap.blockSignals(False)
 
             target_active_samples = [
                 str(s)
@@ -4603,6 +5188,8 @@ class ViewerController:
 
             if hasattr(self, "_sync_iris_welcome_overlay"):
                 self._sync_iris_welcome_overlay()
+            if hasattr(self, "_refresh_outer_contour_layers"):
+                self._refresh_outer_contour_layers()
 
             if interactive:
                 QMessageBox.information(

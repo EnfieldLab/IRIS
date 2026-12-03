@@ -2087,6 +2087,7 @@ class SegmentationStudioDialog(QDialog):
                 ax.tick_params(colors="#CCCCCC", labelsize=7)
                 for spine in ax.spines.values():
                     spine.set_color(hex_c)
+                self._apply_hotspot_axis_units(ax, fontsize=8)
                 ax.set_title(
                     f"{m_name} ({len(cids)} cell{'s' if len(cids) != 1 else ''})",
                     color=hex_c,
@@ -2128,16 +2129,7 @@ class SegmentationStudioDialog(QDialog):
         ax.tick_params(colors="#CCCCCC", labelsize=8)
         for spine in ax.spines.values():
             spine.set_color("#4A5162")
-        if self._scale_calibrated and self._scale_factor > 0.0:
-            scale_um = float(self._scale_factor)
-            fmt = FuncFormatter(lambda val, _pos, s=scale_um: f"{round(val * s, 2):g}")
-            ax.xaxis.set_major_formatter(fmt)
-            ax.yaxis.set_major_formatter(fmt)
-            ax.set_xlabel("Patch X (µm)", color="#E0E0E0", fontsize=9, fontweight="bold")
-            ax.set_ylabel("Patch Y (µm)", color="#E0E0E0", fontsize=9, fontweight="bold")
-        else:
-            ax.set_xlabel("Patch X (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
-            ax.set_ylabel("Patch Y (px)", color="#E0E0E0", fontsize=9, fontweight="bold")
+        self._apply_hotspot_axis_units(ax, fontsize=9)
         ax.set_title(
             f"Hotspot #{rid} ({cat}) | IoU={best_iou:.2f}, Dice={dice:.2f}, "
             f"Overlap={ov * 100.0:.0f}% | y={pr0}:{pr1}, x={pc0}:{pc1}",
@@ -2177,6 +2169,19 @@ class SegmentationStudioDialog(QDialog):
 
         self.fig_hotspot.tight_layout()
         self.canvas_hotspot.draw()
+
+    def _apply_hotspot_axis_units(self, ax: Any, *, fontsize: int = 9) -> None:
+        """Apply calibrated µm tick formatting and Patch X/Y unit labels to *ax*."""
+        if self._scale_calibrated and self._scale_factor > 0.0:
+            scale_um = float(self._scale_factor)
+            fmt = FuncFormatter(lambda val, _pos, s=scale_um: f"{round(val * s, 2):g}")
+            ax.xaxis.set_major_formatter(fmt)
+            ax.yaxis.set_major_formatter(fmt)
+            ax.set_xlabel("Patch X (µm)", color="#E0E0E0", fontsize=fontsize, fontweight="bold")
+            ax.set_ylabel("Patch Y (µm)", color="#E0E0E0", fontsize=fontsize, fontweight="bold")
+        else:
+            ax.set_xlabel("Patch X (px)", color="#E0E0E0", fontsize=fontsize, fontweight="bold")
+            ax.set_ylabel("Patch Y (px)", color="#E0E0E0", fontsize=fontsize, fontweight="bold")
 
     @staticmethod
     def _extract_bg_crop(

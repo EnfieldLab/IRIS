@@ -51,14 +51,21 @@ from iris_analyzer.graph import (
 )
 from iris_analyzer.interactions import InteractionResult, run_pairwise_interactions
 from iris_analyzer.widgets.density_widget import (
+    GEOMETRY_CENTROID,
+    GEOMETRY_MASK,
+    GEOMETRY_VORONOI,
     _layer_scale_and_translate,
+    _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
     hex_colors_to_rgba,
     make_transparent_scroll_area,
     normalize_sample_key,
     register_spatial_overlay_layer,
+    render_binary_mask_layer,
+    resolve_cell_mask_ids,
     resolve_ctx_celltype_colors,
+    resolve_sample_nuclear_mask,
     resolve_spatial_canvas_context,
 )
 from iris_common.logging import iris_log
@@ -120,9 +127,33 @@ SHELL_LAYER_DEPTH_CHOICES: Dict[str, int] = {
 }
 
 SHELL_GEOMETRY_CHOICES: Tuple[str, ...] = (
+    "Auto (Mask -> Voronoi -> Centroid) + Hop Lines",
+    "Nuclear Mask + Hop Lines",
     "Voronoi Cells + Hop Lines",
     "Centroids + Hop Lines",
 )
+
+_SHELL_GEOMETRY_ALIASES: Dict[str, str] = {
+    SHELL_GEOMETRY_CHOICES[0]: SHELL_GEOMETRY_CHOICES[0],
+    "auto": SHELL_GEOMETRY_CHOICES[0],
+    "auto (mask or voronoi) + hop lines": SHELL_GEOMETRY_CHOICES[0],
+    SHELL_GEOMETRY_CHOICES[1]: SHELL_GEOMETRY_CHOICES[1],
+    "nuclear mask + hop lines": SHELL_GEOMETRY_CHOICES[1],
+    "segmentation mask + hop lines": SHELL_GEOMETRY_CHOICES[1],
+    SHELL_GEOMETRY_CHOICES[2]: SHELL_GEOMETRY_CHOICES[2],
+    "voronoi cells + hop lines": SHELL_GEOMETRY_CHOICES[2],
+    SHELL_GEOMETRY_CHOICES[3]: SHELL_GEOMETRY_CHOICES[3],
+    "centroids + hop lines": SHELL_GEOMETRY_CHOICES[3],
+}
+
+
+def _normalize_shell_geometry(text: Optional[str]) -> str:
+    if not text:
+        return SHELL_GEOMETRY_CHOICES[0]
+    clean = str(text).strip()
+    if clean in _SHELL_GEOMETRY_ALIASES:
+        return _SHELL_GEOMETRY_ALIASES[clean]
+    return _SHELL_GEOMETRY_ALIASES.get(clean.lower(), SHELL_GEOMETRY_CHOICES[0])
 
 SHELL_LAYER_SPECS: Dict[int, Tuple[str, str]] = {
     0: ("#FF5252", "Anchor (Layer 0)"),
@@ -1286,7 +1317,7 @@ class PairwiseInteractionsWidget(QWidget):
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(240)
         self.canvas.setToolTip("Double-click to open Pairwise Interactions Figure Studio")
-        self.canvas.mouseDoubleClickEvent = lambda _event: self.open_popup_window()
+        self.canvas.mouseDoubleClickEvent = self._on_canvas_double_click
         plot_layout.addWidget(self.canvas, 1)
 
         self.lbl_status = QLabel("Load single-cell data to analyze spatial interactions.")
@@ -1893,27 +1924,16 @@ class PairwiseInteractionsWidget(QWidget):
             return np.empty((0, 2, 2), dtype=np.float64)
 
         max_layers = SHELL_LAYER_DEPTH_CHOICES.get(self.combo_shell_layers.currentText(), 3)
-        use_voronoi = self.combo_shell_geometry.currentText() == "Voronoi Cells + Hop Lines"
+        shell_geom = _normalize_shell_geometry(self.combo_shell_geometry.currentText())
+        want_mask = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[1])
+        allow_voronoi = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[2])
+        allow_centroid = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[3])
 
         g_res = self._get_or_build_graph(force_1hop_delaunay=False)
         if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
             g_res = self._get_or_build_graph(force_1hop_delaunay=True)
 
         vor = None
-        if use_voronoi:
-            s_col = find_sample_column(self.df) or COL_SAMPLE
-            vor = compute_clipped_voronoi_cells(
-                self.df,
-                sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
-                x_col=COL_X,
-                y_col=COL_Y,
-                pixel_size_um=float(canvas_ctx.scale_val),
-                calibrated=bool(canvas_ctx.calibrated),
-                max_cell_radius_um=50.0,
-                clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
-                image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
-            )
-
         labels = self.df[self.celltype_col].fillna("").astype(str).str.strip().tolist()
         coords_yx = g_res.coords_yx
         if coords_yx is None:
@@ -1925,7 +1945,8 @@ class PairwiseInteractionsWidget(QWidget):
         if not target_samples:
             target_samples = [COL_SAMPLE]
 
-        multi = len(target_samples) > 1
+        n_target = len(target_samples)
+        multi = n_target > 1
         all_hop_segs: List[np.ndarray] = []
 
         for s_name in target_samples:
@@ -1951,18 +1972,83 @@ class PairwiseInteractionsWidget(QWidget):
                 s_idx = np.arange(len(self.df), dtype=np.int64)
 
             trans = canvas_ctx.translation_for(s_name)
-            for k in range(0, max_layers + 1):
-                layer_cells = s_idx[shell_res.cell_layer[s_idx] == k]
-                if layer_cells.size == 0:
-                    continue
-                hex_c, base_name = SHELL_LAYER_SPECS[k]
-                layer_name = f"{base_name} - {s_name}" if multi else base_name
+            rendered_sample = False
 
-                if use_voronoi and vor is not None and viewer is not None and hasattr(viewer, "add_shapes"):
+            if want_mask and viewer is not None and hasattr(viewer, "add_image"):
+                mask_2d = resolve_sample_nuclear_mask(
+                    self.ctx,
+                    s_name if has_slices else None,
+                    total_candidates=max(1, n_target),
+                )
+                if mask_2d is not None:
+                    sub_df = self.df.iloc[s_idx]
+                    obj_ids = resolve_cell_mask_ids(mask_2d, sub_df)
+                    if np.any(obj_ids > 0):
+                        for k in range(0, max_layers + 1):
+                            sel_mask = shell_res.cell_layer[s_idx] == k
+                            sel_ids = obj_ids[sel_mask]
+                            sel_ids = sel_ids[sel_ids > 0]
+                            if sel_ids.size == 0:
+                                continue
+                            hex_c, base_name = SHELL_LAYER_SPECS[k]
+                            layer_name = f"{base_name} - {s_name}" if multi else base_name
+                            lyr = render_binary_mask_layer(
+                                viewer,
+                                mask_2d,
+                                sel_ids,
+                                name=layer_name,
+                                hex_color=hex_c,
+                                opacity=0.80,
+                                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                                translate=trans,
+                            )
+                            if lyr is not None:
+                                register_spatial_overlay_layer(
+                                    self.ctx,
+                                    lyr,
+                                    sample_name=s_name if has_slices else None,
+                                    tab_key="interactions",
+                                    base_name=base_name,
+                                    legend_color=hex_c,
+                                    layer_type="image",
+                                    extra_metadata={
+                                        "shell_layer": k,
+                                        "anchor_type": anchor_type,
+                                        "geometry": GEOMETRY_MASK,
+                                    },
+                                )
+                                rendered_sample = True
+
+            if (
+                not rendered_sample
+                and allow_voronoi
+                and viewer is not None
+                and hasattr(viewer, "add_shapes")
+            ):
+                if vor is None:
+                    s_col = find_sample_column(self.df) or COL_SAMPLE
+                    vor = compute_clipped_voronoi_cells(
+                        self.df,
+                        sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
+                        x_col=COL_X,
+                        y_col=COL_Y,
+                        pixel_size_um=float(canvas_ctx.scale_val),
+                        calibrated=bool(canvas_ctx.calibrated),
+                        max_cell_radius_um=50.0,
+                        clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+                        image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                    )
+                for k in range(0, max_layers + 1):
+                    layer_cells = s_idx[shell_res.cell_layer[s_idx] == k]
+                    if layer_cells.size == 0:
+                        continue
+                    hex_c, base_name = SHELL_LAYER_SPECS[k]
+                    layer_name = f"{base_name} - {s_name}" if multi else base_name
                     polys = [
                         vor.polygons_yx[int(ci)]
                         for ci in layer_cells
-                        if vor.polygons_yx[int(ci)] is not None and len(vor.polygons_yx[int(ci)]) >= 3
+                        if vor.polygons_yx[int(ci)] is not None
+                        and len(vor.polygons_yx[int(ci)]) >= 3
                     ]
                     if polys:
                         lyr = viewer.add_shapes(
@@ -1984,9 +2070,26 @@ class PairwiseInteractionsWidget(QWidget):
                             base_name=base_name,
                             legend_color=hex_c,
                             layer_type="shapes",
-                            extra_metadata={"shell_layer": k, "anchor_type": anchor_type},
+                            extra_metadata={
+                                "shell_layer": k,
+                                "anchor_type": anchor_type,
+                                "geometry": GEOMETRY_VORONOI,
+                            },
                         )
-                elif not use_voronoi and viewer is not None and hasattr(viewer, "add_points"):
+                        rendered_sample = True
+
+            if (
+                not rendered_sample
+                and allow_centroid
+                and viewer is not None
+                and hasattr(viewer, "add_points")
+            ):
+                for k in range(0, max_layers + 1):
+                    layer_cells = s_idx[shell_res.cell_layer[s_idx] == k]
+                    if layer_cells.size == 0:
+                        continue
+                    hex_c, base_name = SHELL_LAYER_SPECS[k]
+                    layer_name = f"{base_name} - {s_name}" if multi else base_name
                     pts_yx = coords_yx[layer_cells]
                     finite = np.isfinite(pts_yx).all(axis=1)
                     pts_yx = pts_yx[finite]
@@ -2008,7 +2111,11 @@ class PairwiseInteractionsWidget(QWidget):
                             base_name=base_name,
                             legend_color=hex_c,
                             layer_type="points",
-                            extra_metadata={"shell_layer": k, "anchor_type": anchor_type},
+                            extra_metadata={
+                                "shell_layer": k,
+                                "anchor_type": anchor_type,
+                                "geometry": GEOMETRY_CENTROID,
+                            },
                         )
 
             hop_chunks: List[np.ndarray] = []
@@ -2095,6 +2202,7 @@ class PairwiseInteractionsWidget(QWidget):
                 f"Rendered {len(segs)} Delaunay triangulation edges on canvas.",
                 flush=True,
             )
+            _refresh_outer_contours_if_present(self.ctx)
             return segs
 
         if kind == "Voronoi Diagram (Cells)":
@@ -2108,6 +2216,7 @@ class PairwiseInteractionsWidget(QWidget):
                 f"Rendered Voronoi cell diagram across {len(layers)} sample(s).",
                 flush=True,
             )
+            _refresh_outer_contours_if_present(self.ctx)
             return empty
 
         if kind == "Voronoi + Delaunay Dual Overlay":
@@ -2124,6 +2233,7 @@ class PairwiseInteractionsWidget(QWidget):
                 f"Rendered Voronoi + Delaunay dual overlay ({len(segs)} edges).",
                 flush=True,
             )
+            _refresh_outer_contours_if_present(self.ctx)
             return segs
 
         if kind == "1-, 2-, and 3-Layer Neighbor Shells":
@@ -2140,6 +2250,7 @@ class PairwiseInteractionsWidget(QWidget):
                 f"Rendered concentric neighbor shells for '{anchor}' ({len(segs)} hop links).",
                 flush=True,
             )
+            _refresh_outer_contours_if_present(self.ctx)
             return segs
 
         src_type = self.combo_source_type.currentText().strip()
@@ -2210,6 +2321,7 @@ class PairwiseInteractionsWidget(QWidget):
             f"({cls_name}) across {n_samples} sample(s).",
             flush=True,
         )
+        _refresh_outer_contours_if_present(self.ctx)
         return segments
 
     def _extract_capped_segments(
@@ -2294,6 +2406,10 @@ class PairwiseInteractionsWidget(QWidget):
             local_segs = local_segs[keep]
             world_segs = world_segs[keep] if has_translation else local_segs
         return local_segs, world_segs, has_translation
+
+    def _on_canvas_double_click(self, _event: Any) -> None:
+        """Open Figure Studio on canvas double-click without returning a Qt value."""
+        self.open_popup_window()
 
     def open_popup_window(self) -> Optional[PairwiseInteractionStudioDialog]:
         """Open or focus the Pairwise Interactions Figure Studio dialog."""

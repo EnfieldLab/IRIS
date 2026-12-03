@@ -10,12 +10,17 @@ from __future__ import annotations
 
 from .logging import (
     ALLOWED_MODULES,
+    VALID_VERBOSITY_LEVELS,
     format_iris_log,
+    get_log_file,
+    get_log_verbosity,
     iris_log,
     log_error,
     log_info,
     log_warn,
     resolve_iris_module,
+    set_log_file,
+    set_log_verbosity,
 )
 from .schema import (
     COL_CELL_ID,
@@ -34,8 +39,13 @@ __version__ = "1.0.0"
 __all__ = [
     "__version__",
     "ALLOWED_MODULES",
+    "VALID_VERBOSITY_LEVELS",
     "resolve_iris_module",
     "format_iris_log",
+    "set_log_verbosity",
+    "get_log_verbosity",
+    "set_log_file",
+    "get_log_file",
     "iris_log",
     "log_info",
     "log_warn",

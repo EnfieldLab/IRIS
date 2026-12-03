@@ -489,10 +489,39 @@ def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
         ctrl1.color_svc.load_celltype_colors(str(ct_colors_path), show_dialog=False)
         qapp.processEvents()
 
-        ctrl1.control_widget.spin_scale.setValue(0.5)
+        # Uncalibrated px mode: 11 px -> lyr.size == 11.0 px
+        assert ctrl1.state.scale_calibrated is False
+        assert ctrl1.legend_widget.spin_centroid_size.suffix() == " px"
         ctrl1.legend_widget.spin_centroid_size.setValue(11)
+        qapp.processEvents()
+        ctrl1_pts = [
+            lyr
+            for lyr in ctrl1.viewer.layers
+            if lyr.__class__.__name__ == "Points"
+            and isinstance(getattr(lyr, "metadata", None), dict)
+            and lyr.metadata.get("layer_type") == "phenotype"
+            and lyr.metadata.get("representation") == "centroid"
+        ]
+        assert len(ctrl1_pts) == 6
+        for lyr in ctrl1_pts:
+            assert np.allclose(lyr.size, 11.0)
+        assert ctrl1.state.centroid_point_size == 11
+        assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(11.0)
+
+        # Calibrated um mode at 0.5 um/px: 11 px rescales to 5.5 um, then 11.0 um -> 22.0 px
+        ctrl1.control_widget.spin_scale.setValue(0.5)
+        qapp.processEvents()
+        assert ctrl1.state.scale_calibrated is True
+        assert ctrl1.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
+        assert ctrl1.legend_widget.spin_centroid_size.value() == pytest.approx(5.5)
+
+        ctrl1.legend_widget.spin_centroid_size.setValue(11.0)
         ctrl1.control_widget.set_compute_device("cpu", emit=True)
         qapp.processEvents()
+        for lyr in ctrl1_pts:
+            assert np.allclose(lyr.size, 22.0)
+        assert ctrl1.state.centroid_point_size == 22
+        assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
 
         ctrl1._save_session(session_path)
         assert session_path.is_file()
@@ -541,13 +570,15 @@ def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
         expected_tumor_rgb = np.array(mcolors.to_rgb("#FF2244"))
         for lyr in tumor_layers:
             assert np.allclose(lyr.face_color[0, :3], expected_tumor_rgb, atol=0.03)
-            assert np.allclose(lyr.size, 11.0)
+            assert np.allclose(lyr.size, 22.0)
 
         assert ctrl2.state.scale_calibrated is True
         assert ctrl2.state.scale_factor == pytest.approx(0.5)
         assert ctrl2.control_widget.spin_scale.value() == pytest.approx(0.5)
-        assert ctrl2.state.centroid_point_size == 11
-        assert ctrl2.legend_widget.spin_centroid_size.value() == 11
+        assert ctrl2.state.centroid_point_size == 22
+        assert ctrl2.legend_widget.spin_centroid_size.value() == pytest.approx(11.0)
+        assert ctrl2.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
+        assert ctrl2.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
         assert ctrl2.state.compute_device == "cpu"
         assert ctrl2.control_widget.combo_compute_device.currentData() == "cpu"
     finally:

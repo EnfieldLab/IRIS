@@ -258,6 +258,85 @@ def _coerce_2d_mask(mask_arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
     return combine_whole_cell_mask(mask_arr)
 
 
+def _sanitize_scale_calibration(
+    scale_factor: float,
+    calibrated: bool,
+) -> Tuple[float, bool]:
+    """Normalize a physical scale factor (µm/px) and boolean calibration flag."""
+    try:
+        sf = float(scale_factor)
+    except (TypeError, ValueError):
+        sf = 1.0
+    if not np.isfinite(sf) or sf <= 0.0:
+        sf = 1.0
+    return sf, bool(calibrated)
+
+
+def _rescale_radius_spinbox(
+    spin: QDoubleSpinBox,
+    prev_scale: float,
+    prev_calibrated: bool,
+    new_scale: float,
+    new_calibrated: bool,
+    *,
+    base_min_px: float = 20.0,
+    base_max_px: float = 100.0,
+    base_step_px: float = 5.0,
+) -> Tuple[float, bool]:
+    """Rescale a pixel/µm radius spinbox while preserving underlying pixel radius."""
+    sf, is_cal = _sanitize_scale_calibration(new_scale, new_calibrated)
+    prev_eff = (
+        float(prev_scale)
+        if (prev_calibrated and float(prev_scale) > 0.0)
+        else 1.0
+    )
+    new_eff = sf if is_cal else 1.0
+
+    spin.blockSignals(True)
+    try:
+        val = float(spin.value())
+        px_val = val / prev_eff if prev_eff > 0.0 else val
+        new_val = px_val * new_eff
+        if not is_cal:
+            new_val = float(round(new_val))
+        min_val = round(base_min_px * new_eff, 1) if is_cal else float(base_min_px)
+        if min_val <= 0.0:
+            min_val = 0.5
+        max_val = (
+            max(float(base_max_px), round(base_max_px * new_eff, 1))
+            if is_cal
+            else float(base_max_px)
+        )
+        spin.setRange(min_val, max_val)
+        spin.setDecimals(1 if is_cal else 0)
+        spin.setSingleStep(
+            round(max(0.5, base_step_px * new_eff), 1)
+            if is_cal
+            else float(base_step_px)
+        )
+        spin.setSuffix(" \u00b5m" if is_cal else " px")
+        spin.setValue(max(min_val, min(max_val, new_val)))
+    finally:
+        spin.blockSignals(False)
+    return sf, is_cal
+
+
+def _resolve_radius_px(
+    spin: QDoubleSpinBox,
+    scale_factor: float,
+    calibrated: bool,
+    *,
+    min_px: int = 4,
+) -> int:
+    """Convert a pixel/µm radius spinbox value back to integer pixels."""
+    eff = (
+        float(scale_factor)
+        if (calibrated and float(scale_factor) > 0.0)
+        else 1.0
+    )
+    return max(min_px, int(round(float(spin.value()) / eff)))
+
+
 def _extract_patch_contour_polylines(
     sub_mask: Optional[np.ndarray],
     target_id: int,
@@ -1709,8 +1788,28 @@ class SpatialPatchGalleryWidget(QWidget):
         self.iris_grid_dialog: Optional[IRISGridDialog] = None
         self._adjudication_callbacks: Dict[str, Any] = {}
         self._phenotype_options: Union[List[str], Callable[[], Sequence[str]]] = []
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
 
         self._build_ui()
+        ctx_state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if self.host_panel is not None and hasattr(self.host_panel, "_scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(self.host_panel, "_scale_factor", 1.0),
+                bool(getattr(self.host_panel, "_scale_calibrated", False)),
+            )
+        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+            self.set_scale_calibration(
+                getattr(ctx_state, "scale_factor", 1.0),
+                bool(getattr(ctx_state, "scale_calibrated", False)),
+            )
+        else:
+            state = self._get_state()
+            if state is not None and hasattr(state, "scale_calibrated"):
+                self.set_scale_calibration(
+                    getattr(state, "scale_factor", 1.0),
+                    bool(getattr(state, "scale_calibrated", False)),
+                )
         self._render_empty_state("Select a cell or micro-cluster to inspect spatial FOV patches.")
 
     def _build_ui(self) -> None:
@@ -1736,11 +1835,13 @@ class SpatialPatchGalleryWidget(QWidget):
         self.combo_grid.currentTextChanged.connect(self._on_grid_combo_changed)
         nav_row.addWidget(self.combo_grid)
 
-        nav_row.addWidget(QLabel("Radius:"))
-        self.spin_radius = QSpinBox()
-        self.spin_radius.setRange(20, 100)
-        self.spin_radius.setSingleStep(5)
-        self.spin_radius.setValue(40)
+        self.lbl_radius = QLabel("Radius:")
+        nav_row.addWidget(self.lbl_radius)
+        self.spin_radius = QDoubleSpinBox()
+        self.spin_radius.setDecimals(0)
+        self.spin_radius.setRange(20.0, 100.0)
+        self.spin_radius.setSingleStep(5.0)
+        self.spin_radius.setValue(40.0)
         self.spin_radius.setSuffix(" px")
         self.spin_radius.valueChanged.connect(self._on_display_option_changed)
         nav_row.addWidget(self.spin_radius)
@@ -2096,6 +2197,31 @@ class SpatialPatchGalleryWidget(QWidget):
         if self.iris_grid_dialog is not None and self.iris_grid_dialog.isVisible():
             self.iris_grid_dialog.set_status(cleaned, ok=ok)
 
+    def _get_crop_radius_px(self) -> int:
+        """Return the configured spatial patch crop radius in integer pixels."""
+        return _resolve_radius_px(
+            self.spin_radius, self._scale_factor, self._scale_calibrated
+        )
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Rescale patch crop radius between px and µm and sync any open IRIS Grid dialog."""
+        sf, is_cal = _rescale_radius_spinbox(
+            self.spin_radius,
+            self._scale_factor,
+            self._scale_calibrated,
+            scale_factor,
+            calibrated,
+            base_min_px=20.0,
+            base_max_px=100.0,
+            base_step_px=5.0,
+        )
+        self._scale_factor = sf
+        self._scale_calibrated = is_cal
+        if self.iris_grid_dialog is not None and hasattr(
+            self.iris_grid_dialog, "set_scale_calibration"
+        ):
+            self.iris_grid_dialog.set_scale_calibration(sf, is_cal)
+
     def open_in_iris_grid(self) -> Optional[IRISGridDialog]:
         """Open or refresh the interactive ``IRISGridDialog`` mosaic window."""
         if self._df_cells.empty:
@@ -2370,7 +2496,7 @@ class SpatialPatchGalleryWidget(QWidget):
             return None
 
         pos_id = extract_positive_cell_id(row)
-        radius = int(self.spin_radius.value())
+        radius = self._get_crop_radius_px()
         sub_mask, target_id, (pr0, pc0, pr1, pc1) = resolve_patch_mask_and_target_id(
             mask_hw,
             float(px),
@@ -3317,6 +3443,8 @@ class IRISGridDialog(QDialog):
         self._page_idx: int = int(gallery._page_idx)
         self._syncing: bool = False
         self._pending_fit: bool = True
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
 
         self._tile_cards: Dict[int, QGraphicsRectItem] = {}
         self._tile_has_fov: Dict[int, bool] = {}
@@ -3353,10 +3481,13 @@ class IRISGridDialog(QDialog):
         self.combo_grid.currentTextChanged.connect(self._on_grid_changed)
         row1.addWidget(self.combo_grid)
 
-        row1.addWidget(QLabel("Radius:"))
-        self.spin_radius = QSpinBox()
-        self.spin_radius.setRange(20, 100)
-        self.spin_radius.setSingleStep(5)
+        self.lbl_radius = QLabel("Radius:")
+        row1.addWidget(self.lbl_radius)
+        self.spin_radius = QDoubleSpinBox()
+        self.spin_radius.setDecimals(0)
+        self.spin_radius.setRange(20.0, 100.0)
+        self.spin_radius.setSingleStep(5.0)
+        self.spin_radius.setValue(40.0)
         self.spin_radius.setSuffix(" px")
         self.spin_radius.valueChanged.connect(self._on_radius_changed)
         row1.addWidget(self.spin_radius)
@@ -3586,8 +3717,9 @@ class IRISGridDialog(QDialog):
                 self.combo_grid.setCurrentText(grid_label)
                 self.combo_grid.blockSignals(False)
 
+            self.set_scale_calibration(g._scale_factor, g._scale_calibrated)
             self.spin_radius.blockSignals(True)
-            self.spin_radius.setValue(int(g.spin_radius.value()))
+            self.spin_radius.setValue(float(g.spin_radius.value()))
             self.spin_radius.blockSignals(False)
 
             self.spin_mask_width.blockSignals(True)
@@ -3907,12 +4039,33 @@ class IRISGridDialog(QDialog):
         self._render_mosaic()
         self.fit_grid()
 
-    def _on_radius_changed(self, val: int) -> None:
+    def _get_crop_radius_px(self) -> int:
+        """Return the configured mosaic patch crop radius in integer pixels."""
+        return _resolve_radius_px(
+            self.spin_radius, self._scale_factor, self._scale_calibrated
+        )
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Rescale mosaic patch crop radius spinbox between px and µm units."""
+        sf, is_cal = _rescale_radius_spinbox(
+            self.spin_radius,
+            self._scale_factor,
+            self._scale_calibrated,
+            scale_factor,
+            calibrated,
+            base_min_px=20.0,
+            base_max_px=100.0,
+            base_step_px=5.0,
+        )
+        self._scale_factor = sf
+        self._scale_calibrated = is_cal
+
+    def _on_radius_changed(self, val: float) -> None:
         if self._syncing:
             return
         self._syncing = True
         try:
-            self._gallery.spin_radius.setValue(int(val))
+            self._gallery.spin_radius.setValue(float(val))
         finally:
             self._syncing = False
         self._render_mosaic()

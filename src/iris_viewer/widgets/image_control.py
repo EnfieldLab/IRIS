@@ -196,6 +196,7 @@ class ImageControlWidget(QWidget):
         self.custom_scale_bar = None
         self.canvas_legend = None
         self._scale_calibrated: bool = False
+        self._suppress_scale_editing_finished: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
 
         self.scroll_area = QScrollArea()
@@ -393,6 +394,7 @@ class ImageControlWidget(QWidget):
         self.spin_scale.setDecimals(4)
         self.spin_scale.setSingleStep(0.1)
         self.spin_scale.valueChanged.connect(self._on_scale_changed)
+        self.spin_scale.editingFinished.connect(self._on_scale_editing_finished)
         row_scale.addWidget(self.spin_scale)
 
         self.btn_reset_scale_px = QPushButton("Reset to px")
@@ -1120,15 +1122,32 @@ class ImageControlWidget(QWidget):
             self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.btn_reset_scale_px.setEnabled(self._scale_calibrated)
 
-    def _on_scale_changed(self, val: float) -> None:
-        """Handle manual scale spinbox edits by activating calibrated µm mode."""
-        scale_val = float(val)
+    def _commit_um_calibration(self, scale_val: float) -> None:
+        """Activate calibrated µm mode for *scale_val* and broadcast scale signals."""
+        resolved = float(scale_val)
         self._scale_calibrated = True
         self._update_scale_unit_indicators()
         if getattr(self, "custom_scale_bar", None) is not None:
-            self.custom_scale_bar.set_physical_scale(scale_val, calibrated=True)
-        self.scaleFactorChanged.emit(scale_val)
-        self.scaleCalibrationChanged.emit(scale_val, True)
+            self.custom_scale_bar.set_physical_scale(resolved, calibrated=True)
+        self.scaleFactorChanged.emit(resolved)
+        self.scaleCalibrationChanged.emit(resolved, True)
+
+    def activate_um_calibration(self) -> None:
+        """Activate calibrated micrometer mode at the current spin_scale factor."""
+        if self._scale_calibrated:
+            return
+        self._commit_um_calibration(float(self.spin_scale.value()))
+
+    def _on_scale_changed(self, val: float) -> None:
+        """Handle manual scale spinbox edits by activating calibrated µm mode."""
+        self._commit_um_calibration(float(val))
+
+    def _on_scale_editing_finished(self) -> None:
+        """Activate calibrated µm mode when user confirms a scale entry (including 1.0)."""
+        if getattr(self, "_suppress_scale_editing_finished", False):
+            return
+        if not self._scale_calibrated:
+            self.activate_um_calibration()
 
     def set_scale_calibration(
         self,
@@ -1145,10 +1164,18 @@ class ImageControlWidget(QWidget):
         if not math.isfinite(val) or val <= 0.0:
             val = 1.0
 
-        self._scale_calibrated = bool(calibrated)
-        self.spin_scale.blockSignals(True)
-        self.spin_scale.setValue(val)
-        self.spin_scale.blockSignals(False)
+        self._suppress_scale_editing_finished = True
+        try:
+            self._scale_calibrated = bool(calibrated)
+            self.spin_scale.blockSignals(True)
+            try:
+                self.spin_scale.setValue(val)
+                if self.spin_scale.hasFocus():
+                    self.spin_scale.clearFocus()
+            finally:
+                self.spin_scale.blockSignals(False)
+        finally:
+            self._suppress_scale_editing_finished = False
 
         resolved_val = float(self.spin_scale.value())
         self._update_scale_unit_indicators()

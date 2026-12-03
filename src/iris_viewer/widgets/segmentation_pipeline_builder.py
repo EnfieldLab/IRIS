@@ -960,15 +960,18 @@ class StepWidget(QFrame):
         self.spin_cp_stitch.setSingleStep(0.05)
         self.spin_cp_stitch.setDecimals(2)
         self.spin_cp_stitch.setValue(0.0)
-        self.spin_cp_min_size = QSpinBox()
-        self.spin_cp_min_size.setRange(0, 10000)
-        self.spin_cp_min_size.setValue(15)
+        self.lbl_cp_min_size = QLabel("Min Size (px²):")
+        self.spin_cp_min_size = QDoubleSpinBox()
+        self.spin_cp_min_size.setDecimals(0)
+        self.spin_cp_min_size.setRange(0.0, 1000000.0)
+        self.spin_cp_min_size.setSingleStep(1.0)
+        self.spin_cp_min_size.setValue(15.0)
         self.spin_cp_min_size.setToolTip(
-            "Native Cellpose min_size in pixels (objects below this size are removed)"
+            "Native Cellpose min_size area threshold (converted to integer px² on run)"
         )
         row_stitch = QHBoxLayout()
         row_stitch.addWidget(self.spin_cp_stitch, 1)
-        row_stitch.addWidget(QLabel("Min Size (px):"))
+        row_stitch.addWidget(self.lbl_cp_min_size)
         row_stitch.addWidget(self.spin_cp_min_size, 1)
         form.addRow("Stitch Thresh:", row_stitch)
 
@@ -1543,6 +1546,9 @@ class StepWidget(QFrame):
         self._scale_calibrated = new_cal
 
         self.lbl_cp_diam.setText("Diam (µm):" if new_cal else "Diam (px):")
+        self.lbl_cp_min_size.setText(
+            "Min Size (µm²):" if new_cal else "Min Size (px²):"
+        )
         self.lbl_dilate.setText("Radius (µm):" if new_cal else "Radius (px):")
         self.lbl_expand_radius.setText("Expand (µm):" if new_cal else "Expand (px):")
         self.lbl_min_cell_area.setText(
@@ -1554,6 +1560,7 @@ class StepWidget(QFrame):
 
         for spin, bmin, bmax, is_area in (
             (self.spin_cp_diam, 0.0, 500.0, False),
+            (self.spin_cp_min_size, 0.0, 1000000.0, True),
             (self.spin_dilate, 1.0, 200.0, False),
             (self.spin_expand_radius, 0.0, 200.0, False),
             (self.spin_min_cell_area, 0.0, 100000.0, True),
@@ -1644,7 +1651,9 @@ class StepWidget(QFrame):
             params["batch_size"] = int(self.spin_cp_batch_size.value())
             params["bsize"] = int(bsize_val) if bsize_val > 0 else None
             params["stitch_threshold"] = float(self.spin_cp_stitch.value())
-            params["min_size"] = int(self.spin_cp_min_size.value())
+            params["min_size"] = max(
+                0, int(round(float(self.spin_cp_min_size.value()) / (eff ** 2)))
+            )
             params["cellpose_normalize"] = bool(self.chk_cp_normalize.isChecked())
         elif method == "StarDist":
             use_defaults = bool(self.chk_sd_model_defaults.isChecked())
@@ -1849,7 +1858,10 @@ class StepWidget(QFrame):
             if "stitch_threshold" in params and params["stitch_threshold"] is not None:
                 self.spin_cp_stitch.setValue(float(params["stitch_threshold"]))
             if "min_size" in params and params["min_size"] is not None:
-                self.spin_cp_min_size.setValue(max(0, int(params["min_size"])))
+                px_val = max(0, int(round(float(params["min_size"]))))
+                self.spin_cp_min_size.setValue(
+                    px_val * (eff ** 2) if self._scale_calibrated else float(px_val)
+                )
             if "cellpose_normalize" in params:
                 self.chk_cp_normalize.setChecked(bool(params["cellpose_normalize"]))
             self._on_cp_model_changed(self.combo_cp_model.currentText())

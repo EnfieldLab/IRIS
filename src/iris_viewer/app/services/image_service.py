@@ -633,6 +633,9 @@ class ImageService:
                 celltype_col=ref_col,
                 selected_samples=[sample_name],
             )
+        refresh_oc = getattr(ctx, "refresh_outer_contours", None)
+        if callable(refresh_oc):
+            refresh_oc()
 
     # Mask Loading
 
@@ -709,6 +712,9 @@ class ImageService:
             }
             ctx.state.current_mask = mask_data
             ctx.state.masks_map[sample_name] = mask_data
+        refresh_oc = getattr(ctx, "refresh_outer_contours", None)
+        if callable(refresh_oc):
+            refresh_oc()
 
     def _load_saved_pipelines_for_sample(
         self,
@@ -874,6 +880,9 @@ class ImageService:
                         )
                     except TypeError:
                         sp.sync_available_results(methods, active_method=active)
+            refresh_oc = getattr(ctx, "refresh_outer_contours", None)
+            if callable(refresh_oc):
+                refresh_oc()
 
     def _load_saved_artifact_qc_for_sample(
         self,

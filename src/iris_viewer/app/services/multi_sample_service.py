@@ -23,7 +23,12 @@ from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.annotation_service import AnnotationService
 from iris_viewer.app.services.color_service import ColorService
 from iris_viewer.app.services.image_service import compute_channel_contrast_limits
-from iris_viewer.core.layers import get_layer_base_name, get_layer_sample_name, get_layer_type
+from iris_viewer.core.layers import (
+    bind_napari_layer_property_sync,
+    get_layer_base_name,
+    get_layer_sample_name,
+    get_layer_type,
+)
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     RegionClassSpec,
@@ -383,7 +388,7 @@ class MultiSampleService:
         valid_df = work_df.loc[valid_mask].copy()
         valid_labels = label_strs.loc[valid_mask]
         unique_types = sorted(valid_labels.unique())
-        pt_size = int(getattr(ctx.state, "centroid_point_size", 6) or 6)
+        pt_size = float(getattr(ctx.state, "centroid_point_size", 6) or 6)
 
         for idx, type_name in enumerate(unique_types):
             if any(
@@ -413,7 +418,9 @@ class MultiSampleService:
                 name=type_name,
                 size=pt_size,
                 face_color=hex_color,
-                border_width=0,
+                border_width=0.05,
+                border_width_is_relative=True,
+                border_color="transparent",
                 opacity=0.9,
                 visible=True,
                 scale=(scale_val, scale_val),
@@ -424,6 +431,7 @@ class MultiSampleService:
                     "base_name": type_name,
                     "layer_type": "phenotype",
                     "representation": "centroid",
+                    "legend_color": hex_color,
                     "object_ids": obj_ids,
                 },
             )
@@ -431,6 +439,10 @@ class MultiSampleService:
                 pts.translate = translation
             except Exception:
                 pass
+            bind_napari_layer_property_sync(
+                pts,
+                on_style_changed=getattr(ctx, "on_napari_layer_style_changed", None),
+            )
             sample_layers.append(pts)
             self._register_layer(pts, type_name)
 
@@ -689,6 +701,10 @@ class MultiSampleService:
                 self._added_master_legends.discard("Centroids")
 
         self._sync_centroid_legend_mode()
+        if getattr(ctx.state, "outer_contour_enabled", False) and callable(
+            getattr(ctx, "refresh_outer_contours", None)
+        ):
+            ctx.refresh_outer_contours()
 
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
@@ -1824,6 +1840,10 @@ class MultiSampleService:
         # Align and finalise
         self._finalize_canvas(target_sample_names)
         self._sync_centroid_legend_mode()
+        if getattr(ctx.state, "outer_contour_enabled", False) and callable(
+            getattr(ctx, "refresh_outer_contours", None)
+        ):
+            ctx.refresh_outer_contours()
 
         # Sync active sample segmentation pipelines into Disagreement & Feature panels
         if loaded_pipeline_samples:
@@ -1883,6 +1903,9 @@ class MultiSampleService:
             )
             active_s = list(ctx.state.sample_layers_map.keys())
             ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=active_s)
+        refresh_oc = getattr(ctx, "refresh_outer_contours", None)
+        if callable(refresh_oc):
+            refresh_oc()
         iris_log(
             "IRIS-Viewer",
             "TMA",

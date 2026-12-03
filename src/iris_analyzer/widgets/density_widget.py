@@ -83,6 +83,59 @@ from iris_common.widgets.theme import (
 _SAMPLE_EXT_RE = re.compile(r"(?:\.ome)?\.tiff?$", re.IGNORECASE)
 _SAMPLE_ROLE_RE = re.compile(r"(?:_image|_mask)$", re.IGNORECASE)
 
+try:
+    from napari.utils.colormaps import Colormap as _NapariColormap
+except ImportError:
+    _NapariColormap = None
+
+GEOMETRY_AUTO = "Auto (Mask -> Voronoi -> Centroid)"
+GEOMETRY_MASK = "Nuclear Segmentation Mask"
+GEOMETRY_VORONOI = "Voronoi Diagram (Cells)"
+GEOMETRY_CENTROID = "Centroid Points"
+RENDER_GEOMETRY_CHOICES: Tuple[str, ...] = (
+    GEOMETRY_AUTO,
+    GEOMETRY_MASK,
+    GEOMETRY_VORONOI,
+    GEOMETRY_CENTROID,
+)
+
+_GEOMETRY_ALIASES: Dict[str, str] = {
+    GEOMETRY_AUTO: GEOMETRY_AUTO,
+    GEOMETRY_AUTO.lower(): GEOMETRY_AUTO,
+    "auto": GEOMETRY_AUTO,
+    "auto (mask or voronoi)": GEOMETRY_AUTO,
+    "auto (mask -> voronoi)": GEOMETRY_AUTO,
+    GEOMETRY_MASK: GEOMETRY_MASK,
+    GEOMETRY_MASK.lower(): GEOMETRY_MASK,
+    "segmentation mask": GEOMETRY_MASK,
+    "nuclear mask": GEOMETRY_MASK,
+    "mask": GEOMETRY_MASK,
+    GEOMETRY_VORONOI: GEOMETRY_VORONOI,
+    GEOMETRY_VORONOI.lower(): GEOMETRY_VORONOI,
+    "voronoi": GEOMETRY_VORONOI,
+    GEOMETRY_CENTROID: GEOMETRY_CENTROID,
+    GEOMETRY_CENTROID.lower(): GEOMETRY_CENTROID,
+    "centroids": GEOMETRY_CENTROID,
+}
+
+
+def normalize_render_geometry(text: Optional[str]) -> str:
+    """Map current or legacy geometry labels to canonical ``RENDER_GEOMETRY_CHOICES``."""
+    if not text:
+        return GEOMETRY_AUTO
+    cleaned = str(text).strip()
+    if cleaned in _GEOMETRY_ALIASES:
+        return _GEOMETRY_ALIASES[cleaned]
+    return _GEOMETRY_ALIASES.get(cleaned.lower(), GEOMETRY_AUTO)
+
+
+class _GeometryComboBox(QComboBox):
+    """QComboBox accepting legacy spatial geometry aliases in ``setCurrentText``."""
+
+    def setCurrentText(self, text: str) -> None:
+        super().setCurrentText(normalize_render_geometry(text))
+
+
 AREA_MODE_CHOICES: Tuple[str, ...] = (
     "Auto Concave Hull",
     "Viewer Boundary & QC Mask",
@@ -750,6 +803,396 @@ def hex_colors_to_rgba(colors: Sequence[str], *, alpha: float = 0.68) -> np.ndar
     return out
 
 
+def _coerce_positive_mask_2d(mask: Any) -> Optional[np.ndarray]:
+    """Return a 2D integer/numeric mask array iff positive cell labels exist."""
+    if mask is None:
+        return None
+    try:
+        arr = np.asarray(mask)
+    except Exception:
+        return None
+    if arr.ndim == 0 or arr.size == 0:
+        return None
+    while arr.ndim > 2:
+        arr = arr[0] if arr.shape[0] <= arr.shape[-1] else arr[..., 0]
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        return None
+    if arr.dtype == bool:
+        arr = arr.astype(np.int32)
+    try:
+        if not np.any(arr > 0):
+            return None
+    except TypeError:
+        return None
+    return arr
+
+
+def resolve_sample_nuclear_mask(
+    ctx: Any,
+    sample_name: Optional[str],
+    total_candidates: int = 1,
+) -> Optional[np.ndarray]:
+    """Resolve a positive 2D nuclear segmentation mask for *sample_name* from *ctx*."""
+    if ctx is None:
+        return None
+    state = getattr(ctx, "state", None)
+    viewer = getattr(ctx, "viewer", None)
+    sname = str(sample_name).strip() if sample_name is not None else ""
+    norm_s = normalize_sample_key(sname)
+
+    masks_map = getattr(state, "masks_map", None) if state is not None else None
+    if isinstance(masks_map, dict) and masks_map:
+        if sname and sname in masks_map:
+            found = _coerce_positive_mask_2d(masks_map[sname])
+            if found is not None:
+                return found
+        if norm_s:
+            for mk, marr in masks_map.items():
+                if normalize_sample_key(mk) == norm_s:
+                    found = _coerce_positive_mask_2d(marr)
+                    if found is not None:
+                        return found
+        if int(total_candidates) <= 1 and len(masks_map) == 1:
+            found = _coerce_positive_mask_2d(next(iter(masks_map.values())))
+            if found is not None:
+                return found
+
+    if state is not None:
+        cur_raw = getattr(state, "current_sample_name", None)
+        cur_name = str(cur_raw).strip() if cur_raw else ""
+        cur_matches = (
+            (not cur_name)
+            or (sname == cur_name)
+            or (bool(norm_s) and normalize_sample_key(cur_name) == norm_s)
+            or (int(total_candidates) <= 1 and not masks_map)
+        )
+        if cur_matches:
+            if callable(getattr(state, "get_active_masks", None)):
+                try:
+                    nuc, _ = state.get_active_masks()
+                    found = _coerce_positive_mask_2d(nuc)
+                    if found is not None:
+                        return found
+                except Exception:
+                    pass
+            found = _coerce_positive_mask_2d(getattr(state, "current_mask", None))
+            if found is not None:
+                return found
+
+    if viewer is not None:
+        best: Optional[Tuple[int, np.ndarray]] = None
+        for lyr in getattr(viewer, "layers", []):
+            meta = getattr(lyr, "metadata", None)
+            ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            low_name = lname.lower()
+
+            if isinstance(meta, dict) and (
+                meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+            ):
+                continue
+            if ltype in (
+                "artifact_exclusion",
+                "annotated_regions",
+                "outer_mask_contour",
+                "niche",
+                SPATIAL_OVERLAY_LAYER_TYPE,
+                "bounds",
+                "tissue_boundary",
+                "centroids",
+                "phenotype",
+                "channel",
+                "interaction_edges",
+            ):
+                continue
+            if low_name.startswith(
+                ("artifact exclusion", "annotated regions", "cn labels", "cell outer contour")
+            ):
+                continue
+
+            lyr_sample = (
+                str(meta.get("sample_name")).strip()
+                if isinstance(meta, dict) and meta.get("sample_name")
+                else ""
+            )
+            if not lyr_sample and " - " in lname:
+                lyr_sample = lname.rsplit(" - ", 1)[-1].strip()
+
+            sample_ok = (
+                (bool(sname) and lyr_sample == sname)
+                or (bool(norm_s) and bool(lyr_sample) and normalize_sample_key(lyr_sample) == norm_s)
+                or (not lyr_sample and int(total_candidates) <= 1)
+            )
+            if not sample_ok:
+                continue
+
+            seg_name = (
+                str(meta.get("segmentation_name", "") or "").lower()
+                if isinstance(meta, dict)
+                else ""
+            )
+            is_cyto = ("cyto" in low_name) or ("cyto" in seg_name)
+            cls_name = type(lyr).__name__
+
+            if ltype == "segmentation" and not is_cyto:
+                prio = 0
+            elif (
+                lname == "Nuclear Segmentation"
+                or lname.startswith("Nuclear Segmentation - ")
+                or "nuclear" in low_name
+            ):
+                prio = 1
+            elif lname.startswith("Final Curated Mask"):
+                prio = 2
+            elif cls_name == "Labels" and not is_cyto and any(
+                tok in low_name for tok in ("seg", "nuclei", "mask")
+            ):
+                prio = 3
+            else:
+                continue
+
+            found = _coerce_positive_mask_2d(getattr(lyr, "data", None))
+            if found is not None and (best is None or prio < best[0]):
+                best = (prio, found)
+                if prio == 0:
+                    break
+        if best is not None:
+            return best[1]
+    return None
+
+
+def resolve_cell_mask_ids(mask_2d: np.ndarray, sub_df: pd.DataFrame) -> np.ndarray:
+    """Resolve positive mask label IDs per row via ``ObjectNumber`` or ``(Pos_Y, Pos_X)``."""
+    if sub_df is None or len(sub_df) == 0:
+        return np.zeros(0, dtype=np.int64)
+    n_rows = len(sub_df)
+    arr_2d = _coerce_positive_mask_2d(mask_2d)
+    if arr_2d is None:
+        return np.zeros(n_rows, dtype=np.int64)
+
+    max_mask_id = int(arr_2d.max())
+    existing = (
+        pd.to_numeric(sub_df["ObjectNumber"], errors="coerce")
+        .fillna(0)
+        .to_numpy(dtype=np.int64)
+        if "ObjectNumber" in sub_df.columns
+        else np.zeros(n_rows, dtype=np.int64)
+    )
+    valid_existing = (existing > 0) & (existing <= max_mask_id)
+    has_existing = bool(np.any(valid_existing))
+
+    x_col = COL_X if COL_X in sub_df.columns else None
+    y_col = COL_Y if COL_Y in sub_df.columns else None
+    work = sub_df
+    if x_col is None or y_col is None:
+        try:
+            work = ensure_canonical_dataframe(sub_df, inplace=False, require_coordinates=False)
+            if COL_X in work.columns and COL_Y in work.columns:
+                x_col, y_col = COL_X, COL_Y
+        except Exception:
+            pass
+
+    sampled = np.zeros(n_rows, dtype=np.int64)
+    if x_col is not None and y_col is not None:
+        h, w = arr_2d.shape
+        x_vals = pd.to_numeric(work[x_col], errors="coerce").to_numpy(dtype=np.float64)
+        y_vals = pd.to_numeric(work[y_col], errors="coerce").to_numpy(dtype=np.float64)
+        finite = np.isfinite(x_vals) & np.isfinite(y_vals)
+        if np.any(finite):
+            xs = np.full(n_rows, -1, dtype=np.int64)
+            ys = np.full(n_rows, -1, dtype=np.int64)
+            xs[finite] = np.rint(x_vals[finite]).astype(np.int64)
+            ys[finite] = np.rint(y_vals[finite]).astype(np.int64)
+            in_bounds = finite & (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            if np.any(in_bounds):
+                v_idx = np.flatnonzero(in_bounds)
+                direct = arr_2d[ys[v_idx], xs[v_idx]].astype(np.int64)
+                sampled[v_idx] = direct
+                zero_sub = v_idx[direct == 0]
+                if zero_sub.size > 0:
+                    for zi in zero_sub:
+                        y0 = max(0, int(ys[zi]) - 1)
+                        y1 = min(h, int(ys[zi]) + 2)
+                        x0 = max(0, int(xs[zi]) - 1)
+                        x1 = min(w, int(xs[zi]) + 2)
+                        patch_val = int(arr_2d[y0:y1, x0:x1].max())
+                        if patch_val > 0:
+                            sampled[zi] = patch_val
+
+    if has_existing:
+        matched = sampled > 0
+        if np.any(matched):
+            agree = float(np.mean(existing[matched] == sampled[matched]))
+            if agree >= 0.5:
+                return np.where(valid_existing, existing, sampled)
+            return sampled
+        cand = np.unique(existing[valid_existing])
+        if cand.size > 0 and np.any(np.isin(cand[: min(cand.size, 256)], arr_2d)):
+            return np.where(valid_existing, existing, 0)
+
+    return sampled
+
+
+def render_scalar_values_on_mask(
+    viewer: Any,
+    mask_2d: np.ndarray,
+    obj_ids: np.ndarray,
+    values: np.ndarray,
+    *,
+    name: str,
+    cmap_name: str = "viridis",
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    opacity: float = 0.80,
+    scale: Tuple[float, float] = (1.0, 1.0),
+    translate: Tuple[float, float] = (0.0, 0.0),
+    visible: bool = True,
+    blending: str = "translucent",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Paint scalar values onto segmented nuclear masks with transparent background."""
+    if viewer is None or not hasattr(viewer, "add_image"):
+        return None
+    arr_2d = _coerce_positive_mask_2d(mask_2d)
+    if arr_2d is None:
+        return None
+
+    ids = np.asarray(obj_ids, dtype=np.int64).ravel()
+    vals = np.asarray(values, dtype=np.float64).ravel()
+    if ids.size == 0 or ids.size != vals.size:
+        return None
+
+    max_mask_id = int(arr_2d.max())
+    valid = (ids > 0) & (ids <= max_mask_id) & np.isfinite(vals)
+    if not np.any(valid):
+        return None
+
+    v_valid = vals[valid]
+    valid_ids = ids[valid]
+    lo = float(vmin) if (vmin is not None and np.isfinite(vmin)) else float(np.min(v_valid))
+    hi = float(vmax) if (vmax is not None and np.isfinite(vmax)) else float(np.max(v_valid))
+    if hi <= lo + 1e-12:
+        bins = np.full(v_valid.shape, 128, dtype=np.uint8)
+    else:
+        normed = np.clip((v_valid - lo) / (hi - lo), 0.0, 1.0)
+        bins = np.rint(normed * 254.0).astype(np.uint8) + np.uint8(1)
+
+    if max_mask_id < 5_000_000:
+        lut = np.zeros(max_mask_id + 1, dtype=np.uint8)
+        lut[valid_ids] = bins
+        safe_mask = np.where((arr_2d > 0) & (arr_2d <= max_mask_id), arr_2d, 0)
+        bin_img = lut[safe_mask]
+    else:
+        bin_img = np.zeros(arr_2d.shape, dtype=np.uint8)
+        for b_val in np.unique(bins):
+            bin_img[np.isin(arr_2d, valid_ids[bins == b_val])] = b_val
+
+    if not np.any(bin_img > 0):
+        return None
+
+    cmap_mpl = plt.colormaps.get_cmap(cmap_name)
+    cols = np.zeros((256, 4), dtype=np.float32)
+    cols[0] = (0.0, 0.0, 0.0, 0.0)
+    cols[1:] = cmap_mpl(np.linspace(0.0, 1.0, 255)).astype(np.float32)
+    cols[1:, 3] = 1.0
+    cmap_arg: Any = (
+        _NapariColormap(cols, name=f"iris_scalar_{cmap_name}", interpolation="zero")
+        if _NapariColormap is not None
+        else cmap_name
+    )
+
+    kwargs: Dict[str, Any] = {
+        "name": name,
+        "opacity": float(opacity),
+        "visible": bool(visible),
+        "blending": blending,
+        "colormap": cmap_arg,
+        "contrast_limits": [0, 255],
+        "scale": scale,
+        "translate": translate,
+    }
+    if metadata is not None:
+        kwargs["metadata"] = dict(metadata)
+    return viewer.add_image(bin_img, **kwargs)
+
+
+def render_binary_mask_layer(
+    viewer: Any,
+    mask_2d: np.ndarray,
+    obj_ids: np.ndarray,
+    *,
+    name: str,
+    hex_color: str,
+    opacity: float = 0.80,
+    scale: Tuple[float, float] = (1.0, 1.0),
+    translate: Tuple[float, float] = (0.0, 0.0),
+    visible: bool = True,
+    blending: str = "translucent",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Paint selected *obj_ids* on *mask_2d* as a solid colored translucent ``Image`` layer."""
+    if viewer is None or not hasattr(viewer, "add_image"):
+        return None
+    arr_2d = _coerce_positive_mask_2d(mask_2d)
+    if arr_2d is None:
+        return None
+
+    ids = np.asarray(obj_ids, dtype=np.int64).ravel()
+    max_mask_id = int(arr_2d.max())
+    valid_ids = ids[(ids > 0) & (ids <= max_mask_id)]
+    if valid_ids.size == 0:
+        return None
+
+    if max_mask_id < 5_000_000:
+        lut = np.zeros(max_mask_id + 1, dtype=np.uint8)
+        lut[valid_ids] = 1
+        safe_mask = np.where((arr_2d > 0) & (arr_2d <= max_mask_id), arr_2d, 0)
+        bin_img = lut[safe_mask]
+    else:
+        bin_img = np.isin(arr_2d, valid_ids).astype(np.uint8)
+
+    if not np.any(bin_img > 0):
+        return None
+
+    try:
+        rgb = list(mcolors.to_rgb(hex_color))
+    except (ValueError, TypeError):
+        rgb = [0.6, 0.6, 0.6]
+    cols = np.array(
+        [[0.0, 0.0, 0.0, 0.0], [float(rgb[0]), float(rgb[1]), float(rgb[2]), 1.0]],
+        dtype=np.float32,
+    )
+    cmap_arg: Any = (
+        _NapariColormap(cols, name=f"iris_mask_{name}")
+        if _NapariColormap is not None
+        else "gray"
+    )
+
+    kwargs: Dict[str, Any] = {
+        "name": name,
+        "opacity": float(opacity),
+        "visible": bool(visible),
+        "blending": blending,
+        "colormap": cmap_arg,
+        "contrast_limits": [0, 1],
+        "scale": scale,
+        "translate": translate,
+    }
+    if metadata is not None:
+        kwargs["metadata"] = dict(metadata)
+    return viewer.add_image(bin_img, **kwargs)
+
+
+def _refresh_outer_contours_if_present(ctx: Any) -> None:
+    """Invoke ``ctx.refresh_outer_contours()`` when provided by ViewerController."""
+    fn = getattr(ctx, "refresh_outer_contours", None) if ctx is not None else None
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
 def register_spatial_overlay_layer(
     ctx: Any,
     layer: Any,
@@ -773,9 +1216,30 @@ def register_spatial_overlay_layer(
             "base_name": base_name,
         }
     )
+    meta.setdefault("legend_color", legend_color)
+    if layer_type == "shapes":
+        raw_st = getattr(layer, "shape_type", None)
+        if raw_st is not None:
+            if isinstance(raw_st, str):
+                shape_types = {raw_st.strip().lower()} if raw_st.strip() else set()
+            else:
+                try:
+                    shape_types = {str(s).strip().lower() for s in raw_st if str(s).strip()}
+                except TypeError:
+                    shape_types = set()
+            if shape_types:
+                meta.setdefault(
+                    "shapes_style",
+                    "line" if shape_types <= {"line", "path"} else "filled_polygon",
+                )
+
     existing_meta = getattr(layer, "metadata", None)
     if isinstance(existing_meta, dict):
-        existing_meta.update(meta)
+        for k, v in meta.items():
+            if k in ("legend_color", "shapes_style"):
+                existing_meta.setdefault(k, v)
+            else:
+                existing_meta[k] = v
     else:
         try:
             layer.metadata = meta
@@ -1714,9 +2178,13 @@ class CellDensityWidget(QWidget):
         cv_form.setSpacing(6)
         self.combo_canvas_overlay = QComboBox()
         self.combo_canvas_overlay.addItems(
-            ["Voronoi Local Cell Density", "ROI Density Choropleth"]
+            ["Local Cell Density", "Voronoi Local Cell Density", "ROI Density Choropleth"]
         )
         cv_form.addRow("Overlay:", self.combo_canvas_overlay)
+
+        self.combo_render_geometry = _GeometryComboBox()
+        self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        cv_form.addRow("Geometry:", self.combo_render_geometry)
 
         self.combo_canvas_celltype = QComboBox()
         self.combo_canvas_celltype.addItem("All Cells")
@@ -1760,7 +2228,7 @@ class CellDensityWidget(QWidget):
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(260)
         self.canvas.setToolTip("Double-click to open Cell Density Figure Studio")
-        self.canvas.mouseDoubleClickEvent = lambda _event: self.open_popup_window()
+        self.canvas.mouseDoubleClickEvent = self._on_canvas_double_click
         pb_layout.addWidget(self.canvas, 1)
 
         layout.addWidget(plot_box, 1)
@@ -2635,10 +3103,10 @@ class CellDensityWidget(QWidget):
         return clear_canvas_overlays(self.ctx, "density")
 
     def show_overlay_on_canvas(self) -> List[Any]:
-        """Render Voronoi local density or ROI density choropleth polygons onto Napari."""
+        """Render local density (mask/Voronoi/centroid) or ROI choropleth onto Napari."""
         self.clear_canvas_overlays()
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
-        if viewer is None or not hasattr(viewer, "add_shapes") or self.df is None or self.df.empty:
+        if viewer is None or self.df is None or self.df.empty:
             return []
 
         canvas_ctx = resolve_spatial_canvas_context(
@@ -2651,8 +3119,26 @@ class CellDensityWidget(QWidget):
         )
         mode = self.combo_canvas_overlay.currentText()
         if mode == "ROI Density Choropleth":
-            return self._render_roi_choropleth_overlay(viewer, canvas_ctx)
-        return self._render_voronoi_density_overlay(viewer, canvas_ctx)
+            created = self._render_roi_choropleth_overlay(viewer, canvas_ctx)
+        elif mode == "Voronoi Local Cell Density":
+            geom = (
+                normalize_render_geometry(self.combo_render_geometry.currentText())
+                if hasattr(self, "combo_render_geometry")
+                else GEOMETRY_VORONOI
+            )
+            eff_geom = GEOMETRY_MASK if geom == GEOMETRY_MASK else GEOMETRY_VORONOI
+            created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
+        else:
+            eff_geom = (
+                normalize_render_geometry(self.combo_render_geometry.currentText())
+                if hasattr(self, "combo_render_geometry")
+                else GEOMETRY_AUTO
+            )
+            created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
+
+        if created:
+            _refresh_outer_contours_if_present(self.ctx)
+        return created
 
     def _filter_df_to_active_canvas_samples(
         self,
@@ -2677,6 +3163,15 @@ class CellDensityWidget(QWidget):
         self,
         viewer: Any,
         canvas_ctx: SpatialCanvasContext,
+    ) -> List[Any]:
+        return self._render_local_density_overlay(viewer, canvas_ctx, geometry=GEOMETRY_VORONOI)
+
+    def _render_local_density_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: SpatialCanvasContext,
+        *,
+        geometry: str = GEOMETRY_AUTO,
     ) -> List[Any]:
         work_df = self.df.copy()
         focus = self.combo_canvas_celltype.currentText().strip() or "All Cells"
@@ -2708,57 +3203,167 @@ class CellDensityWidget(QWidget):
         vmin = float(np.min(log_global))
         vmax = float(np.max(log_global))
 
+        geom = normalize_render_geometry(geometry)
         created: List[Any] = []
-        multi = len(vor.sample_slices) > 1
-        for s_name, idx_arr in vor.sample_slices.items():
-            polys: List[np.ndarray] = []
-            log_vals: List[float] = []
-            for idx in idx_arr:
-                poly = vor.polygons_yx[int(idx)]
-                d_val = float(dens_all[int(idx)])
-                if poly is None or len(poly) < 3 or not np.isfinite(d_val) or d_val <= 0.0:
-                    continue
-                polys.append(poly)
-                log_vals.append(float(np.log10(d_val)))
-            if not polys:
-                continue
+        n_samples = len(vor.sample_slices)
+        multi = n_samples > 1
 
-            rgba = map_values_to_rgba(
-                np.asarray(log_vals, dtype=np.float64),
-                cmap_name="viridis",
-                vmin=vmin,
-                vmax=vmax,
-                alpha=0.68,
-            )
-            layer_name = f"Density Voronoi - {s_name}" if multi else "Density Voronoi"
+        for s_name, idx_arr in vor.sample_slices.items():
+            sub_df = work_df.iloc[idx_arr]
+            sub_dens = dens_all[idx_arr]
             trans = canvas_ctx.translation_for(s_name)
-            lyr = viewer.add_shapes(
-                polys,
-                shape_type="polygon",
-                face_color=rgba,
-                edge_color="#1F232B",
-                edge_width=0.5,
-                opacity=0.78,
-                name=layer_name,
-                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
-                translate=trans,
+
+            if geom in (GEOMETRY_AUTO, GEOMETRY_MASK) and hasattr(viewer, "add_image"):
+                mask_2d = resolve_sample_nuclear_mask(
+                    self.ctx, s_name, total_candidates=max(1, n_samples)
+                )
+                if mask_2d is not None:
+                    obj_ids = resolve_cell_mask_ids(mask_2d, sub_df)
+                    valid_mask_cells = (obj_ids > 0) & np.isfinite(sub_dens) & (sub_dens > 0.0)
+                    if np.any(valid_mask_cells):
+                        log_vals = np.full(len(sub_df), np.nan, dtype=np.float64)
+                        log_vals[valid_mask_cells] = np.log10(sub_dens[valid_mask_cells])
+                        layer_name = f"Density Mask - {s_name}" if multi else "Density Mask"
+                        lyr = render_scalar_values_on_mask(
+                            viewer,
+                            mask_2d,
+                            obj_ids,
+                            log_vals,
+                            name=layer_name,
+                            cmap_name="viridis",
+                            vmin=vmin,
+                            vmax=vmax,
+                            opacity=0.80,
+                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            translate=trans,
+                        )
+                        if lyr is not None:
+                            register_spatial_overlay_layer(
+                                self.ctx,
+                                lyr,
+                                sample_name=s_name,
+                                tab_key="density",
+                                base_name="Density Mask",
+                                legend_color="#35B779",
+                                layer_type="image",
+                                extra_metadata={
+                                    "target_cell_type": focus,
+                                    "unit_label": vor.unit_label,
+                                    "geometry": GEOMETRY_MASK,
+                                },
+                            )
+                            created.append(lyr)
+                            continue
+                if geom == GEOMETRY_MASK:
+                    continue
+
+            if geom in (GEOMETRY_AUTO, GEOMETRY_VORONOI) and hasattr(viewer, "add_shapes"):
+                polys: List[np.ndarray] = []
+                log_vals_list: List[float] = []
+                for idx in idx_arr:
+                    poly = vor.polygons_yx[int(idx)]
+                    d_val = float(dens_all[int(idx)])
+                    if poly is None or len(poly) < 3 or not np.isfinite(d_val) or d_val <= 0.0:
+                        continue
+                    polys.append(poly)
+                    log_vals_list.append(float(np.log10(d_val)))
+                if polys:
+                    rgba = map_values_to_rgba(
+                        np.asarray(log_vals_list, dtype=np.float64),
+                        cmap_name="viridis",
+                        vmin=vmin,
+                        vmax=vmax,
+                        alpha=0.68,
+                    )
+                    layer_name = f"Density Voronoi - {s_name}" if multi else "Density Voronoi"
+                    lyr = viewer.add_shapes(
+                        polys,
+                        shape_type="polygon",
+                        face_color=rgba,
+                        edge_color="#1F232B",
+                        edge_width=0.5,
+                        opacity=0.78,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=s_name,
+                        tab_key="density",
+                        base_name="Density Voronoi",
+                        legend_color="#35B779",
+                        layer_type="shapes",
+                        extra_metadata={
+                            "target_cell_type": focus,
+                            "unit_label": vor.unit_label,
+                            "geometry": GEOMETRY_VORONOI,
+                        },
+                    )
+                    created.append(lyr)
+                    continue
+                if geom == GEOMETRY_VORONOI:
+                    continue
+
+            if (
+                geom in (GEOMETRY_AUTO, GEOMETRY_CENTROID)
+                and hasattr(viewer, "add_points")
+                and {COL_X, COL_Y}.issubset(sub_df.columns)
+            ):
+                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+                pt_ok = (
+                    np.isfinite(xs)
+                    & np.isfinite(ys)
+                    & np.isfinite(sub_dens)
+                    & (sub_dens > 0.0)
+                )
+                if np.any(pt_ok):
+                    pts_yx = np.column_stack([ys[pt_ok], xs[pt_ok]])
+                    rgba = map_values_to_rgba(
+                        np.log10(sub_dens[pt_ok]),
+                        cmap_name="viridis",
+                        vmin=vmin,
+                        vmax=vmax,
+                        alpha=0.88,
+                    )
+                    layer_name = f"Density Centroids - {s_name}" if multi else "Density Centroids"
+                    lyr = viewer.add_points(
+                        pts_yx,
+                        face_color=rgba,
+                        size=8.0,
+                        opacity=0.88,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=s_name,
+                        tab_key="density",
+                        base_name="Density Centroids",
+                        legend_color="#35B779",
+                        layer_type="points",
+                        extra_metadata={
+                            "target_cell_type": focus,
+                            "unit_label": vor.unit_label,
+                            "geometry": GEOMETRY_CENTROID,
+                        },
+                    )
+                    created.append(lyr)
+
+        if not created and geom == GEOMETRY_MASK:
+            self.lbl_roi_status.setText(
+                "No nuclear segmentation mask available for selected sample(s)."
             )
-            register_spatial_overlay_layer(
-                self.ctx,
-                lyr,
-                sample_name=s_name,
-                tab_key="density",
-                base_name="Density Voronoi",
-                legend_color="#35B779",
-                layer_type="shapes",
-                extra_metadata={"target_cell_type": focus, "unit_label": vor.unit_label},
-            )
-            created.append(lyr)
+            return []
 
         iris_log(
             "IRIS-Analyzer",
             "Cell Density",
-            f"Rendered Density Voronoi overlay ({focus}) across {len(created)} sample(s).",
+            f"Rendered Local Cell Density ({focus}, geometry={geom}) across {len(created)} sample(s).",
             flush=True,
         )
         return created
@@ -2768,6 +3373,8 @@ class CellDensityWidget(QWidget):
         viewer: Any,
         canvas_ctx: SpatialCanvasContext,
     ) -> List[Any]:
+        if viewer is None or not hasattr(viewer, "add_shapes"):
+            return []
         if self.last_result is None:
             self.compute_density()
         if self.last_result is None or self.last_result.replicates_df.empty:
@@ -2896,6 +3503,10 @@ class CellDensityWidget(QWidget):
         )
         return created
 
+    def _on_canvas_double_click(self, _event: Any) -> None:
+        """Open Figure Studio on canvas double-click without returning a Qt value."""
+        self.open_popup_window()
+
     def open_popup_window(self) -> Optional[CellDensityStudioDialog]:
         """Open or focus the interactive ``CellDensityStudioDialog`` Figure Studio window."""
         if self.last_result is None and self.df is not None and not self.df.empty:
@@ -2935,9 +3546,19 @@ __all__ = [
     "CALIBRATED_UNIT_CHOICES",
     "UNCALIBRATED_UNIT_CHOICES",
     "DENSITY_UNIT_CHOICES",
+    "GEOMETRY_AUTO",
+    "GEOMETRY_MASK",
+    "GEOMETRY_VORONOI",
+    "GEOMETRY_CENTROID",
+    "RENDER_GEOMETRY_CHOICES",
     "SPATIAL_OVERLAY_LAYER_TYPE",
     "SpatialCanvasContext",
     "make_transparent_scroll_area",
+    "normalize_render_geometry",
+    "resolve_sample_nuclear_mask",
+    "resolve_cell_mask_ids",
+    "render_scalar_values_on_mask",
+    "render_binary_mask_layer",
     "resolve_spatial_canvas_context",
     "map_values_to_rgba",
     "hex_colors_to_rgba",

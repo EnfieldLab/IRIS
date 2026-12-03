@@ -696,12 +696,17 @@ class ViewerLegendWidget(QWidget):
     celltypeColorChanged = Signal(str, str)
     channelGroupsChanged = Signal(dict)
     sampleZoomRequested = Signal(str)
-    centroidSizeChanged = Signal(int)
+    centroidSizeChanged = Signal(float)
+    outerContourChanged = Signal(bool, str, int)
 
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
         self.viewer = viewer
         self.setStyleSheet(SHARED_DARK_THEME)
+        self._scale_factor: float = 1.0
+        self._scale_calibrated: bool = False
+        self._centroid_mode_active: bool = False
+        self._outer_contour_color: str = "#111111"
 
         # Channel grouping & synchronization state
         self.channel_groups: Dict[str, List[str]] = {}
@@ -862,15 +867,8 @@ class ViewerLegendWidget(QWidget):
         # Insert right above self.channel_layout (index 1 after header)
         card_vbox.insertLayout(1, ctrl_bar)
 
-    def _init_segmentation_controls(self, card_vbox: QVBoxLayout) -> None:
-        """Insert Tier 1 rendering quick-bar and Tier 2 collapsible sample accordion."""
-        quick_frame = QFrame()
-        quick_frame.setObjectName("MaskQuickBar")
-        quick_frame.setStyleSheet(_MASK_QUICKBAR_STYLE)
-        quick_vbox = QVBoxLayout(quick_frame)
-        quick_vbox.setContentsMargins(6, 5, 6, 5)
-        quick_vbox.setSpacing(4)
-
+    def _init_seg_quick_controls(self, quick_vbox: QVBoxLayout) -> None:
+        """Populate mask render mode, opacity controls, and independent outer contour row."""
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(5)
@@ -932,6 +930,108 @@ class ViewerLegendWidget(QWidget):
         opac_row.addStretch()
         quick_vbox.addLayout(opac_row)
 
+        contour_row = QHBoxLayout()
+        contour_row.setContentsMargins(0, 0, 0, 0)
+        contour_row.setSpacing(6)
+
+        self.chk_outer_contour = QCheckBox("Outer Contour")
+        self.chk_outer_contour.setChecked(False)
+        self.chk_outer_contour.setToolTip(
+            "Overlay an independent outer cell boundary contour above mask, phenotype, and analyzer layers"
+        )
+        self.chk_outer_contour.toggled.connect(
+            lambda _checked: self._emit_outer_contour_changed()
+        )
+        contour_row.addWidget(self.chk_outer_contour)
+
+        self.btn_outer_contour_color = QLabel()
+        self.btn_outer_contour_color.setFixedSize(16, 16)
+        self.btn_outer_contour_color.setCursor(Qt.PointingHandCursor)
+        self.btn_outer_contour_color.setToolTip("Select outer contour line color")
+        self.btn_outer_contour_color.mousePressEvent = self._on_outer_contour_color_click
+        self._refresh_outer_contour_swatch()
+        contour_row.addWidget(self.btn_outer_contour_color)
+
+        self.spin_outer_contour_width = QSpinBox()
+        self.spin_outer_contour_width.setRange(1, 5)
+        self.spin_outer_contour_width.setValue(1)
+        self.spin_outer_contour_width.setSuffix(" px")
+        self.spin_outer_contour_width.setFixedWidth(64)
+        self.spin_outer_contour_width.setToolTip("Outer contour thickness in pixels")
+        self.spin_outer_contour_width.valueChanged.connect(
+            lambda _val: self._emit_outer_contour_changed()
+        )
+        contour_row.addWidget(self.spin_outer_contour_width)
+        contour_row.addStretch()
+        quick_vbox.addLayout(contour_row)
+
+    def _refresh_outer_contour_swatch(self) -> None:
+        """Update stylesheet on the outer contour color swatch label."""
+        self.btn_outer_contour_color.setStyleSheet(
+            f"background-color: {self._outer_contour_color}; "
+            "border: 1px solid #C8D0DC; border-radius: 3px;"
+        )
+
+    def _on_outer_contour_color_click(self, event: Any) -> None:
+        """Open a color picker for the outer segmentation contour overlay."""
+        if event is not None and hasattr(event, "button") and event.button() != Qt.LeftButton:
+            return
+        chosen = QColorDialog.getColor(
+            QColor(self._outer_contour_color), self, "Select Outer Contour Color"
+        )
+        if chosen.isValid():
+            self._outer_contour_color = chosen.name()
+            self._refresh_outer_contour_swatch()
+            self._emit_outer_contour_changed()
+        return
+
+    def _emit_outer_contour_changed(self) -> None:
+        self.outerContourChanged.emit(
+            bool(self.chk_outer_contour.isChecked()),
+            str(self._outer_contour_color),
+            int(self.spin_outer_contour_width.value()),
+        )
+
+    def set_outer_contour_state(
+        self,
+        enabled: bool,
+        color: str = "#111111",
+        width: int = 1,
+        *,
+        emit: bool = False,
+    ) -> None:
+        """Programmatically sync Outer Contour checkbox, swatch color, and width."""
+        try:
+            norm_color = mcolors.to_hex(str(color or "#111111"), keep_alpha=False)
+        except Exception:
+            norm_color = "#111111"
+        try:
+            clamped_w = max(1, min(5, int(width)))
+        except (TypeError, ValueError):
+            clamped_w = 1
+        self._outer_contour_color = norm_color
+        self._refresh_outer_contour_swatch()
+        self.chk_outer_contour.blockSignals(True)
+        self.spin_outer_contour_width.blockSignals(True)
+        try:
+            self.chk_outer_contour.setChecked(bool(enabled))
+            self.spin_outer_contour_width.setValue(clamped_w)
+        finally:
+            self.chk_outer_contour.blockSignals(False)
+            self.spin_outer_contour_width.blockSignals(False)
+        if emit:
+            self._emit_outer_contour_changed()
+
+    def _init_segmentation_controls(self, card_vbox: QVBoxLayout) -> None:
+        """Insert Tier 1 rendering quick-bar and Tier 2 collapsible sample accordion."""
+        quick_frame = QFrame()
+        quick_frame.setObjectName("MaskQuickBar")
+        quick_frame.setStyleSheet(_MASK_QUICKBAR_STYLE)
+        quick_vbox = QVBoxLayout(quick_frame)
+        quick_vbox.setContentsMargins(6, 5, 6, 5)
+        quick_vbox.setSpacing(4)
+        self._init_seg_quick_controls(quick_vbox)
+
         # Insert quick bar above self.seg_layout
         card_vbox.insertWidget(1, quick_frame)
 
@@ -984,26 +1084,31 @@ class ViewerLegendWidget(QWidget):
         card_vbox.addWidget(self.sample_masks_section)
 
     def _init_phenotype_controls(self, card_vbox: QVBoxLayout) -> None:
-        """Insert compact Centroid Size (px) control inside the Phenotypes card."""
+        """Insert compact Centroid Size control inside the Phenotypes card."""
         self.centroid_size_container = QWidget()
         self.centroid_size_container.setStyleSheet("background-color: transparent;")
         row = QHBoxLayout(self.centroid_size_container)
         row.setContentsMargins(0, 0, 0, 2)
         row.setSpacing(6)
 
-        lbl_size = QLabel("Centroid Size (px):")
-        lbl_size.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
-        row.addWidget(lbl_size)
+        self.lbl_centroid_size = QLabel("Centroid Size (px):")
+        self.lbl_centroid_size.setStyleSheet(
+            f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;"
+        )
+        row.addWidget(self.lbl_centroid_size)
 
-        self.spin_centroid_size = QSpinBox()
-        self.spin_centroid_size.setRange(1, 40)
-        self.spin_centroid_size.setValue(6)
-        self.spin_centroid_size.setFixedWidth(64)
+        self.spin_centroid_size = QDoubleSpinBox()
+        self.spin_centroid_size.setRange(1.0, 200.0)
+        self.spin_centroid_size.setDecimals(0)
+        self.spin_centroid_size.setSingleStep(1.0)
+        self.spin_centroid_size.setSuffix(" px")
+        self.spin_centroid_size.setValue(6.0)
+        self.spin_centroid_size.setFixedWidth(84)
         self.spin_centroid_size.setToolTip(
             "Point diameter (px) for maskless centroid phenotype layers"
         )
         self.spin_centroid_size.valueChanged.connect(
-            lambda val: self.centroidSizeChanged.emit(int(val))
+            lambda val: self.centroidSizeChanged.emit(float(val))
         )
         row.addWidget(self.spin_centroid_size)
         row.addStretch()
@@ -1011,19 +1116,86 @@ class ViewerLegendWidget(QWidget):
         self.centroid_size_container.hide()
         card_vbox.insertWidget(1, self.centroid_size_container)
 
-    def set_centroid_mode_active(
-        self, active: bool, size: Optional[int] = None
-    ) -> None:
-        """Toggle visibility of Centroid Size control and optionally sync its value."""
-        if size is not None:
-            try:
-                clamped = max(1, min(40, int(size)))
-            except (TypeError, ValueError):
-                clamped = 6
+    def _effective_scale(self) -> float:
+        return (
+            self._scale_factor
+            if (self._scale_calibrated and self._scale_factor > 0.0)
+            else 1.0
+        )
+
+    def get_centroid_size_px(self) -> float:
+        """Return the centroid point diameter converted back to pixel units."""
+        eff = self._effective_scale()
+        return max(1.0, float(self.spin_centroid_size.value()) / eff)
+
+    def set_centroid_size_px(self, size_px: float, *, emit: bool = False) -> None:
+        """Update centroid size spinbox from a pixel value, honoring active µm calibration."""
+        try:
+            px_val = max(1.0, min(200.0, float(size_px)))
+        except (TypeError, ValueError):
+            px_val = 6.0
+        eff = self._effective_scale()
+        disp_val = (px_val * eff) if self._scale_calibrated else float(round(px_val))
+        clamped = max(
+            float(self.spin_centroid_size.minimum()),
+            min(float(self.spin_centroid_size.maximum()), disp_val),
+        )
+        if not emit:
             self.spin_centroid_size.blockSignals(True)
+        try:
             self.spin_centroid_size.setValue(clamped)
+        finally:
+            if not emit:
+                self.spin_centroid_size.blockSignals(False)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Rescale centroid size controls cleanly between px and µm units."""
+        try:
+            safe_scale = float(scale_factor)
+        except (TypeError, ValueError):
+            safe_scale = 1.0
+        if not np.isfinite(safe_scale) or safe_scale <= 0.0:
+            safe_scale = 1.0
+
+        prev_eff = self._effective_scale()
+        new_cal = bool(calibrated)
+        new_eff = safe_scale if new_cal else 1.0
+        px_val = max(1.0, float(self.spin_centroid_size.value()) / prev_eff)
+
+        self._scale_factor = safe_scale
+        self._scale_calibrated = new_cal
+
+        self.lbl_centroid_size.setText(
+            "Centroid Size (µm):" if new_cal else "Centroid Size (px):"
+        )
+        min_val = max(0.01, round(1.0 * new_eff, 2)) if new_cal else 1.0
+        max_val = max(200.0, round(200.0 * new_eff, 2)) if new_cal else 200.0
+        new_val = (px_val * new_eff) if new_cal else float(round(px_val))
+        clamped = max(min_val, min(max_val, new_val))
+
+        self.spin_centroid_size.blockSignals(True)
+        try:
+            self.spin_centroid_size.setRange(min_val, max_val)
+            self.spin_centroid_size.setDecimals(2 if new_cal else 0)
+            self.spin_centroid_size.setSuffix(" µm" if new_cal else " px")
+            self.spin_centroid_size.setSingleStep(0.25 if new_cal else 1.0)
+            self.spin_centroid_size.setValue(clamped)
+        finally:
             self.spin_centroid_size.blockSignals(False)
-        self.centroid_size_container.setVisible(bool(active))
+        self.spin_centroid_size.setToolTip(
+            "Point diameter (µm) for maskless centroid phenotype layers"
+            if new_cal
+            else "Point diameter (px) for maskless centroid phenotype layers"
+        )
+
+    def set_centroid_mode_active(
+        self, active: bool, size: Optional[float] = None
+    ) -> None:
+        """Toggle visibility of Centroid Size control and optionally sync its px value."""
+        self._centroid_mode_active = bool(active)
+        if size is not None:
+            self.set_centroid_size_px(float(size), emit=False)
+        self.centroid_size_container.setVisible(self._centroid_mode_active)
 
     def _toggle_group(self, row_list: list, state: bool) -> None:
         target = Qt.Checked if state else Qt.Unchecked
@@ -2090,26 +2262,137 @@ class ViewerLegendWidget(QWidget):
     def _apply_seg_layer_color(target_layer: Any, hex_c: str, cur_type: str) -> None:
         if target_layer is None:
             return
-        if cur_type == "points" or _is_points_layer(target_layer):
-            try:
-                if hasattr(target_layer, "current_face_color"):
-                    target_layer.current_face_color = hex_c
+        meta = getattr(target_layer, "metadata", None)
+        prev_sync = getattr(target_layer, "_iris_prop_syncing", False)
+        target_layer._iris_prop_syncing = True
+        try:
+            if cur_type == "points" or _is_points_layer(target_layer):
+                try:
+                    if hasattr(target_layer, "current_face_color"):
+                        target_layer.current_face_color = hex_c
+                    data = getattr(target_layer, "data", None)
+                    if (data is None or len(data) > 0) and hasattr(
+                        target_layer, "face_color"
+                    ):
+                        target_layer.face_color = hex_c
+                    if isinstance(meta, dict):
+                        meta["legend_color"] = hex_c
+                except Exception:
+                    pass
+                return
+            if hasattr(target_layer, "shape_type") or (
+                cur_type == "shapes"
+                and not hasattr(target_layer, "colormap")
+                and not _is_labels_seg_layer(target_layer)
+            ):
+                shape_types = {
+                    str(st).lower()
+                    for st in (getattr(target_layer, "shape_type", None) or [])
+                }
+                shapes_style = (
+                    meta.get("shapes_style") if isinstance(meta, dict) else None
+                )
+                layer_type_meta = (
+                    meta.get("layer_type") if isinstance(meta, dict) else None
+                )
+                layer_name = str(getattr(target_layer, "name", "") or "")
+                is_line = (shapes_style == "line") or (
+                    bool(shape_types) and shape_types <= {"line", "path"}
+                )
+                is_roi_outline = layer_type_meta in (
+                    "bounds",
+                    "tissue_boundary",
+                    "review_bbox",
+                    "roi_preview",
+                    "artifact_annotations",
+                ) or layer_name.startswith(
+                    (
+                        "Bounds",
+                        "Boundary -",
+                        "Review BBox",
+                        "Segmentation Preview ROI",
+                    )
+                )
+                is_filled_polygon = (
+                    not is_line
+                    and not is_roi_outline
+                    and (
+                        shapes_style == "filled_polygon"
+                        or layer_type_meta == "spatial_overlay"
+                    )
+                )
+
+                existing_alpha: Optional[float] = None
+                try:
+                    fc_arr = np.asarray(
+                        getattr(target_layer, "face_color", []), dtype=float
+                    )
+                    if fc_arr.ndim == 2 and fc_arr.shape[0] > 0 and fc_arr.shape[1] >= 4:
+                        alphas = fc_arr[:, 3]
+                        pos_alphas = alphas[alphas > 0.0]
+                        existing_alpha = (
+                            float(np.median(pos_alphas))
+                            if pos_alphas.size > 0
+                            else float(fc_arr[0, 3])
+                        )
+                    elif fc_arr.ndim == 1 and fc_arr.shape[0] >= 4:
+                        existing_alpha = float(fc_arr[3])
+                except Exception:
+                    existing_alpha = None
+
+                if (
+                    not is_line
+                    and not is_roi_outline
+                    and not is_filled_polygon
+                    and existing_alpha is not None
+                    and existing_alpha >= 0.2
+                ):
+                    is_filled_polygon = True
+
                 data = getattr(target_layer, "data", None)
-                if data is not None and len(data) == 0:
-                    return
-                if hasattr(target_layer, "face_color"):
-                    target_layer.face_color = hex_c
-            except Exception:
-                pass
-            return
-        if cur_type == "image" and hasattr(target_layer, "colormap"):
-            colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
-            target_layer.colormap = Colormap(colors, name=f"custom_{target_layer.name}")
-        elif cur_type == "labels" and hasattr(target_layer, "refresh"):
-            target_layer.refresh()
-        elif cur_type == "shapes":
-            target_layer.edge_color = hex_c
-            target_layer.face_color = list(mcolors.to_rgb(hex_c)) + [0.08]
+                has_items = data is None or len(data) > 0
+
+                if is_line:
+                    if hasattr(target_layer, "current_edge_color"):
+                        target_layer.current_edge_color = hex_c
+                    if has_items:
+                        target_layer.edge_color = hex_c
+                elif is_filled_polygon:
+                    alpha = (
+                        existing_alpha
+                        if (existing_alpha is not None and existing_alpha >= 0.2)
+                        else 0.68
+                    )
+                    rgba = list(mcolors.to_rgb(hex_c)) + [alpha]
+                    if hasattr(target_layer, "current_face_color"):
+                        target_layer.current_face_color = rgba
+                    if has_items:
+                        target_layer.face_color = rgba
+                else:
+                    rgba_outline = list(mcolors.to_rgb(hex_c)) + [0.08]
+                    if hasattr(target_layer, "current_edge_color"):
+                        target_layer.current_edge_color = hex_c
+                    if hasattr(target_layer, "current_face_color"):
+                        target_layer.current_face_color = rgba_outline
+                    if has_items:
+                        target_layer.edge_color = hex_c
+                        target_layer.face_color = rgba_outline
+
+                if isinstance(meta, dict):
+                    meta["legend_color"] = hex_c
+            elif _is_labels_seg_layer(target_layer) and hasattr(target_layer, "refresh"):
+                target_layer.refresh()
+            elif hasattr(target_layer, "colormap") and (
+                cur_type == "image" or not _is_labels_seg_layer(target_layer)
+            ):
+                colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+                target_layer.colormap = Colormap(
+                    colors, name=f"custom_{target_layer.name}"
+                )
+                if isinstance(meta, dict):
+                    meta["legend_color"] = hex_c
+        finally:
+            target_layer._iris_prop_syncing = prev_sync
 
     def _upsert_tier1_seg_row(
         self,
@@ -2233,14 +2516,19 @@ class ViewerLegendWidget(QWidget):
                     sn, dn, is_vis
                 )
             )
-            child_row.colorChanged.connect(
-                lambda _n, hex_c, sn=clean_sample, dn=display_name, r=child_row: [
-                    self._apply_seg_layer_color(
-                        lyr, hex_c, getattr(r, "_layer_type", layer_type)
-                    )
-                    for lyr in self._find_sample_layers_for_display(sn, dn)
-                ]
-            )
+            def _on_child_color(
+                _n: str,
+                hex_c: str,
+                sn: str = clean_sample,
+                dn: str = display_name,
+                r: ViewerLegendRow = child_row,
+            ) -> None:
+                c_type = getattr(r, "_layer_type", layer_type)
+                for lyr in self._find_sample_layers_for_display(sn, dn):
+                    self._apply_seg_layer_color(lyr, hex_c, c_type)
+                self._refresh_canvas_legend_if_present()
+
+            child_row.colorChanged.connect(_on_child_color)
             sg.body_layout.addWidget(child_row)
             sg.child_rows[display_name] = child_row
 
@@ -2336,13 +2624,22 @@ class ViewerLegendWidget(QWidget):
             for lyr in self.viewer.layers:
                 if get_layer_base_name(lyr) == n:
                     lyr.visible = is_vis
+            self._refresh_canvas_legend_if_present()
 
         def on_ui_col_change(n: str, hex_c: str) -> None:
             cur_type = getattr(row, "_layer_type", layer_type)
             if self.viewer:
                 for target_layer in self.viewer.layers:
                     if get_layer_base_name(target_layer) == n:
-                        eff_type = "points" if _is_points_layer(target_layer) else cur_type
+                        eff_type = (
+                            "points"
+                            if _is_points_layer(target_layer)
+                            else (
+                                "shapes"
+                                if hasattr(target_layer, "shape_type")
+                                else cur_type
+                            )
+                        )
                         if target_list is self.ref_ct_rows and eff_type == "points":
                             self._apply_seg_layer_color(target_layer, hex_c, "points")
                         elif target_list is self.ref_ct_rows and hasattr(target_layer, "colormap"):
@@ -2353,6 +2650,7 @@ class ViewerLegendWidget(QWidget):
             self._persist_color_to_ctx(n, hex_c, persist_type)
             if target_list is self.ref_ct_rows:
                 self.celltypeColorChanged.emit(n, hex_c)
+            self._refresh_canvas_legend_if_present()
 
         row.visibilityChanged.connect(on_ui_vis_change)
         row.colorChanged.connect(on_ui_col_change)
@@ -2521,6 +2819,7 @@ class ViewerLegendWidget(QWidget):
                     "points" if getattr(row, "_layer_type", "") == "points" else "phenotype",
                 )
                 self.celltypeColorChanged.emit(name, hex_color)
+                self._refresh_canvas_legend_if_present()
                 return
         for row in self.seg_rows:
             if row.name == name:
@@ -2530,6 +2829,7 @@ class ViewerLegendWidget(QWidget):
             for row in row_list:
                 if row.name == name:
                     row.update_swatch_display(hex_color)
+                    self._refresh_canvas_legend_if_present()
                     return
 
     def remove_row(self, layer_name: str) -> None:

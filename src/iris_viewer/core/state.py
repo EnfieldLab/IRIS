@@ -105,6 +105,11 @@ class ViewerAppState:
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
 
+        # Independent Outer Segmentation Contour
+        self.outer_contour_enabled: bool = False
+        self.outer_contour_color: str = "#111111"
+        self.outer_contour_width: int = 1
+
     # Spatial Scale Calibration
 
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
@@ -205,7 +210,15 @@ class ViewerAppState:
             "canvas_grid_cols": int(self.canvas_grid_cols),
             "canvas_grid_gap": int(self.canvas_grid_gap),
             "selected_phenotype_col": str(self.selected_phenotype_col or "cell_type"),
-            "centroid_point_size": int(self.centroid_point_size),
+            "centroid_point_size": (
+                int(round(self.centroid_point_size))
+                if abs(
+                    float(self.centroid_point_size)
+                    - round(float(self.centroid_point_size))
+                )
+                < 1e-6
+                else round(float(self.centroid_point_size), 3)
+            ),
             "compute_device": str(self.compute_device or "auto"),
             "active_segmentation_method": self.active_segmentation_method,
             "disagreement_threshold": float(disagreement_threshold),
@@ -223,6 +236,9 @@ class ViewerAppState:
             "apply_artifact_exclusion": bool(self.apply_artifact_exclusion),
             "scale_factor": float(self.scale_factor),
             "scale_calibrated": bool(self.scale_calibrated),
+            "outer_contour_enabled": bool(self.outer_contour_enabled),
+            "outer_contour_color": str(self.outer_contour_color or "#111111"),
+            "outer_contour_width": max(1, min(5, int(self.outer_contour_width))),
         }
 
     @classmethod
@@ -251,8 +267,10 @@ class ViewerAppState:
         sel_col = data.get("selected_phenotype_col")
         state.selected_phenotype_col = str(sel_col).strip() if sel_col else "cell_type"
         try:
-            pt_sz = int(data.get("centroid_point_size", 6))
-            state.centroid_point_size = max(1, min(40, pt_sz))
+            pt_sz = max(1.0, min(200.0, float(data.get("centroid_point_size", 6))))
+            state.centroid_point_size = (
+                int(round(pt_sz)) if abs(pt_sz - round(pt_sz)) < 1e-6 else round(pt_sz, 3)
+            )
         except (TypeError, ValueError):
             state.centroid_point_size = 6
         dev = data.get("compute_device")
@@ -288,6 +306,16 @@ class ViewerAppState:
             data.get("scale_factor", 1.0),
             bool(data.get("scale_calibrated", False)),
         )
+        state.outer_contour_enabled = bool(data.get("outer_contour_enabled", False))
+        raw_oc_color = data.get("outer_contour_color")
+        state.outer_contour_color = (
+            str(raw_oc_color).strip() if raw_oc_color else "#111111"
+        )
+        try:
+            oc_w = int(data.get("outer_contour_width", 1))
+            state.outer_contour_width = max(1, min(5, oc_w))
+        except (TypeError, ValueError):
+            state.outer_contour_width = 1
         return state
 
     def save_session(self, path: Path, disagreement_threshold: float = 0.65) -> None:
