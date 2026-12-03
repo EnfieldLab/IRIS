@@ -54,8 +54,10 @@ class MultiSampleComparisonWidget(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.viewport().setAutoFillBackground(False)
 
         self.content = QWidget()
+        self.content.setAutoFillBackground(False)
         self._main_layout = QVBoxLayout(self.content)
         self._main_layout.setContentsMargins(10, 10, 10, 10)
         self._main_layout.setSpacing(12)
@@ -71,7 +73,7 @@ class MultiSampleComparisonWidget(QWidget):
 
     def _build_comparison_group(self) -> None:
         box, layout = create_section_card(
-            "TMA Core & Sample Selection",
+            "Sample Selection & Canvas Layout",
             "Select specific cores or samples to arrange on the canvas.",
         )
 
@@ -106,7 +108,7 @@ class MultiSampleComparisonWidget(QWidget):
         row_gap.addWidget(QLabel("Grid gap (px):"))
         self.spin_gap = QSpinBox()
         self.spin_gap.setRange(0, 5000)
-        self.spin_gap.setValue(200)
+        self.spin_gap.setValue(10)
         self.spin_gap.setToolTip(
             "Spacing in image pixels between samples on the canvas.\n"
             "TMA grids are laid out using the _rxcx_ pattern in sample names."

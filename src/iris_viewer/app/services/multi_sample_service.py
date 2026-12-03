@@ -32,8 +32,9 @@ from iris_viewer.engine.artifact_qc import (
 )
 from iris_viewer.engine.geometry import ensure_spatial_coordinates
 from iris_viewer.engine.pipeline import _has_positive_labels
-from iris_viewer.io.data_adapter import IrisPhenotypeMapper
+from iris_viewer.io.data_adapter import _NULL_STRINGS, IrisPhenotypeMapper
 from iris_viewer.io.loaders import load_existing_mask, load_multichannel_tiff
+from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
 
 try:
     from napari.layers import Image, Labels, Points, Shapes
@@ -270,6 +271,214 @@ class MultiSampleService:
         """Load and normalise *file_path* (CSV/XLSX) into ``ctx.state.master_df``."""
         self._annotation_svc.load_annotation_file(file_path)
 
+    def _resolve_celltype_hex(self, type_name: str, fallback_idx: int = 0) -> str:
+        """Resolve and persist hex color for a cell phenotype name."""
+        ctx = self.ctx
+        t_clean = str(type_name).strip()
+        t_low = t_clean.lower()
+        hex_color = None
+        if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
+            ctc = ctx.state.celltype_colors
+            hex_color = ctc.get(t_clean) or ctc.get(t_low)
+        if not hex_color:
+            hex_color = self.CELLTYPE_COLORS.get(t_clean) or self.CELLTYPE_COLORS.get(t_low)
+        if not hex_color:
+            hex_color = DEFAULT_CELLTYPE_PALETTE[fallback_idx % len(DEFAULT_CELLTYPE_PALETTE)]
+
+        try:
+            hex_color = mcolors.to_hex(hex_color)
+        except Exception:
+            hex_color = DEFAULT_CELLTYPE_PALETTE[fallback_idx % len(DEFAULT_CELLTYPE_PALETTE)]
+
+        if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
+            ctx.state.celltype_colors[t_clean] = hex_color
+            ctx.state.celltype_colors[t_low] = hex_color
+        self.CELLTYPE_COLORS[t_clean] = hex_color
+        self.CELLTYPE_COLORS[t_low] = hex_color
+        if hasattr(ctx, "color_svc") and ctx.color_svc is not None:
+            ctx.color_svc.celltype_colors[t_clean] = hex_color
+            ctx.color_svc.celltype_colors[t_low] = hex_color
+        return hex_color
+
+    def _ensure_sample_object_numbers(
+        self, sample_name: str, sub_df: pd.DataFrame
+    ) -> pd.DataFrame:
+        """Ensure valid positive integer ObjectNumber IDs exist and sync back to master_df."""
+        out = sub_df.copy()
+        if out.empty:
+            if "ObjectNumber" not in out.columns:
+                out["ObjectNumber"] = pd.Series(dtype=np.int64)
+            return out
+
+        needs_sync = False
+        if "ObjectNumber" not in out.columns:
+            out["ObjectNumber"] = np.arange(1, len(out) + 1, dtype=np.int64)
+            needs_sync = True
+        else:
+            raw_ids = pd.to_numeric(out["ObjectNumber"], errors="coerce")
+            invalid = raw_ids.isna() | (raw_ids <= 0)
+            if invalid.any():
+                if (~invalid).any():
+                    max_id = int(raw_ids[~invalid].max())
+                    fill_vals = np.arange(
+                        max_id + 1, max_id + 1 + int(invalid.sum()), dtype=np.int64
+                    )
+                    filled = raw_ids.copy()
+                    filled.loc[invalid] = fill_vals
+                    out["ObjectNumber"] = filled.astype(np.int64)
+                else:
+                    out["ObjectNumber"] = np.arange(1, len(out) + 1, dtype=np.int64)
+                needs_sync = True
+            elif not pd.api.types.is_integer_dtype(out["ObjectNumber"]):
+                out["ObjectNumber"] = raw_ids.astype(np.int64)
+
+        master_df = getattr(self.ctx.state, "master_df", None)
+        if needs_sync and master_df is not None and not master_df.empty:
+            if "ObjectNumber" not in master_df.columns:
+                master_df["ObjectNumber"] = np.nan
+            if out.index.isin(master_df.index).all():
+                master_df.loc[out.index, "ObjectNumber"] = out["ObjectNumber"].values
+            elif "Image" in master_df.columns:
+                m_sub = get_sample_sub_df(master_df, sample_name)
+                if len(m_sub) == len(out) and m_sub.index.isin(master_df.index).all():
+                    master_df.loc[m_sub.index, "ObjectNumber"] = out["ObjectNumber"].values
+            if master_df["ObjectNumber"].notna().all():
+                try:
+                    master_df["ObjectNumber"] = pd.to_numeric(
+                        master_df["ObjectNumber"], errors="raise"
+                    ).astype(np.int64)
+                except Exception:
+                    pass
+
+        return out
+
+    def _render_centroid_phenotypes_for_sample(
+        self,
+        sample_name: str,
+        sample_layers: list,
+        sub_df: pd.DataFrame,
+        ref_col: str,
+        scale_val: float,
+        translation: tuple,
+    ) -> pd.DataFrame:
+        """Create per-phenotype Napari Points layers for a maskless sample."""
+        ctx = self.ctx
+        work_df = self._ensure_sample_object_numbers(sample_name, sub_df)
+        if work_df.empty or ref_col not in work_df.columns:
+            work_df["Image"] = sample_name
+            return work_df
+
+        x_num = pd.to_numeric(work_df["Pos_X"], errors="coerce")
+        y_num = pd.to_numeric(work_df["Pos_Y"], errors="coerce")
+        raw_labels = work_df[ref_col]
+        label_strs = raw_labels.where(raw_labels.notna(), "").astype(str).str.strip()
+        valid_mask = (
+            x_num.notna()
+            & y_num.notna()
+            & np.isfinite(x_num.to_numpy(dtype=np.float64))
+            & np.isfinite(y_num.to_numpy(dtype=np.float64))
+            & (~label_strs.str.lower().isin(_NULL_STRINGS))
+        )
+
+        valid_df = work_df.loc[valid_mask].copy()
+        valid_labels = label_strs.loc[valid_mask]
+        unique_types = sorted(valid_labels.unique())
+        pt_size = int(getattr(ctx.state, "centroid_point_size", 6) or 6)
+
+        for idx, type_name in enumerate(unique_types):
+            if any(
+                get_layer_base_name(l) == type_name and get_layer_type(l) == "phenotype"
+                for l in sample_layers
+            ):
+                continue
+
+            grp = valid_df.loc[valid_labels == type_name]
+            coords = np.column_stack(
+                [
+                    pd.to_numeric(grp["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64),
+                    pd.to_numeric(grp["Pos_X"], errors="coerce").to_numpy(dtype=np.float64),
+                ]
+            )
+            obj_ids = [
+                int(v)
+                for v in pd.to_numeric(grp["ObjectNumber"], errors="coerce")
+                .fillna(0)
+                .astype(np.int64)
+                .tolist()
+            ]
+            hex_color = self._resolve_celltype_hex(type_name, fallback_idx=idx)
+
+            pts = ctx.viewer.add_points(
+                coords,
+                name=type_name,
+                size=pt_size,
+                face_color=hex_color,
+                border_width=0,
+                opacity=0.9,
+                visible=True,
+                scale=(scale_val, scale_val),
+                translate=translation,
+                metadata={
+                    "sample_name": sample_name,
+                    "cell_type": type_name,
+                    "base_name": type_name,
+                    "layer_type": "phenotype",
+                    "representation": "centroid",
+                    "object_ids": obj_ids,
+                },
+            )
+            try:
+                pts.translate = translation
+            except Exception:
+                pass
+            sample_layers.append(pts)
+            self._register_layer(pts, type_name)
+
+            lw = getattr(ctx, "legend_widget", None)
+            if lw is not None:
+                has_pheno_legend = False
+                if hasattr(lw, "ref_ct_rows"):
+                    has_pheno_legend = any(r.name == type_name for r in lw.ref_ct_rows)
+                else:
+                    has_pheno_legend = type_name in self._added_master_legends
+
+                if not has_pheno_legend and hasattr(lw, "add_ref_ct_row"):
+                    lw.add_ref_ct_row(pts, type_name, hex_color)
+                    self._added_master_legends.add(type_name)
+
+        iris_log(
+            "IRIS-Viewer",
+            "TMA",
+            f"Rendered {len(unique_types)} centroid phenotype layer(s) for '{sample_name}'.",
+        )
+        work_df["Image"] = sample_name
+        return work_df
+
+    def _sync_centroid_legend_mode(self) -> None:
+        """Toggle Centroid Size spinbox in Legend based on active centroid phenotype layers."""
+        ctx = self.ctx
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is None or not hasattr(lw, "set_centroid_mode_active"):
+            return
+        has_centroid = any(
+            get_layer_type(lyr) == "phenotype"
+            and isinstance(getattr(lyr, "metadata", None), dict)
+            and lyr.metadata.get("representation") == "centroid"
+            for layers in getattr(ctx.state, "sample_layers_map", {}).values()
+            for lyr in layers
+        )
+        if not has_centroid and getattr(ctx, "viewer", None) is not None:
+            has_centroid = any(
+                get_layer_type(lyr) == "phenotype"
+                and isinstance(getattr(lyr, "metadata", None), dict)
+                and lyr.metadata.get("representation") == "centroid"
+                for lyr in getattr(ctx.viewer, "layers", [])
+            )
+        lw.set_centroid_mode_active(
+            has_centroid,
+            getattr(ctx.state, "centroid_point_size", 6),
+        )
+
     def update_phenotypes_on_canvas(self) -> None:
         """Refresh phenotype overlay layers across canvas samples from ``master_df``."""
         ctx = self.ctx
@@ -277,32 +486,89 @@ class MultiSampleService:
             return
 
         cw = getattr(ctx, "control_widget", None)
-        ref_col = cw.combo_ref.currentText() if hasattr(cw, "combo_ref") else "cell_type"
-        scale_val = cw.spin_scale.value() if hasattr(cw, "spin_scale") else 1.0
+        ref_col = (
+            cw.combo_ref.currentText().strip()
+            if cw is not None and hasattr(cw, "combo_ref")
+            else ""
+        ) or getattr(ctx.state, "selected_phenotype_col", "cell_type") or "cell_type"
+        scale_val = cw.spin_scale.value() if cw is not None and hasattr(cw, "spin_scale") else 1.0
         removed_pheno_names: set[str] = set()
+        removed_any_centroids = False
 
         for sample_name, sample_layers in list(ctx.state.sample_layers_map.items()):
             mask = ctx.state.masks_map.get(sample_name)
-            if not _has_positive_labels(mask):
-                continue
+            if mask is None and sample_name == getattr(ctx.state, "current_sample_name", None):
+                mask = getattr(ctx.state, "current_mask", None)
+            has_mask = _has_positive_labels(mask)
 
             sub_df = get_sample_sub_df(ctx.state.master_df, sample_name)
             if sub_df.empty and len(ctx.state.sample_layers_map) == 1:
                 sub_df = ctx.state.master_df.copy()
+                try:
+                    ensure_spatial_coordinates(sub_df)
+                except (ValueError, KeyError):
+                    pass
 
             if sub_df.empty:
                 log_warn(
                     "IRIS-Viewer",
                     "TMA",
-                    f"No matching annotation rows for '{sample_name}' (mask present).",
+                    f"No matching annotation rows for '{sample_name}'.",
                 )
                 continue
 
-            # If a bounding box exists, get its translation to align overlays perfectly
-            bbox_lyr = next((l for l in sample_layers if l.name == f"Bounds - {sample_name}"), None)
-            translation = bbox_lyr.translate if bbox_lyr else (0.0, 0.0)
+            bbox_lyr = next(
+                (l for l in sample_layers if getattr(l, "name", "") == f"Bounds - {sample_name}"),
+                None,
+            )
+            if bbox_lyr is not None:
+                translation = tuple(getattr(bbox_lyr, "translate", (0.0, 0.0)))
+            else:
+                ref_chan = next(
+                    (l for l in sample_layers if get_layer_type(l) == "channel"),
+                    None,
+                ) or (sample_layers[0] if sample_layers else None)
+                translation = (
+                    tuple(getattr(ref_chan, "translate", (0.0, 0.0)))
+                    if ref_chan is not None
+                    else (0.0, 0.0)
+                )
 
-            # Check and add Centroids if they don't exist yet
+            if not has_mask:
+                if not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns) or ref_col not in sub_df.columns:
+                    continue
+
+                layers_to_remove = [
+                    l
+                    for l in list(sample_layers)
+                    if get_layer_type(l) == "phenotype"
+                    or get_layer_type(l) == "centroids"
+                    or getattr(l, "name", "") == "Centroids"
+                ]
+                for l in layers_to_remove:
+                    l_base = get_layer_base_name(l)
+                    l_type = get_layer_type(l)
+                    if l_type == "phenotype" and l_base:
+                        removed_pheno_names.add(l_base)
+                    if l_type == "centroids" or getattr(l, "name", "") == "Centroids":
+                        removed_any_centroids = True
+                    if l in ctx.viewer.layers:
+                        ctx.viewer.layers.remove(l)
+                    if l in sample_layers:
+                        sample_layers.remove(l)
+
+                resolved_df = self._render_centroid_phenotypes_for_sample(
+                    sample_name,
+                    sample_layers,
+                    sub_df,
+                    ref_col,
+                    scale_val,
+                    translation,
+                )
+                ctx.state.resolved_dfs[sample_name] = resolved_df
+                continue
+
+            # Masked mode: keep Centroids + binary phenotype overlays
             has_centroids = any(l.name == "Centroids" for l in sample_layers)
             if not has_centroids and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
                 coords = sub_df[["Pos_Y", "Pos_X"]].values
@@ -411,6 +677,19 @@ class MultiSampleService:
                 if hasattr(ctx, "added_legend_entries"):
                     ctx.added_legend_entries.discard(obs_name)
 
+        if removed_any_centroids:
+            still_has_centroids = any(
+                get_layer_type(l) == "centroids" or getattr(l, "name", "") == "Centroids"
+                for layers in ctx.state.sample_layers_map.values()
+                for l in layers
+            )
+            if not still_has_centroids:
+                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
+                    ctx.legend_widget.remove_row("Centroids")
+                self._added_master_legends.discard("Centroids")
+
+        self._sync_centroid_legend_mode()
+
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
         if all_dfs:
@@ -512,6 +791,10 @@ class MultiSampleService:
                 sub_df = get_sample_sub_df(master_df_snap, sample_name)
                 if sub_df.empty and master_df_snap is not None and len(sample_names) == 1:
                     sub_df = master_df_snap.copy()
+                    try:
+                        ensure_spatial_coordinates(sub_df)
+                    except (ValueError, KeyError):
+                        pass
 
                 # Image (lazy Dask/Zarr + strided subsample for contrast limits)
                 img_data = []
@@ -1339,8 +1622,16 @@ class MultiSampleService:
                         "#888888",
                     )
 
-            # Centroids
-            if not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
+            has_positive_mask = bool(
+                active_mask_list and _has_positive_labels(active_mask_list[0])
+            )
+
+            # Centroids (masked mode only; maskless uses colored per-phenotype Points)
+            if (
+                has_positive_mask
+                and not sub_df.empty
+                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+            ):
                 coords = sub_df[["Pos_Y", "Pos_X"]].values
                 pts = ctx.viewer.add_points(
                     coords,
@@ -1376,9 +1667,14 @@ class MultiSampleService:
                     )
 
             # Cell type overlays
-            if not sub_df.empty and active_mask_list:
+            eff_ref_col = (
+                (ref_col_text or "").strip()
+                or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+                or "cell_type"
+            )
+            if not sub_df.empty and has_positive_mask:
                 mapper = IrisPhenotypeMapper(
-                    active_mask_list[0], sub_df, target_col=ref_col_text
+                    active_mask_list[0], sub_df, target_col=eff_ref_col
                 )
                 layer_data_ref = mapper.get_masks_by_type()
 
@@ -1417,10 +1713,27 @@ class MultiSampleService:
                     if not has_pheno_legend:
                         ctx.legend_widget.add_ref_ct_row(lyr, type_name, actual_hex)
                         self._added_master_legends.add(type_name)
+            elif (
+                not has_positive_mask
+                and not sub_df.empty
+                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+                and eff_ref_col in sub_df.columns
+            ):
+                resolved_df = self._render_centroid_phenotypes_for_sample(
+                    sample_name,
+                    sample_layers,
+                    sub_df,
+                    eff_ref_col,
+                    scale_val,
+                    (0.0, 0.0),
+                )
+                ctx.state.resolved_dfs[sample_name] = resolved_df
 
             # Bounding box
             pad = 40
-            if not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
+            if not has_positive_mask and img_data:
+                min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
+            elif not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
                 min_y = sub_df["Pos_Y"].min() - pad
                 max_y = sub_df["Pos_Y"].max() + pad
                 min_x = sub_df["Pos_X"].min() - pad
@@ -1510,6 +1823,7 @@ class MultiSampleService:
 
         # Align and finalise
         self._finalize_canvas(target_sample_names)
+        self._sync_centroid_legend_mode()
 
         # Sync active sample segmentation pipelines into Disagreement & Feature panels
         if loaded_pipeline_samples:
@@ -1724,6 +2038,24 @@ class MultiSampleService:
                 ctx.phenotyper_panel.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
+                )
+            if (
+                getattr(ctx, "analyzer_panel", None) is not None
+                and hasattr(ctx.analyzer_panel, "set_data")
+                and active_df is not None
+                and not active_df.empty
+            ):
+                ctx.analyzer_panel.set_data(
+                    df=active_df,
+                    markers=ctx.state.markers,
+                    celltype_col=ref_col,
+                    scale_factor=(
+                        float(ctx.control_widget.spin_scale.value())
+                        if hasattr(ctx, "control_widget")
+                        and hasattr(ctx.control_widget, "spin_scale")
+                        else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+                    ),
+                    ctx=ctx,
                 )
 
 

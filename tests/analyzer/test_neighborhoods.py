@@ -550,12 +550,21 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
         finally:
             wb.close()
 
-        # 4. Also verify points-only fallback when ctx has no masks
+        # 4. Verify maskless geometry modes: Auto (Voronoi Shapes) and Centroid Points
         state.masks_map.clear()
         state.current_mask = None
         widget.combo_overlay_mode.setCurrentText(OVERLAY_ENTROPY)
+        widget.combo_render_geometry.setCurrentText("Auto (Mask or Voronoi)")
+        vor_layers = widget.render_canvas_overlay()
+        assert len(vor_layers) == 1
+        assert vor_layers[0].__class__.__name__ == "Shapes"
+        assert vor_layers[0].metadata.get("iris_neighborhood_voronoi") is True
+        assert len(vor_layers[0].data) == int((df_multi["Image"] == "S1").sum())
+
+        widget.combo_render_geometry.setCurrentText("Centroid Points")
         pts_layers = widget.render_canvas_overlay()
         assert len(pts_layers) == 1
+        assert pts_layers[0].__class__.__name__ == "Points"
         assert pts_layers[0].data.shape == (len(df_multi), 2)
     finally:
         if studio is not None:

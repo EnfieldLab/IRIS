@@ -5,9 +5,12 @@ canvas overlays, multi-format export, and system diagnostics.
 """
 from __future__ import annotations
 
+import ctypes
 import math
 import os
-from typing import List
+import platform
+import sys
+from typing import List, Optional, Tuple
 
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
@@ -32,6 +35,7 @@ from iris_viewer.widgets.canvas_scalebar import CanvasScaleBarOverlay
 from iris_viewer.widgets.multi_sample import MultiSampleComparisonWidget
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
+    BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     COLOR_CARD_BORDER,
     COLOR_INFO,
@@ -41,6 +45,121 @@ from iris_viewer.widgets.styles import (
     SHARED_DARK_THEME,
     create_section_card,
 )
+
+
+def _detect_total_ram_gb() -> Optional[float]:
+    """Return total physical system RAM in GiB, or ``None`` if unavailable."""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        total = float(psutil.virtual_memory().total)
+        if total > 0:
+            return total / float(1024**3)
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return float(stat.ullTotalPhys) / float(1024**3)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return float(pages * page_size) / float(1024**3)
+    except Exception:
+        pass
+    return None
+
+
+def _format_system_platform() -> str:
+    """Format OS, architecture, and total RAM summary for the System & Compute card."""
+    sys_name = {
+        "darwin": "macOS",
+        "win32": "Windows",
+        "linux": "Linux",
+    }.get(sys.platform, platform.system() or sys.platform)
+    arch = platform.machine() or "unknown"
+    ram_gb = _detect_total_ram_gb()
+    if ram_gb is not None:
+        ram_str = f"{ram_gb:.0f} GB RAM" if ram_gb >= 1.0 else f"{ram_gb:.1f} GB RAM"
+        return f"System: {sys_name} ({arch}) | {ram_str}"
+    return f"System: {sys_name} ({arch})"
+
+
+def resolve_accelerator_badge_spec(
+    sys_platform: str,
+    has_mps: bool,
+    has_cuda: bool,
+    cuda_name: str = "",
+) -> Tuple[str, str]:
+    """Return ``(badge_text, qss)`` for the System & Compute accelerator status pill."""
+    if has_cuda:
+        text = f"CUDA ({cuda_name})" if cuda_name else "CUDA GPU"
+        qss = (
+            "QLabel { "
+            "border: 1px solid #2D6A4F; "
+            "background-color: rgba(45, 106, 79, 0.32); "
+            "color: #74C69D; "
+            "border-radius: 10px; "
+            "padding: 2px 8px; "
+            "font-size: 11px; "
+            "font-weight: bold; "
+            "}"
+        )
+        return text, qss
+    if has_mps:
+        qss = (
+            "QLabel { "
+            "border: 1px solid #3A6A9A; "
+            "background-color: rgba(58, 106, 154, 0.28); "
+            "color: #8AC4FF; "
+            "border-radius: 10px; "
+            "padding: 2px 8px; "
+            "font-size: 11px; "
+            "font-weight: bold; "
+            "}"
+        )
+        return "Apple Silicon (MPS)", qss
+    if str(sys_platform or "").lower().startswith("win"):
+        qss = (
+            "QLabel { "
+            "border: 1px solid #2D6A4F; "
+            "background-color: rgba(45, 106, 79, 0.32); "
+            "color: #74C69D; "
+            "border-radius: 10px; "
+            "padding: 2px 8px; "
+            "font-size: 11px; "
+            "font-weight: bold; "
+            "}"
+        )
+        return "Windows (CPU)", qss
+    qss = (
+        "QLabel { "
+        "border: 1px solid #444C5C; "
+        "background-color: rgba(45, 51, 63, 0.55); "
+        "color: #9AA4B2; "
+        "border-radius: 10px; "
+        "padding: 2px 8px; "
+        "font-size: 11px; "
+        "font-weight: bold; "
+        "}"
+    )
+    return "CPU Only", qss
 
 
 class ImageControlWidget(QWidget):
@@ -65,9 +184,11 @@ class ImageControlWidget(QWidget):
     autoSegmentTriggered = Signal()
     saveBoundsTriggered = Signal()
     viewLockToggled = Signal(bool)
+    lockCameraChanged = Signal(bool)
     colChanged = Signal()
     saveSessionTriggered = Signal()
     loadSessionTriggered = Signal()
+    computeDeviceChanged = Signal(str)
 
     def __init__(self, viewer=None, parent=None):
         super().__init__(parent)
@@ -80,8 +201,10 @@ class ImageControlWidget(QWidget):
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.viewport().setAutoFillBackground(False)
 
         self.content_widget = QWidget()
+        self.content_widget.setAutoFillBackground(False)
         self.main_layout = QVBoxLayout(self.content_widget)
         # Generous, breathable margins and spacing so nothing feels squished
         self.main_layout.setContentsMargins(10, 10, 10, 10)
@@ -114,6 +237,7 @@ class ImageControlWidget(QWidget):
 
         # Directory selection button
         self.btn_load_dir = QPushButton("Select Image Directory")
+        self.btn_load_dir.setStyleSheet(BUTTON_PRIMARY)
         self.btn_load_dir.setMinimumHeight(28)
         self.btn_load_dir.clicked.connect(self._on_load_dir_clicked)
         layout.addWidget(self.btn_load_dir)
@@ -141,13 +265,13 @@ class ImageControlWidget(QWidget):
         # Color Configuration Buttons
         row_colors = QHBoxLayout()
         row_colors.setSpacing(8)
-        self.btn_load_marker_color = QPushButton("Marker Colors")
+        self.btn_load_marker_color = QPushButton("Load Marker Colors")
         self.btn_load_marker_color.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_marker_color.setToolTip("Load custom CSV/XLSX for channel color mappings")
         self.btn_load_marker_color.clicked.connect(self._on_load_marker_color_clicked)
         row_colors.addWidget(self.btn_load_marker_color)
 
-        self.btn_load_celltype_color = QPushButton("Cell Type Colors")
+        self.btn_load_celltype_color = QPushButton("Load Cell Type Colors")
         self.btn_load_celltype_color.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_celltype_color.setToolTip("Load custom CSV/XLSX for cell phenotype colors")
         self.btn_load_celltype_color.clicked.connect(self._on_load_celltype_color_clicked)
@@ -195,6 +319,7 @@ class ImageControlWidget(QWidget):
 
         # Load annotation file
         self.btn_load_anno = QPushButton("Load Annotation File")
+        self.btn_load_anno.setStyleSheet(BUTTON_PRIMARY)
         self.btn_load_anno.setMinimumHeight(28)
         self.btn_load_anno.clicked.connect(self._on_load_anno_clicked)
         layout.addWidget(self.btn_load_anno)
@@ -233,11 +358,13 @@ class ImageControlWidget(QWidget):
         row_boundary = QHBoxLayout()
         row_boundary.setSpacing(8)
         self.btn_auto_segment = QPushButton("Auto Boundary")
+        self.btn_auto_segment.setStyleSheet(BUTTON_SECONDARY)
         self.btn_auto_segment.setToolTip("Automatically detect tissue envelope")
         self.btn_auto_segment.clicked.connect(lambda: self.autoSegmentTriggered.emit())
         row_boundary.addWidget(self.btn_auto_segment)
 
         self.btn_save_bounds = QPushButton("Save Boundary")
+        self.btn_save_bounds.setStyleSheet(BUTTON_SECONDARY)
         self.btn_save_bounds.setToolTip("Save tissue boundary shapes")
         self.btn_save_bounds.clicked.connect(lambda: self.saveBoundsTriggered.emit())
         row_boundary.addWidget(self.btn_save_bounds)
@@ -249,7 +376,11 @@ class ImageControlWidget(QWidget):
     def _build_display_group(self):
         box, layout = create_section_card("Canvas Display & Overlays")
 
-        # Physical Scale
+        # Resolution & Physical Scale
+        lbl_res_title = QLabel("Resolution")
+        lbl_res_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
+        layout.addWidget(lbl_res_title)
+
         row_scale = QHBoxLayout()
         row_scale.setSpacing(8)
         lbl_scale = QLabel("Scale (µm/px):")
@@ -278,28 +409,32 @@ class ImageControlWidget(QWidget):
         self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
         layout.addWidget(self.lbl_scale_unit_mode)
 
-        # Camera Lock
-        self.chk_lock_camera = QCheckBox("Lock Camera View")
-        self.chk_lock_camera.toggled.connect(self.viewLockToggled.emit)
-        layout.addWidget(self.chk_lock_camera)
-
-        self._add_divider(layout)
+        layout.addSpacing(4)
 
         # Scale Bar Controls
         lbl_sb_title = QLabel("Scale Bar")
         lbl_sb_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
         layout.addWidget(lbl_sb_title)
 
+        compact_chk_qss = "QCheckBox { font-size: 11px; spacing: 3px; }"
+
+        row_sb_toggles = QHBoxLayout()
+        row_sb_toggles.setContentsMargins(0, 0, 0, 0)
+        row_sb_toggles.setSpacing(4)
         self.chk_show_scalebar = QCheckBox("Show Scale Bar on Canvas")
         self.chk_show_scalebar.setChecked(True)
-        layout.addWidget(self.chk_show_scalebar)
+        self.chk_show_scalebar.setStyleSheet(compact_chk_qss)
+        row_sb_toggles.addWidget(self.chk_show_scalebar)
 
         self.chk_scalebar_in_export = QCheckBox("Include Scale Bar in Screenshot")
         self.chk_scalebar_in_export.setChecked(True)
+        self.chk_scalebar_in_export.setStyleSheet(compact_chk_qss)
         self.chk_scalebar_in_export.setToolTip(
             "When checked, saving screenshots or copying canvas to clipboard includes the scale bar"
         )
-        layout.addWidget(self.chk_scalebar_in_export)
+        row_sb_toggles.addWidget(self.chk_scalebar_in_export)
+        row_sb_toggles.addStretch(1)
+        layout.addLayout(row_sb_toggles)
 
         row_sb_row1 = QHBoxLayout()
         row_sb_row1.setSpacing(8)
@@ -345,23 +480,30 @@ class ImageControlWidget(QWidget):
         row_sb_row2.addWidget(self.spin_sb_thick)
         layout.addLayout(row_sb_row2)
 
-        self._add_divider(layout)
+        layout.addSpacing(4)
 
         # Canvas Legend
         lbl_leg_title = QLabel("On-Canvas Legend")
         lbl_leg_title.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 12px; font-weight: bold;")
         layout.addWidget(lbl_leg_title)
 
-        self.chk_canvas_legend = QCheckBox("Show On-Canvas Legend")
+        row_leg_toggles = QHBoxLayout()
+        row_leg_toggles.setContentsMargins(0, 0, 0, 0)
+        row_leg_toggles.setSpacing(4)
+        self.chk_canvas_legend = QCheckBox("Show Legend on Canvas")
         self.chk_canvas_legend.setChecked(True)
-        layout.addWidget(self.chk_canvas_legend)
+        self.chk_canvas_legend.setStyleSheet(compact_chk_qss)
+        row_leg_toggles.addWidget(self.chk_canvas_legend)
 
         self.chk_legend_in_export = QCheckBox("Include Legend in Screenshot")
         self.chk_legend_in_export.setChecked(True)
+        self.chk_legend_in_export.setStyleSheet(compact_chk_qss)
         self.chk_legend_in_export.setToolTip(
             "When checked, saving screenshots or copying canvas includes the active on-canvas legend"
         )
-        layout.addWidget(self.chk_legend_in_export)
+        row_leg_toggles.addWidget(self.chk_legend_in_export)
+        row_leg_toggles.addStretch(1)
+        layout.addLayout(row_leg_toggles)
 
         row_leg_details = QHBoxLayout()
         row_leg_details.setSpacing(8)
@@ -380,7 +522,7 @@ class ImageControlWidget(QWidget):
         row_leg_details.addWidget(self.spin_legend_font)
         layout.addLayout(row_leg_details)
 
-        self._add_divider(layout)
+        layout.addSpacing(4)
 
         # Viewing Window Size Controls
         lbl_view_title = QLabel("Viewing Window Size")
@@ -428,6 +570,7 @@ class ImageControlWidget(QWidget):
         row_size_btns = QHBoxLayout()
         row_size_btns.setSpacing(8)
         self.btn_apply_canvas_size = QPushButton("Apply Size")
+        self.btn_apply_canvas_size.setStyleSheet(BUTTON_SECONDARY)
         self.btn_apply_canvas_size.setToolTip("Lock canvas display to specified dimensions for screenshot capture")
         self.btn_apply_canvas_size.clicked.connect(self._apply_canvas_size)
         row_size_btns.addWidget(self.btn_apply_canvas_size)
@@ -438,6 +581,10 @@ class ImageControlWidget(QWidget):
         self.btn_reset_canvas_size.clicked.connect(self._reset_canvas_size)
         row_size_btns.addWidget(self.btn_reset_canvas_size)
         layout.addLayout(row_size_btns)
+
+        self.chk_lock_camera = QCheckBox("Lock Camera View")
+        self.chk_lock_camera.toggled.connect(self._on_lock_camera_toggled)
+        layout.addWidget(self.chk_lock_camera)
 
         self.lbl_canvas_size_status = QLabel("Canvas: Auto (Fit Window)")
         self.lbl_canvas_size_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
@@ -451,6 +598,7 @@ class ImageControlWidget(QWidget):
 
         # In-built Napari Copy & Save buttons
         self.btn_copy_canvas = QPushButton("Copy Canvas to Clipboard (Alt+C)")
+        self.btn_copy_canvas.setStyleSheet(BUTTON_SECONDARY)
         self.btn_copy_canvas.setMinimumHeight(28)
         self.btn_copy_canvas.setToolTip(
             "Copy canvas viewing area to clipboard with scale bar and active overlays"
@@ -461,19 +609,21 @@ class ImageControlWidget(QWidget):
         row_save_btns = QHBoxLayout()
         row_save_btns.setSpacing(8)
         self.btn_save_canvas = QPushButton("Save Canvas (Alt+S)")
+        self.btn_save_canvas.setStyleSheet(BUTTON_SECONDARY)
         self.btn_save_canvas.setMinimumHeight(28)
         self.btn_save_canvas.setToolTip("Save canvas display with scale bar to image file")
         self.btn_save_canvas.clicked.connect(self._on_save_canvas_clicked)
         row_save_btns.addWidget(self.btn_save_canvas)
 
         self.btn_save_viewer = QPushButton("Save Full Viewer")
+        self.btn_save_viewer.setStyleSheet(BUTTON_SECONDARY)
         self.btn_save_viewer.setMinimumHeight(28)
         self.btn_save_viewer.setToolTip("Save entire viewer window including dock widgets")
         self.btn_save_viewer.clicked.connect(self._on_save_viewer_clicked)
         row_save_btns.addWidget(self.btn_save_viewer)
         layout.addLayout(row_save_btns)
 
-        self._add_divider(layout)
+        layout.addSpacing(2)
 
         # Format selector row: simple, intuitive, natural
         row_fmt = QHBoxLayout()
@@ -498,16 +648,19 @@ class ImageControlWidget(QWidget):
         grid.setSpacing(8)
 
         self.btn_export_mask = QPushButton("Export Mask")
+        self.btn_export_mask.setStyleSheet(BUTTON_SECONDARY)
         self.btn_export_mask.setMinimumHeight(28)
         self.btn_export_mask.clicked.connect(self._on_export_mask_clicked)
         grid.addWidget(self.btn_export_mask, 0, 0)
 
         self.btn_export_features = QPushButton("Export Features")
+        self.btn_export_features.setStyleSheet(BUTTON_SECONDARY)
         self.btn_export_features.setMinimumHeight(28)
         self.btn_export_features.clicked.connect(self._on_export_features_clicked)
         grid.addWidget(self.btn_export_features, 0, 1)
 
         self.btn_export_confidence = QPushButton("Export Disagreement")
+        self.btn_export_confidence.setStyleSheet(BUTTON_SECONDARY)
         self.btn_export_confidence.setMinimumHeight(28)
         self.btn_export_confidence.setToolTip(
             "Export multi-model segmentation disagreement heatmap"
@@ -516,19 +669,21 @@ class ImageControlWidget(QWidget):
         grid.addWidget(self.btn_export_confidence, 1, 0)
 
         self.btn_export_anno = QPushButton("Export Phenotypes")
+        self.btn_export_anno.setStyleSheet(BUTTON_SECONDARY)
         self.btn_export_anno.setMinimumHeight(28)
         self.btn_export_anno.clicked.connect(self._on_export_phenotypes_clicked)
         grid.addWidget(self.btn_export_anno, 1, 1)
 
         layout.addLayout(grid)
 
-        self._add_divider(layout)
+        layout.addSpacing(2)
 
         # Batch Processing
         self.btn_batch = QPushButton("Batch Process All Samples")
         self.btn_batch.setMinimumHeight(32)
         self.btn_batch.setStyleSheet(BUTTON_CTA)
         self.btn_batch.clicked.connect(lambda: self.batchProcessTriggered.emit())
+        self.btn_batch_export = self.btn_batch
         layout.addWidget(self.btn_batch)
 
         self.main_layout.addWidget(self.output_group)
@@ -795,29 +950,105 @@ class ImageControlWidget(QWidget):
     def _build_compute_group(self):
         box, layout = create_section_card("System & Compute", spacing=6)
 
+        has_mps = False
+        has_cuda = False
+        cuda_name = ""
         try:
             import torch
-            HAS_TORCH = True
+
+            has_cuda = bool(torch.cuda.is_available())
+            if has_cuda:
+                cuda_name = str(torch.cuda.get_device_name(0) or "")
+            mps_mod = getattr(getattr(torch, "backends", None), "mps", None)
+            has_mps = bool(mps_mod is not None and mps_mod.is_available())
         except ImportError:
-            HAS_TORCH = False
+            pass
+
+        self._has_cuda = has_cuda
+        self._has_mps = has_mps
+
+        self.lbl_sys_platform = QLabel(_format_system_platform())
+        self.lbl_sys_platform.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
+        self.lbl_sys_platform.setWordWrap(True)
+        layout.addWidget(self.lbl_sys_platform)
 
         cpu_cores = os.cpu_count() or "Unknown"
-        accel_text = "CPU Only"
-        if HAS_TORCH:
-            if torch.cuda.is_available():
-                accel_text = f"CUDA ({torch.cuda.get_device_name(0)})"
-            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-                accel_text = "Apple Silicon (MPS)"
+        self.lbl_cpu = QLabel(f"CPU: {cpu_cores} Cores Available")
+        self.lbl_cpu.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
+        layout.addWidget(self.lbl_cpu)
 
-        lbl_cpu = QLabel(f"CPU: {cpu_cores} Cores Available")
-        lbl_cpu.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
-        layout.addWidget(lbl_cpu)
+        accel_text, accel_qss = resolve_accelerator_badge_spec(
+            sys.platform, has_mps=has_mps, has_cuda=has_cuda, cuda_name=cuda_name
+        )
+        row_gpu = QHBoxLayout()
+        row_gpu.setSpacing(6)
+        lbl_gpu_prefix = QLabel("Accelerator:")
+        lbl_gpu_prefix.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
+        row_gpu.addWidget(lbl_gpu_prefix)
 
-        lbl_gpu = QLabel(f"Accelerator: {accel_text}")
-        lbl_gpu.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
-        layout.addWidget(lbl_gpu)
+        self.lbl_gpu = QLabel(accel_text)
+        self.lbl_gpu.setStyleSheet(accel_qss)
+        row_gpu.addWidget(self.lbl_gpu)
+        row_gpu.addStretch(1)
+        layout.addLayout(row_gpu)
+
+        row_dev = QHBoxLayout()
+        row_dev.setSpacing(8)
+        lbl_dev = QLabel("Compute Device:")
+        lbl_dev.setStyleSheet(f"color: {COLOR_TEXT_HEADER}; font-size: 11px;")
+        row_dev.addWidget(lbl_dev)
+
+        self.combo_compute_device = QComboBox()
+        self.combo_compute_device.addItem("Auto (Best Available)", "auto")
+        if has_cuda:
+            self.combo_compute_device.addItem("CUDA (GPU)", "cuda")
+        if has_mps:
+            self.combo_compute_device.addItem("MPS (Apple Silicon)", "mps")
+        self.combo_compute_device.addItem("CPU", "cpu")
+        self.combo_compute_device.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.combo_compute_device.currentIndexChanged.connect(self._on_compute_device_changed)
+        row_dev.addWidget(self.combo_compute_device, 1)
+        layout.addLayout(row_dev)
 
         self.main_layout.addWidget(box)
+
+    def _on_lock_camera_toggled(self, locked: bool) -> None:
+        state = bool(locked)
+        self.viewLockToggled.emit(state)
+        self.lockCameraChanged.emit(state)
+
+    def _on_compute_device_changed(self, _index: int = -1) -> None:
+        device = str(self.combo_compute_device.currentData() or "auto")
+        os.environ["IRIS_COMPUTE_DEVICE"] = device
+        self.computeDeviceChanged.emit(device)
+
+    def set_compute_device(self, device: str, *, emit: bool = False) -> str:
+        """Select the preferred compute device (``auto``, ``mps``, ``cuda``, or ``cpu``)."""
+        raw = str(device or "auto").strip().lower()
+        if raw.startswith("cuda"):
+            norm = "cuda"
+        elif raw.startswith("mps"):
+            norm = "mps"
+        elif raw == "cpu":
+            norm = "cpu"
+        else:
+            norm = "auto"
+
+        target_idx = 0
+        for idx in range(self.combo_compute_device.count()):
+            if str(self.combo_compute_device.itemData(idx) or "").lower() == norm:
+                target_idx = idx
+                break
+
+        self.combo_compute_device.blockSignals(True)
+        self.combo_compute_device.setCurrentIndex(target_idx)
+        self.combo_compute_device.blockSignals(False)
+
+        resolved = str(self.combo_compute_device.currentData() or "auto")
+        os.environ["IRIS_COMPUTE_DEVICE"] = resolved
+        if emit:
+            self.computeDeviceChanged.emit(resolved)
+        return resolved
 
     # Utilities
     def _add_divider(self, layout):

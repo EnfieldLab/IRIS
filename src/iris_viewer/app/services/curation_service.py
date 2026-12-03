@@ -16,13 +16,19 @@ from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import QInputDialog, QMenu
 
 try:
-    from napari.layers import Image, Labels
+    from napari.layers import Image, Labels, Points
 except ImportError:
-    Image = Labels = ()  # type: ignore
+    Image = Labels = Points = ()  # type: ignore
 
 from iris_common.logging import iris_log
 from iris_viewer.app.services.multi_sample_service import get_sample_sub_df
-from iris_viewer.core.layers import get_layer_base_name, get_layer_type
+from iris_viewer.core.layers import (
+    get_layer_base_name,
+    get_layer_sample_name,
+    get_layer_type,
+)
+from iris_viewer.engine.geometry import ensure_spatial_coordinates
+from iris_viewer.engine.pipeline import _has_positive_labels
 from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
 
 
@@ -89,6 +95,68 @@ class CurationService:
 
         yield
 
+    @staticmethod
+    def _is_centroid_phenotype_layer(
+        layer: Any,
+        sample_name: Optional[str] = None,
+        target_name: Optional[str] = None,
+    ) -> bool:
+        """Return True when *layer* is a maskless per-phenotype centroid Points layer."""
+        if layer is None:
+            return False
+        is_pts = (
+            (isinstance(layer, Points) if Points else False)
+            or getattr(layer, "__class__", type(layer)).__name__ == "Points"
+            or getattr(layer, "layer_type", None) == "points"
+        )
+        if not is_pts:
+            return False
+        ltype = get_layer_type(layer)
+        if ltype != "phenotype":
+            return False
+        if sample_name:
+            l_sn = get_layer_sample_name(layer)
+            if l_sn and l_sn != sample_name:
+                return False
+        if target_name is not None:
+            if get_layer_base_name(layer).lower() != target_name.strip().lower():
+                return False
+        return True
+
+    def _world_to_sample_data_yx(
+        self, position: Any, sample_name: str, layers: list
+    ) -> Tuple[float, float]:
+        """Convert world *position* to sample-local ``(y, x)`` pixel coordinates."""
+        bbox_lyr = next(
+            (
+                l
+                for l in layers
+                if get_layer_type(l) == "bounds"
+                or getattr(l, "name", "") == f"Bounds - {sample_name}"
+            ),
+            None,
+        )
+        ref_lyr = (
+            bbox_lyr
+            or next((l for l in layers if self._is_centroid_phenotype_layer(l, sample_name)), None)
+            or next((l for l in layers if get_layer_type(l) == "channel"), None)
+            or (layers[0] if layers else None)
+        )
+        if ref_lyr is not None and hasattr(ref_lyr, "world_to_data"):
+            try:
+                dc = ref_lyr.world_to_data(position)
+                if len(dc) >= 2:
+                    return float(dc[-2]), float(dc[-1])
+            except Exception:
+                pass
+        tr = tuple(getattr(ref_lyr, "translate", (0.0, 0.0))) if ref_lyr is not None else (0.0, 0.0)
+        sc = tuple(getattr(ref_lyr, "scale", (1.0, 1.0))) if ref_lyr is not None else (1.0, 1.0)
+        ty = float(tr[-2]) if len(tr) >= 2 else 0.0
+        tx = float(tr[-1]) if len(tr) >= 2 else 0.0
+        sy = float(sc[-2]) if len(sc) >= 2 and sc[-2] != 0 else 1.0
+        sx = float(sc[-1]) if len(sc) >= 2 and sc[-1] != 0 else 1.0
+        return (float(position[-2]) - ty) / sy, (float(position[-1]) - tx) / sx
+
     def get_cell_at_position(self, position: Any) -> Tuple[Optional[int], Optional[str]]:
         """Return ``(cell_id, sample_name)`` under world cursor *position*, or ``(None, None)``."""
         if position is None or len(position) < 2:
@@ -98,10 +166,18 @@ class CurationService:
         sample_names = list(self.ctx.state.sample_layers_map.keys())
         if not sample_names and hasattr(self.ctx.state, "masks_map"):
             sample_names = list(self.ctx.state.masks_map.keys())
+        if not sample_names and hasattr(self.ctx.state, "resolved_dfs"):
+            sample_names = list(self.ctx.state.resolved_dfs.keys())
+
+        centroid_pt_size = float(getattr(self.ctx.state, "centroid_point_size", 6) or 6)
+        hit_radius = max(centroid_pt_size * 1.5, 8.0)
+        best_centroid_match: Optional[Tuple[float, int, str]] = None
 
         for sample_name in sample_names:
             layers = self.ctx.state.sample_layers_map.get(sample_name, [])
             mask = self.ctx.state.masks_map.get(sample_name)
+            if mask is None and sample_name == getattr(self.ctx.state, "current_sample_name", None):
+                mask = getattr(self.ctx.state, "current_mask", None)
 
             bbox_lyr = next((l for l in layers if get_layer_type(l) == "bounds" or l.name == f"Bounds - {sample_name}"), None)
             seg_layer = next(
@@ -112,37 +188,95 @@ class CurationService:
             if mask is None and seg_layer is not None:
                 mask = seg_layer.data
 
-            if mask is None:
+            if mask is not None:
+                if hasattr(mask, "compute"):
+                    mask = mask.compute()
+                mask = np.asarray(mask)
+
+            if _has_positive_labels(mask):
+                y, x = None, None
+                # Attempt napari native world_to_data translation if layer is available
+                if seg_layer is not None and hasattr(seg_layer, "world_to_data"):
+                    try:
+                        data_coord = seg_layer.world_to_data(position)
+                        if len(data_coord) >= 2:
+                            y, x = int(round(data_coord[-2])), int(round(data_coord[-1]))
+                    except Exception:
+                        y, x = None, None
+
+                # Fallback using bounding box or reference layer translation and scale
+                if y is None or x is None:
+                    ref_lyr = bbox_lyr or seg_layer or (layers[0] if layers else None)
+                    ty, tx = getattr(ref_lyr, "translate", (0.0, 0.0)) if ref_lyr else (0.0, 0.0)
+                    sy, sx = getattr(ref_lyr, "scale", (1.0, 1.0)) if ref_lyr else (1.0, 1.0)
+                    sy = sy if sy != 0 else 1.0
+                    sx = sx if sx != 0 else 1.0
+                    y = int(round((position[-2] - ty) / sy))
+                    x = int(round((position[-1] - tx) / sx))
+
+                if 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1]:
+                    obj_id = int(mask[y, x])
+                    if obj_id > 0:
+                        return obj_id, sample_name
                 continue
 
-            if hasattr(mask, "compute"):
-                mask = mask.compute()
-            mask = np.asarray(mask)
-
-            y, x = None, None
-            # Attempt napari native world_to_data translation if layer is available
-            if seg_layer is not None and hasattr(seg_layer, "world_to_data"):
+            # Maskless nearest-centroid Euclidean lookup
+            y_f, x_f = self._world_to_sample_data_yx(position, sample_name, layers)
+            s_df = None
+            if hasattr(self.ctx.state, "resolved_dfs") and sample_name in self.ctx.state.resolved_dfs:
+                s_df = self.ctx.state.resolved_dfs[sample_name]
+            if (s_df is None or s_df.empty) and getattr(self.ctx.state, "master_df", None) is not None:
+                m_df = self.ctx.state.master_df
+                s_df = get_sample_sub_df(m_df, sample_name)
+                if s_df.empty and len(sample_names) == 1:
+                    s_df = m_df.copy()
+            if s_df is not None and not s_df.empty and not {"Pos_X", "Pos_Y"}.issubset(s_df.columns):
                 try:
-                    data_coord = seg_layer.world_to_data(position)
-                    if len(data_coord) >= 2:
-                        y, x = int(round(data_coord[-2])), int(round(data_coord[-1]))
-                except Exception:
-                    y, x = None, None
+                    s_df = s_df.copy()
+                    ensure_spatial_coordinates(s_df)
+                except (ValueError, KeyError):
+                    pass
 
-            # Fallback using bounding box or reference layer translation and scale
-            if y is None or x is None:
-                ref_lyr = bbox_lyr or seg_layer or (layers[0] if layers else None)
-                ty, tx = getattr(ref_lyr, "translate", (0.0, 0.0)) if ref_lyr else (0.0, 0.0)
-                sy, sx = getattr(ref_lyr, "scale", (1.0, 1.0)) if ref_lyr else (1.0, 1.0)
-                sy = sy if sy != 0 else 1.0
-                sx = sx if sx != 0 else 1.0
-                y = int(round((position[-2] - ty) / sy))
-                x = int(round((position[-1] - tx) / sx))
+            if s_df is not None and not s_df.empty and {"Pos_X", "Pos_Y"}.issubset(s_df.columns):
+                xs = pd.to_numeric(s_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(s_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+                valid = np.isfinite(xs) & np.isfinite(ys)
+                if valid.any():
+                    dists = np.hypot(ys[valid] - y_f, xs[valid] - x_f)
+                    best_local = int(np.argmin(dists))
+                    min_dist = float(dists[best_local])
+                    if min_dist <= hit_radius:
+                        row_idx = int(np.where(valid)[0][best_local])
+                        if "ObjectNumber" in s_df.columns:
+                            oid_val = pd.to_numeric(s_df["ObjectNumber"].iloc[row_idx], errors="coerce")
+                            cand_id = int(oid_val) if pd.notna(oid_val) and int(oid_val) > 0 else row_idx + 1
+                        else:
+                            cand_id = row_idx + 1
+                        if best_centroid_match is None or min_dist < best_centroid_match[0]:
+                            best_centroid_match = (min_dist, cand_id, sample_name)
+                        continue
 
-            if 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1]:
-                obj_id = int(mask[y, x])
-                if obj_id > 0:
-                    return obj_id, sample_name
+            for lyr in layers:
+                if not self._is_centroid_phenotype_layer(lyr, sample_name):
+                    continue
+                pts = np.asarray(getattr(lyr, "data", np.empty((0, 2))), dtype=np.float64)
+                if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] < 2:
+                    continue
+                dists = np.hypot(pts[:, -2] - y_f, pts[:, -1] - x_f)
+                best_local = int(np.argmin(dists))
+                min_dist = float(dists[best_local])
+                if min_dist <= hit_radius:
+                    meta = getattr(lyr, "metadata", None)
+                    oid_list = meta.get("object_ids") if isinstance(meta, dict) else None
+                    if isinstance(oid_list, list) and best_local < len(oid_list):
+                        cand_id = int(oid_list[best_local])
+                    else:
+                        cand_id = best_local + 1
+                    if best_centroid_match is None or min_dist < best_centroid_match[0]:
+                        best_centroid_match = (min_dist, cand_id, sample_name)
+
+        if best_centroid_match is not None:
+            return best_centroid_match[1], best_centroid_match[2]
 
         return None, None
 
@@ -261,7 +395,7 @@ class CurationService:
         if mask is None and sample_name == getattr(self.ctx.state, "current_sample_name", None):
             mask = getattr(self.ctx.state, "current_mask", None)
 
-        if mask is not None:
+        if _has_positive_labels(mask):
             if hasattr(mask, "compute"):
                 mask = mask.compute()
             mask_np = np.asarray(mask)
@@ -286,6 +420,13 @@ class CurationService:
                     continue
                 if np.any(lyr.data[mask_bool] > 0):
                     return b_name
+        else:
+            for lyr in s_layers:
+                if self._is_centroid_phenotype_layer(lyr, sample_name):
+                    meta = getattr(lyr, "metadata", None)
+                    oid_list = meta.get("object_ids") if isinstance(meta, dict) else None
+                    if isinstance(oid_list, list) and obj_id in oid_list:
+                        return get_layer_base_name(lyr)
 
         return "Unassigned"
 
@@ -403,12 +544,12 @@ class CurationService:
                 all_dfs = [self.ctx.state.resolved_dfs[sn] for sn in loaded_keys]
                 self.ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
 
-        # 5. Visual Mask Updating on Napari Canvas
+        # 5. Visual Mask / Centroid Points Updating on Napari Canvas
         mask = self.ctx.state.masks_map.get(sample_name)
         if mask is None and sample_name == getattr(self.ctx.state, "current_sample_name", None):
             mask = getattr(self.ctx.state, "current_mask", None)
 
-        if mask is not None:
+        if _has_positive_labels(mask):
             if hasattr(mask, "compute"):
                 mask = mask.compute()
             mask_np = np.asarray(mask)
@@ -459,6 +600,16 @@ class CurationService:
                 new_layer.visible = True
             else:
                 self._create_phenotype_layer(sample_name, new_type, mask_bool, s_layers)
+        else:
+            s_layers = self.ctx.state.sample_layers_map.get(sample_name, [])
+            if not s_layers and getattr(self.ctx, "viewer", None) is not None:
+                s_layers = list(self.ctx.viewer.layers)
+            self._move_cell_between_centroid_layers(
+                obj_id=int(obj_id),
+                new_type=new_type,
+                sample_name=sample_name,
+                s_layers=s_layers,
+            )
 
         # 6. Trigger metrics and expression widget refresh
         iris_log(
@@ -471,10 +622,9 @@ class CurationService:
         if hasattr(self.ctx, "expression_widget") and hasattr(self.ctx.expression_widget, "refresh"):
             self.ctx.expression_widget.refresh()
 
-    def _create_phenotype_layer(self, sample_name: str, type_name: str, mask_bool: np.ndarray, s_layers: list) -> None:
-        """Create a new binary mask overlay layer for a previously unrepresented phenotype."""
+    def _resolve_phenotype_color(self, type_name: str) -> str:
+        """Resolve and persist hex color for *type_name*."""
         ctx = self.ctx
-        hex_color = "#3A6A9A"
         if hasattr(ctx.state, "celltype_colors") and type_name.lower() in ctx.state.celltype_colors:
             hex_color = ctx.state.celltype_colors[type_name.lower()]
         elif hasattr(ctx.state, "celltype_colors") and type_name in ctx.state.celltype_colors:
@@ -487,7 +637,6 @@ class CurationService:
             idx = abs(hash(type_name)) % len(DEFAULT_CELLTYPE_PALETTE)
             hex_color = DEFAULT_CELLTYPE_PALETTE[idx]
 
-        # Persist color mapping for this phenotype
         if hasattr(ctx.state, "celltype_colors"):
             ctx.state.celltype_colors[type_name] = hex_color
             ctx.state.celltype_colors[type_name.lower()] = hex_color
@@ -495,23 +644,136 @@ class CurationService:
             ctx.color_svc.celltype_colors[type_name.lower()] = hex_color
         if hasattr(ctx, "multi_sample_svc"):
             ctx.multi_sample_svc.CELLTYPE_COLORS[type_name.lower()] = hex_color
+        return hex_color
 
-        ref_lyr = next((l for l in s_layers if f"Bounds - {sample_name}" in l.name), None) or (s_layers[0] if s_layers else None)
-        scale_val = ref_lyr.scale if ref_lyr is not None else (1.0, 1.0)
-        translation = ref_lyr.translate if ref_lyr is not None else (0.0, 0.0)
+    def _resolve_cell_coords_yx(
+        self, obj_id: int, sample_name: str, s_layers: list
+    ) -> Optional[Tuple[float, float]]:
+        """Look up ``(Pos_Y, Pos_X)`` for *obj_id* from state DataFrames or Points layers."""
+        candidates: List[Optional[pd.DataFrame]] = []
+        if hasattr(self.ctx.state, "resolved_dfs") and sample_name in self.ctx.state.resolved_dfs:
+            candidates.append(self.ctx.state.resolved_dfs[sample_name])
+        candidates.append(getattr(self.ctx.state, "current_mapped_df", None))
+        candidates.append(getattr(self.ctx.state, "master_df", None))
 
-        mask_bin = np.zeros(mask_bool.shape, dtype=np.uint8)
-        mask_bin[mask_bool] = 1
+        for df in candidates:
+            if df is None or df.empty or "ObjectNumber" not in df.columns:
+                continue
+            sub = get_sample_sub_df(df, sample_name) if ("Image" in df.columns and sample_name) else df
+            if sub.empty or "ObjectNumber" not in sub.columns:
+                continue
+            if not {"Pos_X", "Pos_Y"}.issubset(sub.columns):
+                try:
+                    sub = sub.copy()
+                    ensure_spatial_coordinates(sub)
+                except (ValueError, KeyError):
+                    continue
+            m = pd.to_numeric(sub["ObjectNumber"], errors="coerce") == obj_id
+            if m.any():
+                row = sub.loc[m].iloc[0]
+                yv = float(pd.to_numeric(row["Pos_Y"], errors="coerce"))
+                xv = float(pd.to_numeric(row["Pos_X"], errors="coerce"))
+                if np.isfinite(yv) and np.isfinite(xv):
+                    return yv, xv
 
-        colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1.0]])
-        lyr = ctx.viewer.add_image(
-            mask_bin, name=type_name, opacity=0.8, visible=True,
-            blending="translucent", colormap=Colormap(colors),
-            contrast_limits=[0, 1], scale=scale_val,
-            metadata={"sample_name": sample_name, "cell_type": type_name, "layer_type": "phenotype"},
+        for lyr in s_layers:
+            if not self._is_centroid_phenotype_layer(lyr, sample_name):
+                continue
+            meta = getattr(lyr, "metadata", None)
+            oid_list = meta.get("object_ids") if isinstance(meta, dict) else None
+            if isinstance(oid_list, list) and obj_id in oid_list:
+                idx = oid_list.index(obj_id)
+                pts = np.asarray(getattr(lyr, "data", np.empty((0, 2))), dtype=np.float64)
+                if pts.ndim == 2 and idx < pts.shape[0]:
+                    return float(pts[idx, -2]), float(pts[idx, -1])
+        return None
+
+    def _move_cell_between_centroid_layers(
+        self,
+        *,
+        obj_id: int,
+        new_type: str,
+        sample_name: str,
+        s_layers: list,
+    ) -> None:
+        """Move *obj_id* coordinates between maskless per-phenotype Points layers."""
+        coords_yx = self._resolve_cell_coords_yx(obj_id, sample_name, s_layers)
+        pt_size = int(getattr(self.ctx.state, "centroid_point_size", 6) or 6)
+
+        for lyr in list(s_layers):
+            if not self._is_centroid_phenotype_layer(lyr, sample_name):
+                continue
+            if get_layer_base_name(lyr).lower() == new_type.lower():
+                continue
+            meta = getattr(lyr, "metadata", None)
+            oid_list = list(meta.get("object_ids") or []) if isinstance(meta, dict) else []
+            if obj_id not in oid_list:
+                continue
+            keep_indices = [i for i, oid in enumerate(oid_list) if oid != obj_id]
+            meta["object_ids"] = [oid_list[i] for i in keep_indices]
+            pts = np.asarray(getattr(lyr, "data", np.empty((0, 2))), dtype=np.float64)
+            if len(keep_indices) == 0 or pts.ndim != 2:
+                lyr.data = np.empty((0, 2), dtype=np.float64)
+            else:
+                lyr.data = pts[keep_indices]
+                src_hex = self._resolve_phenotype_color(get_layer_base_name(lyr))
+                try:
+                    if hasattr(lyr, "size"):
+                        lyr.size = pt_size
+                    if hasattr(lyr, "face_color"):
+                        lyr.face_color = src_hex
+                except Exception:
+                    pass
+
+        if coords_yx is None:
+            return
+
+        new_pt = np.array([[coords_yx[0], coords_yx[1]]], dtype=np.float64)
+        new_layer = next(
+            (l for l in s_layers if self._is_centroid_phenotype_layer(l, sample_name, new_type)),
+            None,
         )
-        lyr.translate = translation
+        if new_layer is not None:
+            meta = getattr(new_layer, "metadata", None)
+            if not isinstance(meta, dict):
+                meta = {}
+                new_layer.metadata = meta
+            oid_list = list(meta.get("object_ids") or [])
+            if obj_id not in oid_list:
+                oid_list.append(int(obj_id))
+                meta["object_ids"] = oid_list
+                old_pts = np.asarray(
+                    getattr(new_layer, "data", np.empty((0, 2))), dtype=np.float64
+                )
+                if old_pts.size == 0 or old_pts.ndim != 2:
+                    new_layer.data = new_pt
+                else:
+                    new_layer.data = np.vstack([old_pts, new_pt])
+                target_hex = self._resolve_phenotype_color(new_type)
+                try:
+                    if hasattr(new_layer, "current_size"):
+                        new_layer.current_size = pt_size
+                    if hasattr(new_layer, "size"):
+                        new_layer.size = pt_size
+                    if hasattr(new_layer, "current_face_color"):
+                        new_layer.current_face_color = target_hex
+                    if hasattr(new_layer, "face_color"):
+                        new_layer.face_color = target_hex
+                    if hasattr(new_layer, "border_width"):
+                        new_layer.border_width = 0
+                except Exception:
+                    pass
+            new_layer.visible = True
+        else:
+            self._create_centroid_phenotype_layer(
+                sample_name, new_type, new_pt, [int(obj_id)], s_layers
+            )
 
+    def _register_new_phenotype_layer(
+        self, lyr: Any, sample_name: str, type_name: str, hex_color: str, s_layers: list
+    ) -> None:
+        """Attach newly created phenotype layer to sample map, sync service, and Legend."""
+        ctx = self.ctx
         if lyr not in s_layers:
             s_layers.append(lyr)
         if sample_name:
@@ -528,10 +790,82 @@ class CurationService:
             elif hasattr(ctx.multi_sample_svc, "_added_master_legends"):
                 already_in_legend = type_name in ctx.multi_sample_svc._added_master_legends
 
-            if not already_in_legend:
+            if not already_in_legend and hasattr(ctx, "legend_widget"):
                 ctx.legend_widget.add_ref_ct_row(lyr, type_name, hex_color)
                 ctx.multi_sample_svc._added_master_legends.add(type_name)
         elif hasattr(ctx, "legend_widget"):
-            already_in_legend = any(r.name == type_name for r in getattr(ctx.legend_widget, "ref_ct_rows", []))
+            already_in_legend = any(
+                r.name == type_name for r in getattr(ctx.legend_widget, "ref_ct_rows", [])
+            )
             if not already_in_legend:
                 ctx.legend_widget.add_ref_ct_row(lyr, type_name, hex_color)
+
+    def _create_centroid_phenotype_layer(
+        self,
+        sample_name: str,
+        type_name: str,
+        coords: np.ndarray,
+        obj_ids: List[int],
+        s_layers: list,
+    ) -> None:
+        """Create a new centroid Points layer and Legend row for a brand-new phenotype."""
+        ctx = self.ctx
+        hex_color = self._resolve_phenotype_color(type_name)
+        ref_lyr = next(
+            (l for l in s_layers if f"Bounds - {sample_name}" in getattr(l, "name", "")),
+            None,
+        ) or (s_layers[0] if s_layers else None)
+        scale_val = ref_lyr.scale if ref_lyr is not None else (1.0, 1.0)
+        translation = ref_lyr.translate if ref_lyr is not None else (0.0, 0.0)
+        pt_size = int(getattr(ctx.state, "centroid_point_size", 6) or 6)
+
+        lyr = ctx.viewer.add_points(
+            coords,
+            name=type_name,
+            size=pt_size,
+            face_color=hex_color,
+            border_width=0,
+            opacity=0.9,
+            visible=True,
+            scale=scale_val,
+            translate=translation,
+            metadata={
+                "sample_name": sample_name,
+                "cell_type": type_name,
+                "base_name": type_name,
+                "layer_type": "phenotype",
+                "representation": "centroid",
+                "object_ids": list(obj_ids),
+            },
+        )
+        try:
+            lyr.translate = translation
+        except Exception:
+            pass
+        self._register_new_phenotype_layer(lyr, sample_name, type_name, hex_color, s_layers)
+        if hasattr(ctx, "legend_widget") and hasattr(
+            ctx.legend_widget, "set_centroid_mode_active"
+        ):
+            ctx.legend_widget.set_centroid_mode_active(True, pt_size)
+
+    def _create_phenotype_layer(self, sample_name: str, type_name: str, mask_bool: np.ndarray, s_layers: list) -> None:
+        """Create a new binary mask overlay layer for a previously unrepresented phenotype."""
+        ctx = self.ctx
+        hex_color = self._resolve_phenotype_color(type_name)
+
+        ref_lyr = next((l for l in s_layers if f"Bounds - {sample_name}" in l.name), None) or (s_layers[0] if s_layers else None)
+        scale_val = ref_lyr.scale if ref_lyr is not None else (1.0, 1.0)
+        translation = ref_lyr.translate if ref_lyr is not None else (0.0, 0.0)
+
+        mask_bin = np.zeros(mask_bool.shape, dtype=np.uint8)
+        mask_bin[mask_bool] = 1
+
+        colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1.0]])
+        lyr = ctx.viewer.add_image(
+            mask_bin, name=type_name, opacity=0.8, visible=True,
+            blending="translucent", colormap=Colormap(colors),
+            contrast_limits=[0, 1], scale=scale_val,
+            metadata={"sample_name": sample_name, "cell_type": type_name, "layer_type": "phenotype"},
+        )
+        lyr.translate = translation
+        self._register_new_phenotype_layer(lyr, sample_name, type_name, hex_color, s_layers)

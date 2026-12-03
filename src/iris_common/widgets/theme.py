@@ -9,7 +9,11 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, Tuple
 
 _DARK_THEME_BODY = """
-    QDialog, QWidget {
+    QWidget {
+        color: #E0E0E0;
+        font-size: 12px;
+    }
+    QDialog {
         background-color: #1f232b;
         color: #E0E0E0;
         font-size: 12px;
@@ -148,7 +152,11 @@ _DARK_THEME_BODY = """
     }
     QScrollArea {
         border: none;
-        background-color: #1f232b;
+        background-color: transparent;
+    }
+    QScrollArea > QWidget,
+    QScrollArea > QWidget > QWidget {
+        background-color: transparent;
     }
     QTabWidget::pane {
         border: 1px solid #3c4352;

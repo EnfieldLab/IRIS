@@ -81,6 +81,15 @@ class ViewerAppState:
         self.saved_mask_index: Dict[str, Dict[str, Path]] = {}
         self.saved_masks_dir: Optional[Path] = None
 
+        # Workspace Session & Centroid Representation Settings
+        self.annotation_path: Optional[Path] = None
+        self.active_canvas_samples: List[str] = []
+        self.canvas_grid_cols: int = 4
+        self.canvas_grid_gap: int = 10
+        self.selected_phenotype_col: str = "cell_type"
+        self.centroid_point_size: int = 6
+        self.compute_device: str = "auto"
+
         # Artifact QC & Region Exclusion
         self.exclusion_masks: Dict[str, np.ndarray] = {}
         self.annotated_region_masks: Dict[str, np.ndarray] = {}
@@ -170,6 +179,7 @@ class ViewerAppState:
         self.cytoplasm_mask = None
         self.multi_sample_images.clear()
         self.sample_layers_map.clear()
+        self.active_canvas_samples.clear()
         self.masks_map.clear()
         self.resolved_dfs.clear()
         self.areas_map.clear()
@@ -187,8 +197,16 @@ class ViewerAppState:
         return {
             "version": 2,
             "image_dir": str(self.image_dir) if self.image_dir else None,
+            "saved_masks_dir": str(self.saved_masks_dir) if self.saved_masks_dir else None,
+            "annotation_path": str(self.annotation_path) if self.annotation_path else None,
             "markers": list(self.markers),
             "current_sample_name": self.current_sample_name,
+            "active_canvas_samples": [str(s) for s in (self.active_canvas_samples or [])],
+            "canvas_grid_cols": int(self.canvas_grid_cols),
+            "canvas_grid_gap": int(self.canvas_grid_gap),
+            "selected_phenotype_col": str(self.selected_phenotype_col or "cell_type"),
+            "centroid_point_size": int(self.centroid_point_size),
+            "compute_device": str(self.compute_device or "auto"),
             "active_segmentation_method": self.active_segmentation_method,
             "disagreement_threshold": float(disagreement_threshold),
             "persistent_settings": self.persistent_settings,
@@ -213,8 +231,32 @@ class ViewerAppState:
         state = cls()
         if data.get("image_dir"):
             state.image_dir = Path(data["image_dir"])
+        if data.get("saved_masks_dir"):
+            state.saved_masks_dir = Path(data["saved_masks_dir"])
+        if data.get("annotation_path"):
+            state.annotation_path = Path(data["annotation_path"])
         state.markers = list(data.get("markers", []))
         state.current_sample_name = data.get("current_sample_name")
+        raw_active = data.get("active_canvas_samples") or []
+        if isinstance(raw_active, (list, tuple)):
+            state.active_canvas_samples = [str(s) for s in raw_active if str(s).strip()]
+        try:
+            state.canvas_grid_cols = max(1, int(data.get("canvas_grid_cols", 4)))
+        except (TypeError, ValueError):
+            state.canvas_grid_cols = 4
+        try:
+            state.canvas_grid_gap = max(0, int(data.get("canvas_grid_gap", 10)))
+        except (TypeError, ValueError):
+            state.canvas_grid_gap = 10
+        sel_col = data.get("selected_phenotype_col")
+        state.selected_phenotype_col = str(sel_col).strip() if sel_col else "cell_type"
+        try:
+            pt_sz = int(data.get("centroid_point_size", 6))
+            state.centroid_point_size = max(1, min(40, pt_sz))
+        except (TypeError, ValueError):
+            state.centroid_point_size = 6
+        dev = data.get("compute_device")
+        state.compute_device = str(dev).strip() if dev else "auto"
         active_method = data.get("active_segmentation_method")
         state.active_segmentation_method = str(active_method) if active_method else None
         state.persistent_settings = dict(data.get("persistent_settings", {}))

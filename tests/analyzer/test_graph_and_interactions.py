@@ -466,11 +466,12 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
             # Verify no zero-length self-segments
             assert np.all(np.linalg.norm(homotypic[:, 0, :] - homotypic[:, 1, :], axis=1) > 0)
 
-        # Open Studio Dialog and verify Qt.Window flag + all 4 tabs
+        # Open Studio Dialog and verify Qt.Window flag + all 5 tabs
         studio = widget.open_popup_window()
         assert isinstance(studio, PairwiseInteractionStudioDialog)
         assert bool(studio.windowFlags() & Qt.Window)
-        assert studio.tabs.count() == 4
+        assert studio.tabs.count() == 5
+        assert studio.tabs.tabText(3) == "1- / 2- / 3-Layer Shell Enrichment"
 
         for tab_idx in range(studio.tabs.count()):
             studio.tabs.setCurrentIndex(tab_idx)

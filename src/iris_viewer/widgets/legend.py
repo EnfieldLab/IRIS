@@ -29,6 +29,7 @@ from qtpy.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -47,7 +48,6 @@ from iris_viewer.widgets.styles import (
     COLOR_PRIMARY,
     DEFAULT_CELLTYPE_PALETTE,
     DIALOG_DARK_THEME,
-    SECTION_SUBTITLE_STYLE,
     SECTION_TITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
@@ -174,6 +174,29 @@ def _is_labels_seg_layer(layer: Any) -> bool:
         hasattr(layer, "contour")
         or type(layer).__name__ == "Labels"
         or l_type == "segmentation"
+    )
+
+
+def _is_points_layer(layer: Any) -> bool:
+    """Return True when *layer* is a Napari Points layer (or centroid phenotype mock)."""
+    if layer is None:
+        return False
+    try:
+        from napari.layers import Points
+
+        if isinstance(layer, Points):
+            return True
+    except ImportError:
+        pass
+    if type(layer).__name__ == "Points" or getattr(layer, "layer_type", None) == "points":
+        return True
+    meta = getattr(layer, "metadata", None)
+    if isinstance(meta, dict) and meta.get("representation") == "centroid":
+        return True
+    return bool(
+        hasattr(layer, "face_color")
+        and not hasattr(layer, "colormap")
+        and not hasattr(layer, "shape_type")
     )
 
 
@@ -673,6 +696,7 @@ class ViewerLegendWidget(QWidget):
     celltypeColorChanged = Signal(str, str)
     channelGroupsChanged = Signal(dict)
     sampleZoomRequested = Signal(str)
+    centroidSizeChanged = Signal(int)
 
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
@@ -703,15 +727,25 @@ class ViewerLegendWidget(QWidget):
         self.main_layout.setSpacing(8)
         self.setLayout(self.main_layout)
 
-        info_lbl = QLabel("Layer visibility and color controls.")
-        info_lbl.setWordWrap(True)
-        info_lbl.setStyleSheet(SECTION_SUBTITLE_STYLE)
-        self.main_layout.addWidget(info_lbl)
-
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet(
+            "QScrollArea { background-color: transparent; border: none; }"
+        )
+        vp = self.scroll.viewport()
+        if vp is not None:
+            vp.setObjectName("LegendScrollViewport")
+            vp.setAutoFillBackground(False)
+            vp.setStyleSheet(
+                "QWidget#LegendScrollViewport { background-color: transparent; }"
+            )
         self.content_widget = QWidget()
+        self.content_widget.setObjectName("LegendScrollContent")
+        self.content_widget.setAutoFillBackground(False)
+        self.content_widget.setStyleSheet(
+            "QWidget#LegendScrollContent { background-color: transparent; }"
+        )
         self.content_layout = QVBoxLayout()
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(10)
@@ -743,7 +777,13 @@ class ViewerLegendWidget(QWidget):
             self.disagreement_rows,
         ) = self._create_group("Disagreement & QC")
         self.disagreement_method_rows = []
-        self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows = self._create_group("Phenotypes")
+        (
+            self.ref_ct_group,
+            self.ref_ct_layout,
+            self.ref_ct_rows,
+            self._ref_ct_card_vbox,
+        ) = self._create_group("Phenotypes", return_vbox=True)
+        self._init_phenotype_controls(self._ref_ct_card_vbox)
         self.cn_group, self.cn_layout, self.cn_rows = self._create_group(
             "Cellular Neighborhoods"
         )
@@ -942,6 +982,48 @@ class ViewerLegendWidget(QWidget):
 
         self.sample_masks_section.hide()
         card_vbox.addWidget(self.sample_masks_section)
+
+    def _init_phenotype_controls(self, card_vbox: QVBoxLayout) -> None:
+        """Insert compact Centroid Size (px) control inside the Phenotypes card."""
+        self.centroid_size_container = QWidget()
+        self.centroid_size_container.setStyleSheet("background-color: transparent;")
+        row = QHBoxLayout(self.centroid_size_container)
+        row.setContentsMargins(0, 0, 0, 2)
+        row.setSpacing(6)
+
+        lbl_size = QLabel("Centroid Size (px):")
+        lbl_size.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
+        row.addWidget(lbl_size)
+
+        self.spin_centroid_size = QSpinBox()
+        self.spin_centroid_size.setRange(1, 40)
+        self.spin_centroid_size.setValue(6)
+        self.spin_centroid_size.setFixedWidth(64)
+        self.spin_centroid_size.setToolTip(
+            "Point diameter (px) for maskless centroid phenotype layers"
+        )
+        self.spin_centroid_size.valueChanged.connect(
+            lambda val: self.centroidSizeChanged.emit(int(val))
+        )
+        row.addWidget(self.spin_centroid_size)
+        row.addStretch()
+
+        self.centroid_size_container.hide()
+        card_vbox.insertWidget(1, self.centroid_size_container)
+
+    def set_centroid_mode_active(
+        self, active: bool, size: Optional[int] = None
+    ) -> None:
+        """Toggle visibility of Centroid Size control and optionally sync its value."""
+        if size is not None:
+            try:
+                clamped = max(1, min(40, int(size)))
+            except (TypeError, ValueError):
+                clamped = 6
+            self.spin_centroid_size.blockSignals(True)
+            self.spin_centroid_size.setValue(clamped)
+            self.spin_centroid_size.blockSignals(False)
+        self.centroid_size_container.setVisible(bool(active))
 
     def _toggle_group(self, row_list: list, state: bool) -> None:
         target = Qt.Checked if state else Qt.Unchecked
@@ -2008,6 +2090,18 @@ class ViewerLegendWidget(QWidget):
     def _apply_seg_layer_color(target_layer: Any, hex_c: str, cur_type: str) -> None:
         if target_layer is None:
             return
+        if cur_type == "points" or _is_points_layer(target_layer):
+            try:
+                if hasattr(target_layer, "current_face_color"):
+                    target_layer.current_face_color = hex_c
+                data = getattr(target_layer, "data", None)
+                if data is not None and len(data) == 0:
+                    return
+                if hasattr(target_layer, "face_color"):
+                    target_layer.face_color = hex_c
+            except Exception:
+                pass
+            return
         if cur_type == "image" and hasattr(target_layer, "colormap"):
             colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
             target_layer.colormap = Colormap(colors, name=f"custom_{target_layer.name}")
@@ -2248,8 +2342,15 @@ class ViewerLegendWidget(QWidget):
             if self.viewer:
                 for target_layer in self.viewer.layers:
                     if get_layer_base_name(target_layer) == n:
-                        self._apply_seg_layer_color(target_layer, hex_c, cur_type)
-            self._persist_color_to_ctx(n, hex_c, cur_type)
+                        eff_type = "points" if _is_points_layer(target_layer) else cur_type
+                        if target_list is self.ref_ct_rows and eff_type == "points":
+                            self._apply_seg_layer_color(target_layer, hex_c, "points")
+                        elif target_list is self.ref_ct_rows and hasattr(target_layer, "colormap"):
+                            self._apply_seg_layer_color(target_layer, hex_c, "image")
+                        else:
+                            self._apply_seg_layer_color(target_layer, hex_c, eff_type)
+            persist_type = "phenotype" if target_list is self.ref_ct_rows else cur_type
+            self._persist_color_to_ctx(n, hex_c, persist_type)
             if target_list is self.ref_ct_rows:
                 self.celltypeColorChanged.emit(n, hex_c)
 
@@ -2352,6 +2453,7 @@ class ViewerLegendWidget(QWidget):
                 if l_base == name or lyr.name == name:
                     layer = lyr
                     break
+        layer_type = "points" if _is_points_layer(layer) else "image"
         self._add_layer_row(
             layer,
             name,
@@ -2359,7 +2461,7 @@ class ViewerLegendWidget(QWidget):
             self.ref_ct_group,
             self.ref_ct_layout,
             self.ref_ct_rows,
-            layer_type="image",
+            layer_type=layer_type,
         )
 
     def populate_celltypes(
@@ -2409,8 +2511,15 @@ class ViewerLegendWidget(QWidget):
                 if self.viewer:
                     for lyr in self.viewer.layers:
                         if get_layer_base_name(lyr) == name:
-                            self._apply_image_colormap(lyr, hex_color)
-                self._persist_color_to_ctx(name, hex_color, "image")
+                            if _is_points_layer(lyr):
+                                self._apply_seg_layer_color(lyr, hex_color, "points")
+                            else:
+                                self._apply_image_colormap(lyr, hex_color)
+                self._persist_color_to_ctx(
+                    name,
+                    hex_color,
+                    "points" if getattr(row, "_layer_type", "") == "points" else "phenotype",
+                )
                 self.celltypeColorChanged.emit(name, hex_color)
                 return
         for row in self.seg_rows:
@@ -2564,3 +2673,4 @@ class ViewerLegendWidget(QWidget):
                 and hasattr(ctx.multi_sample_svc, "_added_master_legends")
             ):
                 ctx.multi_sample_svc._added_master_legends.clear()
+        self.set_centroid_mode_active(False)

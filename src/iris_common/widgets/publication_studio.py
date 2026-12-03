@@ -40,6 +40,7 @@ from qtpy.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -1707,7 +1708,10 @@ class PublicationStyleSidebar(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.viewport().setAutoFillBackground(False)
         content = QWidget()
+        content.setAutoFillBackground(False)
         self._form_container = QVBoxLayout(content)
         self._form_container.setContentsMargins(4, 4, 4, 4)
         self._form_container.setSpacing(8)
@@ -2282,7 +2286,7 @@ class PublicationPlotStudioDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(1280, 820)
+        self.resize(1320, 840)
         self.setMinimumSize(900, 560)
         configure_independent_window(self)
 

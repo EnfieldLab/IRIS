@@ -385,6 +385,11 @@ class PhenotyperPanelWidget(QWidget):
         self.stack.addWidget(self.nimbus_widget)
 
         main_layout.addWidget(self.stack, 1)
+        for sa in self.findChildren(QScrollArea):
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.viewport().setAutoFillBackground(False)
+            if sa.widget() is not None:
+                sa.widget().setAutoFillBackground(False)
         self._update_nav_styles(0)
 
     def _build_astir_panel(self) -> QWidget:

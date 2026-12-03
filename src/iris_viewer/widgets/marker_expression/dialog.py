@@ -103,7 +103,7 @@ class MarkerExpressionDialog(QDialog):
         """
         super().__init__(parent)
         self.setWindowTitle("Marker Expression Profile Heatmap")
-        self.resize(1300, 840)
+        self.resize(1320, 840)
         self.setMinimumSize(980, 600)
         configure_independent_window(self)
 

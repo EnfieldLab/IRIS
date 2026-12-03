@@ -12,7 +12,7 @@ from typing import List
 import pandas as pd
 from qtpy.QtWidgets import QMessageBox
 
-from iris_common.logging import iris_log
+from iris_common.logging import iris_log, log_warn
 from iris_viewer.io.data_adapter import (
     _CELLTYPE_ALIASES,
     _COORD_X_ALIASES,
@@ -124,17 +124,31 @@ class AnnotationService:
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
 
-    def load_annotation_file(self, file_path: str) -> None:
+    def load_annotation_file(self, file_path: str, show_dialog: bool = True) -> None:
         """Parse *file_path* via ``IrisDataAdapter`` and populate downstream panels."""
         ctx = self.ctx
         try:
             adapter = IrisDataAdapter.from_file(file_path)
         except Exception as exc:
-            QMessageBox.critical(
-                ctx.control_widget, "Annotation Load Error",
-                f"Failed to parse annotation file:\n{exc}",
-            )
+            if show_dialog:
+                QMessageBox.critical(
+                    ctx.control_widget,
+                    "Annotation Load Error",
+                    f"Failed to parse annotation file:\n{exc}",
+                )
+            else:
+                log_warn(
+                    "IRIS-Viewer",
+                    "Annotation",
+                    f"Failed to parse annotation file '{file_path}': {exc}",
+                )
             return
+
+        if hasattr(ctx.state, "annotation_path"):
+            try:
+                ctx.state.annotation_path = Path(file_path).resolve()
+            except Exception:
+                ctx.state.annotation_path = Path(file_path)
 
         ctx.state.master_df = adapter.normalised
         if "Image" in ctx.state.master_df.columns:
@@ -165,6 +179,8 @@ class AnnotationService:
             if cw is not None and hasattr(cw, "combo_ref")
             else "cell_type"
         ) or "cell_type"
+        if hasattr(ctx.state, "selected_phenotype_col"):
+            ctx.state.selected_phenotype_col = ref_col
         markers = list(getattr(ctx.state, "markers", None) or adapter.markers or [])
         sample_layers_map = getattr(ctx.state, "sample_layers_map", {}) or {}
         cur_sample = getattr(ctx.state, "current_sample_name", None)
@@ -211,14 +227,15 @@ class AnnotationService:
             f"from {Path(file_path).name}.",
         )
 
-        QMessageBox.information(
-            ctx.control_widget, "Annotation Loaded",
-            f"Loaded {len(adapter.normalised):,} cells from {Path(file_path).name}.\n"
-            f"Markers detected: {', '.join(adapter.markers[:8])}"
-            f"{'…' if len(adapter.markers) > 8 else ''}\n"
-            f"Samples: {adapter.normalised['Image'].nunique():,}"
-            if "Image" in adapter.normalised.columns else "",
-        )
+        if show_dialog:
+            QMessageBox.information(
+                ctx.control_widget, "Annotation Loaded",
+                f"Loaded {len(adapter.normalised):,} cells from {Path(file_path).name}.\n"
+                f"Markers detected: {', '.join(adapter.markers[:8])}"
+                f"{'…' if len(adapter.markers) > 8 else ''}\n"
+                f"Samples: {adapter.normalised['Image'].nunique():,}"
+                if "Image" in adapter.normalised.columns else "",
+            )
 
     def _populate_celltype_combos(self, adapter: IrisDataAdapter) -> None:
         """Fill the Cell Phenotype and Quick Curation dropdowns from *adapter*."""

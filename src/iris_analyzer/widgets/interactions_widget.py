@@ -25,7 +25,6 @@ from qtpy.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -45,17 +44,33 @@ from scipy.cluster.hierarchy import leaves_list, linkage
 from iris_analyzer.graph import (
     SpatialGraphResult,
     build_spatial_graph,
+    compute_clipped_voronoi_cells,
+    compute_concentric_neighbor_layers,
+    extract_graph_edge_segments_yx,
     extract_pair_edges_yx,
 )
 from iris_analyzer.interactions import InteractionResult, run_pairwise_interactions
 from iris_analyzer.widgets.density_widget import (
     _layer_scale_and_translate,
     build_styled_plot_config,
+    clear_canvas_overlays,
+    hex_colors_to_rgba,
+    make_transparent_scroll_area,
     normalize_sample_key,
+    register_spatial_overlay_layer,
     resolve_ctx_celltype_colors,
+    resolve_spatial_canvas_context,
 )
 from iris_common.logging import iris_log
-from iris_common.schema import CELL_TYPE_ALIASES, COL_CELL_TYPE
+from iris_common.schema import (
+    CELL_TYPE_ALIASES,
+    COL_CELL_TYPE,
+    COL_SAMPLE,
+    COL_X,
+    COL_Y,
+    ensure_canonical_dataframe,
+    find_sample_column,
+)
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
@@ -63,8 +78,12 @@ from iris_common.widgets.publication_studio import (
     format_significance_label,
     resolve_category_colors,
 )
+from iris_common.widgets.sample_scope import SCOPE_ALL
 from iris_common.widgets.theme import (
     BUTTON_CTA,
+    BUTTON_SECONDARY,
+    COLOR_WELL_BG,
+    DEFAULT_CELLTYPE_PALETTE,
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
@@ -85,6 +104,32 @@ GRAPH_MODE_SPECS: Dict[str, Tuple[str, int]] = {
 ATTRACTION_EDGE_COLOR = "#FF6B6B"
 AVOIDANCE_EDGE_COLOR = "#4DABF7"
 NS_EDGE_COLOR = "#9AA4B2"
+
+OVERLAY_KIND_CHOICES: Tuple[str, ...] = (
+    "Pairwise Interacting Edges (Source <-> Target)",
+    "Delaunay Triangulation (Lines)",
+    "Voronoi Diagram (Cells)",
+    "Voronoi + Delaunay Dual Overlay",
+    "1-, 2-, and 3-Layer Neighbor Shells",
+)
+
+SHELL_LAYER_DEPTH_CHOICES: Dict[str, int] = {
+    "Up to 3 Layers (1, 2, 3)": 3,
+    "Up to 2 Layers (1, 2)": 2,
+    "1 Layer Only": 1,
+}
+
+SHELL_GEOMETRY_CHOICES: Tuple[str, ...] = (
+    "Voronoi Cells + Hop Lines",
+    "Centroids + Hop Lines",
+)
+
+SHELL_LAYER_SPECS: Dict[int, Tuple[str, str]] = {
+    0: ("#FF5252", "Anchor (Layer 0)"),
+    1: ("#FFB300", "Layer 1 (1-Hop)"),
+    2: ("#26C6DA", "Layer 2 (2-Hop)"),
+    3: ("#AB47BC", "Layer 3 (3-Hop)"),
+}
 
 
 def _resolve_cell_type_col_safe(df: Optional[pd.DataFrame], preferred: str) -> str:
@@ -184,7 +229,8 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
     - Tab 0: Clustered Z-Score / Log2FC Heatmap (luminance-aware cell text contrast)
     - Tab 1: Significance Bubble Matrix (-log10 q vs effect size)
     - Tab 2: Spatial Interaction Network (synced node colors, wide margin_x=0.85, external legend >=12 types)
-    - Tab 3: Searchable and class-filterable Pairwise Table
+    - Tab 3: 1- / 2- / 3-Layer Shell Enrichment (composition % and log2 enrichment)
+    - Tab 4: Searchable and class-filterable Pairwise Table
     """
 
     def __init__(
@@ -194,9 +240,13 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         *,
         config: Optional[PlotStyleConfig] = None,
         ctx: Any = None,
+        df: Optional[pd.DataFrame] = None,
+        celltype_col: str = COL_CELL_TYPE,
         parent: Optional[QWidget] = None,
     ) -> None:
         self._ctx: Any = ctx
+        self._df: Optional[pd.DataFrame] = df
+        self._celltype_col: str = celltype_col or COL_CELL_TYPE
         base_cfg = config if config is not None else style_config
         styled_cfg = build_styled_plot_config(
             ctx,
@@ -291,6 +341,22 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             header_widget=tab2_hdr,
         )
 
+        tab_shell_hdr = QWidget()
+        t_shell_bar = QHBoxLayout(tab_shell_hdr)
+        t_shell_bar.setContentsMargins(0, 0, 0, 0)
+        t_shell_bar.addWidget(QLabel("Anchor Phenotype:"))
+        self.combo_shell_anchor = QComboBox()
+        self.combo_shell_anchor.currentTextChanged.connect(
+            lambda _: self._render_tab_index(3)
+        )
+        t_shell_bar.addWidget(self.combo_shell_anchor)
+        t_shell_bar.addStretch(1)
+        self.add_plot_tab(
+            "1- / 2- / 3-Layer Shell Enrichment",
+            self._render_shell_enrichment_tab,
+            header_widget=tab_shell_hdr,
+        )
+
         tab3_widget = QWidget()
         t3_layout = QVBoxLayout(tab3_widget)
         t3_layout.setContentsMargins(6, 6, 6, 6)
@@ -323,10 +389,21 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         """Compatibility alias returning the active tab Matplotlib Figure."""
         return self.active_figure()
 
-    def update_result(self, result: InteractionResult, *, ctx: Any = None) -> None:
+    def update_result(
+        self,
+        result: InteractionResult,
+        *,
+        ctx: Any = None,
+        df: Optional[pd.DataFrame] = None,
+        celltype_col: Optional[str] = None,
+    ) -> None:
         """Replace the active InteractionResult and refresh all views and payload."""
         if ctx is not None:
             self._ctx = ctx
+        if df is not None:
+            self._df = df
+        if celltype_col:
+            self._celltype_col = celltype_col
         self.result = result
 
         ctx_colors = resolve_ctx_celltype_colors(self._ctx, result.cell_types)
@@ -334,6 +411,15 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             merged = dict(ctx_colors)
             merged.update(self.config.custom_colors)
             self.config.custom_colors = merged
+
+        if hasattr(self, "combo_shell_anchor"):
+            prev_anchor = self.combo_shell_anchor.currentText()
+            self.combo_shell_anchor.blockSignals(True)
+            self.combo_shell_anchor.clear()
+            self.combo_shell_anchor.addItems(list(result.cell_types))
+            if prev_anchor in result.cell_types:
+                self.combo_shell_anchor.setCurrentText(prev_anchor)
+            self.combo_shell_anchor.blockSignals(False)
 
         self._populate_pairwise_table()
         replicates = (
@@ -800,6 +886,167 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
                 ax.spines[sp_name].set_visible(False)
         return [ax]
 
+    def _resolve_shell_dataframe_and_col(self) -> Tuple[Optional[pd.DataFrame], str]:
+        target_n = int(self.result.graph_result.n_cells)
+        candidates: List[Tuple[Optional[pd.DataFrame], str]] = [
+            (self._df, self._celltype_col),
+        ]
+        parent_w = self.parent()
+        if parent_w is not None and hasattr(parent_w, "df"):
+            candidates.append(
+                (getattr(parent_w, "df", None), getattr(parent_w, "celltype_col", self._celltype_col))
+            )
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        if state is not None:
+            candidates.append((getattr(state, "current_mapped_df", None), self._celltype_col))
+            candidates.append((getattr(state, "master_df", None), self._celltype_col))
+
+        for cand_df, cand_col in candidates:
+            if cand_df is not None and not cand_df.empty and len(cand_df) == target_n:
+                resolved_col = _resolve_cell_type_col_safe(cand_df, cand_col)
+                if resolved_col in cand_df.columns:
+                    return cand_df, resolved_col
+        return None, self._celltype_col
+
+    def _render_shell_enrichment_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
+        df_use, ct_col = self._resolve_shell_dataframe_and_col()
+        if df_use is None or not self.result.cell_types:
+            ax = fig.add_subplot(111)
+            ax.text(
+                0.5,
+                0.5,
+                "Single-cell DataFrame unavailable for concentric shell enrichment.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        anchor = self.combo_shell_anchor.currentText().strip()
+        if not anchor or anchor not in self.result.cell_types:
+            anchor = self.result.cell_types[0]
+
+        g_res = self.result.graph_result
+        if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
+            g_res = build_spatial_graph(
+                df_use,
+                mode="delaunay",
+                hop=1,
+                max_edge_um=g_res.params.get("max_edge_um"),
+                microns_per_pixel=float(g_res.params.get("microns_per_pixel", 1.0) or 1.0),
+            )
+
+        shell_res = compute_concentric_neighbor_layers(
+            g_res,
+            df_use[ct_col].fillna("").astype(str).str.strip().tolist(),
+            [anchor],
+            max_layers=3,
+        )
+        summary = shell_res.layer_summary_df
+        if summary.empty or int(summary["layer_total"].sum()) == 0:
+            ax = fig.add_subplot(111)
+            ax.text(
+                0.5,
+                0.5,
+                f"No 1- to 3-layer neighbors found around anchor '{anchor}'.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        ax1 = fig.add_subplot(1, 2, 1)
+        ax2 = fig.add_subplot(1, 2, 2)
+
+        layers = [1, 2, 3]
+        layer_labels = [f"Layer {k}" for k in layers]
+        ctypes = list(self.result.cell_types)
+        for ct in summary["cell_type"].astype(str).unique():
+            if ct not in ctypes:
+                ctypes.append(ct)
+
+        cat_cfg = config.copy()
+        if cat_cfg.palette_name in ("RdBu_r", "coolwarm", "Viridis", "viridis"):
+            cat_cfg.palette_name = "Vibrant"
+        ct_colors = resolve_category_colors(ctypes, cat_cfg)
+        preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#1F232B" if preset["is_dark"] else "#FFFFFF"
+
+        x_bars = np.arange(len(layers), dtype=float)
+        bottom = np.zeros(len(layers), dtype=float)
+        for ct in ctypes:
+            sub_ct = summary[summary["cell_type"] == ct].set_index("layer")
+            pcts = np.array(
+                [float(sub_ct.loc[k, "percentage"]) if k in sub_ct.index else 0.0 for k in layers],
+                dtype=float,
+            )
+            ax1.bar(
+                x_bars,
+                pcts,
+                bottom=bottom,
+                width=0.62,
+                color=ct_colors[ct],
+                edgecolor=edge_col,
+                linewidth=0.5,
+                label=config.custom_labels.get(ct, ct),
+            )
+            bottom += pcts
+
+        ax1.set_xticks(x_bars)
+        ax1.set_xticklabels(layer_labels)
+        ax1.set_ylim(0.0, 105.0)
+        ax1.set_ylabel("Neighbor Composition (%)")
+        ax1.set_xlabel("Concentric Hop Shell")
+        ax1.set_title(f"Shell Composition (Anchor: {anchor})")
+
+        ax2.axhline(
+            0.0,
+            color=preset["bracket_color"],
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.75,
+        )
+        for ct in ctypes:
+            sub_ct = summary[summary["cell_type"] == ct].set_index("layer")
+            l2es = np.array(
+                [
+                    float(sub_ct.loc[k, "log2_enrichment"]) if k in sub_ct.index else 0.0
+                    for k in layers
+                ],
+                dtype=float,
+            )
+            ax2.plot(
+                layers,
+                l2es,
+                marker="o",
+                linewidth=1.8,
+                markersize=5.5,
+                color=ct_colors[ct],
+                label=config.custom_labels.get(ct, ct),
+            )
+
+        ax2.set_xticks(layers)
+        ax2.set_xticklabels(layer_labels)
+        ax2.set_xlim(0.7, 3.3)
+        ax2.set_xlabel("Concentric Hop Shell")
+        ax2.set_ylabel("Log2 Fold Enrichment vs Baseline")
+        ax2.set_title(f"Shell Enrichment Profile (Anchor: {anchor})")
+        n_col = 2 if len(ctypes) > 12 else 1
+        ax2.legend(
+            bbox_to_anchor=(1.02, 1.0),
+            loc="upper left",
+            borderaxespad=0.0,
+            frameon=True,
+            ncol=n_col,
+        )
+        return [ax1, ax2]
+
     def _populate_pairwise_table(self) -> None:
         df = self.result.pairwise_df
         if df is None or df.empty:
@@ -872,6 +1119,9 @@ class PairwiseInteractionsWidget(QWidget):
         self.last_graph: Optional[SpatialGraphResult] = None
         self.last_highlighted_edges: Optional[np.ndarray] = None
         self.popup_dialog: Optional[PairwiseInteractionStudioDialog] = None
+        self._scope_mode: str = SCOPE_ALL
+        self._scoped_samples: List[str] = []
+        self._all_scope_samples: List[str] = []
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
@@ -882,7 +1132,13 @@ class PairwiseInteractionsWidget(QWidget):
                 bool(getattr(state, "scale_calibrated", False)),
             )
         self._sync_parameter_visibility()
+        self._sync_overlay_controls()
         self._render_empty_preview()
+
+    @property
+    def combo_src_type(self) -> QComboBox:
+        """Compatibility alias for ``combo_source_type``."""
+        return self.combo_source_type
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -891,8 +1147,8 @@ class PairwiseInteractionsWidget(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
+        make_transparent_scroll_area(scroll, content)
         root = QVBoxLayout(content)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(12)
@@ -960,22 +1216,52 @@ class PairwiseInteractionsWidget(QWidget):
 
         root.addWidget(config_box)
 
-        edge_box, edge_layout = create_section_card("Canvas Edge Highlighting")
+        edge_box, edge_layout = create_section_card("Canvas Spatial Overlay")
+
+        ov_form = QFormLayout()
+        ov_form.setSpacing(6)
+        self.combo_overlay_kind = QComboBox()
+        self.combo_overlay_kind.addItems(list(OVERLAY_KIND_CHOICES))
+        self.combo_overlay_kind.currentTextChanged.connect(self._sync_overlay_controls)
+        ov_form.addRow("Overlay:", self.combo_overlay_kind)
+
+        self.lbl_shell_layers = QLabel("Shell Depth:")
+        self.combo_shell_layers = QComboBox()
+        self.combo_shell_layers.addItems(list(SHELL_LAYER_DEPTH_CHOICES.keys()))
+        ov_form.addRow(self.lbl_shell_layers, self.combo_shell_layers)
+
+        self.lbl_shell_geometry = QLabel("Shell Geometry:")
+        self.combo_shell_geometry = QComboBox()
+        self.combo_shell_geometry.addItems(list(SHELL_GEOMETRY_CHOICES))
+        ov_form.addRow(self.lbl_shell_geometry, self.combo_shell_geometry)
+        edge_layout.addLayout(ov_form)
 
         pair_row = QHBoxLayout()
         pair_row.setSpacing(8)
-        pair_row.addWidget(QLabel("Source:"))
+        self.lbl_source_type = QLabel("Source:")
+        pair_row.addWidget(self.lbl_source_type)
         self.combo_source_type = QComboBox()
         pair_row.addWidget(self.combo_source_type, 1)
-        pair_row.addWidget(QLabel("Target:"))
+        self.lbl_target_type = QLabel("Target:")
+        pair_row.addWidget(self.lbl_target_type)
         self.combo_target_type = QComboBox()
         pair_row.addWidget(self.combo_target_type, 1)
         edge_layout.addLayout(pair_row)
 
-        self.btn_highlight_edges = QPushButton("Highlight Interacting Pairs on Canvas")
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_highlight_edges = QPushButton("Render Spatial Overlay on Canvas")
+        self.btn_highlight_edges.setStyleSheet(BUTTON_SECONDARY)
         self.btn_highlight_edges.setMinimumHeight(28)
         self.btn_highlight_edges.clicked.connect(self.highlight_edges_on_canvas)
-        edge_layout.addWidget(self.btn_highlight_edges)
+        btn_row.addWidget(self.btn_highlight_edges, 1)
+
+        self.btn_clear_overlay = QPushButton("Clear")
+        self.btn_clear_overlay.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_clear_overlay.setMinimumHeight(28)
+        self.btn_clear_overlay.clicked.connect(self.clear_canvas_overlays)
+        btn_row.addWidget(self.btn_clear_overlay)
+        edge_layout.addLayout(btn_row)
         root.addWidget(edge_box)
 
         plot_box, plot_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
@@ -988,13 +1274,14 @@ class PairwiseInteractionsWidget(QWidget):
 
         self.btn_popout = QPushButton("\u2922 Pop-up Window")
         self.btn_popout.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_popout.setMinimumHeight(28)
         self.btn_popout.setToolTip("Open Pairwise Interactions Figure Studio")
         self.btn_popout.clicked.connect(self.open_popup_window)
         hdr_row.addWidget(self.btn_popout)
         plot_layout.addLayout(hdr_row)
 
         self.figure = Figure(figsize=(5.5, 4.2), dpi=100)
-        self.figure.patch.set_facecolor("#14161d")
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(240)
@@ -1010,6 +1297,36 @@ class PairwiseInteractionsWidget(QWidget):
         root.addWidget(plot_box, 1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
+
+    def _sync_overlay_controls(self) -> None:
+        if not hasattr(self, "combo_overlay_kind"):
+            return
+        kind = self.combo_overlay_kind.currentText()
+        is_pairwise = kind == "Pairwise Interacting Edges (Source <-> Target)"
+        is_shells = kind == "1-, 2-, and 3-Layer Neighbor Shells"
+
+        self.lbl_source_type.setText("Anchor:" if is_shells else "Source:")
+        self.lbl_source_type.setVisible(is_pairwise or is_shells)
+        self.combo_source_type.setVisible(is_pairwise or is_shells)
+        self.lbl_target_type.setVisible(is_pairwise)
+        self.combo_target_type.setVisible(is_pairwise)
+        self.lbl_shell_layers.setVisible(is_shells)
+        self.combo_shell_layers.setVisible(is_shells)
+        self.lbl_shell_geometry.setVisible(is_shells)
+        self.combo_shell_geometry.setVisible(is_shells)
+
+    def set_sample_scope(
+        self,
+        mode: str,
+        resolved_samples: Sequence[str],
+        all_samples: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Store current sample scope context pushed from ``IrisAnalyzerPanelWidget``."""
+        self._scope_mode = str(mode or SCOPE_ALL)
+        self._scoped_samples = [str(s).strip() for s in resolved_samples if str(s).strip()]
+        self._all_scope_samples = [
+            str(s).strip() for s in (all_samples or []) if str(s).strip()
+        ]
 
     def _sync_parameter_visibility(self) -> None:
         label = self.combo_graph_mode.currentText()
@@ -1101,13 +1418,19 @@ class PairwiseInteractionsWidget(QWidget):
         self.set_scale_calibration(sf, is_cal)
 
         types = _extract_unique_types(self.df, self.celltype_col)
+        prev_src = self.combo_source_type.currentText()
+        prev_tgt = self.combo_target_type.currentText()
         self.combo_source_type.blockSignals(True)
         self.combo_target_type.blockSignals(True)
         self.combo_source_type.clear()
         self.combo_target_type.clear()
         self.combo_source_type.addItems(types)
         self.combo_target_type.addItems(types)
-        if len(types) >= 2:
+        if prev_src in types:
+            self.combo_source_type.setCurrentText(prev_src)
+        if prev_tgt in types:
+            self.combo_target_type.setCurrentText(prev_tgt)
+        elif len(types) >= 2:
             self.combo_target_type.setCurrentIndex(1)
         self.combo_source_type.blockSignals(False)
         self.combo_target_type.blockSignals(False)
@@ -1230,7 +1553,12 @@ class PairwiseInteractionsWidget(QWidget):
         )
 
         if self.popup_dialog is not None and self.popup_dialog.isVisible():
-            self.popup_dialog.update_result(res, ctx=self.ctx)
+            self.popup_dialog.update_result(
+                res,
+                ctx=self.ctx,
+                df=self.df,
+                celltype_col=self.celltype_col,
+            )
 
         self.analysisCompleted.emit(res)
 
@@ -1248,8 +1576,9 @@ class PairwiseInteractionsWidget(QWidget):
 
     def _render_empty_preview(self) -> None:
         self.figure.clear()
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor("#14161d")
+        ax.set_facecolor(COLOR_WELL_BG)
         ax.text(
             0.5,
             0.5,
@@ -1267,8 +1596,9 @@ class PairwiseInteractionsWidget(QWidget):
 
     def _render_compact_heatmap(self, result: InteractionResult) -> None:
         self.figure.clear()
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         ax = self.figure.add_subplot(111)
-        ax.set_facecolor("#14161d")
+        ax.set_facecolor(COLOR_WELL_BG)
 
         z_mat = result.z_matrix
         if z_mat.empty:
@@ -1344,23 +1674,480 @@ class PairwiseInteractionsWidget(QWidget):
             return AVOIDANCE_EDGE_COLOR, cls_name
         return NS_EDGE_COLOR, cls_name
 
+    def clear_canvas_overlays(self) -> int:
+        """Clear Interactions spatial overlay layers and legend entries from Napari."""
+        return clear_canvas_overlays(self.ctx, "interactions")
+
+    def _get_or_build_graph(self, *, force_1hop_delaunay: bool = False) -> SpatialGraphResult:
+        if self.last_result is not None and self.last_result.graph_result.n_cells == len(self.df):
+            g_res = self.last_result.graph_result
+        elif self.last_graph is not None and self.last_graph.n_cells == len(self.df):
+            g_res = self.last_graph
+        else:
+            g_res = build_spatial_graph(self.df, **self._current_graph_kwargs())
+            self.last_graph = g_res
+
+        if force_1hop_delaunay and (g_res.mode != "delaunay" or int(g_res.params.get("hop", 1)) != 1):
+            kwargs = self._current_graph_kwargs()
+            kwargs["mode"] = "delaunay"
+            kwargs["hop"] = 1
+            return build_spatial_graph(self.df, **kwargs)
+
+        if g_res.coords_yx is None and self.df is not None and not self.df.empty:
+            canon = ensure_canonical_dataframe(self.df, inplace=False, require_coordinates=False)
+            if {COL_Y, COL_X}.issubset(canon.columns):
+                g_res.coords_yx = np.column_stack(
+                    [
+                        pd.to_numeric(canon[COL_Y], errors="coerce").to_numpy(dtype=np.float64),
+                        pd.to_numeric(canon[COL_X], errors="coerce").to_numpy(dtype=np.float64),
+                    ]
+                )
+        return g_res
+
+    @staticmethod
+    def _matching_canvas_samples(
+        available_keys: Sequence[str],
+        canvas_ctx: Any,
+    ) -> List[str]:
+        avail = list(available_keys)
+        if not avail or not canvas_ctx.active_samples:
+            return avail
+        exact = set(canvas_ctx.active_samples)
+        norm = {
+            normalize_sample_key(s)
+            for s in canvas_ctx.active_samples
+            if normalize_sample_key(s)
+        }
+        matched = [s for s in avail if s in exact or normalize_sample_key(s) in norm]
+        return matched if matched else avail
+
+    def _render_voronoi_cells_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+        *,
+        opacity: float = 0.72,
+    ) -> List[Any]:
+        if viewer is None or not hasattr(viewer, "add_shapes"):
+            return []
+        s_col = find_sample_column(self.df) or COL_SAMPLE
+        vor = compute_clipped_voronoi_cells(
+            self.df,
+            sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
+            x_col=COL_X,
+            y_col=COL_Y,
+            pixel_size_um=float(canvas_ctx.scale_val),
+            calibrated=bool(canvas_ctx.calibrated),
+            max_cell_radius_um=50.0,
+            clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+            image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+        )
+
+        if self.celltype_col in self.df.columns:
+            labels = self.df[self.celltype_col].fillna("Unknown").astype(str).str.strip().tolist()
+        else:
+            labels = ["Cell"] * len(self.df)
+        unique_types = sorted({lbl or "Unknown" for lbl in labels})
+        ctx_colors = resolve_ctx_celltype_colors(self.ctx, unique_types)
+        color_map = {
+            ct: ctx_colors.get(ct, DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)])
+            for idx, ct in enumerate(unique_types)
+        }
+
+        target_samples = self._matching_canvas_samples(list(vor.sample_slices.keys()), canvas_ctx)
+        multi = len(target_samples) > 1
+        created: List[Any] = []
+        for s_name in target_samples:
+            idx_arr = vor.sample_slices.get(s_name, np.empty(0, dtype=np.int64))
+            polys: List[np.ndarray] = []
+            cell_hexes: List[str] = []
+            for idx in idx_arr:
+                poly = vor.polygons_yx[int(idx)]
+                if poly is None or len(poly) < 3:
+                    continue
+                ct = labels[int(idx)] or "Unknown"
+                polys.append(poly)
+                cell_hexes.append(color_map.get(ct, "#888888"))
+            if not polys:
+                continue
+
+            rgba = hex_colors_to_rgba(cell_hexes, alpha=0.65)
+            layer_name = f"Voronoi Cells - {s_name}" if multi else "Voronoi Cells"
+            trans = canvas_ctx.translation_for(s_name)
+            lyr = viewer.add_shapes(
+                polys,
+                shape_type="polygon",
+                face_color=rgba,
+                edge_color="#1F232B",
+                edge_width=0.5,
+                opacity=opacity,
+                name=layer_name,
+                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                translate=trans,
+            )
+            register_spatial_overlay_layer(
+                self.ctx,
+                lyr,
+                sample_name=s_name,
+                tab_key="interactions",
+                base_name="Voronoi Cells",
+                legend_color="#44AA44",
+                layer_type="shapes",
+            )
+            created.append(lyr)
+        return created
+
+    def _render_delaunay_mesh_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+        *,
+        edge_color: str = "#56B4E9",
+        edge_width: float = 1.0,
+        opacity: float = 0.75,
+    ) -> np.ndarray:
+        delaunay_graph = self._get_or_build_graph(force_1hop_delaunay=True)
+        max_edge_val = float(self.spin_max_edge.value())
+        max_len_px: Optional[float] = None
+        if max_edge_val > 0.0:
+            eff = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
+            max_len_px = max_edge_val / eff if eff > 0.0 else max_edge_val
+
+        target_samples = self._matching_canvas_samples(
+            list(delaunay_graph.sample_slices.keys()), canvas_ctx
+        )
+        if not target_samples:
+            segs = extract_graph_edge_segments_yx(delaunay_graph, max_length_px=max_len_px)
+            if len(segs) > 20000:
+                segs = segs[np.linspace(0, len(segs) - 1, 20000, dtype=int)]
+            if len(segs) > 0 and viewer is not None and hasattr(viewer, "add_shapes"):
+                lyr = viewer.add_shapes(
+                    segs,
+                    shape_type="line",
+                    edge_color=edge_color,
+                    edge_width=edge_width,
+                    opacity=opacity,
+                    name="Delaunay Triangulation",
+                    scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                )
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=None,
+                    tab_key="interactions",
+                    base_name="Delaunay Triangulation",
+                    legend_color=edge_color,
+                    layer_type="shapes",
+                )
+            return segs
+
+        multi = len(target_samples) > 1
+        all_chunks: List[np.ndarray] = []
+        for s_name in target_samples:
+            segs = extract_graph_edge_segments_yx(
+                delaunay_graph,
+                sample_name=s_name,
+                max_length_px=max_len_px,
+            )
+            if len(segs) == 0:
+                continue
+            if len(segs) > 20000:
+                segs = segs[np.linspace(0, len(segs) - 1, 20000, dtype=int)]
+            all_chunks.append(segs)
+            if viewer is not None and hasattr(viewer, "add_shapes"):
+                layer_name = (
+                    f"Delaunay Triangulation - {s_name}" if multi else "Delaunay Triangulation"
+                )
+                trans = canvas_ctx.translation_for(s_name)
+                lyr = viewer.add_shapes(
+                    segs,
+                    shape_type="line",
+                    edge_color=edge_color,
+                    edge_width=edge_width,
+                    opacity=opacity,
+                    name=layer_name,
+                    scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                    translate=trans,
+                )
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=s_name,
+                    tab_key="interactions",
+                    base_name="Delaunay Triangulation",
+                    legend_color=edge_color,
+                    layer_type="shapes",
+                )
+
+        if not all_chunks:
+            return np.empty((0, 2, 2), dtype=np.float64)
+        return np.vstack(all_chunks)
+
+    def _render_concentric_shells_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+    ) -> np.ndarray:
+        anchor_type = self.combo_source_type.currentText().strip()
+        if not anchor_type or self.celltype_col not in self.df.columns:
+            return np.empty((0, 2, 2), dtype=np.float64)
+
+        max_layers = SHELL_LAYER_DEPTH_CHOICES.get(self.combo_shell_layers.currentText(), 3)
+        use_voronoi = self.combo_shell_geometry.currentText() == "Voronoi Cells + Hop Lines"
+
+        g_res = self._get_or_build_graph(force_1hop_delaunay=False)
+        if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
+            g_res = self._get_or_build_graph(force_1hop_delaunay=True)
+
+        vor = None
+        if use_voronoi:
+            s_col = find_sample_column(self.df) or COL_SAMPLE
+            vor = compute_clipped_voronoi_cells(
+                self.df,
+                sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
+                x_col=COL_X,
+                y_col=COL_Y,
+                pixel_size_um=float(canvas_ctx.scale_val),
+                calibrated=bool(canvas_ctx.calibrated),
+                max_cell_radius_um=50.0,
+                clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+                image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            )
+
+        labels = self.df[self.celltype_col].fillna("").astype(str).str.strip().tolist()
+        coords_yx = g_res.coords_yx
+        if coords_yx is None:
+            return np.empty((0, 2, 2), dtype=np.float64)
+
+        target_samples = self._matching_canvas_samples(
+            list(g_res.sample_slices.keys()), canvas_ctx
+        )
+        if not target_samples:
+            target_samples = [COL_SAMPLE]
+
+        multi = len(target_samples) > 1
+        all_hop_segs: List[np.ndarray] = []
+
+        for s_name in target_samples:
+            has_slices = bool(g_res.sample_slices)
+            shell_res = compute_concentric_neighbor_layers(
+                g_res,
+                labels,
+                [anchor_type],
+                max_layers=max_layers,
+                sample_name=s_name if has_slices else None,
+            )
+            if has_slices:
+                s_idx = g_res.sample_slices.get(s_name)
+                if s_idx is None:
+                    nkey = normalize_sample_key(s_name)
+                    for k_s, arr_s in g_res.sample_slices.items():
+                        if normalize_sample_key(k_s) == nkey:
+                            s_idx = arr_s
+                            break
+                if s_idx is None or len(s_idx) == 0:
+                    continue
+            else:
+                s_idx = np.arange(len(self.df), dtype=np.int64)
+
+            trans = canvas_ctx.translation_for(s_name)
+            for k in range(0, max_layers + 1):
+                layer_cells = s_idx[shell_res.cell_layer[s_idx] == k]
+                if layer_cells.size == 0:
+                    continue
+                hex_c, base_name = SHELL_LAYER_SPECS[k]
+                layer_name = f"{base_name} - {s_name}" if multi else base_name
+
+                if use_voronoi and vor is not None and viewer is not None and hasattr(viewer, "add_shapes"):
+                    polys = [
+                        vor.polygons_yx[int(ci)]
+                        for ci in layer_cells
+                        if vor.polygons_yx[int(ci)] is not None and len(vor.polygons_yx[int(ci)]) >= 3
+                    ]
+                    if polys:
+                        lyr = viewer.add_shapes(
+                            polys,
+                            shape_type="polygon",
+                            face_color=hex_colors_to_rgba([hex_c] * len(polys), alpha=0.68),
+                            edge_color="#1F232B",
+                            edge_width=0.6,
+                            opacity=0.80,
+                            name=layer_name,
+                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            translate=trans,
+                        )
+                        register_spatial_overlay_layer(
+                            self.ctx,
+                            lyr,
+                            sample_name=s_name if has_slices else None,
+                            tab_key="interactions",
+                            base_name=base_name,
+                            legend_color=hex_c,
+                            layer_type="shapes",
+                            extra_metadata={"shell_layer": k, "anchor_type": anchor_type},
+                        )
+                elif not use_voronoi and viewer is not None and hasattr(viewer, "add_points"):
+                    pts_yx = coords_yx[layer_cells]
+                    finite = np.isfinite(pts_yx).all(axis=1)
+                    pts_yx = pts_yx[finite]
+                    if len(pts_yx) > 0:
+                        lyr = viewer.add_points(
+                            pts_yx,
+                            face_color=hex_c,
+                            size=8.5 if k == 0 else 6.5,
+                            opacity=0.92,
+                            name=layer_name,
+                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            translate=trans,
+                        )
+                        register_spatial_overlay_layer(
+                            self.ctx,
+                            lyr,
+                            sample_name=s_name if has_slices else None,
+                            tab_key="interactions",
+                            base_name=base_name,
+                            legend_color=hex_c,
+                            layer_type="points",
+                            extra_metadata={"shell_layer": k, "anchor_type": anchor_type},
+                        )
+
+            hop_chunks: List[np.ndarray] = []
+            hop_colors: List[str] = []
+            for k in range(1, max_layers + 1):
+                u_arr, v_arr = shell_res.hop_edges_by_layer.get(
+                    k, (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+                )
+                if u_arr.size == 0:
+                    continue
+                valid = (
+                    np.isfinite(coords_yx[u_arr]).all(axis=1)
+                    & np.isfinite(coords_yx[v_arr]).all(axis=1)
+                )
+                u_arr = u_arr[valid]
+                v_arr = v_arr[valid]
+                if u_arr.size == 0:
+                    continue
+                segs_k = np.empty((u_arr.size, 2, 2), dtype=np.float64)
+                segs_k[:, 0, :] = coords_yx[u_arr]
+                segs_k[:, 1, :] = coords_yx[v_arr]
+                hop_chunks.append(segs_k)
+                hop_colors.extend([SHELL_LAYER_SPECS[k][0]] * len(segs_k))
+
+            if hop_chunks:
+                sample_hops = np.vstack(hop_chunks)
+                all_hop_segs.append(sample_hops)
+                if viewer is not None and hasattr(viewer, "add_shapes"):
+                    hop_name = f"Layer Hop Links - {s_name}" if multi else "Layer Hop Links"
+                    lyr = viewer.add_shapes(
+                        sample_hops,
+                        shape_type="line",
+                        edge_color=hop_colors,
+                        edge_width=1.4,
+                        opacity=0.82,
+                        name=hop_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=s_name if has_slices else None,
+                        tab_key="interactions",
+                        base_name="Layer Hop Links",
+                        legend_color="#FFB300",
+                        layer_type="shapes",
+                        extra_metadata={"anchor_type": anchor_type, "max_layers": max_layers},
+                    )
+
+        if not all_hop_segs:
+            return np.empty((0, 2, 2), dtype=np.float64)
+        return np.vstack(all_hop_segs)
+
     def highlight_edges_on_canvas(self) -> np.ndarray:
-        """Extract globally capped pair segments and render them on the Napari viewer."""
+        """Render the selected spatial interaction overlay onto the Napari viewer."""
         if self.df is None or self.df.empty:
             return np.empty((0, 2, 2), dtype=np.float64)
+
+        self.clear_canvas_overlays()
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        canvas_ctx = resolve_spatial_canvas_context(
+            self.ctx,
+            "interactions",
+            df=self.df,
+            scoped_samples=self._scoped_samples,
+            default_scale=self.scale_factor,
+            default_calibrated=self.scale_calibrated,
+        )
+        kind = (
+            self.combo_overlay_kind.currentText()
+            if hasattr(self, "combo_overlay_kind")
+            else "Pairwise Interacting Edges (Source <-> Target)"
+        )
+
+        if kind == "Delaunay Triangulation (Lines)":
+            segs = self._render_delaunay_mesh_overlay(viewer, canvas_ctx)
+            self.last_highlighted_edges = segs
+            self.edgesHighlighted.emit(segs)
+            self.lbl_status.setText(f"Rendered {len(segs)} Delaunay triangulation edges.")
+            iris_log(
+                "IRIS-Analyzer",
+                "Interactions",
+                f"Rendered {len(segs)} Delaunay triangulation edges on canvas.",
+                flush=True,
+            )
+            return segs
+
+        if kind == "Voronoi Diagram (Cells)":
+            layers = self._render_voronoi_cells_overlay(viewer, canvas_ctx)
+            empty = np.empty((0, 2, 2), dtype=np.float64)
+            self.last_highlighted_edges = empty
+            self.lbl_status.setText(f"Rendered Voronoi cell diagram across {len(layers)} sample(s).")
+            iris_log(
+                "IRIS-Analyzer",
+                "Interactions",
+                f"Rendered Voronoi cell diagram across {len(layers)} sample(s).",
+                flush=True,
+            )
+            return empty
+
+        if kind == "Voronoi + Delaunay Dual Overlay":
+            self._render_voronoi_cells_overlay(viewer, canvas_ctx, opacity=0.62)
+            segs = self._render_delaunay_mesh_overlay(
+                viewer, canvas_ctx, edge_color="#E8EDF5", edge_width=0.9, opacity=0.80
+            )
+            self.last_highlighted_edges = segs
+            self.edgesHighlighted.emit(segs)
+            self.lbl_status.setText(f"Rendered Voronoi + Delaunay dual overlay ({len(segs)} edges).")
+            iris_log(
+                "IRIS-Analyzer",
+                "Interactions",
+                f"Rendered Voronoi + Delaunay dual overlay ({len(segs)} edges).",
+                flush=True,
+            )
+            return segs
+
+        if kind == "1-, 2-, and 3-Layer Neighbor Shells":
+            segs = self._render_concentric_shells_overlay(viewer, canvas_ctx)
+            anchor = self.combo_source_type.currentText().strip()
+            self.last_highlighted_edges = segs
+            self.edgesHighlighted.emit(segs)
+            self.lbl_status.setText(
+                f"Rendered concentric neighbor shells for '{anchor}' ({len(segs)} hop links)."
+            )
+            iris_log(
+                "IRIS-Analyzer",
+                "Interactions",
+                f"Rendered concentric neighbor shells for '{anchor}' ({len(segs)} hop links).",
+                flush=True,
+            )
+            return segs
 
         src_type = self.combo_source_type.currentText().strip()
         tgt_type = self.combo_target_type.currentText().strip()
         if not src_type or not tgt_type or self.celltype_col not in self.df.columns:
             return np.empty((0, 2, 2), dtype=np.float64)
 
-        if self.last_result is not None and self.last_result.graph_result.n_cells == len(self.df):
-            graph_res = self.last_result.graph_result
-        elif self.last_graph is not None and self.last_graph.n_cells == len(self.df):
-            graph_res = self.last_graph
-        else:
-            graph_res = build_spatial_graph(self.df, **self._current_graph_kwargs())
-            self.last_graph = graph_res
+        graph_res = self._get_or_build_graph(force_1hop_delaunay=False)
 
         ct_series = self.df[self.celltype_col].astype(str).str.strip()
         src_mask = (ct_series == src_type).to_numpy()
@@ -1374,38 +2161,39 @@ class PairwiseInteractionsWidget(QWidget):
             src_mask,
             tgt_mask,
             max_per_sample=max_per_sample,
+            canvas_ctx=canvas_ctx,
         )
         self.last_highlighted_edges = segments
         self.edgesHighlighted.emit(segments)
 
         edge_color, cls_name = self._resolve_pair_edge_style(src_type, tgt_type)
-        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
         if viewer is not None and hasattr(viewer, "layers") and hasattr(viewer, "add_shapes"):
-            to_remove = [
-                lyr
-                for lyr in list(viewer.layers)
-                if getattr(lyr, "name", "").startswith("Interaction Edges")
-                or (
-                    isinstance(getattr(lyr, "metadata", None), dict)
-                    and lyr.metadata.get("layer_type") == "interaction_edges"
-                )
-            ]
-            for lyr in to_remove:
-                viewer.layers.remove(lyr)
-
             if len(render_segs) > 0:
                 layer_name = f"Interaction Edges: {src_type} <-> {tgt_type}"
-                eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
+                eff_scale = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
                 scale_tuple = (1.0, 1.0) if has_translation else (eff_scale, eff_scale)
-                viewer.add_shapes(
+                lyr = viewer.add_shapes(
                     render_segs,
                     shape_type="line",
                     edge_color=edge_color,
                     edge_width=1.5,
                     name=layer_name,
                     scale=scale_tuple,
-                    metadata={
-                        "layer_type": "interaction_edges",
+                )
+                single_sample = (
+                    canvas_ctx.active_samples[0]
+                    if len(canvas_ctx.active_samples) == 1
+                    else None
+                )
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=single_sample,
+                    tab_key="interactions",
+                    base_name=layer_name,
+                    legend_color=edge_color,
+                    layer_type="shapes",
+                    extra_metadata={
                         "source_type": src_type,
                         "target_type": tgt_type,
                         "interaction_class": cls_name,
@@ -1431,22 +2219,31 @@ class PairwiseInteractionsWidget(QWidget):
         tgt_mask: np.ndarray,
         *,
         max_per_sample: int,
+        canvas_ctx: Optional[Any] = None,
     ) -> Tuple[np.ndarray, np.ndarray, bool]:
         """Extract globally capped per-sample local and translated world edge segments."""
-        eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
+        if canvas_ctx is not None:
+            eff_scale = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
+        else:
+            eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
         translations: Dict[str, Tuple[float, float]] = {}
-        viewer = getattr(self.ctx, "viewer", None)
-        if viewer is not None and hasattr(viewer, "layers"):
-            for lyr in viewer.layers:
-                lname = str(getattr(lyr, "name", ""))
-                if lname.startswith("Bounds - "):
-                    s_name = lname[len("Bounds - ") :].strip()
-                    _, (ty, tx) = _layer_scale_and_translate(lyr, default_scale=eff_scale)
-                    if abs(ty) > 1e-9 or abs(tx) > 1e-9:
-                        translations[s_name] = (ty, tx)
-                        norm = normalize_sample_key(s_name)
-                        if norm and norm not in translations:
-                            translations[norm] = (ty, tx)
+        if canvas_ctx is not None and getattr(canvas_ctx, "translations", None):
+            for s_key, (ty, tx) in canvas_ctx.translations.items():
+                if abs(ty) > 1e-9 or abs(tx) > 1e-9:
+                    translations[s_key] = (float(ty), float(tx))
+        else:
+            viewer = getattr(self.ctx, "viewer", None)
+            if viewer is not None and hasattr(viewer, "layers"):
+                for lyr in viewer.layers:
+                    lname = str(getattr(lyr, "name", ""))
+                    if lname.startswith("Bounds - "):
+                        s_name = lname[len("Bounds - ") :].strip()
+                        _, (ty, tx) = _layer_scale_and_translate(lyr, default_scale=eff_scale)
+                        if abs(ty) > 1e-9 or abs(tx) > 1e-9:
+                            translations[s_name] = (ty, tx)
+                            norm = normalize_sample_key(s_name)
+                            if norm and norm not in translations:
+                                translations[norm] = (ty, tx)
 
         if not graph_res.sample_slices:
             segs = extract_pair_edges_yx(
@@ -1517,10 +2314,17 @@ class PairwiseInteractionsWidget(QWidget):
             self.popup_dialog = PairwiseInteractionStudioDialog(
                 self.last_result,
                 ctx=self.ctx,
+                df=self.df,
+                celltype_col=self.celltype_col,
                 parent=self.window(),
             )
         else:
-            self.popup_dialog.update_result(self.last_result, ctx=self.ctx)
+            self.popup_dialog.update_result(
+                self.last_result,
+                ctx=self.ctx,
+                df=self.df,
+                celltype_col=self.celltype_col,
+            )
 
         self.popup_dialog.show()
         self.popup_dialog.raise_()
@@ -1539,6 +2343,10 @@ __all__ = [
     "ATTRACTION_EDGE_COLOR",
     "AVOIDANCE_EDGE_COLOR",
     "GRAPH_MODE_SPECS",
+    "OVERLAY_KIND_CHOICES",
+    "SHELL_GEOMETRY_CHOICES",
+    "SHELL_LAYER_DEPTH_CHOICES",
+    "SHELL_LAYER_SPECS",
     "PairwiseInteractionStudioDialog",
     "PairwiseInteractionsWidget",
 ]

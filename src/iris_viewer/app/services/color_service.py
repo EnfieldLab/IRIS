@@ -12,7 +12,7 @@ from napari.utils.colormaps import Colormap
 from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log, log_warn
-from iris_viewer.core.layers import get_layer_base_name
+from iris_viewer.core.layers import get_layer_base_name, get_layer_type
 from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
 
 
@@ -254,9 +254,12 @@ class ColorService:
 
             for layer in ctx.viewer.layers:
                 layer_base = get_layer_base_name(layer)
-                if layer_base.lower() in self.celltype_colors and hasattr(layer, "colormap"):
+                if layer_base.lower() in self.celltype_colors:
                     c = self.celltype_colors[layer_base.lower()]
-                    self._apply_colormap_to_layer(layer, c)
+                    if hasattr(layer, "colormap"):
+                        self._apply_colormap_to_layer(layer, c)
+                    elif self._is_points_layer(layer) and get_layer_type(layer) != "centroids":
+                        self._apply_points_color_to_layer(layer, c)
 
             unique_cts = len({k.lower() for k in color_map.keys()})
             iris_log("IRIS-Viewer", "Color", f"Applied {unique_cts} cell type color(s) from {Path(filepath).name}.")
@@ -303,9 +306,45 @@ class ColorService:
         except Exception as exc:
             log_warn("IRIS-Viewer", "Color", f"Could not set colormap for {layer.name}: {exc}")
 
+    @staticmethod
+    def _is_points_layer(layer: Any) -> bool:
+        if layer is None:
+            return False
+        if type(layer).__name__ == "Points" or getattr(layer, "layer_type", None) == "points":
+            return True
+        meta = getattr(layer, "metadata", None)
+        if isinstance(meta, dict) and meta.get("representation") == "centroid":
+            return True
+        return bool(
+            hasattr(layer, "face_color")
+            and not hasattr(layer, "colormap")
+            and not hasattr(layer, "shape_type")
+        )
+
+    @staticmethod
+    def _apply_points_color_to_layer(layer: Any, hex_color: str) -> None:
+        """Update face color on a centroid Points layer cleanly (including empty layers)."""
+        try:
+            if hasattr(layer, "current_face_color"):
+                layer.current_face_color = hex_color
+            data = getattr(layer, "data", None)
+            if data is not None and len(data) == 0:
+                return
+            if hasattr(layer, "face_color"):
+                layer.face_color = hex_color
+        except Exception as exc:
+            log_warn(
+                "IRIS-Viewer",
+                "Color",
+                f"Could not set face_color for {getattr(layer, 'name', 'Points')}: {exc}",
+            )
+
     def _apply_colormap_to_layers(self, cell_type: str, hex_color: str) -> None:
-        """Push a new two-stop colormap to every canvas layer matching *cell_type*."""
+        """Push a new color/colormap to every canvas layer matching *cell_type*."""
         for layer in self.ctx.viewer.layers:
             layer_base = get_layer_base_name(layer)
-            if layer_base.lower() == cell_type.lower() and hasattr(layer, "colormap"):
-                self._apply_colormap_to_layer(layer, hex_color)
+            if layer_base.lower() == cell_type.lower():
+                if hasattr(layer, "colormap"):
+                    self._apply_colormap_to_layer(layer, hex_color)
+                elif self._is_points_layer(layer) and get_layer_type(layer) != "centroids":
+                    self._apply_points_color_to_layer(layer, hex_color)

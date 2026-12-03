@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.axes
 import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -48,8 +51,15 @@ from iris_analyzer.density import (
     generate_concave_hull_polygon,
     generate_intensity_tissue_polygons,
 )
+from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_common.logging import iris_log
-from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe, find_sample_column
+from iris_common.schema import (
+    COL_SAMPLE,
+    COL_X,
+    COL_Y,
+    ensure_canonical_dataframe,
+    find_sample_column,
+)
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
@@ -61,6 +71,8 @@ from iris_common.widgets.publication_studio import (
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
 from iris_common.widgets.theme import (
     BUTTON_CTA,
+    BUTTON_SECONDARY,
+    COLOR_WELL_BG,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
     configure_independent_window,
@@ -327,6 +339,578 @@ def _layer_scale_and_translate(
     else:
         ty, tx = 0.0, 0.0
     return (sy, sx), (ty, tx)
+
+
+SPATIAL_OVERLAY_LAYER_TYPE = "spatial_overlay"
+
+
+def make_transparent_scroll_area(scroll: QScrollArea, content: QWidget) -> None:
+    """Configure a QScrollArea and its content widget with a transparent dock surface."""
+    scroll.setFrameShape(QFrame.NoFrame)
+    vp = scroll.viewport()
+    if vp is not None:
+        vp.setObjectName("irisScrollViewport")
+        vp.setAutoFillBackground(False)
+    scroll.setStyleSheet(
+        "QScrollArea { border: none; background-color: transparent; }\n"
+        "QWidget#irisScrollViewport { background-color: transparent; }"
+    )
+    content.setObjectName("irisScrollContent")
+    content.setAutoFillBackground(False)
+    content.setStyleSheet("QWidget#irisScrollContent { background-color: transparent; }")
+
+
+@dataclass
+class SpatialCanvasContext:
+    """Resolved Napari canvas alignment, scaling, boundaries, and image dimensions."""
+
+    active_samples: List[str]
+    translations: Dict[str, Tuple[float, float]]
+    scale_val: float
+    calibrated: bool
+    clip_polygons_yx_by_sample: Dict[str, List[np.ndarray]]
+    image_shapes_by_sample: Dict[str, Tuple[int, int]]
+
+    def translation_for(self, sample_name: Optional[str]) -> Tuple[float, float]:
+        """Return ``(translate_y, translate_x)`` for *sample_name*."""
+        if not sample_name:
+            return (0.0, 0.0)
+        if sample_name in self.translations:
+            return self.translations[sample_name]
+        return self.translations.get(normalize_sample_key(sample_name), (0.0, 0.0))
+
+    def clip_polygons_for(self, sample_name: Optional[str]) -> Optional[List[np.ndarray]]:
+        """Return boundary clip polygons in ``(Y, X)`` px for *sample_name* if present."""
+        if not sample_name:
+            return None
+        if sample_name in self.clip_polygons_yx_by_sample:
+            return self.clip_polygons_yx_by_sample[sample_name]
+        return self.clip_polygons_yx_by_sample.get(normalize_sample_key(sample_name))
+
+    def image_shape_for(self, sample_name: Optional[str]) -> Optional[Tuple[int, int]]:
+        """Return ``(H, W)`` image dimensions for *sample_name* if known."""
+        if not sample_name:
+            return None
+        if sample_name in self.image_shapes_by_sample:
+            return self.image_shapes_by_sample[sample_name]
+        return self.image_shapes_by_sample.get(normalize_sample_key(sample_name))
+
+
+def _resolve_scale_and_calibrated(
+    ctx: Any,
+    *,
+    default_scale: float = 1.0,
+    default_calibrated: bool = False,
+) -> Tuple[float, bool]:
+    """Resolve ``(scale_val, calibrated)`` from control_widget, state, or widget defaults."""
+    cw = getattr(ctx, "control_widget", None) if ctx is not None else None
+    state = getattr(ctx, "state", None) if ctx is not None else None
+
+    scale_val: Optional[float] = None
+    if cw is not None and hasattr(cw, "spin_scale"):
+        try:
+            v = float(cw.spin_scale.value())
+            if np.isfinite(v) and v > 0.0:
+                scale_val = v
+        except (TypeError, ValueError):
+            pass
+    if scale_val is None and state is not None and getattr(state, "scale_factor", None) is not None:
+        try:
+            v = float(state.scale_factor)
+            if np.isfinite(v) and v > 0.0:
+                scale_val = v
+        except (TypeError, ValueError):
+            pass
+    if scale_val is None:
+        try:
+            v = float(default_scale)
+            scale_val = v if (np.isfinite(v) and v > 0.0) else 1.0
+        except (TypeError, ValueError):
+            scale_val = 1.0
+
+    calibrated: Optional[bool] = None
+    if cw is not None and callable(getattr(cw, "is_scale_calibrated", None)):
+        try:
+            res = cw.is_scale_calibrated()
+            if isinstance(res, bool):
+                calibrated = res
+        except Exception:
+            pass
+    if calibrated is None and state is not None and hasattr(state, "scale_calibrated"):
+        calibrated = bool(state.scale_calibrated)
+    if calibrated is None:
+        calibrated = bool(default_calibrated)
+
+    return float(scale_val), bool(calibrated)
+
+
+def _extract_image_hw(arr: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(H, W)`` from an array-like 2D/3D raster or ``None``."""
+    if arr is None or isinstance(arr, (list, tuple)):
+        return None
+    shape = getattr(arr, "shape", None)
+    if shape is None or len(shape) < 2:
+        return None
+    h, w = int(shape[-2]), int(shape[-1])
+    if h > 0 and w > 0:
+        return (h, w)
+    return None
+
+
+def _is_raster_layer(layer: Any) -> bool:
+    """Return True if *layer* holds a 2D/3D raster image or mask (not Shapes/Points)."""
+    if layer is None:
+        return False
+    if type(layer).__name__ in ("Shapes", "Points"):
+        return False
+    if hasattr(layer, "shape_type") or hasattr(layer, "face_color"):
+        return False
+    meta = getattr(layer, "metadata", None)
+    if isinstance(meta, dict):
+        ltype = meta.get("layer_type")
+        if ltype in ("bounds", "tissue_boundary", "centroids", SPATIAL_OVERLAY_LAYER_TYPE, "interaction_edges"):
+            return False
+    return _extract_image_hw(getattr(layer, "data", None)) is not None
+
+
+def resolve_spatial_canvas_context(
+    ctx: Any,
+    tab_key: Optional[str] = None,
+    *,
+    df: Optional[pd.DataFrame] = None,
+    scoped_samples: Sequence[str] = (),
+    default_scale: float = 1.0,
+    default_calibrated: bool = False,
+) -> SpatialCanvasContext:
+    """Resolve active canvas samples, translations, scale, boundary polygons, and image shapes."""
+    _ = tab_key
+    scale_val, calibrated = _resolve_scale_and_calibrated(
+        ctx, default_scale=default_scale, default_calibrated=default_calibrated
+    )
+    viewer = getattr(ctx, "viewer", None) if ctx is not None else None
+    state = getattr(ctx, "state", None) if ctx is not None else None
+
+    canvas_candidates: List[str] = []
+    seen_norm: set[str] = set()
+
+    def _add_candidate(raw: object) -> None:
+        s = str(raw or "").strip()
+        if not s:
+            return
+        nkey = normalize_sample_key(s)
+        if s not in canvas_candidates and nkey not in seen_norm:
+            canvas_candidates.append(s)
+            if nkey:
+                seen_norm.add(nkey)
+
+    if state is not None:
+        smap = getattr(state, "sample_layers_map", None)
+        if isinstance(smap, dict):
+            for k in smap.keys():
+                _add_candidate(k)
+        multi = getattr(state, "multi_sample_images", None)
+        if isinstance(multi, dict):
+            for k in multi.keys():
+                _add_candidate(k)
+        mmap = getattr(state, "masks_map", None)
+        if isinstance(mmap, dict):
+            for k in mmap.keys():
+                _add_candidate(k)
+        cur = getattr(state, "current_sample_name", None)
+        if cur:
+            _add_candidate(cur)
+
+    if viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            meta = getattr(lyr, "metadata", None)
+            if isinstance(meta, dict):
+                ltype = meta.get("layer_type")
+                if ltype != SPATIAL_OVERLAY_LAYER_TYPE and meta.get("sample_name"):
+                    _add_candidate(meta.get("sample_name"))
+            if lname.startswith("Bounds - "):
+                _add_candidate(lname[len("Bounds - ") :].strip())
+            elif lname.startswith("Boundary - "):
+                _add_candidate(lname[len("Boundary - ") :].strip())
+
+    df_samples = resolve_scoped_samples(df, scoped_samples, ctx=ctx)
+    if canvas_candidates and df_samples:
+        df_exact = set(df_samples)
+        df_norm = {normalize_sample_key(s) for s in df_samples if normalize_sample_key(s)}
+        matched = [
+            s for s in canvas_candidates if s in df_exact or normalize_sample_key(s) in df_norm
+        ]
+        active_samples = matched if matched else list(df_samples)
+    elif canvas_candidates:
+        active_samples = [] if (df is not None and df.empty) else canvas_candidates
+    else:
+        active_samples = list(df_samples)
+
+    all_known_keys = list(dict.fromkeys(list(active_samples) + list(df_samples)))
+
+    translations: Dict[str, Tuple[float, float]] = {}
+
+    def _store_translation(sname: str, tr: Tuple[float, float]) -> None:
+        translations[sname] = tr
+        nkey = normalize_sample_key(sname)
+        if nkey and nkey not in translations:
+            translations[nkey] = tr
+
+    if viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            meta = getattr(lyr, "metadata", None)
+            ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+            if lname.startswith("Bounds - ") or ltype == "bounds":
+                sname = (
+                    str(meta.get("sample_name")).strip()
+                    if isinstance(meta, dict) and meta.get("sample_name")
+                    else lname[len("Bounds - ") :].strip()
+                )
+                if sname:
+                    _, tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
+                    _store_translation(sname, tr)
+
+    if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+        for sname, s_layers in state.sample_layers_map.items():
+            if sname in translations or normalize_sample_key(sname) in translations:
+                continue
+            for lyr in s_layers or ():
+                meta = getattr(lyr, "metadata", None)
+                if isinstance(meta, dict) and meta.get("layer_type") == SPATIAL_OVERLAY_LAYER_TYPE:
+                    continue
+                if hasattr(lyr, "translate"):
+                    _, tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
+                    _store_translation(str(sname), tr)
+                    break
+
+    for sname in all_known_keys:
+        if sname not in translations:
+            nkey = normalize_sample_key(sname)
+            if nkey in translations:
+                translations[sname] = translations[nkey]
+
+    clip_polygons_yx_by_sample: Dict[str, List[np.ndarray]] = {}
+    if viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            meta = getattr(lyr, "metadata", None)
+            ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+            if not (lname.startswith("Boundary - ") or ltype == "tissue_boundary"):
+                continue
+            sname = (
+                str(meta.get("sample_name")).strip()
+                if isinstance(meta, dict) and meta.get("sample_name")
+                else lname[len("Boundary - ") :].strip()
+            )
+            if not sname:
+                continue
+            data = getattr(lyr, "data", None)
+            if data is None or len(data) == 0:
+                continue
+            lyr_sc, lyr_tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
+            s_tr = translations.get(sname, translations.get(normalize_sample_key(sname), lyr_tr))
+            needs_align = (
+                abs(lyr_tr[0] - s_tr[0]) > 1e-6
+                or abs(lyr_tr[1] - s_tr[1]) > 1e-6
+                or abs(lyr_sc[0] - scale_val) > 1e-6
+                or abs(lyr_sc[1] - scale_val) > 1e-6
+            )
+            polys: List[np.ndarray] = []
+            for p in data:
+                if p is None:
+                    continue
+                arr = np.asarray(p, dtype=float)
+                if arr.ndim != 2 or len(arr) < 3 or arr.shape[1] < 2:
+                    continue
+                arr = arr[:, :2]
+                if needs_align:
+                    aligned = np.empty_like(arr, dtype=float)
+                    aligned[:, 0] = (arr[:, 0] * lyr_sc[0] + lyr_tr[0] - s_tr[0]) / scale_val
+                    aligned[:, 1] = (arr[:, 1] * lyr_sc[1] + lyr_tr[1] - s_tr[1]) / scale_val
+                    polys.append(aligned)
+                else:
+                    polys.append(arr)
+            if polys:
+                clip_polygons_yx_by_sample[sname] = polys
+                nkey = normalize_sample_key(sname)
+                if nkey and nkey not in clip_polygons_yx_by_sample:
+                    clip_polygons_yx_by_sample[nkey] = polys
+                for k in all_known_keys:
+                    if normalize_sample_key(k) == nkey and k not in clip_polygons_yx_by_sample:
+                        clip_polygons_yx_by_sample[k] = polys
+
+    image_shapes_by_sample: Dict[str, Tuple[int, int]] = {}
+
+    def _store_shape(sname: str, hw: Optional[Tuple[int, int]]) -> None:
+        if hw is None or not sname:
+            return
+        if sname not in image_shapes_by_sample:
+            image_shapes_by_sample[sname] = hw
+        nkey = normalize_sample_key(sname)
+        if nkey and nkey not in image_shapes_by_sample:
+            image_shapes_by_sample[nkey] = hw
+        for k in all_known_keys:
+            if normalize_sample_key(k) == nkey and k not in image_shapes_by_sample:
+                image_shapes_by_sample[k] = hw
+
+    if state is not None:
+        multi = getattr(state, "multi_sample_images", None)
+        if isinstance(multi, dict):
+            for sname, arr in multi.items():
+                _store_shape(str(sname), _extract_image_hw(arr))
+        mmap = getattr(state, "masks_map", None)
+        if isinstance(mmap, dict):
+            for sname, arr in mmap.items():
+                _store_shape(str(sname), _extract_image_hw(arr))
+        cur_name = getattr(state, "current_sample_name", None)
+        if not cur_name and len(all_known_keys) == 1:
+            cur_name = all_known_keys[0]
+        if cur_name:
+            _store_shape(str(cur_name), _extract_image_hw(getattr(state, "raw_image", None)))
+            _store_shape(str(cur_name), _extract_image_hw(getattr(state, "current_mask", None)))
+        smap = getattr(state, "sample_layers_map", None)
+        if isinstance(smap, dict):
+            for sname, s_layers in smap.items():
+                for lyr in s_layers or ():
+                    if _is_raster_layer(lyr):
+                        _store_shape(str(sname), _extract_image_hw(getattr(lyr, "data", None)))
+                        break
+
+    if viewer is not None:
+        untagged_hw: Optional[Tuple[int, int]] = None
+        for lyr in getattr(viewer, "layers", []):
+            if not _is_raster_layer(lyr):
+                continue
+            hw = _extract_image_hw(getattr(lyr, "data", None))
+            if hw is None:
+                continue
+            meta = getattr(lyr, "metadata", None)
+            sname = (
+                str(meta.get("sample_name")).strip()
+                if isinstance(meta, dict) and meta.get("sample_name")
+                else ""
+            )
+            if sname:
+                _store_shape(sname, hw)
+            elif untagged_hw is None:
+                untagged_hw = hw
+        if untagged_hw is not None and len(all_known_keys) == 1:
+            _store_shape(all_known_keys[0], untagged_hw)
+
+    return SpatialCanvasContext(
+        active_samples=active_samples,
+        translations=translations,
+        scale_val=scale_val,
+        calibrated=calibrated,
+        clip_polygons_yx_by_sample=clip_polygons_yx_by_sample,
+        image_shapes_by_sample=image_shapes_by_sample,
+    )
+
+
+def map_values_to_rgba(
+    values: np.ndarray,
+    *,
+    cmap_name: str = "viridis",
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    alpha: float = 0.68,
+) -> np.ndarray:
+    """Map a 1D numeric array through a Matplotlib colormap into ``(N, 4)`` float32 RGBA."""
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    if arr.size == 0:
+        return np.empty((0, 4), dtype=np.float32)
+
+    finite = arr[np.isfinite(arr)]
+    lo = float(vmin) if vmin is not None else (float(np.min(finite)) if finite.size else 0.0)
+    hi = float(vmax) if vmax is not None else (float(np.max(finite)) if finite.size else 1.0)
+    if not np.isfinite(lo):
+        lo = 0.0
+    if not np.isfinite(hi) or hi <= lo + 1e-12:
+        hi = lo + 1.0
+
+    normed = np.clip((np.where(np.isfinite(arr), arr, lo) - lo) / (hi - lo), 0.0, 1.0)
+    cmap = plt.colormaps.get_cmap(cmap_name)
+    rgba = cmap(normed).astype(np.float32, copy=True)
+    rgba[:, 3] = float(np.clip(alpha, 0.0, 1.0))
+    rgba[~np.isfinite(arr), 3] = 0.0
+    return rgba
+
+
+def hex_colors_to_rgba(colors: Sequence[str], *, alpha: float = 0.68) -> np.ndarray:
+    """Convert color strings into ``(N, 4)`` float32 RGBA array with uniform *alpha*."""
+    out = np.zeros((len(colors), 4), dtype=np.float32)
+    a = float(np.clip(alpha, 0.0, 1.0))
+    for i, col in enumerate(colors):
+        try:
+            r, g, b = mcolors.to_rgb(col)
+            out[i] = (float(r), float(g), float(b), a)
+        except (ValueError, TypeError):
+            out[i] = (0.55, 0.55, 0.55, a)
+    return out
+
+
+def register_spatial_overlay_layer(
+    ctx: Any,
+    layer: Any,
+    *,
+    sample_name: Optional[str],
+    tab_key: str,
+    base_name: str,
+    legend_color: str = "#FFFFFF",
+    layer_type: str = "shapes",
+    extra_metadata: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Tag an analyzer overlay layer and sync ``sample_layers_map`` and ``legend_widget``."""
+    if layer is None:
+        return None
+    meta: Dict[str, Any] = dict(extra_metadata or {})
+    meta.update(
+        {
+            "sample_name": sample_name,
+            "layer_type": SPATIAL_OVERLAY_LAYER_TYPE,
+            "analyzer_tab": tab_key,
+            "base_name": base_name,
+        }
+    )
+    existing_meta = getattr(layer, "metadata", None)
+    if isinstance(existing_meta, dict):
+        existing_meta.update(meta)
+    else:
+        try:
+            layer.metadata = meta
+        except Exception:
+            pass
+
+    state = getattr(ctx, "state", None) if ctx is not None else None
+    if (
+        state is not None
+        and sample_name
+        and isinstance(getattr(state, "sample_layers_map", None), dict)
+    ):
+        s_layers = state.sample_layers_map.setdefault(str(sample_name), [])
+        if all(x is not layer for x in s_layers):
+            s_layers.append(layer)
+
+    legend_w = getattr(ctx, "legend_widget", None) if ctx is not None else None
+    if legend_w is not None and hasattr(legend_w, "add_ref_row"):
+        legend_w.add_ref_row(layer, base_name, legend_color, layer_type=layer_type)
+    return layer
+
+
+def _remove_legend_entries_for_layer(
+    legend_w: Any,
+    lyr_name: str,
+    base_name: str,
+    sample_name: Optional[str],
+) -> None:
+    """Remove Tier 1 and Tier 2 legend entries matching a cleared overlay layer."""
+    if legend_w is None:
+        return
+    if (
+        sample_name
+        and hasattr(legend_w, "sample_group_widgets")
+        and isinstance(legend_w.sample_group_widgets, dict)
+        and sample_name in legend_w.sample_group_widgets
+    ):
+        sg = legend_w.sample_group_widgets[sample_name]
+        for key in list(dict.fromkeys([base_name, lyr_name])):
+            if not key:
+                continue
+            child_row = sg.child_rows.pop(key, None)
+            if child_row is not None:
+                if hasattr(sg, "body_layout"):
+                    sg.body_layout.removeWidget(child_row)
+                child_row.hide()
+                child_row.setParent(None)
+                child_row.deleteLater()
+            sg.child_layers.pop(key, None)
+        if not sg.child_rows:
+            legend_w.sample_group_widgets.pop(sample_name, None)
+            if hasattr(legend_w, "sample_accordion_layout"):
+                legend_w.sample_accordion_layout.removeWidget(sg)
+            sg.hide()
+            sg.setParent(None)
+            sg.deleteLater()
+            if hasattr(legend_w, "lbl_samples_header"):
+                legend_w.lbl_samples_header.setText(
+                    f"Samples ({len(legend_w.sample_group_widgets)})"
+                )
+            if not legend_w.sample_group_widgets and hasattr(legend_w, "sample_masks_section"):
+                legend_w.sample_masks_section.hide()
+        else:
+            sg.refresh_master_state()
+
+    if hasattr(legend_w, "remove_row"):
+        if base_name:
+            legend_w.remove_row(base_name)
+        if lyr_name and lyr_name != base_name:
+            legend_w.remove_row(lyr_name)
+
+
+def clear_canvas_overlays(ctx: Any, tab_key: str) -> int:
+    """Remove all Napari canvas overlay layers and legend entries for *tab_key*."""
+    if ctx is None:
+        return 0
+    viewer = getattr(ctx, "viewer", None)
+    state = getattr(ctx, "state", None)
+    legend_w = getattr(ctx, "legend_widget", None)
+
+    def _matches_tab(lyr: Any) -> bool:
+        meta = getattr(lyr, "metadata", None)
+        lname = str(getattr(lyr, "name", "") or "")
+        if isinstance(meta, dict):
+            if meta.get("analyzer_tab") == tab_key:
+                return True
+            if tab_key == "interactions" and meta.get("layer_type") == "interaction_edges":
+                return True
+            if tab_key == "neighborhoods" and (
+                meta.get("iris_neighborhood_overlay") or meta.get("layer_type") == "niche"
+            ):
+                return True
+        if tab_key == "interactions" and lname.startswith("Interaction Edges"):
+            return True
+        return False
+
+    removed_info: List[Tuple[str, str, Optional[str]]] = []
+    removed_ids: set[int] = set()
+    if viewer is not None and hasattr(viewer, "layers"):
+        to_remove = [lyr for lyr in list(viewer.layers) if _matches_tab(lyr)]
+        for lyr in to_remove:
+            meta = getattr(lyr, "metadata", None)
+            lname = str(getattr(lyr, "name", "") or "")
+            base_name = (
+                str(meta.get("base_name") or "").strip() if isinstance(meta, dict) else ""
+            )
+            sname = (
+                str(meta.get("sample_name") or "").strip() or None
+                if isinstance(meta, dict)
+                else None
+            )
+            removed_info.append((lname, base_name, sname))
+            removed_ids.add(id(lyr))
+            try:
+                viewer.layers.remove(lyr)
+            except (ValueError, KeyError):
+                pass
+
+    if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+        for sname, s_layers in state.sample_layers_map.items():
+            state.sample_layers_map[sname] = [
+                lyr
+                for lyr in (s_layers or ())
+                if id(lyr) not in removed_ids and not _matches_tab(lyr)
+            ]
+
+    if legend_w is not None:
+        for lname, base_name, sname in removed_info:
+            _remove_legend_entries_for_layer(legend_w, lname, base_name, sname)
+        if tab_key == "neighborhoods" and hasattr(legend_w, "cn_rows"):
+            for row in list(legend_w.cn_rows):
+                if hasattr(legend_w, "remove_row"):
+                    legend_w.remove_row(row.name)
+
+    return len(removed_info)
 
 
 def _collect_viewer_sample_bounds(
@@ -966,6 +1550,8 @@ class CellDensityWidget(QWidget):
     - Syncs custom phenotype colors with Figure Studio and dock preview
     """
 
+    roisChanged = Signal(list)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setStyleSheet(SHARED_DARK_THEME)
@@ -997,8 +1583,8 @@ class CellDensityWidget(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
+        make_transparent_scroll_area(scroll, content)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(12)
@@ -1123,6 +1709,36 @@ class CellDensityWidget(QWidget):
         cfg_layout.addWidget(self.btn_compute)
         layout.addWidget(cfg_box)
 
+        canvas_box, cv_layout = create_section_card("Canvas Visualization")
+        cv_form = QFormLayout()
+        cv_form.setSpacing(6)
+        self.combo_canvas_overlay = QComboBox()
+        self.combo_canvas_overlay.addItems(
+            ["Voronoi Local Cell Density", "ROI Density Choropleth"]
+        )
+        cv_form.addRow("Overlay:", self.combo_canvas_overlay)
+
+        self.combo_canvas_celltype = QComboBox()
+        self.combo_canvas_celltype.addItem("All Cells")
+        cv_form.addRow("Target Cell Type:", self.combo_canvas_celltype)
+        cv_layout.addLayout(cv_form)
+
+        cv_btn_row = QHBoxLayout()
+        cv_btn_row.setSpacing(8)
+        self.btn_show_on_canvas = QPushButton("Show Density on Canvas")
+        self.btn_show_on_canvas.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_show_on_canvas.setMinimumHeight(28)
+        self.btn_show_on_canvas.clicked.connect(self.show_overlay_on_canvas)
+        cv_btn_row.addWidget(self.btn_show_on_canvas, 1)
+
+        self.btn_clear_canvas = QPushButton("Clear")
+        self.btn_clear_canvas.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_clear_canvas.setMinimumHeight(28)
+        self.btn_clear_canvas.clicked.connect(self.clear_canvas_overlays)
+        cv_btn_row.addWidget(self.btn_clear_canvas)
+        cv_layout.addLayout(cv_btn_row)
+        layout.addWidget(canvas_box)
+
         plot_box, pb_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr = QHBoxLayout()
@@ -1132,16 +1748,19 @@ class CellDensityWidget(QWidget):
         hdr.addStretch(1)
         self.btn_popout = QPushButton("\u2922 Pop-up Window")
         self.btn_popout.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_popout.setMinimumHeight(28)
         self.btn_popout.setToolTip("Open Cell Density Figure Studio")
         self.btn_popout.clicked.connect(self.open_popup_window)
         hdr.addWidget(self.btn_popout)
         pb_layout.addLayout(hdr)
 
         self.figure = Figure(figsize=(5.5, 4.0), dpi=100)
-        self.figure.patch.set_facecolor("#14161d")
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(260)
+        self.canvas.setToolTip("Double-click to open Cell Density Figure Studio")
+        self.canvas.mouseDoubleClickEvent = lambda _event: self.open_popup_window()
         pb_layout.addWidget(self.canvas, 1)
 
         layout.addWidget(plot_box, 1)
@@ -1171,6 +1790,8 @@ class CellDensityWidget(QWidget):
             self._roi_source_mode = None
             if self.ctx is not None:
                 self.ctx.density_rois = []
+            if mode_text != "Viewer Boundary & QC Mask":
+                self.roisChanged.emit([])
         if mode_text == "Viewer Boundary & QC Mask" and self.ctx is not None:
             self.sync_viewer_boundary_rois()
             return
@@ -1321,8 +1942,29 @@ class CellDensityWidget(QWidget):
             is_cal = bool(self.scale_calibrated)
 
         self._populate_channel_combo()
+        self._populate_canvas_celltype_combo()
         self.set_scale_calibration(sf, is_cal)
         self._render_preview()
+
+    def _populate_canvas_celltype_combo(self) -> None:
+        if not hasattr(self, "combo_canvas_celltype"):
+            return
+        prev = self.combo_canvas_celltype.currentText()
+        types: List[str] = []
+        if self.df is not None and not self.df.empty:
+            ct_col = self.celltype_col if self.celltype_col in self.df.columns else "cell_type"
+            if ct_col in self.df.columns:
+                vals = self.df[ct_col].astype("string").str.strip().dropna()
+                types = sorted({str(v) for v in vals if str(v)})
+        items = ["All Cells"] + types
+        self.combo_canvas_celltype.blockSignals(True)
+        try:
+            self.combo_canvas_celltype.clear()
+            self.combo_canvas_celltype.addItems(items)
+            if prev in items:
+                self.combo_canvas_celltype.setCurrentText(prev)
+        finally:
+            self.combo_canvas_celltype.blockSignals(False)
 
     def set_rois(
         self,
@@ -1336,6 +1978,7 @@ class CellDensityWidget(QWidget):
         if self.ctx is not None:
             self.ctx.density_rois = list(self.rois)
         self._update_roi_status_label()
+        self.roisChanged.emit(list(self.rois))
 
     def clear_rois(self) -> None:
         """Clear explicit ROIs and revert to auto concave-hull tissue area estimation."""
@@ -1922,7 +2565,7 @@ class CellDensityWidget(QWidget):
         ax = self.figure.add_subplot(111)
         if self.last_result is None or self.last_result.replicates_df.empty:
             cfg = PlotStyleConfig(theme="IRIS Dark")
-            ax.set_facecolor("#14161d")
+            ax.set_facecolor(COLOR_WELL_BG)
             ax.text(
                 0.5,
                 0.5,
@@ -1935,6 +2578,8 @@ class CellDensityWidget(QWidget):
             ax.set_xticks([])
             ax.set_yticks([])
             apply_plot_style(self.figure, [ax], cfg)
+            self.figure.patch.set_facecolor(COLOR_WELL_BG)
+            ax.set_facecolor(COLOR_WELL_BG)
             self.canvas.draw_idle()
             return
 
@@ -1950,6 +2595,8 @@ class CellDensityWidget(QWidget):
             ax.set_xticks([])
             ax.set_yticks([])
             apply_plot_style(self.figure, [ax], cfg)
+            self.figure.patch.set_facecolor(COLOR_WELL_BG)
+            ax.set_facecolor(COLOR_WELL_BG)
             self.canvas.draw_idle()
             return
 
@@ -1975,11 +2622,279 @@ class CellDensityWidget(QWidget):
         ax.set_title("Mean Cell-Type Density")
 
         apply_plot_style(self.figure, [ax], cfg)
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
+        ax.set_facecolor(COLOR_WELL_BG)
         try:
             self.figure.tight_layout()
         except Exception:
             pass
         self.canvas.draw_idle()
+
+    def clear_canvas_overlays(self) -> int:
+        """Clear Density Voronoi and ROI Choropleth overlays from the Napari canvas."""
+        return clear_canvas_overlays(self.ctx, "density")
+
+    def show_overlay_on_canvas(self) -> List[Any]:
+        """Render Voronoi local density or ROI density choropleth polygons onto Napari."""
+        self.clear_canvas_overlays()
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is None or not hasattr(viewer, "add_shapes") or self.df is None or self.df.empty:
+            return []
+
+        canvas_ctx = resolve_spatial_canvas_context(
+            self.ctx,
+            "density",
+            df=self.df,
+            scoped_samples=self._scoped_samples,
+            default_scale=self.scale_factor,
+            default_calibrated=self.scale_calibrated,
+        )
+        mode = self.combo_canvas_overlay.currentText()
+        if mode == "ROI Density Choropleth":
+            return self._render_roi_choropleth_overlay(viewer, canvas_ctx)
+        return self._render_voronoi_density_overlay(viewer, canvas_ctx)
+
+    def _filter_df_to_active_canvas_samples(
+        self,
+        work_df: pd.DataFrame,
+        canvas_ctx: SpatialCanvasContext,
+    ) -> Tuple[pd.DataFrame, str]:
+        s_col = find_sample_column(work_df) or COL_SAMPLE
+        if s_col in work_df.columns and canvas_ctx.active_samples:
+            exact = set(canvas_ctx.active_samples)
+            norm = {
+                normalize_sample_key(s)
+                for s in canvas_ctx.active_samples
+                if normalize_sample_key(s)
+            }
+            s_series = work_df[s_col].astype(str).str.strip()
+            mask = s_series.isin(exact) | s_series.map(normalize_sample_key).isin(norm)
+            if mask.any():
+                return work_df.loc[mask].reset_index(drop=True), s_col
+        return work_df.reset_index(drop=True), s_col
+
+    def _render_voronoi_density_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: SpatialCanvasContext,
+    ) -> List[Any]:
+        work_df = self.df.copy()
+        focus = self.combo_canvas_celltype.currentText().strip() or "All Cells"
+        ct_col = self.celltype_col if self.celltype_col in work_df.columns else "cell_type"
+        if focus != "All Cells" and ct_col in work_df.columns:
+            work_df = work_df[work_df[ct_col].astype(str).str.strip() == focus]
+        if work_df.empty:
+            self.lbl_roi_status.setText(f"No cells found for target type '{focus}'.")
+            return []
+
+        work_df, s_col = self._filter_df_to_active_canvas_samples(work_df, canvas_ctx)
+        vor = compute_clipped_voronoi_cells(
+            work_df,
+            sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
+            x_col=COL_X,
+            y_col=COL_Y,
+            pixel_size_um=float(canvas_ctx.scale_val),
+            calibrated=bool(canvas_ctx.calibrated),
+            max_cell_radius_um=50.0,
+            clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+            image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+        )
+
+        dens_all = np.asarray(vor.local_density, dtype=np.float64)
+        valid_global = np.isfinite(dens_all) & (dens_all > 0.0)
+        if not np.any(valid_global):
+            return []
+        log_global = np.log10(dens_all[valid_global])
+        vmin = float(np.min(log_global))
+        vmax = float(np.max(log_global))
+
+        created: List[Any] = []
+        multi = len(vor.sample_slices) > 1
+        for s_name, idx_arr in vor.sample_slices.items():
+            polys: List[np.ndarray] = []
+            log_vals: List[float] = []
+            for idx in idx_arr:
+                poly = vor.polygons_yx[int(idx)]
+                d_val = float(dens_all[int(idx)])
+                if poly is None or len(poly) < 3 or not np.isfinite(d_val) or d_val <= 0.0:
+                    continue
+                polys.append(poly)
+                log_vals.append(float(np.log10(d_val)))
+            if not polys:
+                continue
+
+            rgba = map_values_to_rgba(
+                np.asarray(log_vals, dtype=np.float64),
+                cmap_name="viridis",
+                vmin=vmin,
+                vmax=vmax,
+                alpha=0.68,
+            )
+            layer_name = f"Density Voronoi - {s_name}" if multi else "Density Voronoi"
+            trans = canvas_ctx.translation_for(s_name)
+            lyr = viewer.add_shapes(
+                polys,
+                shape_type="polygon",
+                face_color=rgba,
+                edge_color="#1F232B",
+                edge_width=0.5,
+                opacity=0.78,
+                name=layer_name,
+                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                translate=trans,
+            )
+            register_spatial_overlay_layer(
+                self.ctx,
+                lyr,
+                sample_name=s_name,
+                tab_key="density",
+                base_name="Density Voronoi",
+                legend_color="#35B779",
+                layer_type="shapes",
+                extra_metadata={"target_cell_type": focus, "unit_label": vor.unit_label},
+            )
+            created.append(lyr)
+
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Density",
+            f"Rendered Density Voronoi overlay ({focus}) across {len(created)} sample(s).",
+            flush=True,
+        )
+        return created
+
+    def _render_roi_choropleth_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: SpatialCanvasContext,
+    ) -> List[Any]:
+        if self.last_result is None:
+            self.compute_density()
+        if self.last_result is None or self.last_result.replicates_df.empty:
+            return []
+
+        focus = self.combo_canvas_celltype.currentText().strip() or "All Cells"
+        rep = self.last_result.replicates_df.copy()
+        rep["Density"] = pd.to_numeric(rep["Density"], errors="coerce")
+        sub_rep = rep[rep["cell_type"] == focus]
+        if sub_rep.empty:
+            sub_rep = rep[rep["cell_type"] == "All Cells"]
+        if sub_rep.empty:
+            return []
+
+        scoped_rois = self._filter_rois_for_scope(self.rois)
+        sample_roi_entries: List[Tuple[str, str, List[np.ndarray]]] = []
+        if scoped_rois:
+            for r in scoped_rois:
+                sname = r.sample
+                if not sname:
+                    sname = (
+                        canvas_ctx.active_samples[0]
+                        if len(canvas_ctx.active_samples) == 1
+                        else str(sub_rep[COL_SAMPLE].iloc[0])
+                    )
+                if r.inclusion_polygons:
+                    sample_roi_entries.append((str(sname), str(r.name), list(r.inclusion_polygons)))
+        else:
+            work_df, s_col = self._filter_df_to_active_canvas_samples(self.df.copy(), canvas_ctx)
+            alpha = float(self.spin_alpha.value())
+            for sname in canvas_ctx.active_samples:
+                clip_polys = canvas_ctx.clip_polygons_for(sname)
+                if clip_polys:
+                    sample_roi_entries.append((sname, f"{sname} Boundary", list(clip_polys)))
+                    continue
+                if s_col in work_df.columns:
+                    sub = work_df[
+                        work_df[s_col].astype(str).map(normalize_sample_key)
+                        == normalize_sample_key(sname)
+                    ]
+                else:
+                    sub = work_df
+                if len(sub) >= 3:
+                    hull_incl, _ = _concave_hull_region_compat(sub, alpha_ratio=alpha)
+                    if hull_incl:
+                        sample_roi_entries.append((sname, f"{sname} Concave Hull", hull_incl))
+
+        if not sample_roi_entries:
+            return []
+
+        def _lookup_roi_density(sname: str, rname: str) -> float:
+            nkey = normalize_sample_key(sname)
+            s_match = sub_rep[
+                (sub_rep[COL_SAMPLE].astype(str) == sname)
+                | (sub_rep[COL_SAMPLE].astype(str).map(normalize_sample_key) == nkey)
+            ]
+            if s_match.empty:
+                return float("nan")
+            if "ROI" in s_match.columns:
+                r_match = s_match[s_match["ROI"].astype(str) == rname]
+                if not r_match.empty:
+                    return float(np.nanmean(r_match["Density"].to_numpy(dtype=float)))
+            return float(np.nanmean(s_match["Density"].to_numpy(dtype=float)))
+
+        per_sample_polys: Dict[str, List[np.ndarray]] = {}
+        per_sample_vals: Dict[str, List[float]] = {}
+        all_vals: List[float] = []
+        for sname, rname, polys in sample_roi_entries:
+            d_val = _lookup_roi_density(sname, rname)
+            if not np.isfinite(d_val):
+                continue
+            score = float(np.log10(max(d_val, 0.0) + 1.0))
+            for poly in polys:
+                arr = np.asarray(poly, dtype=float)
+                if arr.ndim == 2 and len(arr) >= 3:
+                    per_sample_polys.setdefault(sname, []).append(arr[:, :2])
+                    per_sample_vals.setdefault(sname, []).append(score)
+                    all_vals.append(score)
+
+        if not all_vals:
+            return []
+        vmin, vmax = float(min(all_vals)), float(max(all_vals))
+
+        created: List[Any] = []
+        multi = len(per_sample_polys) > 1
+        for sname, polys in per_sample_polys.items():
+            rgba = map_values_to_rgba(
+                np.asarray(per_sample_vals[sname], dtype=np.float64),
+                cmap_name="magma",
+                vmin=vmin,
+                vmax=vmax,
+                alpha=0.55,
+            )
+            layer_name = (
+                f"ROI Density Choropleth - {sname}" if multi else "ROI Density Choropleth"
+            )
+            trans = canvas_ctx.translation_for(sname)
+            lyr = viewer.add_shapes(
+                polys,
+                shape_type="polygon",
+                face_color=rgba,
+                edge_color="#FFFFFF",
+                edge_width=1.5,
+                opacity=0.72,
+                name=layer_name,
+                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                translate=trans,
+            )
+            register_spatial_overlay_layer(
+                self.ctx,
+                lyr,
+                sample_name=sname,
+                tab_key="density",
+                base_name="ROI Density Choropleth",
+                legend_color="#FE9F6D",
+                layer_type="shapes",
+                extra_metadata={"target_cell_type": focus},
+            )
+            created.append(lyr)
+
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Density",
+            f"Rendered ROI Density Choropleth ({focus}) across {len(created)} sample(s).",
+            flush=True,
+        )
+        return created
 
     def open_popup_window(self) -> Optional[CellDensityStudioDialog]:
         """Open or focus the interactive ``CellDensityStudioDialog`` Figure Studio window."""
@@ -2020,6 +2935,14 @@ __all__ = [
     "CALIBRATED_UNIT_CHOICES",
     "UNCALIBRATED_UNIT_CHOICES",
     "DENSITY_UNIT_CHOICES",
+    "SPATIAL_OVERLAY_LAYER_TYPE",
+    "SpatialCanvasContext",
+    "make_transparent_scroll_area",
+    "resolve_spatial_canvas_context",
+    "map_values_to_rgba",
+    "hex_colors_to_rgba",
+    "register_spatial_overlay_layer",
+    "clear_canvas_overlays",
     "normalize_sample_key",
     "resolve_scoped_samples",
     "filter_rois_for_samples",

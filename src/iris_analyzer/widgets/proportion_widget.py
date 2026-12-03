@@ -21,7 +21,6 @@ from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QComboBox,
     QFormLayout,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -36,17 +35,31 @@ from qtpy.QtWidgets import (
 )
 
 from iris_analyzer.density import ROISpec
+from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_analyzer.proportion import ProportionResult, compute_cell_proportions
 from iris_analyzer.widgets.density_widget import (
     _apply_auto_xtick_thinning,
     build_styled_plot_config,
+    clear_canvas_overlays,
     extract_viewer_rois_by_sample,
     filter_rois_for_samples,
+    hex_colors_to_rgba,
+    make_transparent_scroll_area,
+    map_values_to_rgba,
+    normalize_sample_key,
+    register_spatial_overlay_layer,
     resolve_ctx_celltype_colors,
     resolve_scoped_samples,
+    resolve_spatial_canvas_context,
 )
 from iris_common.logging import iris_log
-from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe
+from iris_common.schema import (
+    COL_SAMPLE,
+    COL_X,
+    COL_Y,
+    ensure_canonical_dataframe,
+    find_sample_column,
+)
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
@@ -58,6 +71,9 @@ from iris_common.widgets.publication_studio import (
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
 from iris_common.widgets.theme import (
     BUTTON_CTA,
+    BUTTON_SECONDARY,
+    COLOR_WELL_BG,
+    DEFAULT_CELLTYPE_PALETTE,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
     configure_independent_window,
@@ -687,6 +703,7 @@ class CellProportionWidget(QWidget):
         self.markers: List[str] = []
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
+        self.scale_calibrated: bool = False
         self.ctx: Any = None
         self.rois: List[ROISpec] = []
         self.last_result: Optional[ProportionResult] = None
@@ -705,8 +722,8 @@ class CellProportionWidget(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
+        make_transparent_scroll_area(scroll, content)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(12)
@@ -771,6 +788,40 @@ class CellProportionWidget(QWidget):
 
         layout.addWidget(denom_box)
 
+        canvas_box, cv_layout = create_section_card("Canvas Visualization")
+        cv_form = QFormLayout()
+        cv_form.setSpacing(6)
+        self.combo_canvas_overlay = QComboBox()
+        self.combo_canvas_overlay.addItems(
+            ["Voronoi Phenotype Tessellation", "ROI Compartment Proportion"]
+        )
+        self.combo_canvas_overlay.currentTextChanged.connect(
+            self._sync_canvas_overlay_visibility
+        )
+        cv_form.addRow("Overlay:", self.combo_canvas_overlay)
+
+        self.lbl_canvas_focus = QLabel("Focus Cell Type:")
+        self.combo_canvas_focus = QComboBox()
+        cv_form.addRow(self.lbl_canvas_focus, self.combo_canvas_focus)
+        cv_layout.addLayout(cv_form)
+
+        cv_btn_row = QHBoxLayout()
+        cv_btn_row.setSpacing(8)
+        self.btn_show_on_canvas = QPushButton("Show Proportions on Canvas")
+        self.btn_show_on_canvas.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_show_on_canvas.setMinimumHeight(28)
+        self.btn_show_on_canvas.clicked.connect(self.show_overlay_on_canvas)
+        cv_btn_row.addWidget(self.btn_show_on_canvas, 1)
+
+        self.btn_clear_canvas = QPushButton("Clear")
+        self.btn_clear_canvas.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_clear_canvas.setMinimumHeight(28)
+        self.btn_clear_canvas.clicked.connect(self.clear_canvas_overlays)
+        cv_btn_row.addWidget(self.btn_clear_canvas)
+        cv_layout.addLayout(cv_btn_row)
+        layout.addWidget(canvas_box)
+        self._sync_canvas_overlay_visibility()
+
         plot_box, pb_layout = create_section_card(margins=(10, 6, 10, 10), spacing=8)
 
         hdr = QHBoxLayout()
@@ -780,16 +831,19 @@ class CellProportionWidget(QWidget):
         hdr.addStretch(1)
         self.btn_popout = QPushButton("\u2922 Pop-up Window")
         self.btn_popout.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_popout.setMinimumHeight(28)
         self.btn_popout.setToolTip("Open Cell Proportions Figure Studio")
         self.btn_popout.clicked.connect(self.open_popup_window)
         hdr.addWidget(self.btn_popout)
         pb_layout.addLayout(hdr)
 
         self.figure = Figure(figsize=(5.5, 4.0), dpi=100)
-        self.figure.patch.set_facecolor("#14161d")
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setMinimumHeight(260)
+        self.canvas.setToolTip("Double-click to open Cell Proportions Figure Studio")
+        self.canvas.mouseDoubleClickEvent = lambda _event: self.open_popup_window()
         pb_layout.addWidget(self.canvas, 1)
 
         layout.addWidget(plot_box, 1)
@@ -834,6 +888,19 @@ class CellProportionWidget(QWidget):
                 f"Active Compartment ROIs: {len(self.rois)} (auto-synced from Density / Viewer)"
             )
 
+    def _sync_canvas_overlay_visibility(self) -> None:
+        if not hasattr(self, "combo_canvas_overlay"):
+            return
+        show_focus = self.combo_canvas_overlay.currentText() == "ROI Compartment Proportion"
+        self.lbl_canvas_focus.setVisible(show_focus)
+        self.combo_canvas_focus.setVisible(show_focus)
+
+    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+        """Update physical scale calibration (um/px) for spatial proportion overlays."""
+        sf = float(scale_factor) if (scale_factor is not None and float(scale_factor) > 0) else 1.0
+        self.scale_factor = sf
+        self.scale_calibrated = bool(calibrated and sf > 0)
+
     def set_data(
         self,
         df: Optional[pd.DataFrame],
@@ -841,6 +908,7 @@ class CellProportionWidget(QWidget):
         celltype_col: str = "cell_type",
         scale_factor: float = 1.0,
         ctx: Any = None,
+        scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Bind single-cell table, physical calibration scale, and viewer context."""
         if ctx is not None:
@@ -856,6 +924,10 @@ class CellProportionWidget(QWidget):
         self.markers = list(markers or [])
         self.celltype_col = celltype_col or "cell_type"
         self.scale_factor = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
+        if scale_calibrated is not None:
+            self.scale_calibrated = bool(scale_calibrated)
+        elif self.ctx is not None and getattr(self.ctx, "state", None) is not None:
+            self.scale_calibrated = bool(getattr(self.ctx.state, "scale_calibrated", False))
 
         self._populate_parent_types()
         self.sync_rois_from_context()
@@ -864,11 +936,19 @@ class CellProportionWidget(QWidget):
 
     def _populate_parent_types(self) -> None:
         prev_checked = set(self.get_parent_subset())
+        prev_focus = self.combo_canvas_focus.currentText() if hasattr(self, "combo_canvas_focus") else ""
         self.list_parent_types.clear()
+        if hasattr(self, "combo_canvas_focus"):
+            self.combo_canvas_focus.blockSignals(True)
+            self.combo_canvas_focus.clear()
         if self.df is None or self.df.empty:
+            if hasattr(self, "combo_canvas_focus"):
+                self.combo_canvas_focus.blockSignals(False)
             return
         ct_col = self.celltype_col if self.celltype_col in self.df.columns else "cell_type"
         if ct_col not in self.df.columns:
+            if hasattr(self, "combo_canvas_focus"):
+                self.combo_canvas_focus.blockSignals(False)
             return
         types = sorted(self.df[ct_col].dropna().astype(str).unique().tolist())
         for ct in types:
@@ -877,6 +957,11 @@ class CellProportionWidget(QWidget):
             state = Qt.Checked if (not prev_checked or ct in prev_checked) else Qt.Unchecked
             item.setCheckState(state)
             self.list_parent_types.addItem(item)
+        if hasattr(self, "combo_canvas_focus"):
+            self.combo_canvas_focus.addItems(types)
+            if prev_focus in types:
+                self.combo_canvas_focus.setCurrentText(prev_focus)
+            self.combo_canvas_focus.blockSignals(False)
 
     def _set_all_parent_checks(self, checked: bool) -> None:
         state = Qt.Checked if checked else Qt.Unchecked
@@ -1027,7 +1112,7 @@ class CellProportionWidget(QWidget):
         ax = self.figure.add_subplot(111)
         if self.last_result is None or self.last_result.replicates_df.empty:
             cfg = PlotStyleConfig(theme="IRIS Dark")
-            ax.set_facecolor("#14161d")
+            ax.set_facecolor(COLOR_WELL_BG)
             ax.text(
                 0.5,
                 0.5,
@@ -1040,6 +1125,8 @@ class CellProportionWidget(QWidget):
             ax.set_xticks([])
             ax.set_yticks([])
             apply_plot_style(self.figure, [ax], cfg)
+            self.figure.patch.set_facecolor(COLOR_WELL_BG)
+            ax.set_facecolor(COLOR_WELL_BG)
             self.canvas.draw_idle()
             return
 
@@ -1050,11 +1137,266 @@ class CellProportionWidget(QWidget):
         )
         _draw_stacked_composition(ax, self.last_result, cfg, compact=True)
         apply_plot_style(self.figure, [ax], cfg)
+        self.figure.patch.set_facecolor(COLOR_WELL_BG)
+        ax.set_facecolor(COLOR_WELL_BG)
         try:
             self.figure.tight_layout()
         except Exception:
             pass
         self.canvas.draw_idle()
+
+    def clear_canvas_overlays(self) -> int:
+        """Clear Proportion Voronoi and ROI compartment overlays from Napari."""
+        return clear_canvas_overlays(self.ctx, "proportion")
+
+    def show_overlay_on_canvas(self) -> List[Any]:
+        """Render Voronoi phenotype tessellation or ROI proportion polygons onto Napari."""
+        self.clear_canvas_overlays()
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is None or not hasattr(viewer, "add_shapes") or self.df is None or self.df.empty:
+            return []
+
+        canvas_ctx = resolve_spatial_canvas_context(
+            self.ctx,
+            "proportion",
+            df=self.df,
+            scoped_samples=self._scoped_samples,
+            default_scale=self.scale_factor,
+            default_calibrated=self.scale_calibrated,
+        )
+        mode = self.combo_canvas_overlay.currentText()
+        if mode == "ROI Compartment Proportion":
+            return self._render_roi_proportion_overlay(viewer, canvas_ctx)
+        return self._render_voronoi_phenotype_overlay(viewer, canvas_ctx)
+
+    def _render_voronoi_phenotype_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+    ) -> List[Any]:
+        work_df = self.df.copy()
+        s_col = find_sample_column(work_df) or COL_SAMPLE
+        if s_col in work_df.columns and canvas_ctx.active_samples:
+            exact = set(canvas_ctx.active_samples)
+            norm = {
+                normalize_sample_key(s)
+                for s in canvas_ctx.active_samples
+                if normalize_sample_key(s)
+            }
+            s_series = work_df[s_col].astype(str).str.strip()
+            mask = s_series.isin(exact) | s_series.map(normalize_sample_key).isin(norm)
+            if mask.any():
+                work_df = work_df.loc[mask].reset_index(drop=True)
+        if work_df.empty:
+            return []
+
+        ct_col = self.celltype_col if self.celltype_col in work_df.columns else "cell_type"
+        if ct_col in work_df.columns:
+            labels = work_df[ct_col].fillna("Unknown").astype(str).str.strip().tolist()
+        else:
+            labels = ["Cell"] * len(work_df)
+        unique_types = sorted({lbl or "Unknown" for lbl in labels})
+        ctx_colors = resolve_ctx_celltype_colors(self.ctx, unique_types)
+        color_map: Dict[str, str] = {}
+        for idx, ct in enumerate(unique_types):
+            color_map[ct] = ctx_colors.get(
+                ct, DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
+            )
+
+        vor = compute_clipped_voronoi_cells(
+            work_df,
+            sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
+            x_col=COL_X,
+            y_col=COL_Y,
+            pixel_size_um=float(canvas_ctx.scale_val),
+            calibrated=bool(canvas_ctx.calibrated),
+            max_cell_radius_um=50.0,
+            clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+            image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+        )
+
+        created: List[Any] = []
+        multi = len(vor.sample_slices) > 1
+        for s_name, idx_arr in vor.sample_slices.items():
+            polys: List[np.ndarray] = []
+            cell_hexes: List[str] = []
+            for idx in idx_arr:
+                poly = vor.polygons_yx[int(idx)]
+                if poly is None or len(poly) < 3:
+                    continue
+                ct = labels[int(idx)] or "Unknown"
+                polys.append(poly)
+                cell_hexes.append(color_map.get(ct, "#888888"))
+            if not polys:
+                continue
+
+            rgba = hex_colors_to_rgba(cell_hexes, alpha=0.68)
+            layer_name = f"Proportion Voronoi - {s_name}" if multi else "Proportion Voronoi"
+            trans = canvas_ctx.translation_for(s_name)
+            lyr = viewer.add_shapes(
+                polys,
+                shape_type="polygon",
+                face_color=rgba,
+                edge_color="#1F232B",
+                edge_width=0.5,
+                opacity=0.78,
+                name=layer_name,
+                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                translate=trans,
+            )
+            register_spatial_overlay_layer(
+                self.ctx,
+                lyr,
+                sample_name=s_name,
+                tab_key="proportion",
+                base_name="Proportion Voronoi",
+                legend_color="#4DBBD5",
+                layer_type="shapes",
+            )
+            created.append(lyr)
+
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Proportion",
+            f"Rendered Voronoi Phenotype Tessellation across {len(created)} sample(s).",
+            flush=True,
+        )
+        return created
+
+    def _render_roi_proportion_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+    ) -> List[Any]:
+        self.sync_rois_from_context()
+        scoped_rois = self._filter_rois_for_scope(self.rois)
+        if not scoped_rois:
+            synthesized: List[ROISpec] = []
+            for sname in canvas_ctx.active_samples:
+                clip_polys = canvas_ctx.clip_polygons_for(sname)
+                if clip_polys:
+                    synthesized.append(
+                        ROISpec(
+                            name=f"{sname} Boundary",
+                            sample=sname,
+                            inclusion_polygons=clip_polys,
+                        )
+                    )
+            scoped_rois = synthesized
+        if not scoped_rois:
+            self.lbl_roi_info.setText(
+                "No ROI polygons found; define ROIs in Density or Viewer first."
+            )
+            return []
+
+        if (
+            self.last_result is not None
+            and self.last_result.denominator_mode == "roi_compartment"
+            and not self.last_result.replicates_df.empty
+        ):
+            res = self.last_result
+        else:
+            res = compute_cell_proportions(
+                self.df,
+                cell_type_col=self.celltype_col,
+                denominator_mode="roi_compartment",
+                rois=scoped_rois,
+                scale_factor=float(canvas_ctx.scale_val),
+                group_map=None,
+            )
+
+        rep = res.replicates_df.copy()
+        if rep.empty or not res.cell_types:
+            return []
+
+        focus = self.combo_canvas_focus.currentText().strip()
+        if focus not in res.cell_types:
+            focus = res.cell_types[0]
+
+        rep["percentage"] = pd.to_numeric(rep["percentage"], errors="coerce")
+        sub_rep = rep[rep["cell_type"] == focus]
+        if sub_rep.empty:
+            return []
+
+        per_sample_polys: Dict[str, List[np.ndarray]] = {}
+        per_sample_pcts: Dict[str, List[float]] = {}
+        for r in scoped_rois:
+            sname = r.sample
+            if not sname:
+                sname = (
+                    canvas_ctx.active_samples[0]
+                    if len(canvas_ctx.active_samples) == 1
+                    else str(sub_rep[COL_SAMPLE].iloc[0])
+                )
+            nkey = normalize_sample_key(sname)
+            match = sub_rep[
+                (sub_rep[COL_SAMPLE].astype(str) == str(sname))
+                | (sub_rep[COL_SAMPLE].astype(str).map(normalize_sample_key) == nkey)
+            ]
+            if "ROI" in match.columns and not match[match["ROI"].astype(str) == r.name].empty:
+                match = match[match["ROI"].astype(str) == r.name]
+            pct = (
+                float(np.nanmean(match["percentage"].to_numpy(dtype=float)))
+                if not match.empty
+                else float("nan")
+            )
+            if not np.isfinite(pct):
+                continue
+            for poly in r.inclusion_polygons:
+                arr = np.asarray(poly, dtype=float)
+                if arr.ndim == 2 and len(arr) >= 3:
+                    per_sample_polys.setdefault(str(sname), []).append(arr[:, :2])
+                    per_sample_pcts.setdefault(str(sname), []).append(pct)
+
+        if not per_sample_polys:
+            return []
+
+        created: List[Any] = []
+        multi = len(per_sample_polys) > 1
+        for sname, polys in per_sample_polys.items():
+            rgba = map_values_to_rgba(
+                np.asarray(per_sample_pcts[sname], dtype=np.float64),
+                cmap_name="viridis",
+                vmin=0.0,
+                vmax=100.0,
+                alpha=0.58,
+            )
+            layer_name = (
+                f"ROI Compartment Proportion - {sname}"
+                if multi
+                else "ROI Compartment Proportion"
+            )
+            trans = canvas_ctx.translation_for(sname)
+            lyr = viewer.add_shapes(
+                polys,
+                shape_type="polygon",
+                face_color=rgba,
+                edge_color="#FFFFFF",
+                edge_width=1.5,
+                opacity=0.74,
+                name=layer_name,
+                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                translate=trans,
+            )
+            register_spatial_overlay_layer(
+                self.ctx,
+                lyr,
+                sample_name=sname,
+                tab_key="proportion",
+                base_name="ROI Compartment Proportion",
+                legend_color="#FDE725",
+                layer_type="shapes",
+                extra_metadata={"focus_cell_type": focus},
+            )
+            created.append(lyr)
+
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Proportion",
+            f"Rendered ROI Compartment Proportion ({focus}) across {len(created)} sample(s).",
+            flush=True,
+        )
+        return created
 
     def open_popup_window(self) -> Optional[CellProportionStudioDialog]:
         """Open or focus the interactive ``CellProportionStudioDialog`` Figure Studio window."""

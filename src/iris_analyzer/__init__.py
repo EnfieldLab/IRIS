@@ -22,8 +22,13 @@ from .density import (
     generate_intensity_tissue_polygons,
 )
 from .graph import (
+    ConcentricLayerResult,
     SpatialGraphResult,
+    VoronoiTessellationResult,
     build_spatial_graph,
+    compute_clipped_voronoi_cells,
+    compute_concentric_neighbor_layers,
+    extract_graph_edge_segments_yx,
     extract_pair_edges_yx,
     normalize_graph_mode,
 )
@@ -100,9 +105,14 @@ __all__ = [
     "ProportionResult",
     "compute_sample_diversity",
     "compute_cell_proportions",
-    # Spatial graphs & pairwise interactions
+    # Spatial graphs, Voronoi tessellation & pairwise interactions
     "SpatialGraphResult",
+    "VoronoiTessellationResult",
+    "ConcentricLayerResult",
     "build_spatial_graph",
+    "compute_clipped_voronoi_cells",
+    "compute_concentric_neighbor_layers",
+    "extract_graph_edge_segments_yx",
     "extract_pair_edges_yx",
     "normalize_graph_mode",
     "InteractionResult",

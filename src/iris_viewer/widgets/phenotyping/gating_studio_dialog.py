@@ -177,7 +177,7 @@ class GatingStudioDialog(QDialog):
         super().__init__(parent)
         self.host_widget = host_widget
         self.setWindowTitle("Manual Gating Studio")
-        self.resize(1260, 840)
+        self.resize(1320, 840)
         self.setMinimumSize(980, 680)
         configure_independent_window(self)
         self.setStyleSheet(DIALOG_DARK_THEME)
@@ -271,7 +271,9 @@ class GatingStudioDialog(QDialog):
         scroll_gating = QScrollArea()
         scroll_gating.setWidgetResizable(True)
         scroll_gating.setFrameShape(QFrame.NoFrame)
+        scroll_gating.viewport().setAutoFillBackground(False)
         scroll_content = QWidget()
+        scroll_content.setAutoFillBackground(False)
         self.scroll_layout = QVBoxLayout(scroll_content)
         self.scroll_layout.setContentsMargins(2, 2, 2, 2)
         self.scroll_layout.setSpacing(10)

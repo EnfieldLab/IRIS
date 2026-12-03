@@ -5,9 +5,11 @@ from typing import Dict, List, Optional, Sequence
 
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -69,6 +71,7 @@ class SegmentationPanelWidget(QWidget):
         self.btn_studio_popout = QPushButton("⤢ Pop-up Window")
         self.btn_studio_popout.setToolTip("Open Segmentation Disagreement QC window")
         self.btn_studio_popout.setStyleSheet(POPOUT_BUTTON_STYLE)
+        self.btn_studio_popout.setMinimumHeight(28)
         self.btn_studio_popout.clicked.connect(self.open_studio_dialog)
         header_row.addWidget(self.btn_studio_popout)
         cb.addLayout(header_row)
@@ -132,6 +135,11 @@ class SegmentationPanelWidget(QWidget):
         self.stack.addWidget(self.feature_panel)
 
         main_layout.addWidget(self.stack, 1)
+        for sa in self.findChildren(QScrollArea):
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.viewport().setAutoFillBackground(False)
+            if sa.widget() is not None:
+                sa.widget().setAutoFillBackground(False)
         self._switch_sub_panel(1)
 
     @property

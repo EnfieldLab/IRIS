@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import copy
 import gc
 import os
 from pathlib import Path
@@ -39,6 +40,10 @@ from iris_viewer.app.services import (
     ImageService,
     MultiSampleService,
     ReviewService,
+)
+from iris_viewer.app.services.image_service import (
+    _discover_masks_safe,
+    standardize_directory_samples,
 )
 from iris_viewer.core import (
     AppContext,
@@ -79,7 +84,13 @@ from iris_viewer.io.exporters import (
     export_features_csv,
     export_segmentation_mask,
 )
-from iris_viewer.io.loaders import load_existing_mask, load_multichannel_tiff
+from iris_viewer.io.loaders import (
+    deduplicate_marker_names,
+    discover_sample_sources,
+    load_existing_mask,
+    load_multichannel_tiff,
+    probe_panel_metadata,
+)
 from iris_viewer.io.mask_store import (
     DEFAULT_MASK_SUBDIR,
     EXCLUSION_MASK_FILENAME,
@@ -117,7 +128,7 @@ except ImportError:  # pragma: no cover - fallback for older napari
 class ViewerController:
     """Thin MVC coordinator wiring viewer docks, context, and domain services.
 
-    - Docks control, TMA, segmentation, phenotyper, marker, analyzer, and legend panels
+    - Docks control, canvas, segmentation, phenotyper, expression, analyzer, and legend panels
     - Drives pipelines, ROI preview, disagreement QC, feature extraction, and sessions
     """
 
@@ -164,10 +175,10 @@ class ViewerController:
         docks = {}
         for widget, name in [
             (self.control_widget, "Control"),
-            (self.comparison_widget, "TMA"),
+            (self.comparison_widget, "Canvas"),
             (self.segmentation_panel, "Segmentation"),
             (self.phenotyper_panel, "Phenotyper"),
-            (self.marker_widget, "Marker"),
+            (self.marker_widget, "Expression"),
             (self.analyzer_panel, "Analyzer"),
         ]:
             docks[name] = self.viewer.window.add_dock_widget(widget, name=name, area="right")
@@ -188,25 +199,27 @@ class ViewerController:
             return d
 
         control_dock = _get_dock_wrapper(docks["Control"])
-        tma_dock = _get_dock_wrapper(docks["TMA"])
+        canvas_dock = _get_dock_wrapper(docks["Canvas"])
         seg_dock = _get_dock_wrapper(docks["Segmentation"])
         pheno_dock = _get_dock_wrapper(docks["Phenotyper"])
-        marker_dock = _get_dock_wrapper(docks["Marker"])
+        expr_dock = _get_dock_wrapper(docks["Expression"])
         analyzer_dock = _get_dock_wrapper(docks["Analyzer"])
 
-        qt.tabifyDockWidget(control_dock, tma_dock)
-        qt.tabifyDockWidget(tma_dock, seg_dock)
+        qt.tabifyDockWidget(control_dock, canvas_dock)
+        qt.tabifyDockWidget(canvas_dock, seg_dock)
         qt.tabifyDockWidget(seg_dock, pheno_dock)
-        qt.tabifyDockWidget(pheno_dock, marker_dock)
-        qt.tabifyDockWidget(marker_dock, analyzer_dock)
+        qt.tabifyDockWidget(pheno_dock, expr_dock)
+        qt.tabifyDockWidget(expr_dock, analyzer_dock)
         control_dock.raise_()
 
-        # Tabify Legend with napari's layer list
+        # Tabify Legend with napari's layer list and raise Legend active
         leg_wrapper = _get_dock_wrapper(legend_dock)
+        self._legend_dock_wrapper = leg_wrapper
         for d in qt.findChildren(QDockWidget):
             if d.windowTitle().lower() == "layer list":
                 qt.tabifyDockWidget(d, leg_wrapper)
-                d.raise_()
+                if hasattr(leg_wrapper, "raise_"):
+                    leg_wrapper.raise_()
                 break
 
         # Adjust Main Window Size
@@ -217,6 +230,8 @@ class ViewerController:
                 qt.resize(int(geom.width() * 0.85), int(geom.height() * 0.85))
                 qt.move(geom.center() - qt.rect().center())
             qt.showMaximized()
+            if leg_wrapper is not None and hasattr(leg_wrapper, "raise_"):
+                leg_wrapper.raise_()
             self._sync_iris_welcome_overlay()
 
         # Delay the resize slightly so it overrides napari's internal settings restoration
@@ -495,6 +510,27 @@ class ViewerController:
             cw.saveSessionTriggered.connect(self._save_session)
         if hasattr(cw, "loadSessionTriggered"):
             cw.loadSessionTriggered.connect(self._load_session)
+        if hasattr(cw, "computeDeviceChanged") and hasattr(
+            self, "_on_compute_device_changed"
+        ):
+            cw.computeDeviceChanged.connect(self._on_compute_device_changed)
+
+    def _on_compute_device_changed(self, device: str) -> None:
+        """Persist compute device selection into state and environment."""
+        raw = str(device or "auto").strip().lower()
+        if "cpu" in raw:
+            norm = "cpu"
+        elif "cuda" in raw:
+            norm = "cuda"
+        elif "mps" in raw:
+            norm = "mps"
+        elif "auto" in raw:
+            norm = "auto"
+        else:
+            norm = raw or "auto"
+        if hasattr(self, "state") and hasattr(self.state, "compute_device"):
+            self.state.compute_device = norm
+        os.environ["IRIS_COMPUTE_DEVICE"] = norm
 
     def _resolve_active_phenotype_col(self, col: Optional[str] = None) -> str:
         if col and isinstance(col, str):
@@ -567,6 +603,8 @@ class ViewerController:
 
     def _on_phenotype_column_changed(self, col: Optional[str] = None) -> None:
         resolved_col = self._resolve_active_phenotype_col(col)
+        if hasattr(self, "state") and hasattr(self.state, "selected_phenotype_col"):
+            self.state.selected_phenotype_col = resolved_col
         active_df = None
         for attr in ("master_df", "current_mapped_df", "features_df"):
             cand = getattr(self.state, attr, None)
@@ -848,6 +886,10 @@ class ViewerController:
                 lw.channelGroupsChanged.connect(
                     lambda _g: self._schedule_hotspot_marker_visuals()
                 )
+            if hasattr(lw, "centroidSizeChanged") and hasattr(
+                self, "_on_centroid_size_changed"
+            ):
+                lw.centroidSizeChanged.connect(self._on_centroid_size_changed)
 
         viewer = getattr(self, "viewer", None)
         if viewer is not None and hasattr(self, "_bind_layer_hotspot_marker_sync"):
@@ -857,6 +899,34 @@ class ViewerController:
             inserted_ev = getattr(layers_events, "inserted", None)
             if inserted_ev is not None and hasattr(inserted_ev, "connect"):
                 inserted_ev.connect(self._bind_layer_hotspot_marker_sync)
+
+    def _on_centroid_size_changed(self, size: int) -> None:
+        """Resize all active maskless centroid phenotype Points layers."""
+        try:
+            pt_size = max(1, min(40, int(size)))
+        except (TypeError, ValueError):
+            pt_size = 6
+        if hasattr(self, "state") and hasattr(self.state, "centroid_point_size"):
+            self.state.centroid_point_size = pt_size
+        viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return
+        for lyr in getattr(viewer, "layers", []):
+            meta = getattr(lyr, "metadata", None)
+            is_centroid_pheno = (
+                get_layer_type(lyr) == "phenotype"
+                and isinstance(meta, dict)
+                and meta.get("representation") == "centroid"
+            )
+            if is_centroid_pheno and hasattr(lyr, "size"):
+                try:
+                    if hasattr(lyr, "current_size"):
+                        lyr.current_size = pt_size
+                    data = getattr(lyr, "data", None)
+                    if data is None or len(data) > 0:
+                        lyr.size = pt_size
+                except Exception:
+                    pass
 
     def _ensure_hotspot_marker_sync_timer(self) -> QTimer:
         timer = getattr(self, "_hotspot_marker_sync_timer", None)
@@ -3910,41 +3980,231 @@ class ViewerController:
                 return str(name)
         return str(value)
 
-    def _save_session(self) -> None:
-        sample = self.state.current_sample_name or "session"
-        filepath, _ = QFileDialog.getSaveFileName(
-            self.control_widget,
-            "Save Session",
-            f"{sample}_session.json",
-            "JSON (*.json)",
-        )
-        if filepath:
-            lw = getattr(self, "legend_widget", None)
-            if lw is not None and hasattr(lw, "get_channel_groups"):
-                groups = lw.get_channel_groups()
-                if isinstance(groups, dict) and hasattr(self.state, "channel_groups"):
-                    self.state.channel_groups.clear()
-                    self.state.channel_groups.update(groups)
+    @staticmethod
+    def _hydrate_persistent_settings(raw_settings: Any) -> Dict[str, Any]:
+        """Re-hydrate serialized hex/named colormaps inside persistent_settings."""
+        if not isinstance(raw_settings, dict):
+            return {}
+        try:
+            from napari.utils.colormaps import Colormap
+        except ImportError:
+            Colormap = None  # type: ignore
 
-            sp = getattr(self, "segmentation_panel", None)
-            pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
-            if pb is not None and hasattr(pb, "export_pipelines_config"):
-                configs = pb.export_pipelines_config()
-                if isinstance(configs, list) and hasattr(self.state, "pipeline_configs"):
-                    self.state.pipeline_configs.clear()
-                    self.state.pipeline_configs.extend(configs)
+        hydrated: Dict[str, Any] = {}
+        for key, cfg in raw_settings.items():
+            if not isinstance(cfg, dict):
+                hydrated[str(key)] = copy.deepcopy(cfg)
+                continue
+            entry = dict(cfg)
+            cmap_val = entry.get("colormap")
+            if isinstance(cmap_val, str) and Colormap is not None:
+                c_str = cmap_val.strip()
+                if c_str.startswith("#") or (
+                    mcolors.is_color_like(c_str)
+                    and c_str.lower()
+                    not in ("gray", "red", "green", "blue", "cyan", "magenta", "yellow")
+                ):
+                    try:
+                        rgb = list(mcolors.to_rgb(c_str))
+                        colors = np.array([[0, 0, 0, 0], rgb + [1.0]])
+                        entry["colormap"] = Colormap(colors, name=f"custom_{key}")
+                    except Exception:
+                        pass
+            hydrated[str(key)] = entry
+        return hydrated
 
-            orig_persistent = getattr(self.state, "persistent_settings", None)
+    def _apply_persistent_settings_to_layers(
+        self, saved_settings: Optional[Dict[str, Any]]
+    ) -> None:
+        """Apply saved visibility, opacity, contrast limits, and colormaps to viewer layers."""
+        if not isinstance(saved_settings, dict) or not saved_settings:
+            return
+        viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return
+        lw = getattr(self, "legend_widget", None)
+        for lyr in getattr(viewer, "layers", []):
+            lbase = get_layer_base_name(lyr)
+            if not lbase:
+                continue
+            cfg = (
+                saved_settings.get(lbase)
+                or saved_settings.get(lbase.lower())
+                or saved_settings.get(lbase.upper())
+            )
+            if not isinstance(cfg, dict):
+                continue
+            if "colormap" in cfg and hasattr(lyr, "colormap"):
+                try:
+                    lyr.colormap = cfg["colormap"]
+                    if lw is not None and hasattr(lw, "update_row_color"):
+                        cmap = lyr.colormap
+                        if hasattr(cmap, "colors") and len(cmap.colors) > 0:
+                            hex_c = mcolors.to_hex(cmap.colors[-1][:3])
+                            lw.update_row_color(lbase, hex_c)
+                except Exception:
+                    pass
+            if "contrast_limits" in cfg and hasattr(lyr, "contrast_limits"):
+                try:
+                    clims = cfg["contrast_limits"]
+                    if isinstance(clims, (list, tuple)) and len(clims) == 2:
+                        lo, hi = float(clims[0]), float(clims[1])
+                        if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
+                            lyr.contrast_limits = [lo, hi]
+                except Exception:
+                    pass
+            if "opacity" in cfg and hasattr(lyr, "opacity"):
+                try:
+                    lyr.opacity = float(cfg["opacity"])
+                except Exception:
+                    pass
+            if "visible" in cfg and hasattr(lyr, "visible"):
+                try:
+                    lyr.visible = bool(cfg["visible"])
+                except Exception:
+                    pass
+
+    def _apply_restored_phenotype_col(
+        self, sel_col: str, *, refresh_canvas: bool = True
+    ) -> None:
+        """Restore active phenotype column on control/canvas combos and refresh if requested."""
+        clean_col = str(sel_col or "").strip()
+        if not clean_col:
+            return
+        if hasattr(self.state, "selected_phenotype_col"):
+            self.state.selected_phenotype_col = clean_col
+        for widget in (
+            getattr(self, "control_widget", None),
+            getattr(self, "comparison_widget", None),
+        ):
+            combo = getattr(widget, "combo_ref", None) if widget is not None else None
+            if combo is None:
+                continue
+            idx = combo.findText(clean_col)
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        if refresh_canvas:
+            if hasattr(self, "multi_sample_svc") and self.multi_sample_svc is not None:
+                self.multi_sample_svc.update_phenotypes_on_canvas()
+            if hasattr(self, "_on_phenotype_column_changed"):
+                self._on_phenotype_column_changed(clean_col)
+
+    def _save_session(self, filepath: Optional[Union[str, Path]] = None) -> None:
+        interactive = not filepath or isinstance(filepath, bool)
+        if interactive:
+            sample = self.state.current_sample_name or "session"
+            selected_path, _ = QFileDialog.getSaveFileName(
+                self.control_widget,
+                "Save Session",
+                f"{sample}_session.json",
+                "JSON (*.json)",
+            )
+            if not selected_path:
+                return
+            filepath = selected_path
+
+        lw = getattr(self, "legend_widget", None)
+        if lw is not None and hasattr(lw, "get_channel_groups"):
+            groups = lw.get_channel_groups()
+            if isinstance(groups, dict) and hasattr(self.state, "channel_groups"):
+                self.state.channel_groups.clear()
+                self.state.channel_groups.update(groups)
+
+        sp = getattr(self, "segmentation_panel", None)
+        pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+        if pb is not None and hasattr(pb, "export_pipelines_config"):
+            configs = pb.export_pipelines_config()
+            if isinstance(configs, list) and hasattr(self.state, "pipeline_configs"):
+                self.state.pipeline_configs.clear()
+                self.state.pipeline_configs.extend(configs)
+
+        if hasattr(self.state, "active_canvas_samples"):
+            sample_layers_map = getattr(self.state, "sample_layers_map", {}) or {}
+            active_samples = [str(s) for s in sample_layers_map.keys()]
+            if not active_samples and getattr(self.state, "current_sample_name", None):
+                active_samples = [str(self.state.current_sample_name)]
+            self.state.active_canvas_samples = active_samples
+
+        comp = getattr(self, "comparison_widget", None)
+        if comp is not None:
+            if hasattr(self.state, "canvas_grid_cols"):
+                if hasattr(comp, "spin_cols"):
+                    self.state.canvas_grid_cols = int(comp.spin_cols.value())
+                elif hasattr(comp, "spin_grid_cols"):
+                    self.state.canvas_grid_cols = int(comp.spin_grid_cols.value())
+                elif hasattr(comp, "get_cols") and callable(comp.get_cols):
+                    self.state.canvas_grid_cols = int(comp.get_cols())
+            if hasattr(self.state, "canvas_grid_gap"):
+                if hasattr(comp, "spin_gap"):
+                    self.state.canvas_grid_gap = int(comp.spin_gap.value())
+                elif hasattr(comp, "get_gap") and callable(comp.get_gap):
+                    self.state.canvas_grid_gap = int(comp.get_gap())
+
+        if hasattr(self.state, "selected_phenotype_col") and hasattr(
+            self, "_resolve_active_phenotype_col"
+        ):
+            self.state.selected_phenotype_col = self._resolve_active_phenotype_col()
+
+        if (
+            lw is not None
+            and hasattr(lw, "spin_centroid_size")
+            and hasattr(self.state, "centroid_point_size")
+        ):
+            self.state.centroid_point_size = int(lw.spin_centroid_size.value())
+
+        orig_persistent = getattr(self.state, "persistent_settings", None)
+        if isinstance(orig_persistent, dict):
+            viewer = getattr(self, "viewer", None)
+            if viewer is not None:
+                skip_types = {
+                    "bounds",
+                    "tissue_boundary",
+                    "artifact_annotations",
+                    "roi_preview",
+                    "review_bbox",
+                    "disagreement_isolation",
+                }
+                for lyr in getattr(viewer, "layers", []):
+                    ltype = get_layer_type(lyr)
+                    if ltype in skip_types:
+                        continue
+                    lbase = get_layer_base_name(lyr)
+                    if not lbase:
+                        continue
+                    cfg = dict(orig_persistent.get(lbase, {}))
+                    if hasattr(lyr, "visible"):
+                        cfg["visible"] = bool(lyr.visible)
+                    if hasattr(lyr, "opacity"):
+                        cfg["opacity"] = float(lyr.opacity)
+                    if ltype in ("channel", None) and hasattr(lyr, "contrast_limits"):
+                        try:
+                            clims = list(lyr.contrast_limits)
+                            if len(clims) == 2:
+                                cfg["contrast_limits"] = [
+                                    float(clims[0]),
+                                    float(clims[1]),
+                                ]
+                        except Exception:
+                            pass
+                    if (
+                        ltype in ("channel", None)
+                        and hasattr(lyr, "colormap")
+                        and hasattr(lyr.colormap, "colors")
+                    ):
+                        cfg["colormap"] = lyr.colormap
+                    orig_persistent[lbase] = cfg
+            self.state.persistent_settings = ViewerController._sanitize_value_for_json(
+                orig_persistent
+            )
+        try:
+            threshold = self.disagreement_panel.get_threshold()
+            self.state.save_session(Path(filepath), disagreement_threshold=threshold)
+        finally:
             if isinstance(orig_persistent, dict):
-                self.state.persistent_settings = ViewerController._sanitize_value_for_json(
-                    orig_persistent
-                )
-            try:
-                threshold = self.disagreement_panel.get_threshold()
-                self.state.save_session(Path(filepath), disagreement_threshold=threshold)
-            finally:
-                if isinstance(orig_persistent, dict):
-                    self.state.persistent_settings = orig_persistent
+                self.state.persistent_settings = orig_persistent
+        if interactive:
             QMessageBox.information(
                 self.control_widget,
                 "Session Saved",
@@ -3952,7 +4212,8 @@ class ViewerController:
             )
 
     def _load_session(self, filepath: Optional[Union[str, Path]] = None) -> None:
-        if not filepath:
+        interactive = not filepath or isinstance(filepath, bool)
+        if interactive:
             selected_path, _ = QFileDialog.getOpenFileName(
                 self.control_widget, "Load Session", "", "JSON (*.json)"
             )
@@ -3962,21 +4223,29 @@ class ViewerController:
 
         filepath = Path(filepath)
         if not filepath.is_file():
-            QMessageBox.warning(
-                self.control_widget,
-                "File Not Found",
-                f"Session file not found:\n{filepath}",
-            )
+            if interactive:
+                QMessageBox.warning(
+                    self.control_widget,
+                    "File Not Found",
+                    f"Session file not found:\n{filepath}",
+                )
+            else:
+                iris_log("IRIS-Viewer", "Session", f"Session file not found: {filepath}")
             return
 
         try:
             restored, raw_data = ViewerAppState.load_session(filepath)
 
-            self.state.markers = restored.markers
+            self.state.markers = list(restored.markers or [])
             self.state.active_segmentation_method = restored.active_segmentation_method
-            self.state.persistent_settings = restored.persistent_settings
-            self.state.channel_colors = restored.channel_colors
-            self.state.celltype_colors = restored.celltype_colors
+            self.state.current_sample_name = restored.current_sample_name
+            hydrated_persistent = ViewerController._hydrate_persistent_settings(
+                restored.persistent_settings
+            )
+            self.state.persistent_settings = hydrated_persistent
+            saved_persistent = copy.deepcopy(hydrated_persistent)
+            self.state.channel_colors = dict(restored.channel_colors or {})
+            self.state.celltype_colors = dict(restored.celltype_colors or {})
             if hasattr(self.state, "channel_groups"):
                 self.state.channel_groups.clear()
                 self.state.channel_groups.update(
@@ -4001,6 +4270,59 @@ class ViewerController:
                 and hasattr(self.state, "channel_groups")
             ):
                 lw.set_channel_groups(self.state.channel_groups, emit=False)
+
+            restored_pt_size = int(getattr(restored, "centroid_point_size", 6) or 6)
+            if hasattr(self.state, "centroid_point_size"):
+                self.state.centroid_point_size = restored_pt_size
+            if lw is not None and hasattr(lw, "spin_centroid_size"):
+                lw.spin_centroid_size.blockSignals(True)
+                lw.spin_centroid_size.setValue(max(1, min(40, restored_pt_size)))
+                lw.spin_centroid_size.blockSignals(False)
+
+            restored_dev = str(getattr(restored, "compute_device", "auto") or "auto")
+            if hasattr(self.state, "compute_device"):
+                self.state.compute_device = restored_dev
+            os.environ["IRIS_COMPUTE_DEVICE"] = restored_dev
+            cw = getattr(self, "control_widget", None)
+            if (
+                cw is not None
+                and hasattr(cw, "set_compute_device")
+                and callable(cw.set_compute_device)
+            ):
+                cw.set_compute_device(restored_dev)
+
+            restored_cols = max(1, int(getattr(restored, "canvas_grid_cols", 4) or 4))
+            restored_gap = max(0, int(getattr(restored, "canvas_grid_gap", 10)))
+            if hasattr(self.state, "canvas_grid_cols"):
+                self.state.canvas_grid_cols = restored_cols
+            if hasattr(self.state, "canvas_grid_gap"):
+                self.state.canvas_grid_gap = restored_gap
+            comp = getattr(self, "comparison_widget", None)
+            if comp is not None:
+                for attr_name in ("spin_cols", "spin_grid_cols"):
+                    spin_c = getattr(comp, attr_name, None)
+                    if spin_c is not None:
+                        spin_c.blockSignals(True)
+                        spin_c.setValue(restored_cols)
+                        spin_c.blockSignals(False)
+                if hasattr(comp, "set_cols") and callable(comp.set_cols):
+                    comp.set_cols(restored_cols)
+                if hasattr(comp, "spin_gap"):
+                    comp.spin_gap.blockSignals(True)
+                    comp.spin_gap.setValue(restored_gap)
+                    comp.spin_gap.blockSignals(False)
+                elif hasattr(comp, "set_gap") and callable(comp.set_gap):
+                    comp.set_gap(restored_gap)
+
+            restored_pheno_col = str(
+                getattr(restored, "selected_phenotype_col", "cell_type") or "cell_type"
+            )
+            if hasattr(self.state, "selected_phenotype_col"):
+                self.state.selected_phenotype_col = restored_pheno_col
+            if hasattr(self.state, "saved_masks_dir"):
+                self.state.saved_masks_dir = restored.saved_masks_dir
+            if hasattr(self.state, "annotation_path"):
+                self.state.annotation_path = restored.annotation_path
 
             sp = getattr(self, "segmentation_panel", None)
             if self.state.markers:
@@ -4060,7 +4382,6 @@ class ViewerController:
                 self.state.scale_factor = restored_scale
                 self.state.scale_calibrated = restored_cal
 
-            cw = getattr(self, "control_widget", None)
             if cw is not None and hasattr(cw, "set_scale_calibration"):
                 cw.set_scale_calibration(
                     self.state.scale_factor,
@@ -4073,23 +4394,231 @@ class ViewerController:
                     self.state.scale_calibrated,
                 )
 
-            if restored.image_dir and restored.image_dir.is_dir():
-                self.image_svc.on_load_directory(str(restored.image_dir))
+            target_active_samples = [
+                str(s)
+                for s in (getattr(restored, "active_canvas_samples", []) or [])
+                if str(s).strip()
+            ]
+            target_current_sample = getattr(restored, "current_sample_name", None)
+            restored_mask_dir = getattr(restored, "saved_masks_dir", None)
+            restored_ann_path = getattr(restored, "annotation_path", None)
+            samples_to_load: List[str] = []
+
+            if restored.image_dir and Path(restored.image_dir).is_dir():
+                img_dir_path = Path(restored.image_dir)
+                if hasattr(self, "_on_directory_loaded_artifact_qc"):
+                    self._on_directory_loaded_artifact_qc(str(img_dir_path))
+                sources = discover_sample_sources(img_dir_path)
+                self.state.image_dir = img_dir_path
+                self.state.sample_sources = sources
+                sample_names = sorted(sources.keys())
+
+                if sample_names:
+                    if not self.state.markers:
+                        meta = probe_panel_metadata(
+                            sources[sample_names[0]], directory=img_dir_path
+                        )
+                        probed = list(meta.get("channel_names") or [])
+                        if probed:
+                            self.state.markers = deduplicate_marker_names(probed)
+                        else:
+                            n_ch = int(meta.get("num_channels") or 1)
+                            self.state.markers = [f"Ch_{i + 1}" for i in range(n_ch)]
+                    self.state.file_map = standardize_directory_samples(
+                        sources, None, self.state.markers
+                    )
+                    self.state._directory_loaded_once = True
+
+                    if cw is not None:
+                        if hasattr(cw, "lbl_dir_path"):
+                            cw.lbl_dir_path.setText(str(img_dir_path))
+                        if hasattr(cw, "update_sample_list"):
+                            cw.update_sample_list(sample_names)
+                    if comp is not None and hasattr(comp, "update_sample_list"):
+                        comp.update_sample_list(sample_names)
+                    if sp is not None and self.state.markers:
+                        if hasattr(sp, "update_channel_dropdowns"):
+                            sp.update_channel_dropdowns(self.state.markers)
+
+                    valid_active = [
+                        s for s in target_active_samples if s in self.state.file_map
+                    ]
+                    if valid_active:
+                        samples_to_load = valid_active
+                    elif (
+                        target_current_sample
+                        and target_current_sample in self.state.file_map
+                    ):
+                        samples_to_load = [target_current_sample]
+                    else:
+                        samples_to_load = [sample_names[0]]
+
+                    if sp is not None and hasattr(sp, "sync_sample_scope"):
+                        sp.sync_sample_scope(
+                            sample_names,
+                            active_samples=(
+                                samples_to_load
+                                if len(samples_to_load) > 1
+                                else samples_to_load[:1]
+                            ),
+                        )
+
+                    if (
+                        restored_mask_dir is not None
+                        and Path(restored_mask_dir).is_dir()
+                        and hasattr(self, "_on_load_saved_masks_requested")
+                    ):
+                        self._on_load_saved_masks_requested(Path(restored_mask_dir))
+                    else:
+                        mask_root, discovered_masks = _discover_masks_safe(
+                            img_dir_path, sample_names=sample_names
+                        )
+                        if hasattr(self.state, "saved_masks_dir"):
+                            self.state.saved_masks_dir = mask_root
+                        if hasattr(self.state, "saved_mask_index"):
+                            self.state.saved_mask_index.clear()
+                            self.state.saved_mask_index.update(discovered_masks)
+                        if dp is not None and hasattr(dp, "update_available_samples"):
+                            qc_s = sorted(discovered_masks.keys())
+                            dp.update_available_samples(
+                                qc_s, active_sample=qc_s[0] if qc_s else None
+                            )
+                        fp = getattr(self, "feature_panel", None)
+                        if fp is not None and hasattr(fp, "update_mask_sources"):
+                            saved_methods = []
+                            seen_m: set[str] = set()
+                            for p_map in discovered_masks.values():
+                                for p_name in p_map.keys():
+                                    if p_name and p_name not in seen_m:
+                                        seen_m.add(p_name)
+                                        saved_methods.append(p_name)
+                            if saved_methods:
+                                fp.update_mask_sources(saved_methods)
+                else:
+                    self.state.file_map = {}
+            elif (
+                restored_mask_dir is not None
+                and Path(restored_mask_dir).is_dir()
+                and hasattr(self, "_on_load_saved_masks_requested")
+            ):
+                self._on_load_saved_masks_requested(Path(restored_mask_dir))
+
+            has_ann_file = (
+                restored_ann_path is not None
+                and Path(restored_ann_path).is_file()
+                and hasattr(self, "annotation_svc")
+            )
+
+            if len(samples_to_load) > 1 and hasattr(self, "multi_sample_svc"):
+                if hasattr(self, "viewer") and self.viewer is not None:
+                    self.viewer.layers.clear()
+                if lw is not None and hasattr(lw, "clear"):
+                    lw.clear()
+                if hasattr(self, "added_legend_entries"):
+                    self.added_legend_entries.clear()
+                if hasattr(self.multi_sample_svc, "_added_master_legends"):
+                    self.multi_sample_svc._added_master_legends.clear()
+                self.state.sample_layers_map.clear()
+                self.state.reset_sample_state()
+                self.state.active_canvas_samples = list(samples_to_load)
+                self.state.persistent_settings = copy.deepcopy(saved_persistent)
+
+                if comp is not None and hasattr(comp, "list_samples"):
+                    target_set = set(samples_to_load)
+                    comp.list_samples.blockSignals(True)
+                    for idx in range(comp.list_samples.count()):
+                        item = comp.list_samples.item(idx)
+                        item.setCheckState(
+                            Qt.Checked if item.text() in target_set else Qt.Unchecked
+                        )
+                    comp.list_samples.blockSignals(False)
+
+                if has_ann_file:
+                    self.annotation_svc.load_annotation_file(
+                        str(restored_ann_path), show_dialog=False
+                    )
+                    self._apply_restored_phenotype_col(
+                        restored_pheno_col, refresh_canvas=False
+                    )
+                self.multi_sample_svc.add_samples_to_canvas(samples_to_load)
+            elif len(samples_to_load) == 1 and hasattr(self, "image_svc"):
+                single_s = samples_to_load[0]
+                if hasattr(self, "viewer") and self.viewer is not None:
+                    self.viewer.layers.clear()
+                if lw is not None and hasattr(lw, "clear"):
+                    lw.clear()
+                if hasattr(self, "added_legend_entries"):
+                    self.added_legend_entries.clear()
+                if hasattr(self, "multi_sample_svc") and hasattr(
+                    self.multi_sample_svc, "_added_master_legends"
+                ):
+                    self.multi_sample_svc._added_master_legends.clear()
+                self.state.sample_layers_map.clear()
+                self.state.reset_sample_state()
+                self.state.current_sample_name = single_s
+                self.state.active_canvas_samples = [single_s]
+
+                if cw is not None and hasattr(cw, "combo_sample"):
+                    idx = cw.combo_sample.findText(single_s)
+                    if idx >= 0:
+                        cw.combo_sample.blockSignals(True)
+                        cw.combo_sample.setCurrentIndex(idx)
+                        cw.combo_sample.blockSignals(False)
+
+                res = load_multichannel_tiff(self.state.file_map[single_s])
+                self.image_svc._on_image_loaded(res, single_s)
+                if hasattr(self, "_sync_segmentation_sources"):
+                    self._sync_segmentation_sources()
+
+                if has_ann_file:
+                    self.annotation_svc.load_annotation_file(
+                        str(restored_ann_path), show_dialog=False
+                    )
+                    self._apply_restored_phenotype_col(
+                        restored_pheno_col, refresh_canvas=True
+                    )
+                elif restored_pheno_col:
+                    has_df = getattr(self.state, "master_df", None) is not None
+                    self._apply_restored_phenotype_col(
+                        restored_pheno_col, refresh_canvas=has_df
+                    )
+
+                self.state.persistent_settings.update(copy.deepcopy(saved_persistent))
+                self._apply_persistent_settings_to_layers(saved_persistent)
+                if lw is not None and hasattr(lw, "set_channel_groups"):
+                    lw.set_channel_groups(self.state.channel_groups, emit=False)
+            else:
+                if has_ann_file:
+                    self.annotation_svc.load_annotation_file(
+                        str(restored_ann_path), show_dialog=False
+                    )
+                    self._apply_restored_phenotype_col(
+                        restored_pheno_col, refresh_canvas=True
+                    )
+                elif restored_pheno_col:
+                    self._apply_restored_phenotype_col(
+                        restored_pheno_col, refresh_canvas=False
+                    )
+                self._apply_persistent_settings_to_layers(saved_persistent)
 
             if hasattr(self, "_sync_iris_welcome_overlay"):
                 self._sync_iris_welcome_overlay()
 
-            QMessageBox.information(
-                self.control_widget,
-                "Session Loaded",
-                f"Session restored from:\n{filepath}",
-            )
+            if interactive:
+                QMessageBox.information(
+                    self.control_widget,
+                    "Session Loaded",
+                    f"Session restored from:\n{filepath}",
+                )
         except Exception as exc:
-            QMessageBox.critical(
-                self.control_widget,
-                "Error",
-                f"Failed to load session:\n{exc}",
-            )
+            if interactive:
+                QMessageBox.critical(
+                    self.control_widget,
+                    "Error",
+                    f"Failed to load session:\n{exc}",
+                )
+            else:
+                log_error("IRIS-Viewer", "Session", f"Failed to load session: {exc}")
 
     # Artifact QC & Region Exclusion
 

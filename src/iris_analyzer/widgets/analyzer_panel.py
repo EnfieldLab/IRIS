@@ -171,6 +171,9 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.neighborhoods_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.addWidget(self.neighborhoods_widget)
 
+        self.density_widget.roisChanged.connect(self._on_density_rois_changed)
+        self.neighborhoods_widget.analysisCompleted.connect(self._on_neighborhoods_completed)
+
         main_layout.addWidget(self.stack, 1)
         self._update_nav_styles(0)
 
@@ -179,8 +182,22 @@ class IrisAnalyzerPanelWidget(QWidget):
             return
         self.stack.setCurrentIndex(idx)
         self._update_nav_styles(idx)
-        if idx == 1 and hasattr(self.proportion_widget, "sync_rois_from_context"):
-            self.proportion_widget.sync_rois_from_context()
+        if idx == 0:
+            if hasattr(self.density_widget, "_populate_canvas_celltype_combo"):
+                self.density_widget._populate_canvas_celltype_combo()
+            if hasattr(self.density_widget, "_update_roi_status_label"):
+                self.density_widget._update_roi_status_label()
+        elif idx == 1:
+            if hasattr(self.proportion_widget, "sync_rois_from_context"):
+                self.proportion_widget.sync_rois_from_context()
+            if hasattr(self.proportion_widget, "_sync_canvas_overlay_visibility"):
+                self.proportion_widget._sync_canvas_overlay_visibility()
+        elif idx == 2:
+            if hasattr(self.interactions_widget, "_sync_overlay_controls"):
+                self.interactions_widget._sync_overlay_controls()
+        elif idx == 3:
+            if hasattr(self.neighborhoods_widget, "_refresh_phenotype_colors"):
+                self.neighborhoods_widget._refresh_phenotype_colors()
         self.subPanelChanged.emit(idx)
 
     def switch_tab(self, idx: int) -> None:
@@ -302,14 +319,66 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
-        for child in (
-            getattr(self, "density_widget", None),
-            getattr(self, "interactions_widget", None),
-            getattr(self, "neighborhoods_widget", None),
-        ):
+        for child in self._child_widgets():
             if child is not None and hasattr(child, "set_scale_calibration"):
                 child.set_scale_calibration(sf, is_cal)
 
+        self._update_summary_header()
+
+    def _on_density_rois_changed(self, _rois: list) -> None:
+        if hasattr(self.proportion_widget, "sync_rois_from_context"):
+            self.proportion_widget.sync_rois_from_context()
+
+    @staticmethod
+    def _merge_neighborhood_columns(
+        target_df: Optional[pd.DataFrame],
+        updated_df: Optional[pd.DataFrame],
+        new_cols: Sequence[str],
+    ) -> Optional[pd.DataFrame]:
+        if target_df is None or updated_df is None or target_df.empty or updated_df.empty or not new_cols:
+            return target_df
+        out = target_df.copy()
+        if len(out) == len(updated_df) and out.index.equals(updated_df.index):
+            for col in new_cols:
+                out[col] = updated_df[col].to_numpy()
+            return out
+        if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
+            for col in new_cols:
+                if col not in out.columns:
+                    out[col] = pd.NA
+                out.loc[updated_df.index, col] = updated_df[col].to_numpy()
+            return out
+        s_col = find_sample_column(updated_df)
+        if s_col and s_col in out.columns and s_col in updated_df.columns:
+            for sname in updated_df[s_col].astype(str).unique():
+                sub_new = updated_df[updated_df[s_col].astype(str) == str(sname)]
+                mask = out[s_col].astype(str) == str(sname)
+                if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
+                    for col in new_cols:
+                        if col not in out.columns:
+                            out[col] = pd.NA
+                        out.loc[mask, col] = sub_new[col].to_numpy()
+        return out
+
+    def _on_neighborhoods_completed(self, result: Any) -> None:
+        updated_df = getattr(result, "updated_df", None)
+        if updated_df is None or not isinstance(updated_df, pd.DataFrame) or updated_df.empty:
+            return
+        new_cols = [
+            c
+            for c in updated_df.columns
+            if c in ("Cellular_Neighborhood", "Cellular_Neighborhood_ID")
+            or c.startswith("SpatialLDA_")
+            or (c.startswith("Topic_") and c.endswith("_Prob"))
+        ]
+        if not new_cols:
+            return
+        self._full_df = self._merge_neighborhood_columns(self._full_df, updated_df, new_cols)
+        self._scoped_df = self._merge_neighborhood_columns(self._scoped_df, updated_df, new_cols)
+        self.df = self._scoped_df
+        for child in (self.density_widget, self.proportion_widget, self.interactions_widget):
+            if getattr(child, "df", None) is not None and not child.df.empty:
+                child.df = self._merge_neighborhood_columns(child.df, updated_df, new_cols)
         self._update_summary_header()
 
     def set_data(

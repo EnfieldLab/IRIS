@@ -103,7 +103,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         """
         super().__init__(parent)
         self.setWindowTitle("Phenotyping Diagnostics")
-        self.resize(1180, 780)
+        self.resize(1320, 840)
         self.setMinimumSize(860, 560)
         configure_independent_window(self)
 
