@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -78,6 +79,8 @@ _NUCLEAR_PREFIXES = (
 _CHANNEL_SHEET_COL_ALIASES = ("channels", "channel", "index")
 _MARKER_SHEET_COL_ALIASES = ("markers", "marker", "name", "label")
 _BIGTIFF_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024
+_SUBSET_STEM_RE = re.compile(r"(_subset)+$", re.IGNORECASE)
+_SUBSET_FILENAME_RE = re.compile(r"(_subset)+_image\.(?:ome\.|qp)?tiff?$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -464,6 +467,178 @@ def discover_sample_sources(directory: Path) -> Dict[str, SampleImageSource]:
 def discover_image_files(directory: Path) -> Dict[str, Path]:
     """Discover multiplexed image TIFFs in *directory*, prioritizing ``*_image.*``."""
     return {k: v.primary_path for k, v in discover_sample_sources(directory).items()}
+
+
+def strip_subset_suffix(sample_name: str) -> str:
+    """Strip any trailing ``_subset`` tokens (case-insensitive) from *sample_name*."""
+    return _SUBSET_STEM_RE.sub("", str(sample_name or "").strip())
+
+
+def is_standardized_image_path(filepath: Union[Path, str]) -> bool:
+    """Return True when *filepath* ends with a standardized ``*_image.*`` suffix."""
+    lower = Path(filepath).name.lower()
+    return any(lower.endswith(sfx) for sfx in _IMAGE_SUFFIXES)
+
+
+def is_subset_sample_source(
+    sample_name: str,
+    src: Optional[SampleImageSource] = None,
+) -> bool:
+    """Return True when *sample_name* or its primary file represents a ``*_subset`` artifact."""
+    if _SUBSET_STEM_RE.search(str(sample_name or "")):
+        return True
+    if src is not None and getattr(src, "primary_path", None) is not None:
+        return bool(_SUBSET_FILENAME_RE.search(Path(src.primary_path).name))
+    return False
+
+
+def select_reference_sample_name(
+    sources: Dict[str, SampleImageSource],
+) -> Optional[str]:
+    """Return the first non-subset sample key in *sources*, or first key if none exist."""
+    if not sources:
+        return None
+    ordered = sorted(sources.keys())
+    for name in ordered:
+        if not is_subset_sample_source(name, sources[name]):
+            return name
+    return ordered[0]
+
+
+def _source_display_name(sample_name: str, src: SampleImageSource) -> str:
+    """Return researcher-readable filename (or folder name) for *src*."""
+    if not getattr(src, "is_standardized", False) and getattr(src, "channel_paths", None):
+        return str(sample_name)
+    primary = getattr(src, "primary_path", None)
+    return Path(primary).name if primary is not None else str(sample_name)
+
+
+def validate_directory_sample_sources(
+    sources: Dict[str, SampleImageSource],
+    selected_indices: Optional[Sequence[int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate that discovered directory sources share a consistent panel without subset conflicts."""
+    if not sources:
+        return None
+
+    ordered_names = sorted(sources.keys())
+    counts: Dict[str, int] = {
+        name: int(probe_channel_count(sources[name])) for name in ordered_names
+    }
+    subset_names = [
+        name for name in ordered_names if is_subset_sample_source(name, sources[name])
+    ]
+    subset_set = set(subset_names)
+    non_subset_names = [name for name in ordered_names if name not in subset_set]
+    non_subset_set = set(non_subset_names)
+    non_subset_lower = {name.lower() for name in non_subset_names}
+
+    ref_pool = non_subset_names if non_subset_names else ordered_names
+    freq = Counter(counts[name] for name in ref_pool)
+    reference_channels = int(max(freq.keys(), key=lambda ch: (freq[ch], ch)))
+
+    sel_ints: Optional[List[int]] = None
+    if selected_indices is not None:
+        sel_ints = [int(i) for i in selected_indices]
+        if not sel_ints:
+            return {
+                "kind": "channel_mismatch",
+                "reference_channels": reference_channels,
+                "conflicting_files": [],
+                "message": "At least one channel index must be selected before loading.",
+            }
+
+    subset_conflicts: List[Tuple[str, int]] = []
+    channel_conflicts: List[Tuple[str, int]] = []
+
+    for name in ordered_names:
+        src = sources[name]
+        ch_count = counts[name]
+        is_sub = name in subset_set
+        disp = _source_display_name(name, src)
+        out_of_range = bool(
+            sel_ints is not None and any(idx < 0 or idx >= ch_count for idx in sel_ints)
+        )
+
+        if is_sub:
+            base_name = strip_subset_suffix(name)
+            has_base = bool(base_name) and (
+                base_name in non_subset_set or base_name.lower() in non_subset_lower
+            )
+            differs_from_non_subset = (
+                bool(non_subset_names) and ch_count != reference_channels
+            )
+            if has_base or differs_from_non_subset or out_of_range:
+                subset_conflicts.append((disp, ch_count))
+                continue
+
+        if ch_count != reference_channels or out_of_range:
+            channel_conflicts.append((disp, ch_count))
+
+    if not subset_conflicts and not channel_conflicts:
+        return None
+
+    kind = "subset_conflict" if subset_conflicts else "channel_mismatch"
+    conflicting_files = subset_conflicts + channel_conflicts
+    file_lines = "\n".join(
+        f"  - {fname} ({n_ch} channel{'s' if n_ch != 1 else ''})"
+        for fname, n_ch in conflicting_files
+    )
+
+    if kind == "subset_conflict":
+        bad_indices = (
+            [
+                idx
+                for idx in sel_ints
+                if idx < 0 or any(idx >= n for _, n in conflicting_files)
+            ]
+            if sel_ints is not None
+            else []
+        )
+        if bad_indices:
+            bad_desc = ", ".join(str(idx) for idx in bad_indices)
+            message = (
+                f"Selected channel index ({bad_desc}) is incompatible with the listed "
+                f"subset image file(s) (reference panel: {reference_channels} channels):\n"
+                f"{file_lines}\n\n"
+                "Please remove the listed *_subset_image.tiff file(s) or move them into a "
+                "separate subset folder so all tissues in this folder share a consistent marker panel."
+            )
+        else:
+            message = (
+                f"Detected subset image file(s) conflicting with the {reference_channels}-channel "
+                f"folder panel:\n{file_lines}\n\n"
+                "Please remove the listed *_subset_image.tiff file(s) or move them into a "
+                "separate subset folder so all tissues in this folder share a consistent marker panel."
+            )
+    else:
+        has_oob = bool(
+            sel_ints is not None
+            and any(idx < 0 or idx >= n for _, n in conflicting_files for idx in sel_ints)
+        )
+        if has_oob and len(set(counts.values())) == 1:
+            bad_indices = [idx for idx in sel_ints if idx < 0 or idx >= reference_channels]
+            bad_desc = ", ".join(str(idx) for idx in bad_indices)
+            message = (
+                f"Selected channel index ({bad_desc}) is out of range for the "
+                f"{reference_channels}-channel images in this folder:\n{file_lines}\n\n"
+                "Please choose channel indices within the available channel count so all "
+                "tissues share a consistent marker panel."
+            )
+        else:
+            message = (
+                f"Detected inconsistent channel counts across tissues in this folder "
+                f"(reference panel: {reference_channels} channels):\n{file_lines}\n\n"
+                "Please remove or move the mismatched file(s) into a separate folder so all "
+                "tissues in this folder share a consistent marker panel."
+            )
+
+    return {
+        "kind": kind,
+        "reference_channels": reference_channels,
+        "conflicting_files": conflicting_files,
+        "message": message,
+    }
 
 
 def _open_tiff_zarr_array(filepath: Path, series_idx: int) -> Any:
@@ -992,14 +1167,17 @@ def write_standardized_image_tiff(
     target = Path(out_path)
     protected_inputs = _collect_source_input_paths(source)
     if target.resolve() in protected_inputs:
-        base_stem = (
+        raw_stem = (
             source.sample_name
             if isinstance(source, SampleImageSource)
             else _strip_image_suffix(target.name)
         )
+        base_stem = strip_subset_suffix(raw_stem) or raw_stem
         target = target.with_name(f"{base_stem}_subset_image.tiff")
+        copy_idx = 2
         while target.resolve() in protected_inputs:
-            target = target.with_name(f"{target.stem}_copy.tiff")
+            target = target.with_name(f"{base_stem}_subset_{copy_idx}_image.tiff")
+            copy_idx += 1
 
     lazy_arr, total_ch = load_multichannel_tiff(source)
     if selected_indices is None:

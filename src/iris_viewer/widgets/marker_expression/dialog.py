@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Set
+from typing import Any, Callable, List, Optional, Sequence, Set
 
 import matplotlib.gridspec as gridspec
 import matplotlib.patches as patches
@@ -11,12 +11,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    NavigationToolbar = None
-
 from matplotlib.figure import Figure
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -42,6 +36,7 @@ from qtpy.QtWidgets import (
 
 from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
+from iris_common.widgets.publication_studio import create_safe_navigation_toolbar
 from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
@@ -306,15 +301,8 @@ class MarkerExpressionDialog(QDialog):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        if NavigationToolbar is not None:
-            self.toolbar = NavigationToolbar(self.canvas, self)
-            self.toolbar.setStyleSheet(
-                "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
-                "spacing: 4px; padding: 2px; } "
-                "QToolButton { background-color: transparent; border: 1px solid transparent; "
-                "border-radius: 3px; padding: 3px; } "
-                "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
-            )
+        self.toolbar = create_safe_navigation_toolbar(self.canvas, self)
+        if self.toolbar is not None:
             cc_layout.addWidget(self.toolbar)
 
         cc_layout.addWidget(self.canvas, 1)
@@ -1761,7 +1749,9 @@ class MarkerExpressionDialog(QDialog):
             grid_mode="None",
         )
 
-        def _plot_heatmap(fig: Figure, style_cfg: PlotStyleConfig) -> None:
+        fallback_rot = int(self.spin_angle.value())
+
+        def _plot_heatmap(fig: Figure, style_cfg: PlotStyleConfig) -> List[Any]:
             import math
 
             preset = THEME_PRESETS.get(style_cfg.theme, THEME_PRESETS["IRIS Dark"])
@@ -1802,7 +1792,12 @@ class MarkerExpressionDialog(QDialog):
             max_col_len = max((len(c) for c in safe_cols), default=8)
             char_w_pts = fs * 0.58
             left_margin = float(np.clip((max_row_len + 3.0) * (char_w_pts / 72.0) / fig_w, 0.16, 0.44))
-            rad = math.radians(max(15, int(style_cfg.tick_rotation)))
+            rot_deg = (
+                int(style_cfg.tick_rotation)
+                if style_cfg.tick_rotation is not None
+                else fallback_rot
+            )
+            rad = math.radians(max(15, rot_deg))
             bottom_margin = float(
                 np.clip((max_col_len * math.sin(rad) + 2.5) * (char_w_pts / 72.0) / fig_h, 0.14, 0.36)
             )
@@ -1886,7 +1881,7 @@ class MarkerExpressionDialog(QDialog):
             ax.set_yticks(np.arange(n_rows))
             ax.set_xticklabels(
                 safe_cols,
-                rotation=int(style_cfg.tick_rotation),
+                rotation=rot_deg,
                 ha="right",
                 fontsize=fs,
                 fontfamily=style_cfg.font_family,
@@ -1951,6 +1946,7 @@ class MarkerExpressionDialog(QDialog):
                 fontweight="bold" if style_cfg.bold_labels else "normal",
                 fontfamily=style_cfg.font_family,
             )
+            return [ax]
 
         if self.pub_studio_dialog is not None:
             self.pub_studio_dialog.close()

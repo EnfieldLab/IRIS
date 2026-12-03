@@ -22,7 +22,10 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.annotation_service import AnnotationService
 from iris_viewer.app.services.color_service import ColorService
-from iris_viewer.app.services.image_service import compute_channel_contrast_limits
+from iris_viewer.app.services.image_service import (
+    _show_source_conflict_warning,
+    compute_channel_contrast_limits,
+)
 from iris_viewer.core.layers import (
     bind_napari_layer_property_sync,
     get_layer_base_name,
@@ -38,7 +41,13 @@ from iris_viewer.engine.artifact_qc import (
 from iris_viewer.engine.geometry import ensure_spatial_coordinates
 from iris_viewer.engine.pipeline import _has_positive_labels
 from iris_viewer.io.data_adapter import _NULL_STRINGS, IrisPhenotypeMapper
-from iris_viewer.io.loaders import load_existing_mask, load_multichannel_tiff
+from iris_viewer.io.loaders import (
+    SampleImageSource,
+    is_standardized_image_path,
+    load_existing_mask,
+    load_multichannel_tiff,
+    validate_directory_sample_sources,
+)
 from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
 
 try:
@@ -753,8 +762,46 @@ class MultiSampleService:
                 ctx.comparison_widget.set_loading_done()
             return
 
+        transitioning_from_single = (
+            ctx.state.raw_image is not None and not ctx.state.multi_sample_images
+        )
+        if transitioning_from_single:
+            pending_names = list(sample_names)
+            names_to_check = list(sample_names)
+        else:
+            # Skip samples that are already loaded on canvas
+            pending_names = [sn for sn in sample_names if sn not in ctx.state.sample_layers_map]
+            if not pending_names:
+                if hasattr(ctx, "comparison_widget"):
+                    ctx.comparison_widget.set_loading_done()
+                return
+            names_to_check = list(ctx.state.sample_layers_map.keys()) + pending_names
+
+        file_map_snap = dict(getattr(ctx.state, "file_map", {}) or {})
+        sources_snap = getattr(ctx.state, "sample_sources", None) or {}
+        sources_to_check: Dict[str, SampleImageSource] = {}
+        for sn in names_to_check:
+            if sn in sources_snap:
+                sources_to_check[sn] = sources_snap[sn]
+            elif sn in file_map_snap and file_map_snap[sn] is not None:
+                p = Path(file_map_snap[sn])
+                if p.is_file():
+                    sources_to_check[sn] = SampleImageSource(
+                        sample_name=sn,
+                        primary_path=p,
+                        output_dir=p.parent,
+                        is_standardized=is_standardized_image_path(p),
+                    )
+        if sources_to_check:
+            conflict = validate_directory_sample_sources(sources_to_check)
+            if conflict is not None:
+                if hasattr(ctx, "comparison_widget"):
+                    ctx.comparison_widget.set_loading_done()
+                _show_source_conflict_warning(ctx, conflict)
+                return
+
         # Transition cleanly from Single-Sample browse mode into Multi-Sample TMA mode
-        if ctx.state.raw_image is not None and not ctx.state.multi_sample_images:
+        if transitioning_from_single:
             ctx.viewer.layers.clear()
             ctx.legend_widget.clear()
             if hasattr(ctx, "added_legend_entries"):
@@ -771,17 +818,11 @@ class MultiSampleService:
             ctx.state.current_mask = None
             ctx.state.cytoplasm_mask = None
 
-        # Skip samples that are already loaded on canvas
-        sample_names = [sn for sn in sample_names if sn not in ctx.state.sample_layers_map]
-        if not sample_names:
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
-            return
+        sample_names = pending_names
 
         scale_val = ctx.control_widget.spin_scale.value()
 
         # Snapshot everything the worker needs to avoid Qt calls in the thread
-        file_map_snap = dict(ctx.state.file_map)
         master_df_snap = ctx.state.master_df.copy() if ctx.state.master_df is not None else None
         markers_snap   = list(ctx.state.markers)
         ref_col = getattr(ctx.control_widget, "combo_ref", None)

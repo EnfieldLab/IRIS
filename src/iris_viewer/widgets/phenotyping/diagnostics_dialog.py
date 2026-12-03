@@ -36,6 +36,7 @@ from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
     PublicationPlotStudioDialog,
+    create_safe_navigation_toolbar,
 )
 from iris_common.widgets.theme import (
     BUTTON_PRIMARY,
@@ -57,12 +58,6 @@ from iris_common.widgets.theme import (
     configure_tab_widget,
 )
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    NavigationToolbar = None
-
 
 _SKIP_CAT_COLS = {
     "x",
@@ -179,8 +174,8 @@ class PhenotyperDiagnosticDialog(QDialog):
         fig.patch.set_facecolor(COLOR_WELL_BG)
         canvas = FigureCanvas(fig)
         canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        if NavigationToolbar is not None:
-            toolbar = NavigationToolbar(canvas, self)
+        toolbar = create_safe_navigation_toolbar(canvas, self)
+        if toolbar is not None:
             toolbar.setStyleSheet(
                 f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "
@@ -977,7 +972,11 @@ class PhenotyperDiagnosticDialog(QDialog):
                     xlabel=style_cfg.xlabel or "Marker",
                     ylabel=style_cfg.ylabel or group_col,
                     is_dark=bool(preset.get("is_dark", True)),
-                    tick_rotation=int(style_cfg.tick_rotation),
+                    tick_rotation=(
+                        int(style_cfg.tick_rotation)
+                        if style_cfg.tick_rotation is not None
+                        else 40
+                    ),
                 )
 
             plot_fn = _plot_nimbus
@@ -1044,7 +1043,11 @@ class PhenotyperDiagnosticDialog(QDialog):
                     ylabel=style_cfg.ylabel or col_a,
                     annot_matrix=annot,
                     is_dark=bool(preset.get("is_dark", True)),
-                    tick_rotation=int(style_cfg.tick_rotation),
+                    tick_rotation=(
+                        int(style_cfg.tick_rotation)
+                        if style_cfg.tick_rotation is not None
+                        else 35
+                    ),
                 )
 
             plot_fn = _plot_conc

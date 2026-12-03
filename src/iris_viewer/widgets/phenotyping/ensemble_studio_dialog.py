@@ -62,6 +62,7 @@ from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
     PublicationPlotStudioDialog,
+    create_safe_navigation_toolbar,
 )
 from iris_common.widgets.theme import (
     BUTTON_CTA,
@@ -322,11 +323,6 @@ except ImportError:  # pragma: no cover
 
         return [*selected_nuc, *lineage]
 
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    NavigationToolbar = None
 
 _MODE_LABEL_TO_KEY: Dict[str, str] = {
     "Optuna Bayesian HPO": "optuna",
@@ -748,8 +744,8 @@ class HITLEnsembleStudioDialog(QDialog):
         fig.patch.set_facecolor(COLOR_WELL_BG)
         canvas = FigureCanvas(fig)
         canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        if NavigationToolbar is not None:
-            toolbar = NavigationToolbar(canvas, self)
+        toolbar = create_safe_navigation_toolbar(canvas, self)
+        if toolbar is not None:
             toolbar.setStyleSheet(
                 f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "

@@ -215,7 +215,7 @@ THEME_PRESETS: Dict[str, Dict[str, Any]] = {
         "despine_top": True,
         "despine_right": True,
         "spine_linewidth": 1.0,
-        "grid_mode": "Y-Axis",
+        "grid_mode": "None",
         "grid_linestyle": "--",
         "grid_alpha": 0.45,
         "font_family": "Arial",
@@ -272,7 +272,7 @@ THEME_PRESETS: Dict[str, Dict[str, Any]] = {
         "despine_top": True,
         "despine_right": True,
         "spine_linewidth": 0.75,
-        "grid_mode": "Both",
+        "grid_mode": "None",
         "grid_linestyle": "-",
         "grid_alpha": 0.7,
         "font_family": "DejaVu Sans",
@@ -303,12 +303,13 @@ class PlotStyleConfig:
     legend_title: str = ""
     custom_labels: Dict[str, str] = field(default_factory=dict)
     custom_colors: Dict[str, str] = field(default_factory=dict)
+    panel_labels: Dict[str, Dict[str, str]] = field(default_factory=dict)
     palette_name: str = "Okabe-Ito"
     cmap_name: str = "Auto"
     despine_top: bool = True
     despine_right: bool = True
     spine_linewidth: float = 1.0
-    grid_mode: GridModeType = "Y-Axis"
+    grid_mode: GridModeType = "None"
     grid_linestyle: str = "--"
     grid_alpha: float = 0.35
     width_mm: float = 183.0
@@ -359,6 +360,15 @@ class PlotStyleConfig:
                     kwargs[k] = None if rot < 0 else rot
             elif k in ("custom_labels", "custom_colors"):
                 kwargs[k] = dict(v) if isinstance(v, dict) else {}
+            elif k == "panel_labels":
+                if isinstance(v, dict):
+                    kwargs[k] = {
+                        str(pk): {str(lk): str(lv) for lk, lv in pv.items()}
+                        for pk, pv in v.items()
+                        if isinstance(pv, dict)
+                    }
+                else:
+                    kwargs[k] = {}
             else:
                 kwargs[k] = v
         return cls(**kwargs)
@@ -479,6 +489,108 @@ def _normalize_axes(
     if isinstance(ax, np.ndarray):
         return [a for a in ax.ravel() if isinstance(a, matplotlib.axes.Axes)]
     return [a for a in ax if isinstance(a, matplotlib.axes.Axes)]
+
+
+def _is_colorbar_axis(axis: Any) -> bool:
+    """Return True if *axis* is a Matplotlib colorbar axis rather than a plot panel."""
+    if axis is None:
+        return False
+    if getattr(axis, "_colorbar", None) is not None:
+        return True
+    if getattr(axis, "_colorbar_info", None) is not None:
+        return True
+    get_lbl = getattr(axis, "get_label", None)
+    if callable(get_lbl) and str(get_lbl() or "") == "<colorbar>":
+        return True
+    return False
+
+
+def _extract_figure_panel_defaults(
+    figure: Figure,
+    axes: Optional[Sequence[Any]] = None,
+) -> List[Dict[str, str]]:
+    """Capture default title, axis labels, and legend title for each non-colorbar plot axis."""
+    target_axes = _normalize_axes(figure, axes)
+    defaults: List[Dict[str, str]] = []
+    for axis in target_axes:
+        if _is_colorbar_axis(axis):
+            continue
+        title_txt = (
+            getattr(axis, "_iris_orig_title", "")
+            if getattr(axis, "_iris_studio_overrode_title", False)
+            else (axis.get_title() or axis.get_title(loc="left") or axis.get_title(loc="right"))
+        )
+        xlabel_txt = (
+            getattr(axis, "_iris_orig_xlabel", "")
+            if getattr(axis, "_iris_studio_overrode_xlabel", False)
+            else axis.get_xlabel()
+        )
+        ylabel_txt = (
+            getattr(axis, "_iris_orig_ylabel", "")
+            if getattr(axis, "_iris_studio_overrode_ylabel", False)
+            else axis.get_ylabel()
+        )
+        leg = axis.get_legend()
+        if getattr(axis, "_iris_studio_overrode_legend_title", False):
+            leg_title_txt = getattr(axis, "_iris_orig_legend_title", "")
+        elif leg is not None and leg.get_title() is not None:
+            leg_title_txt = leg.get_title().get_text()
+        else:
+            leg_title_txt = ""
+        defaults.append(
+            {
+                "title": str(title_txt or "").strip(),
+                "xlabel": str(xlabel_txt or "").strip(),
+                "ylabel": str(ylabel_txt or "").strip(),
+                "legend_title": str(leg_title_txt or "").strip(),
+            }
+        )
+    return defaults
+
+
+def _wrap_safe_cursor_data(artist: Any) -> None:
+    """Wrap artist.format_cursor_data once to guard against singular norm OverflowError."""
+    if artist is None or getattr(artist, "_iris_safe_cursor_wrapped", False):
+        return
+    orig_fn = getattr(artist, "format_cursor_data", None)
+    if not callable(orig_fn):
+        return
+
+    def _safe_format_cursor_data(data: Any) -> str:
+        try:
+            return str(orig_fn(data))
+        except (OverflowError, ValueError, ZeroDivisionError, FloatingPointError, TypeError):
+            try:
+                if np.ma.getmask(data):
+                    return "[]"
+            except Exception:
+                pass
+            try:
+                arr = np.asarray(data)
+                if arr.ndim == 0 or arr.size == 1:
+                    val = float(arr.item())
+                    if np.isfinite(val):
+                        return f"[{val:.3g}]"
+            except Exception:
+                pass
+            return "[]"
+
+    artist.format_cursor_data = _safe_format_cursor_data
+    setattr(artist, "_iris_safe_cursor_wrapped", True)
+
+
+def _apply_safe_tight_layout(figure: Figure) -> None:
+    """Run tight_layout reserving top space if a figure super-title is active."""
+    if not figure.axes or figure.get_constrained_layout():
+        return
+    try:
+        has_suptitle = bool(str(figure.get_suptitle() or "").strip())
+        if has_suptitle:
+            figure.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+        else:
+            figure.tight_layout()
+    except Exception:
+        pass
 
 
 class _CustomLabelFormatter(mticker.Formatter):
@@ -804,10 +916,54 @@ def _apply_heatmap_colormap(axis: matplotlib.axes.Axes, config: PlotStyleConfig)
             _apply_pathcollection_cmap(coll, cmap_obj)
 
 
+def _apply_text_override(
+    axis: matplotlib.axes.Axes,
+    current_text: str,
+    override_text: str,
+    orig_attr: str,
+    flag_attr: str,
+    setter: Callable[[str], Any],
+) -> None:
+    """Apply a reversible text override onto a Matplotlib axis text slot."""
+    clean_override = str(override_text or "").strip()
+    if clean_override:
+        if not getattr(axis, flag_attr, False):
+            setattr(axis, orig_attr, str(current_text or ""))
+            setattr(axis, flag_attr, True)
+        setter(clean_override)
+    elif getattr(axis, flag_attr, False):
+        setter(str(getattr(axis, orig_attr, "") or ""))
+        setattr(axis, flag_attr, False)
+
+
+def _apply_colorbar_axis_style(
+    axis: matplotlib.axes.Axes,
+    config: PlotStyleConfig,
+    preset: Dict[str, Any],
+) -> None:
+    """Style colorbar ticks, label, and spines cleanly without touching plot labels or grids."""
+    effective_font, _ = _resolve_font_chain(config.font_family)
+    axis.tick_params(
+        colors=preset["tick_color"],
+        labelsize=float(config.tick_size),
+    )
+    for lbl in axis.get_xticklabels() + axis.get_yticklabels():
+        lbl.set_fontfamily(effective_font)
+        lbl.set_fontsize(float(config.tick_size))
+        lbl.set_color(preset["tick_color"])
+    for text_artist in (axis.xaxis.label, axis.yaxis.label):
+        text_artist.set_fontfamily(effective_font)
+        text_artist.set_fontsize(float(config.label_size))
+        text_artist.set_color(preset["text_color"])
+    for spine in axis.spines.values():
+        spine.set_color(preset["spine_color"])
+
+
 def _apply_axis_style(
     axis: matplotlib.axes.Axes,
     config: PlotStyleConfig,
     preset: Dict[str, Any],
+    label_overrides: Optional[Dict[str, str]] = None,
 ) -> None:
     """Apply theme, typography, spines, grid, labels, and legend to one Axes."""
     effective_font, _ = _resolve_font_chain(config.font_family)
@@ -862,47 +1018,55 @@ def _apply_axis_style(
     title_weight = "bold" if config.bold_title else "normal"
     label_weight = "bold" if config.bold_labels else "normal"
 
-    if config.title:
-        axis.set_title(
-            config.title,
-            fontsize=float(config.title_size),
-            fontweight=title_weight,
-            fontfamily=effective_font,
-            color=preset["text_color"],
-        )
+    if label_overrides is None:
+        title_ovr = config.title
+        xlabel_ovr = config.xlabel
+        ylabel_ovr = config.ylabel
+        legend_title_ovr = config.legend_title
     else:
-        axis.title.set_fontsize(float(config.title_size))
-        axis.title.set_fontweight(title_weight)
-        axis.title.set_fontfamily(effective_font)
-        axis.title.set_color(preset["text_color"])
+        title_ovr = str(label_overrides.get("title", "") or "")
+        xlabel_ovr = str(label_overrides.get("xlabel", "") or "")
+        ylabel_ovr = str(label_overrides.get("ylabel", "") or "")
+        legend_title_ovr = str(label_overrides.get("legend_title", "") or "")
 
-    if config.xlabel:
-        axis.set_xlabel(
-            config.xlabel,
-            fontsize=float(config.label_size),
-            fontweight=label_weight,
-            fontfamily=effective_font,
-            color=preset["text_color"],
-        )
-    else:
-        axis.xaxis.label.set_fontsize(float(config.label_size))
-        axis.xaxis.label.set_fontweight(label_weight)
-        axis.xaxis.label.set_fontfamily(effective_font)
-        axis.xaxis.label.set_color(preset["text_color"])
+    _apply_text_override(
+        axis,
+        axis.get_title(),
+        title_ovr,
+        "_iris_orig_title",
+        "_iris_studio_overrode_title",
+        axis.set_title,
+    )
+    axis.title.set_fontsize(float(config.title_size))
+    axis.title.set_fontweight(title_weight)
+    axis.title.set_fontfamily(effective_font)
+    axis.title.set_color(preset["text_color"])
 
-    if config.ylabel:
-        axis.set_ylabel(
-            config.ylabel,
-            fontsize=float(config.label_size),
-            fontweight=label_weight,
-            fontfamily=effective_font,
-            color=preset["text_color"],
-        )
-    else:
-        axis.yaxis.label.set_fontsize(float(config.label_size))
-        axis.yaxis.label.set_fontweight(label_weight)
-        axis.yaxis.label.set_fontfamily(effective_font)
-        axis.yaxis.label.set_color(preset["text_color"])
+    _apply_text_override(
+        axis,
+        axis.get_xlabel(),
+        xlabel_ovr,
+        "_iris_orig_xlabel",
+        "_iris_studio_overrode_xlabel",
+        axis.set_xlabel,
+    )
+    axis.xaxis.label.set_fontsize(float(config.label_size))
+    axis.xaxis.label.set_fontweight(label_weight)
+    axis.xaxis.label.set_fontfamily(effective_font)
+    axis.xaxis.label.set_color(preset["text_color"])
+
+    _apply_text_override(
+        axis,
+        axis.get_ylabel(),
+        ylabel_ovr,
+        "_iris_orig_ylabel",
+        "_iris_studio_overrode_ylabel",
+        axis.set_ylabel,
+    )
+    axis.yaxis.label.set_fontsize(float(config.label_size))
+    axis.yaxis.label.set_fontweight(label_weight)
+    axis.yaxis.label.set_fontfamily(effective_font)
+    axis.yaxis.label.set_color(preset["text_color"])
 
     axis.set_axisbelow(True)
     axis.grid(False)
@@ -933,8 +1097,15 @@ def _apply_axis_style(
 
     leg = axis.get_legend()
     if leg is not None:
-        if config.legend_title:
-            leg.set_title(config.legend_title)
+        cur_leg_title = leg.get_title().get_text() if leg.get_title() is not None else ""
+        _apply_text_override(
+            axis,
+            cur_leg_title,
+            legend_title_ovr,
+            "_iris_orig_legend_title",
+            "_iris_studio_overrode_legend_title",
+            leg.set_title,
+        )
         leg_title = leg.get_title()
         if leg_title is not None:
             leg_title.set_fontsize(float(config.legend_size))
@@ -978,8 +1149,63 @@ def apply_plot_style(
     fig.patch.set_facecolor(preset["figure_facecolor"])
     fig.patch.set_alpha(0.0 if config.transparent else 1.0)
 
-    for axis in _normalize_axes(fig, ax):
-        _apply_axis_style(axis, config, preset)
+    target_axes = _normalize_axes(fig, ax)
+    all_axes = list(dict.fromkeys([*fig.axes, *target_axes]))
+    for any_axis in all_axes:
+        for artist in [*getattr(any_axis, "images", []), *getattr(any_axis, "collections", [])]:
+            _wrap_safe_cursor_data(artist)
+
+    panel_labels = getattr(config, "panel_labels", None) or {}
+    has_panel_labels = bool(panel_labels)
+    plot_idx = 0
+
+    for axis in target_axes:
+        if _is_colorbar_axis(axis):
+            _apply_colorbar_axis_style(axis, config, preset)
+            continue
+        overrides = panel_labels.get(str(plot_idx), {}) if has_panel_labels else None
+        if overrides is not None and not isinstance(overrides, dict):
+            overrides = {}
+        _apply_axis_style(axis, config, preset, label_overrides=overrides)
+        plot_idx += 1
+
+    effective_font, _ = _resolve_font_chain(config.font_family)
+    title_weight = "bold" if config.bold_title else "normal"
+    suptitle_ovr = ""
+    if has_panel_labels and isinstance(panel_labels.get("suptitle"), dict):
+        suptitle_ovr = str(panel_labels["suptitle"].get("title", "") or "").strip()
+
+    if suptitle_ovr:
+        if not getattr(fig, "_iris_studio_overrode_suptitle", False):
+            setattr(fig, "_iris_orig_suptitle", str(fig.get_suptitle() or ""))
+            setattr(fig, "_iris_studio_overrode_suptitle", True)
+        st = fig.suptitle(
+            suptitle_ovr,
+            fontsize=float(config.title_size),
+            fontweight=title_weight,
+            fontfamily=effective_font,
+            color=preset["text_color"],
+        )
+    else:
+        if getattr(fig, "_iris_studio_overrode_suptitle", False):
+            orig_st = str(getattr(fig, "_iris_orig_suptitle", "") or "")
+            if orig_st:
+                fig.suptitle(
+                    orig_st,
+                    fontsize=float(config.title_size),
+                    fontweight=title_weight,
+                    fontfamily=effective_font,
+                    color=preset["text_color"],
+                )
+            elif getattr(fig, "_suptitle", None) is not None:
+                fig._suptitle.set_text("")
+            setattr(fig, "_iris_studio_overrode_suptitle", False)
+        st = getattr(fig, "_suptitle", None)
+        if st is not None:
+            st.set_fontsize(float(config.title_size))
+            st.set_fontweight(title_weight)
+            st.set_fontfamily(effective_font)
+            st.set_color(preset["text_color"])
 
 
 def format_significance_label(
@@ -1306,11 +1532,7 @@ def export_publication_figure(
         figure.set_size_inches(target_w, target_h, forward=False)
         figure.set_dpi(int(cfg.dpi))
         with matplotlib.rc_context(rc_params):
-            if figure.axes and not figure.get_constrained_layout():
-                try:
-                    figure.tight_layout()
-                except Exception:
-                    pass
+            _apply_safe_tight_layout(figure)
             save_kwargs: Dict[str, Any] = {
                 "format": fmt,
                 "dpi": int(cfg.dpi),
@@ -1334,11 +1556,7 @@ def export_publication_figure(
     finally:
         figure.set_size_inches(orig_size[0], orig_size[1], forward=False)
         figure.set_dpi(orig_dpi)
-        if figure.axes and not figure.get_constrained_layout():
-            try:
-                figure.tight_layout()
-            except Exception:
-                pass
+        _apply_safe_tight_layout(figure)
 
     return out_path
 
@@ -1387,11 +1605,8 @@ def render_figure_to_png_bytes(
             figure.set_size_inches(w_in, h_in, forward=False)
         figure.set_dpi(target_dpi)
         with matplotlib.rc_context(rc_params):
-            if config is not None and figure.axes and not figure.get_constrained_layout():
-                try:
-                    figure.tight_layout()
-                except Exception:
-                    pass
+            if config is not None:
+                _apply_safe_tight_layout(figure)
             save_kwargs: Dict[str, Any] = {
                 "format": "png",
                 "dpi": target_dpi,
@@ -1405,11 +1620,8 @@ def render_figure_to_png_bytes(
     finally:
         figure.set_size_inches(orig_size[0], orig_size[1], forward=False)
         figure.set_dpi(orig_dpi)
-        if config is not None and figure.axes and not figure.get_constrained_layout():
-            try:
-                figure.tight_layout()
-            except Exception:
-                pass
+        if config is not None:
+            _apply_safe_tight_layout(figure)
 
     return buf.getvalue()
 
@@ -1694,6 +1906,9 @@ class PublicationStyleSidebar(QWidget):
         self._categories: List[str] = list(categories) if categories is not None else []
         self._default_colors: Dict[str, str] = {}
         self._category_rows: Dict[str, Dict[str, Any]] = {}
+        self._panel_defaults: List[Dict[str, str]] = []
+        self._panel_labels: Dict[str, Dict[str, str]] = {}
+        self._suptitle_default: str = ""
         self._updating: bool = False
 
         self.setStyleSheet(STUDIO_DARK_STYLESHEET)
@@ -1799,10 +2014,19 @@ class PublicationStyleSidebar(QWidget):
         form = QFormLayout()
         form.setSpacing(6)
 
-        self.edit_title = self._make_line_edit("Auto / plot default")
-        self.edit_xlabel = self._make_line_edit("Auto / plot default")
-        self.edit_ylabel = self._make_line_edit("Auto / plot default")
-        self.edit_legend_title = self._make_line_edit("Auto / plot default")
+        self._lbl_target_plot = QLabel("Target Plot:")
+        self.combo_target_plot = QComboBox()
+        self.combo_target_plot.currentIndexChanged.connect(self._on_target_plot_changed)
+        self._lbl_target_plot.setVisible(False)
+        self.combo_target_plot.setVisible(False)
+        form.addRow(self._lbl_target_plot, self.combo_target_plot)
+
+        self.edit_title = self._make_line_edit("Auto / plot default", self._on_label_edit_changed)
+        self.edit_xlabel = self._make_line_edit("Auto / plot default", self._on_label_edit_changed)
+        self.edit_ylabel = self._make_line_edit("Auto / plot default", self._on_label_edit_changed)
+        self.edit_legend_title = self._make_line_edit(
+            "Auto / plot default", self._on_label_edit_changed
+        )
 
         form.addRow("Title:", self.edit_title)
         form.addRow("X Label:", self.edit_xlabel)
@@ -1810,6 +2034,9 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("Legend Title:", self.edit_legend_title)
 
         card_layout.addLayout(form)
+        self.btn_reset_labels = QPushButton("Reset Labels")
+        self.btn_reset_labels.clicked.connect(self._reset_labels_overrides)
+        card_layout.addWidget(self.btn_reset_labels)
         self._form_container.addWidget(group)
 
     def _build_axes_group(self) -> None:
@@ -1946,11 +2173,178 @@ class PublicationStyleSidebar(QWidget):
         spin.valueChanged.connect(on_change or self._on_control_changed)
         return spin
 
-    def _make_line_edit(self, placeholder: str) -> QLineEdit:
+    def _make_line_edit(
+        self,
+        placeholder: str,
+        on_change: Optional[Callable[..., None]] = None,
+    ) -> QLineEdit:
         edit = QLineEdit()
         edit.setPlaceholderText(placeholder)
-        edit.textChanged.connect(self._on_control_changed)
+        edit.textChanged.connect(on_change or self._on_control_changed)
         return edit
+
+    def _current_target_plot_key(self) -> str:
+        if self.combo_target_plot.count() <= 0:
+            return "0"
+        data = self.combo_target_plot.currentData()
+        return str(data) if data is not None else "0"
+
+    def _sync_panel_labels_from_edits(self) -> None:
+        target_key = self._current_target_plot_key()
+        if target_key == "suptitle":
+            title_txt = self.edit_title.text().strip()
+            if title_txt:
+                self._panel_labels["suptitle"] = {"title": title_txt}
+            else:
+                self._panel_labels.pop("suptitle", None)
+            return
+
+        entry: Dict[str, str] = {}
+        for field_name, edit_w in (
+            ("title", self.edit_title),
+            ("xlabel", self.edit_xlabel),
+            ("ylabel", self.edit_ylabel),
+            ("legend_title", self.edit_legend_title),
+        ):
+            val = edit_w.text().strip()
+            if val:
+                entry[field_name] = val
+        if entry:
+            self._panel_labels[target_key] = entry
+        else:
+            self._panel_labels.pop(target_key, None)
+
+    def _sync_label_edits_for_target(self, *, preserve_focused: bool = True) -> None:
+        target_key = self._current_target_plot_key()
+        is_suptitle = target_key == "suptitle"
+        overrides = self._panel_labels.get(target_key, {})
+
+        if is_suptitle:
+            title_ph = self._suptitle_default or "Auto / plot default (super-title)"
+            xlabel_ph = "Not applicable to Figure Super-Title"
+            ylabel_ph = "Not applicable to Figure Super-Title"
+            legend_ph = "Not applicable to Figure Super-Title"
+            values = {
+                "title": overrides.get("title", ""),
+                "xlabel": "",
+                "ylabel": "",
+                "legend_title": "",
+            }
+        else:
+            idx = int(target_key) if target_key.isdigit() else 0
+            defaults = self._panel_defaults[idx] if 0 <= idx < len(self._panel_defaults) else {}
+            title_ph = defaults.get("title") or "Auto / plot default"
+            xlabel_ph = defaults.get("xlabel") or "Auto / plot default"
+            ylabel_ph = defaults.get("ylabel") or "Auto / plot default"
+            legend_ph = defaults.get("legend_title") or "Auto / plot default"
+            values = {
+                "title": overrides.get("title", ""),
+                "xlabel": overrides.get("xlabel", ""),
+                "ylabel": overrides.get("ylabel", ""),
+                "legend_title": overrides.get("legend_title", ""),
+            }
+
+        self.edit_title.setPlaceholderText(title_ph)
+        self.edit_xlabel.setPlaceholderText(xlabel_ph)
+        self.edit_ylabel.setPlaceholderText(ylabel_ph)
+        self.edit_legend_title.setPlaceholderText(legend_ph)
+
+        for field_name, edit_w in (
+            ("title", self.edit_title),
+            ("xlabel", self.edit_xlabel),
+            ("ylabel", self.edit_ylabel),
+            ("legend_title", self.edit_legend_title),
+        ):
+            new_val = values[field_name]
+            if edit_w.text() != new_val:
+                if not (preserve_focused and edit_w.hasFocus() and edit_w.text().strip() == new_val):
+                    edit_w.setText(new_val)
+
+        self.edit_xlabel.setEnabled(not is_suptitle)
+        self.edit_ylabel.setEnabled(not is_suptitle)
+        self.edit_legend_title.setEnabled(not is_suptitle)
+
+    def _on_target_plot_changed(self, _index: int) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self._sync_label_edits_for_target(preserve_focused=False)
+        finally:
+            self._updating = False
+
+    def _on_label_edit_changed(self, *_args: Any) -> None:
+        if self._updating:
+            return
+        self._sync_panel_labels_from_edits()
+        self._emit_style_changed()
+
+    def _reset_labels_overrides(self) -> None:
+        self._panel_labels.clear()
+        self._config.panel_labels.clear()
+        self._config.title = ""
+        self._config.xlabel = ""
+        self._config.ylabel = ""
+        self._config.legend_title = ""
+        self._updating = True
+        try:
+            self.edit_title.clear()
+            self.edit_xlabel.clear()
+            self.edit_ylabel.clear()
+            self.edit_legend_title.clear()
+        finally:
+            self._updating = False
+        self._emit_style_changed()
+
+    def set_plot_panel_context(
+        self,
+        panel_defaults: Sequence[Dict[str, str]],
+        panel_labels: Optional[Dict[str, Dict[str, str]]] = None,
+        *,
+        suptitle_default: str = "",
+    ) -> None:
+        """Update available subplots, default placeholders, and scoped label overrides silently."""
+        prev_key = self._current_target_plot_key()
+        self._panel_defaults = [dict(d) for d in panel_defaults]
+        self._suptitle_default = str(suptitle_default or "").strip()
+
+        if panel_labels is not None:
+            cleaned: Dict[str, Dict[str, str]] = {}
+            for pk, pv in panel_labels.items():
+                if not isinstance(pv, dict):
+                    continue
+                inner = {str(lk): str(lv) for lk, lv in pv.items() if str(lv or "").strip()}
+                if inner:
+                    cleaned[str(pk)] = inner
+            self._panel_labels = cleaned
+
+        self._config.panel_labels = copy.deepcopy(self._panel_labels)
+
+        self._updating = True
+        was_combo_blocked = self.combo_target_plot.blockSignals(True)
+        try:
+            self.combo_target_plot.clear()
+            is_multi = len(self._panel_defaults) >= 2
+            self._lbl_target_plot.setVisible(is_multi)
+            self.combo_target_plot.setVisible(is_multi)
+            if is_multi:
+                for idx, d in enumerate(self._panel_defaults):
+                    panel_title = str(d.get("title", "") or "").strip()
+                    item_txt = f"Panel {idx + 1}: {panel_title}" if panel_title else f"Panel {idx + 1}"
+                    self.combo_target_plot.addItem(item_txt, userData=str(idx))
+                self.combo_target_plot.addItem("Figure Super-Title", userData="suptitle")
+                prev_idx = self.combo_target_plot.findData(prev_key)
+                self.combo_target_plot.setCurrentIndex(prev_idx if prev_idx >= 0 else 0)
+            elif len(self._panel_defaults) == 1:
+                panel_title = str(self._panel_defaults[0].get("title", "") or "").strip()
+                item_txt = f"Panel 1: {panel_title}" if panel_title else "Panel 1"
+                self.combo_target_plot.addItem(item_txt, userData="0")
+                self.combo_target_plot.setCurrentIndex(0)
+
+            self._sync_label_edits_for_target(preserve_focused=True)
+        finally:
+            self.combo_target_plot.blockSignals(was_combo_blocked)
+            self._updating = False
 
     def _on_theme_selected(self, theme_name: str) -> None:
         if self._updating:
@@ -2012,11 +2406,31 @@ class PublicationStyleSidebar(QWidget):
 
     def get_config(self) -> PlotStyleConfig:
         """Read current UI control states into a new PlotStyleConfig instance."""
+        if not self._updating:
+            self._sync_panel_labels_from_edits()
+
         custom_labels: Dict[str, str] = {}
         for cat, row_info in self._category_rows.items():
             txt = row_info["line_edit"].text().strip()
             if txt and txt != cat:
                 custom_labels[cat] = txt
+
+        panel_labels_copy: Dict[str, Dict[str, str]] = {
+            str(pk): dict(pv)
+            for pk, pv in self._panel_labels.items()
+            if isinstance(pv, dict) and pv
+        }
+        if len(self._panel_defaults) >= 2:
+            top_title = ""
+            top_xlabel = ""
+            top_ylabel = ""
+            top_legend_title = ""
+        else:
+            p0 = panel_labels_copy.get("0", {})
+            top_title = str(p0.get("title", "") or "")
+            top_xlabel = str(p0.get("xlabel", "") or "")
+            top_ylabel = str(p0.get("ylabel", "") or "")
+            top_legend_title = str(p0.get("legend_title", "") or "")
 
         rot_raw = int(self.spin_tick_rotation.value())
         tick_rotation: Optional[int] = None if rot_raw < 0 else rot_raw
@@ -2031,12 +2445,13 @@ class PublicationStyleSidebar(QWidget):
             bold_title=self.chk_bold_title.isChecked(),
             bold_labels=self.chk_bold_labels.isChecked(),
             tick_rotation=tick_rotation,
-            title=self.edit_title.text().strip(),
-            xlabel=self.edit_xlabel.text().strip(),
-            ylabel=self.edit_ylabel.text().strip(),
-            legend_title=self.edit_legend_title.text().strip(),
+            title=top_title,
+            xlabel=top_xlabel,
+            ylabel=top_ylabel,
+            legend_title=top_legend_title,
             custom_labels=custom_labels,
             custom_colors=dict(self._config.custom_colors),
+            panel_labels=panel_labels_copy,
             palette_name=self.combo_palette.currentText(),
             cmap_name=self.combo_cmap.currentText(),
             despine_top=self.chk_despine_top.isChecked(),
@@ -2084,10 +2499,26 @@ class PublicationStyleSidebar(QWidget):
             self.spin_tick_rotation.setValue(
                 -1 if cfg.tick_rotation is None else int(cfg.tick_rotation)
             )
-            self.edit_title.setText(cfg.title)
-            self.edit_xlabel.setText(cfg.xlabel)
-            self.edit_ylabel.setText(cfg.ylabel)
-            self.edit_legend_title.setText(cfg.legend_title)
+            if cfg.panel_labels:
+                self._panel_labels = {
+                    str(pk): {str(lk): str(lv) for lk, lv in pv.items() if str(lv or "").strip()}
+                    for pk, pv in cfg.panel_labels.items()
+                    if isinstance(pv, dict)
+                }
+                self._panel_labels = {pk: pv for pk, pv in self._panel_labels.items() if pv}
+            else:
+                legacy_map = {
+                    k: str(v).strip()
+                    for k, v in (
+                        ("title", cfg.title),
+                        ("xlabel", cfg.xlabel),
+                        ("ylabel", cfg.ylabel),
+                        ("legend_title", cfg.legend_title),
+                    )
+                    if str(v or "").strip()
+                }
+                self._panel_labels = {"0": legacy_map} if legacy_map else {}
+            self._sync_label_edits_for_target(preserve_focused=False)
             self.chk_despine_top.setChecked(bool(cfg.despine_top))
             self.chk_despine_right.setChecked(bool(cfg.despine_right))
             self.spin_spine_width.setValue(float(cfg.spine_linewidth))
@@ -2245,11 +2676,39 @@ class PublicationStyleSidebar(QWidget):
         self._emit_style_changed()
 
 
-def _create_studio_toolbar(canvas: FigureCanvas, parent: QWidget) -> Optional[Any]:
-    """Create a Matplotlib NavigationToolbar with its native Save action hidden."""
-    if NavigationToolbar is None:
+if NavigationToolbar is not None:
+
+    class _SafeNavigationToolbar(NavigationToolbar):  # type: ignore[misc, valid-type]
+        """NavigationToolbar2QT subclass guarding cursor readout against OverflowError."""
+
+        def _mouse_event_to_message(self, event: Any) -> str:
+            try:
+                return str(super()._mouse_event_to_message(event) or "")
+            except (OverflowError, ValueError, ZeroDivisionError, FloatingPointError):
+                return ""
+
+        def mouse_move(self, event: Any) -> None:
+            try:
+                super().mouse_move(event)
+            except (OverflowError, ValueError, ZeroDivisionError, FloatingPointError):
+                try:
+                    self.set_message("")
+                except Exception:
+                    pass
+else:
+    _SafeNavigationToolbar = None  # type: ignore[assignment, misc]
+
+
+def create_safe_navigation_toolbar(
+    canvas: FigureCanvas,
+    parent: QWidget,
+    *,
+    hide_save: bool = False,
+) -> Optional[Any]:
+    """Create a dark-styled NavigationToolbar guarded against Matplotlib cursor OverflowError."""
+    if _SafeNavigationToolbar is None:
         return None
-    toolbar = NavigationToolbar(canvas, parent)
+    toolbar = _SafeNavigationToolbar(canvas, parent)
     toolbar.setStyleSheet(
         "QToolBar { background-color: #1f232b; border: 1px solid #3c4352; "
         "spacing: 4px; padding: 2px; } "
@@ -2257,15 +2716,21 @@ def _create_studio_toolbar(canvas: FigureCanvas, parent: QWidget) -> Optional[An
         "border-radius: 3px; padding: 3px; } "
         "QToolButton:hover { background-color: #3A6A9A; border: 1px solid #4B82B5; }"
     )
-    save_act = getattr(toolbar, "_actions", {}).get("save_figure")
-    if save_act is not None:
-        save_act.setVisible(False)
-    for act in toolbar.actions():
-        txt = act.text().strip().lower()
-        tip = act.toolTip().strip().lower()
-        if txt == "save" or "save the figure" in tip:
-            act.setVisible(False)
+    if hide_save:
+        save_act = getattr(toolbar, "_actions", {}).get("save_figure")
+        if save_act is not None:
+            save_act.setVisible(False)
+        for act in toolbar.actions():
+            txt = act.text().strip().lower()
+            tip = act.toolTip().strip().lower()
+            if txt == "save" or "save the figure" in tip:
+                act.setVisible(False)
     return toolbar
+
+
+def _create_studio_toolbar(canvas: FigureCanvas, parent: QWidget) -> Optional[Any]:
+    """Create a safe Matplotlib NavigationToolbar with its native Save action hidden."""
+    return create_safe_navigation_toolbar(canvas, parent, hide_save=True)
 
 
 class PublicationPlotStudioDialog(QDialog):
@@ -2418,25 +2883,66 @@ class PublicationPlotStudioDialog(QDialog):
             preset = THEME_PRESETS.get(canonical_theme, THEME_PRESETS["IRIS Dark"])
         _apply_axis_style(axis, config, preset)
 
+    def _effective_sidebar_panel_labels(
+        self, defaults: Sequence[Dict[str, str]]
+    ) -> Dict[str, Dict[str, str]]:
+        if self.config.panel_labels:
+            return copy.deepcopy(self.config.panel_labels)
+        if len(defaults) <= 1:
+            legacy = {
+                k: str(v).strip()
+                for k, v in (
+                    ("title", self.config.title),
+                    ("xlabel", self.config.xlabel),
+                    ("ylabel", self.config.ylabel),
+                    ("legend_title", self.config.legend_title),
+                )
+                if str(v or "").strip()
+            }
+            if legacy:
+                return {"0": legacy}
+        return {}
+
     def render_plot(self) -> None:
         """Render or re-style the Matplotlib figure and update the Qt canvas."""
         if self.plot_fn is not None:
             self.figure.clear()
-            self.plot_fn(self.figure, self.config)
+            render_cfg = self.config.copy()
+            render_cfg.title = ""
+            render_cfg.xlabel = ""
+            render_cfg.ylabel = ""
+            render_cfg.legend_title = ""
+            render_cfg.panel_labels = {}
+            styled_axes = self.plot_fn(self.figure, render_cfg)
+            target_axes = styled_axes if styled_axes is not None else self.figure.axes
+        else:
+            target_axes = self.figure.axes
 
-        apply_plot_style(self.figure, self.figure.axes, self.config)
+        defaults = _extract_figure_panel_defaults(self.figure, target_axes)
+        suptitle_default = str(
+            getattr(self.figure, "_iris_orig_suptitle", "")
+            if getattr(self.figure, "_iris_studio_overrode_suptitle", False)
+            else (self.figure.get_suptitle() or "")
+        ).strip()
+
+        apply_plot_style(self.figure, target_axes, self.config)
+        self.sidebar.set_plot_panel_context(
+            defaults,
+            self._effective_sidebar_panel_labels(defaults),
+            suptitle_default=suptitle_default,
+        )
 
         if not self._categories_explicit and not self._categories and self.figure.axes:
-            detected = self._detect_categories_from_axes(self.figure.axes[0])
+            plot_axes = [
+                a for a in _normalize_axes(self.figure, target_axes) if not _is_colorbar_axis(a)
+            ]
+            detect_axis = plot_axes[0] if plot_axes else self.figure.axes[0]
+            detected = self._detect_categories_from_axes(detect_axis)
             if detected:
                 self._categories = detected
                 self.sidebar.set_categories(detected)
 
-        if self.figure.axes and not self.figure.get_constrained_layout():
-            try:
-                self.figure.tight_layout()
-            except Exception:
-                pass
+        _apply_safe_tight_layout(self.figure)
 
         self.canvas.draw_idle()
         status_parts = [
@@ -2586,7 +3092,17 @@ class TabbedPublicationStudioDialog(QDialog):
         self.setStyleSheet(STUDIO_DARK_STYLESHEET)
 
         self._log_submodule: str = log_submodule
-        self.config: PlotStyleConfig = config.copy() if config is not None else PlotStyleConfig()
+        raw_cfg = config.copy() if config is not None else PlotStyleConfig()
+        self._tab_panel_labels: Dict[int, Dict[str, Dict[str, str]]] = {}
+        self._tab_panel_defaults: Dict[int, List[Dict[str, str]]] = {}
+        if raw_cfg.panel_labels:
+            self._tab_panel_labels[0] = copy.deepcopy(raw_cfg.panel_labels)
+        raw_cfg.title = ""
+        raw_cfg.xlabel = ""
+        raw_cfg.ylabel = ""
+        raw_cfg.legend_title = ""
+        raw_cfg.panel_labels = {}
+        self.config: PlotStyleConfig = raw_cfg
         self._categories: List[str] = list(categories or [])
         self._plot_tabs: Dict[int, Dict[str, Any]] = {}
         self._summary_df: pd.DataFrame = pd.DataFrame()
@@ -2662,6 +3178,8 @@ class TabbedPublicationStudioDialog(QDialog):
             "canvas": canvas,
             "render_fn": render_fn,
         }
+        self._tab_panel_labels.setdefault(idx, {})
+        self._tab_panel_defaults.setdefault(idx, [])
         return idx
 
     def add_table_tab(self, title: str, widget: QWidget) -> int:
@@ -2698,6 +3216,23 @@ class TabbedPublicationStudioDialog(QDialog):
             return self._plot_tabs[first_idx]["figure"]
         return Figure()
 
+    def _active_plot_tab_index(self) -> Optional[int]:
+        idx = self.tabs.currentIndex()
+        if idx in self._plot_tabs:
+            return idx
+        if self._plot_tabs:
+            return min(self._plot_tabs.keys())
+        return None
+
+    def _effective_config_for_tab(self, idx: int) -> PlotStyleConfig:
+        cfg = self.config.copy()
+        cfg.title = ""
+        cfg.xlabel = ""
+        cfg.ylabel = ""
+        cfg.legend_title = ""
+        cfg.panel_labels = copy.deepcopy(self._tab_panel_labels.get(idx, {}))
+        return cfg
+
     def _render_tab_index(self, idx: int) -> None:
         info = self._plot_tabs.get(idx)
         if info is None:
@@ -2706,18 +3241,36 @@ class TabbedPublicationStudioDialog(QDialog):
         canvas: FigureCanvas = info["canvas"]
         render_fn = info["render_fn"]
 
+        effective_cfg = self._effective_config_for_tab(idx)
+        render_cfg = effective_cfg.copy()
+        render_cfg.title = ""
+        render_cfg.xlabel = ""
+        render_cfg.ylabel = ""
+        render_cfg.legend_title = ""
+        render_cfg.panel_labels = {}
+
         fig.clear()
-        styled_axes = render_fn(fig, self.config)
-        apply_plot_style(
-            fig,
-            styled_axes if styled_axes is not None else fig.axes,
-            self.config,
-        )
-        if fig.axes and not fig.get_constrained_layout():
-            try:
-                fig.tight_layout()
-            except Exception:
-                pass
+        styled_axes = render_fn(fig, render_cfg)
+        target_axes = styled_axes if styled_axes is not None else fig.axes
+
+        defaults = _extract_figure_panel_defaults(fig, target_axes)
+        self._tab_panel_defaults[idx] = defaults
+        suptitle_default = str(
+            getattr(fig, "_iris_orig_suptitle", "")
+            if getattr(fig, "_iris_studio_overrode_suptitle", False)
+            else (fig.get_suptitle() or "")
+        ).strip()
+
+        apply_plot_style(fig, target_axes, effective_cfg)
+
+        if idx == self.tabs.currentIndex():
+            self.sidebar.set_plot_panel_context(
+                defaults,
+                self._tab_panel_labels.get(idx, {}),
+                suptitle_default=suptitle_default,
+            )
+
+        _apply_safe_tight_layout(fig)
         canvas.draw_idle()
 
     def render_all_tabs(self) -> None:
@@ -2735,25 +3288,38 @@ class TabbedPublicationStudioDialog(QDialog):
             self._render_tab_index(idx)
 
     def _on_style_changed(self, new_config: PlotStyleConfig) -> None:
-        self.config = new_config.copy()
+        active_idx = self._active_plot_tab_index()
+        if active_idx is not None:
+            self._tab_panel_labels[active_idx] = copy.deepcopy(new_config.panel_labels)
+        base = new_config.copy()
+        base.title = ""
+        base.xlabel = ""
+        base.ylabel = ""
+        base.legend_title = ""
+        base.panel_labels = {}
+        self.config = base
         self.render_all_tabs()
 
     def copy_to_clipboard(self) -> bool:
         """Copy the active styled figure to the system clipboard."""
+        active_idx = self._active_plot_tab_index()
+        eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
         ok = copy_figure_to_clipboard(
             self.active_figure(),
-            config=self.config,
-            dpi=self.config.dpi,
+            config=eff_cfg,
+            dpi=eff_cfg.dpi,
         )
         if ok:
-            self.lbl_status.setText(f"Copied figure to clipboard at {self.config.dpi} DPI.")
+            self.lbl_status.setText(f"Copied figure to clipboard at {eff_cfg.dpi} DPI.")
         else:
             self.lbl_status.setText("Clipboard unavailable in headless environment.")
         return ok
 
     def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export the active styled figure directly to *filepath*."""
-        out = export_publication_figure(self.active_figure(), filepath, self.config)
+        active_idx = self._active_plot_tab_index()
+        eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
+        out = export_publication_figure(self.active_figure(), filepath, eff_cfg)
         self.lbl_status.setText(f"Exported figure to {out.name}.")
         iris_log("IRIS-Analyzer", self._log_submodule, f"Exported figure to {out}.", flush=True)
         return out
@@ -2779,8 +3345,10 @@ class TabbedPublicationStudioDialog(QDialog):
 
     def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export multi-sheet Source Data workbook directly to *filepath*."""
+        active_idx = self._active_plot_tab_index()
+        eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
         meta = dict(self._metadata)
-        meta.update({f"style.{k}": v for k, v in self.config.to_dict().items()})
+        meta.update({f"style.{k}": v for k, v in eff_cfg.to_dict().items()})
         out = export_source_data_excel(
             filepath,
             summary_df=self._summary_df,
@@ -2852,6 +3420,7 @@ __all__ = [
     "append_excel_sheets",
     "apply_plot_style",
     "copy_figure_to_clipboard",
+    "create_safe_navigation_toolbar",
     "draw_significance_brackets",
     "export_publication_figure",
     "export_source_data_excel",

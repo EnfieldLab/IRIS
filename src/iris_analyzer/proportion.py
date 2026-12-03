@@ -2,6 +2,7 @@
 
 - ``compute_cell_proportions``: ``total``, ``parent_lineage``, and ``roi_compartment`` proportions plus CLR transform
 - ``compute_sample_diversity``: per-sample richness, Shannon H (nats), Pielou J, Simpson 1-D, and inverse Simpson
+- ``compute_local_shannon_diversity``: per-cell spatial neighborhood Shannon entropy H_i (nats)
 - Sample-level cohort hypothesis testing with FDR adjustment across cell types and diversity metrics
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.spatial import cKDTree
 
 from iris_analyzer.density import (
     _STATS_COLUMNS,
@@ -20,7 +22,14 @@ from iris_analyzer.density import (
     compute_polygon_area_and_filter,
 )
 from iris_common.engine.statistics import adjust_p_values, format_significance, run_group_comparison
-from iris_common.schema import COL_SAMPLE
+from iris_common.schema import (
+    COL_CELL_TYPE,
+    COL_SAMPLE,
+    COL_X,
+    COL_Y,
+    ensure_canonical_dataframe,
+    find_sample_column,
+)
 
 _DENOMINATOR_ALIASES: Dict[str, str] = {
     "total": "total",
@@ -433,8 +442,142 @@ def compute_cell_proportions(
     )
 
 
+def compute_local_shannon_diversity(
+    df: pd.DataFrame,
+    *,
+    cell_type_col: Optional[str] = None,
+    sample_col: Optional[str] = None,
+    k_neighbors: Optional[int] = 15,
+    max_radius_px: Optional[float] = None,
+) -> pd.Series:
+    """Compute per-cell spatial neighborhood Shannon diversity ``H_i`` (nats) via ``cKDTree``.
+
+    Neighborhoods are isolated per sample and consider up to ``k_neighbors`` nearest
+    neighbors within ``max_radius_px`` (when provided), always including the cell itself
+    when coordinates are finite so isolated cells yield ``0.0`` nats.
+    """
+    if df is None:
+        return pd.Series(dtype=np.float64, name="local_shannon_H")
+    if df.empty:
+        return pd.Series(np.empty(0, dtype=np.float64), index=df.index, name="local_shannon_H")
+
+    work = ensure_canonical_dataframe(df, inplace=False, require_coordinates=False)
+    if COL_X not in work.columns or COL_Y not in work.columns:
+        raise ValueError(
+            f"DataFrame missing spatial coordinate columns ({COL_X!r}, {COL_Y!r})."
+        )
+
+    if cell_type_col is not None and cell_type_col in work.columns:
+        ct_series = work[cell_type_col]
+    elif cell_type_col is not None and cell_type_col in df.columns:
+        ct_series = df[cell_type_col]
+    elif COL_CELL_TYPE in work.columns:
+        ct_series = work[COL_CELL_TYPE]
+    else:
+        raise KeyError(
+            f"Cell type column {cell_type_col or COL_CELL_TYPE!r} not found in DataFrame."
+        )
+    ct_labels = (
+        ct_series.fillna("Unassigned")
+        .astype(str)
+        .str.strip()
+        .replace("", "Unassigned")
+        .to_numpy()
+    )
+
+    resolved_s_col = (
+        sample_col
+        if (sample_col is not None and sample_col in work.columns)
+        else (
+            sample_col
+            if (sample_col is not None and sample_col in df.columns)
+            else find_sample_column(work)
+        )
+    )
+    if resolved_s_col is not None:
+        raw_s = df[resolved_s_col] if resolved_s_col in df.columns else work[resolved_s_col]
+        s_vals = raw_s.fillna("Sample_1").astype(str).str.strip().replace("", "Sample_1").to_numpy()
+        sample_names = list(dict.fromkeys(s_vals.tolist()))
+        sample_slices = [np.flatnonzero(s_vals == sn) for sn in sample_names]
+    else:
+        sample_slices = [np.arange(len(work), dtype=np.int64)]
+
+    x_all = pd.to_numeric(work[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+    y_all = pd.to_numeric(work[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+    r_lim: Optional[float] = (
+        float(max_radius_px)
+        if (max_radius_px is not None and np.isfinite(max_radius_px) and float(max_radius_px) > 0.0)
+        else None
+    )
+
+    out = np.full(len(work), np.nan, dtype=np.float64)
+    for s_idx in sample_slices:
+        if s_idx.size == 0:
+            continue
+        sx = x_all[s_idx]
+        sy = y_all[s_idx]
+        finite_mask = np.isfinite(sx) & np.isfinite(sy)
+        if not np.any(finite_mask):
+            continue
+
+        valid_global = s_idx[finite_mask]
+        coords_xy = np.column_stack([sx[finite_mask], sy[finite_mask]])
+        m = len(coords_xy)
+        _, type_codes = np.unique(ct_labels[valid_global], return_inverse=True)
+        n_types = max(1, int(type_codes.max()) + 1)
+        tree = cKDTree(coords_xy)
+
+        if k_neighbors is None:
+            if r_lim is not None:
+                neighbors_list = tree.query_ball_point(coords_xy, r=r_lim)
+                h_vals = np.full(m, np.nan, dtype=np.float64)
+                for i, nbrs in enumerate(neighbors_list):
+                    if not nbrs:
+                        continue
+                    nbr_types = type_codes[np.asarray(nbrs, dtype=np.int64)]
+                    counts = np.bincount(nbr_types, minlength=n_types).astype(np.float64)
+                    probs = counts[counts > 0.0] / float(len(nbr_types))
+                    h_vals[i] = float(-np.sum(probs * np.log(probs)))
+                out[valid_global] = h_vals
+                continue
+            k_eff = m
+        else:
+            k_eff = max(1, min(int(k_neighbors), m))
+
+        dists, idxs = tree.query(coords_xy, k=k_eff)
+        if k_eff == 1:
+            dists = dists[:, None]
+            idxs = idxs[:, None]
+
+        valid = idxs < m
+        if r_lim is not None:
+            valid = valid & np.isfinite(dists) & (dists <= r_lim)
+
+        row_grid = np.broadcast_to(np.arange(m, dtype=np.int64)[:, None], idxs.shape)
+        rows_v = row_grid[valid]
+        nbr_v = idxs[valid]
+        types_v = type_codes[nbr_v]
+        flat_idx = rows_v * n_types + types_v
+        counts = (
+            np.bincount(flat_idx, minlength=m * n_types)
+            .reshape(m, n_types)
+            .astype(np.float64)
+        )
+        totals = counts.sum(axis=1, keepdims=True)
+        probs = np.divide(counts, totals, out=np.zeros_like(counts), where=totals > 0.0)
+        pos = probs > 0.0
+        terms = np.zeros_like(probs)
+        terms[pos] = -probs[pos] * np.log(probs[pos])
+        h_vals = terms.sum(axis=1)
+        h_vals[totals.ravel() <= 0.0] = np.nan
+        out[valid_global] = h_vals
+
+    return pd.Series(out, index=df.index, name="local_shannon_H", dtype=np.float64)
+
+
 __all__ = [
     "ProportionResult",
     "compute_sample_diversity",
+    "compute_local_shannon_diversity",
     "compute_cell_proportions",
 ]

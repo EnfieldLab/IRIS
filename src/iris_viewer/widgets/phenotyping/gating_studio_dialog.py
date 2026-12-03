@@ -17,15 +17,6 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.path import Path as MplPath
 from matplotlib.widgets import PolygonSelector, RectangleSelector
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    try:
-        from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-    except ImportError:
-        NavigationToolbar = None
-
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtGui import QColor, QIcon, QPixmap
@@ -54,6 +45,7 @@ from qtpy.QtWidgets import (
 )
 
 from iris_common.logging import iris_log
+from iris_common.widgets.publication_studio import create_safe_navigation_toolbar
 from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
@@ -232,8 +224,8 @@ class GatingStudioDialog(QDialog):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        if NavigationToolbar is not None:
-            self.toolbar = NavigationToolbar(self.canvas, self)
+        self.toolbar = create_safe_navigation_toolbar(self.canvas, self)
+        if self.toolbar is not None:
             self.toolbar.setStyleSheet(
                 f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "

@@ -31,7 +31,13 @@ from iris_analyzer import (
     compute_concentric_neighbor_layers,
     extract_graph_edge_segments_yx,
 )
-from iris_analyzer.widgets.density_widget import ROISpec
+from iris_analyzer.widgets.density_widget import (
+    GEOMETRY_CENTROID,
+    GEOMETRY_MASK,
+    GEOMETRY_VORONOI,
+    RENDER_GEOMETRY_CHOICES,
+    ROISpec,
+)
 from iris_analyzer.widgets.interactions_widget import (
     OVERLAY_KIND_CHOICES,
     SHELL_GEOMETRY_CHOICES,
@@ -907,44 +913,67 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
                     matched_samples.add(sname)
             assert matched_samples == set(offsets.keys())
 
-        # 1. Density tab: Voronoi Local Cell Density + ROI Density Choropleth + Clear
+        # 1. Density tab: Local Cell Density (Voronoi + Centroids) + Clear
         panel.switch_tab(0)
         dw = panel.density_widget
-        dw.rois = [
-            ROISpec(
-                name=f"{sname}_ROI",
-                sample=sname,
-                inclusion_polygons=[np.array([[10.0, 10.0], [10.0, 110.0], [110.0, 110.0], [110.0, 10.0]])],
-            )
-            for sname in sample_names
+        assert list(RENDER_GEOMETRY_CHOICES) == [
+            GEOMETRY_MASK,
+            GEOMETRY_VORONOI,
+            GEOMETRY_CENTROID,
         ]
-        dw.combo_area_mode.setCurrentText("Defined ROIs (Manual / Concave Hull / Tissue Mask)")
+        assert [
+            dw.combo_canvas_overlay.itemText(i) for i in range(dw.combo_canvas_overlay.count())
+        ] == ["Local Cell Density"]
+        dw.set_rois(
+            [
+                ROISpec(
+                    name=f"{sname}_ROI",
+                    sample=sname,
+                    inclusion_polygons=[
+                        np.array([[10.0, 10.0], [10.0, 110.0], [110.0, 110.0], [110.0, 10.0]])
+                    ],
+                )
+                for sname in sample_names
+            ],
+            source_mode="Custom Drawn / JSON ROIs",
+        )
+        dw.combo_area_mode.setCurrentText("Custom Drawn / JSON ROIs")
         dw.compute_density()
 
-        dw.combo_canvas_overlay.setCurrentText("Voronoi Local Cell Density")
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         dens_vor_layers = dw.show_overlay_on_canvas()
         assert len(dens_vor_layers) == 2
         assert all(lyr.__class__.__name__ == "Shapes" for lyr in dens_vor_layers)
         _assert_translations_match(dens_vor_layers)
 
-        dw.combo_canvas_overlay.setCurrentText("ROI Density Choropleth")
-        dens_roi_layers = dw.show_overlay_on_canvas()
-        assert len(dens_roi_layers) == 2
-        assert all(lyr.__class__.__name__ == "Shapes" for lyr in dens_roi_layers)
-        _assert_translations_match(dens_roi_layers)
+        dw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
+        dens_pt_layers = dw.show_overlay_on_canvas()
+        assert len(dens_pt_layers) == 2
+        assert all(lyr.__class__.__name__ == "Points" for lyr in dens_pt_layers)
+        _assert_translations_match(dens_pt_layers)
 
         assert dw.clear_canvas_overlays() >= 2
         assert _tab_overlay_layers("density") == []
 
-        # 2. Proportions tab: Voronoi Phenotype Tessellation + Clear
+        # 2. Proportions tab: Local Diversity (Shannon) (Voronoi + Centroids) + Clear
         panel.switch_tab(1)
         pw = panel.proportion_widget
+        assert [
+            pw.combo_canvas_overlay.itemText(i) for i in range(pw.combo_canvas_overlay.count())
+        ] == ["Local Diversity (Shannon)"]
         pw.compute_proportions()
-        pw.combo_canvas_overlay.setCurrentText("Voronoi Phenotype Tessellation")
+        assert pw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         prop_layers = pw.show_overlay_on_canvas()
         assert len(prop_layers) == 2
         assert all(lyr.__class__.__name__ == "Shapes" for lyr in prop_layers)
         _assert_translations_match(prop_layers)
+
+        pw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
+        prop_pt_layers = pw.show_overlay_on_canvas()
+        assert len(prop_pt_layers) == 2
+        assert all(lyr.__class__.__name__ == "Points" for lyr in prop_pt_layers)
+        _assert_translations_match(prop_pt_layers)
+
         assert pw.clear_canvas_overlays() >= 2
         assert _tab_overlay_layers("proportion") == []
 
@@ -999,6 +1028,11 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
         assert any("Delaunay" in lyr.name for lyr in dual_layers)
         _assert_translations_match(dual_layers)
 
+        assert list(SHELL_GEOMETRY_CHOICES) == [
+            "Nuclear Mask + Hop Lines",
+            "Voronoi Cells + Hop Lines",
+            "Centroids + Hop Lines",
+        ]
         iw.combo_overlay_kind.setCurrentText("1-, 2-, and 3-Layer Neighbor Shells")
         iw.combo_source_type.setCurrentText("Tumor")
         first_depth = next(iter(SHELL_LAYER_DEPTH_CHOICES.keys()))
@@ -1026,6 +1060,7 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
         panel.switch_tab(3)
         nw = panel.neighborhoods_widget
         nw.combo_render_geometry.setCurrentText("Auto (Mask or Voronoi)")
+        assert nw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         nw.spin_mw_niches.setValue(3)
         nw.extract_neighborhoods(sync=True)
         qapp.processEvents()

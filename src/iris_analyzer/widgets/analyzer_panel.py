@@ -187,17 +187,35 @@ class IrisAnalyzerPanelWidget(QWidget):
                 self.density_widget._populate_canvas_celltype_combo()
             if hasattr(self.density_widget, "_update_roi_status_label"):
                 self.density_widget._update_roi_status_label()
+            if hasattr(self.density_widget, "_sync_mode_stack_height"):
+                self.density_widget._sync_mode_stack_height()
+            if hasattr(self.density_widget, "_auto_select_render_geometry") and not getattr(
+                self.density_widget, "_user_selected_geometry", False
+            ):
+                self.density_widget._auto_select_render_geometry()
         elif idx == 1:
             if hasattr(self.proportion_widget, "sync_rois_from_context"):
                 self.proportion_widget.sync_rois_from_context()
             if hasattr(self.proportion_widget, "_sync_canvas_overlay_visibility"):
                 self.proportion_widget._sync_canvas_overlay_visibility()
+            if hasattr(self.proportion_widget, "_auto_select_render_geometry") and not getattr(
+                self.proportion_widget, "_user_selected_geometry", False
+            ):
+                self.proportion_widget._auto_select_render_geometry()
         elif idx == 2:
             if hasattr(self.interactions_widget, "_sync_overlay_controls"):
                 self.interactions_widget._sync_overlay_controls()
+            if hasattr(self.interactions_widget, "_auto_select_shell_geometry") and not getattr(
+                self.interactions_widget, "_user_selected_geometry", False
+            ):
+                self.interactions_widget._auto_select_shell_geometry()
         elif idx == 3:
             if hasattr(self.neighborhoods_widget, "_refresh_phenotype_colors"):
                 self.neighborhoods_widget._refresh_phenotype_colors()
+            if hasattr(self.neighborhoods_widget, "_auto_select_render_geometry") and not getattr(
+                self.neighborhoods_widget, "_user_selected_geometry", False
+            ):
+                self.neighborhoods_widget._auto_select_render_geometry()
         self.subPanelChanged.emit(idx)
 
     def switch_tab(self, idx: int) -> None:

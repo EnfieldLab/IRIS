@@ -67,6 +67,7 @@ _PUBLICATION_STUDIO_EXPORTS = {
     "append_excel_sheets",
     "apply_plot_style",
     "copy_figure_to_clipboard",
+    "create_safe_navigation_toolbar",
     "draw_significance_brackets",
     "export_publication_figure",
     "export_source_data_excel",

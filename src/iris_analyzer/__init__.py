@@ -19,7 +19,12 @@ from .density import (
     compute_polygon_area_and_filter,
     generate_concave_hull_polygon,
     generate_concave_hull_region,
+    generate_intensity_tissue_mask_and_polygons,
     generate_intensity_tissue_polygons,
+    generate_mask_roi_polygons,
+    load_tissue_mask_bundle,
+    rasterize_roi_polygons_to_mask,
+    save_tissue_mask_bundle,
 )
 from .graph import (
     ConcentricLayerResult,
@@ -46,6 +51,7 @@ from .neighborhoods import (
 from .proportion import (
     ProportionResult,
     compute_cell_proportions,
+    compute_local_shannon_diversity,
     compute_sample_diversity,
 )
 
@@ -99,11 +105,17 @@ __all__ = [
     "compute_polygon_area_and_filter",
     "generate_concave_hull_polygon",
     "generate_concave_hull_region",
+    "generate_mask_roi_polygons",
+    "generate_intensity_tissue_mask_and_polygons",
     "generate_intensity_tissue_polygons",
+    "rasterize_roi_polygons_to_mask",
+    "save_tissue_mask_bundle",
+    "load_tissue_mask_bundle",
     "compute_cell_density",
     # Proportions & diversity
     "ProportionResult",
     "compute_sample_diversity",
+    "compute_local_shannon_diversity",
     "compute_cell_proportions",
     # Spatial graphs, Voronoi tessellation & pairwise interactions
     "SpatialGraphResult",

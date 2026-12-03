@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.axes
 import matplotlib.colors as mcolors
@@ -22,14 +22,17 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
+    QAction,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -49,7 +52,9 @@ from iris_analyzer.density import (
     build_shapely_region,
     compute_cell_density,
     generate_concave_hull_polygon,
-    generate_intensity_tissue_polygons,
+    generate_intensity_tissue_mask_and_polygons,
+    load_tissue_mask_bundle,
+    save_tissue_mask_bundle,
 )
 from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_common.logging import iris_log
@@ -93,47 +98,197 @@ GEOMETRY_MASK = "Nuclear Segmentation Mask"
 GEOMETRY_VORONOI = "Voronoi Diagram (Cells)"
 GEOMETRY_CENTROID = "Centroid Points"
 RENDER_GEOMETRY_CHOICES: Tuple[str, ...] = (
-    GEOMETRY_AUTO,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
     GEOMETRY_CENTROID,
 )
 
+_AUTO_GEOMETRY_ALIASES: set[str] = {
+    "auto",
+    GEOMETRY_AUTO.lower(),
+    "auto (mask or voronoi)",
+    "auto (mask -> voronoi)",
+    "auto (mask -> voronoi -> centroid) + hop lines",
+    "auto (mask or voronoi) + hop lines",
+    "auto + hop lines",
+}
+
 _GEOMETRY_ALIASES: Dict[str, str] = {
-    GEOMETRY_AUTO: GEOMETRY_AUTO,
-    GEOMETRY_AUTO.lower(): GEOMETRY_AUTO,
-    "auto": GEOMETRY_AUTO,
-    "auto (mask or voronoi)": GEOMETRY_AUTO,
-    "auto (mask -> voronoi)": GEOMETRY_AUTO,
     GEOMETRY_MASK: GEOMETRY_MASK,
     GEOMETRY_MASK.lower(): GEOMETRY_MASK,
     "segmentation mask": GEOMETRY_MASK,
     "nuclear mask": GEOMETRY_MASK,
     "mask": GEOMETRY_MASK,
+    "nuclear mask + hop lines": GEOMETRY_MASK,
+    "segmentation mask + hop lines": GEOMETRY_MASK,
     GEOMETRY_VORONOI: GEOMETRY_VORONOI,
     GEOMETRY_VORONOI.lower(): GEOMETRY_VORONOI,
     "voronoi": GEOMETRY_VORONOI,
+    "voronoi cells + hop lines": GEOMETRY_VORONOI,
     GEOMETRY_CENTROID: GEOMETRY_CENTROID,
     GEOMETRY_CENTROID.lower(): GEOMETRY_CENTROID,
     "centroids": GEOMETRY_CENTROID,
+    "centroids + hop lines": GEOMETRY_CENTROID,
 }
 
 
-def normalize_render_geometry(text: Optional[str]) -> str:
-    """Map current or legacy geometry labels to canonical ``RENDER_GEOMETRY_CHOICES``."""
+def is_auto_geometry_alias(text: Optional[str]) -> bool:
+    """Return True if *text* represents a legacy automatic geometry selector string."""
     if not text:
-        return GEOMETRY_AUTO
+        return True
+    return str(text).strip().lower() in _AUTO_GEOMETRY_ALIASES
+
+
+def select_best_available_geometry(
+    ctx: Any,
+    df: Optional[pd.DataFrame] = None,
+    *,
+    scoped_samples: Sequence[str] = (),
+) -> str:
+    """Select best available explicit geometry: Nuclear Mask -> Voronoi -> Centroid."""
+    samples = resolve_scoped_samples(df, scoped_samples, ctx=ctx)
+    total_cands = max(1, len(samples))
+    if ctx is not None:
+        if samples:
+            for sname in samples:
+                if (
+                    resolve_sample_nuclear_mask(ctx, sname, total_candidates=total_cands)
+                    is not None
+                ):
+                    return GEOMETRY_MASK
+        elif resolve_sample_nuclear_mask(ctx, None, total_candidates=1) is not None:
+            return GEOMETRY_MASK
+        else:
+            state = getattr(ctx, "state", None)
+            if state is not None:
+                if _coerce_positive_mask_2d(getattr(state, "current_mask", None)) is not None:
+                    return GEOMETRY_MASK
+                masks_map = getattr(state, "masks_map", None)
+                if isinstance(masks_map, dict):
+                    for marr in masks_map.values():
+                        if _coerce_positive_mask_2d(marr) is not None:
+                            return GEOMETRY_MASK
+
+    eff_df = df
+    if (eff_df is None or eff_df.empty) and ctx is not None:
+        state = getattr(ctx, "state", None)
+        if state is not None:
+            cand_df = getattr(state, "current_mapped_df", None)
+            if cand_df is None or (isinstance(cand_df, pd.DataFrame) and cand_df.empty):
+                cand_df = getattr(state, "master_df", None)
+            if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
+                eff_df = cand_df
+
+    viewer = getattr(ctx, "viewer", None) if ctx is not None else None
+    can_shapes = viewer is None or hasattr(viewer, "add_shapes")
+    if eff_df is not None and not eff_df.empty and can_shapes:
+        if COL_X in eff_df.columns and COL_Y in eff_df.columns:
+            xs = pd.to_numeric(eff_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+            ys = pd.to_numeric(eff_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+            if np.any(np.isfinite(xs) & np.isfinite(ys)):
+                return GEOMETRY_VORONOI
+        else:
+            try:
+                canon = ensure_canonical_dataframe(
+                    eff_df.iloc[:64], inplace=False, require_coordinates=False
+                )
+                if COL_X in canon.columns and COL_Y in canon.columns:
+                    return GEOMETRY_VORONOI
+            except Exception:
+                pass
+    return GEOMETRY_CENTROID
+
+
+def normalize_render_geometry(
+    text: Optional[str],
+    *,
+    ctx: Any = None,
+    df: Optional[pd.DataFrame] = None,
+    scoped_samples: Sequence[str] = (),
+) -> str:
+    """Map current or legacy geometry labels to canonical ``RENDER_GEOMETRY_CHOICES``."""
+    if is_auto_geometry_alias(text):
+        if ctx is not None or df is not None:
+            return select_best_available_geometry(ctx, df, scoped_samples=scoped_samples)
+        return GEOMETRY_VORONOI
     cleaned = str(text).strip()
     if cleaned in _GEOMETRY_ALIASES:
         return _GEOMETRY_ALIASES[cleaned]
-    return _GEOMETRY_ALIASES.get(cleaned.lower(), GEOMETRY_AUTO)
+    matched = _GEOMETRY_ALIASES.get(cleaned.lower())
+    if matched is not None:
+        return matched
+    if ctx is not None or df is not None:
+        return select_best_available_geometry(ctx, df, scoped_samples=scoped_samples)
+    return GEOMETRY_VORONOI
 
 
 class _GeometryComboBox(QComboBox):
-    """QComboBox accepting legacy spatial geometry aliases in ``setCurrentText``."""
+    """QComboBox resolving legacy auto and geometry aliases into 3 explicit choices."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        auto_resolver: Optional[Callable[[], str]] = None,
+        choice_map: Optional[Dict[str, str]] = None,
+        on_user_select: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._auto_resolver: Optional[Callable[[], str]] = auto_resolver
+        self._choice_map: Dict[str, str] = dict(choice_map or {})
+        self._on_user_select: Optional[Callable[[bool], None]] = on_user_select
+        self._programmatic_auto: bool = False
+        self.activated.connect(self._on_user_activated)
+
+    def configure_geometry_sync(
+        self,
+        *,
+        auto_resolver: Optional[Callable[[], str]] = None,
+        choice_map: Optional[Dict[str, str]] = None,
+        on_user_select: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        """Bind context-aware auto geometry resolution and user-override callback."""
+        self._auto_resolver = auto_resolver
+        if choice_map is not None:
+            self._choice_map = dict(choice_map)
+        self._on_user_select = on_user_select
+
+    def _on_user_activated(self, _index: int) -> None:
+        if not self._programmatic_auto and self._on_user_select is not None:
+            self._on_user_select(True)
+
+    def set_auto_selection_text(self, resolved_base_geometry: str) -> None:
+        """Update displayed selection programmatically without marking explicit override."""
+        target = self._choice_map.get(resolved_base_geometry, resolved_base_geometry)
+        self._programmatic_auto = True
+        prev = self.blockSignals(True)
+        try:
+            super().setCurrentText(target)
+        finally:
+            self.blockSignals(prev)
+            self._programmatic_auto = False
 
     def setCurrentText(self, text: str) -> None:
-        super().setCurrentText(normalize_render_geometry(text))
+        if is_auto_geometry_alias(text):
+            base = self._auto_resolver() if callable(self._auto_resolver) else GEOMETRY_VORONOI
+            target = self._choice_map.get(base, base)
+            is_explicit = False
+        else:
+            norm = normalize_render_geometry(text)
+            target = self._choice_map.get(norm, norm)
+            is_explicit = True
+        if self._on_user_select is not None and not self._programmatic_auto:
+            self._on_user_select(is_explicit)
+        super().setCurrentText(target)
+
+    def setCurrentIndex(self, index: int) -> None:
+        if (
+            self._on_user_select is not None
+            and not self._programmatic_auto
+            and not self.signalsBlocked()
+        ):
+            self._on_user_select(True)
+        super().setCurrentIndex(index)
 
 
 AREA_MODE_CHOICES: Tuple[str, ...] = (
@@ -2033,6 +2188,10 @@ class CellDensityWidget(QWidget):
         self.popup_dialog: Optional[CellDensityStudioDialog] = None
         self._bound_layers: set[int] = set()
         self._syncing_viewer: bool = False
+        self._user_selected_geometry: bool = False
+        self._syncing_tissue_channels: bool = False
+        self._tissue_channel_actions: List[QAction] = []
+        self._selected_tissue_channels: List[int] = []
         self._scope_mode: str = SCOPE_ALL
         self._scoped_samples: List[str] = []
         self._all_scope_samples: List[str] = []
@@ -2102,19 +2261,115 @@ class CellDensityWidget(QWidget):
 
         int_page = QWidget()
         int_page.setObjectName("irisCardBody")
-        int_row = QHBoxLayout(int_page)
-        int_row.setContentsMargins(0, 0, 0, 0)
-        int_row.setSpacing(6)
+        int_layout = QVBoxLayout(int_page)
+        int_layout.setContentsMargins(0, 0, 0, 0)
+        int_layout.setSpacing(6)
+
+        int_grid = QGridLayout()
+        int_grid.setContentsMargins(0, 0, 0, 0)
+        int_grid.setSpacing(6)
+
         self.combo_channel = QComboBox()
-        self.combo_channel.setMinimumWidth(80)
-        int_row.addWidget(self.combo_channel, 1)
+        self.combo_channel.setVisible(False)
+        self.combo_channel.currentIndexChanged.connect(self._on_legacy_channel_combo_changed)
+        int_layout.addWidget(self.combo_channel)
+
+        self.btn_tissue_channels = QPushButton("Ch 0")
+        self.btn_tissue_channels.setMinimumHeight(26)
+        self.btn_tissue_channels.setToolTip(
+            "Select one or more channels; pixelwise max projection of [p1, p99.5] normalized planes is used."
+        )
+        self._tissue_channels_menu = QMenu(self.btn_tissue_channels)
+        self.btn_tissue_channels.setMenu(self._tissue_channels_menu)
+        int_grid.addWidget(QLabel("Channels:"), 0, 0)
+        int_grid.addWidget(self.btn_tissue_channels, 0, 1)
+
         self.combo_thresh = QComboBox()
         self.combo_thresh.addItems(["otsu", "triangle", "li"])
-        int_row.addWidget(self.combo_thresh)
+        self.combo_thresh.setToolTip(
+            "Otsu: maximizes between-class variance (bimodal foreground/background).\n"
+            "Triangle: geometric histogram tail cutoff (sensitive for dim or sparse tissue).\n"
+            "Li: Minimum Cross-Entropy threshold (robust for uneven fluorescence)."
+        )
+        self.combo_thresh.currentTextChanged.connect(self._on_intensity_params_changed)
+        int_grid.addWidget(QLabel("Method:"), 0, 2)
+        int_grid.addWidget(self.combo_thresh, 0, 3)
+
+        self.spin_thresh_scale = QDoubleSpinBox()
+        self.spin_thresh_scale.setRange(0.10, 3.00)
+        self.spin_thresh_scale.setSingleStep(0.05)
+        self.spin_thresh_scale.setDecimals(2)
+        self.spin_thresh_scale.setValue(1.00)
+        self.spin_thresh_scale.setSuffix("x")
+        self.spin_thresh_scale.setToolTip(
+            "Multiplier applied to the automatic threshold (effective = raw * scale)."
+        )
+        self.spin_thresh_scale.valueChanged.connect(self._on_intensity_params_changed)
+        int_grid.addWidget(QLabel("Scale:"), 1, 0)
+        int_grid.addWidget(self.spin_thresh_scale, 1, 1)
+
+        self.spin_tissue_sigma = QDoubleSpinBox()
+        self.spin_tissue_sigma.setRange(0.0, 5000.0)
+        self.spin_tissue_sigma.setSingleStep(0.5)
+        self.spin_tissue_sigma.setDecimals(1)
+        self.spin_tissue_sigma.setValue(2.0)
+        self.spin_tissue_sigma.setSuffix(" px")
+        self.spin_tissue_sigma.setToolTip("Gaussian smoothing sigma prior to thresholding.")
+        self.spin_tissue_sigma.valueChanged.connect(self._on_intensity_params_changed)
+        int_grid.addWidget(QLabel("Sigma:"), 1, 2)
+        int_grid.addWidget(self.spin_tissue_sigma, 1, 3)
+
+        self.spin_min_tissue_area = QDoubleSpinBox()
+        self.spin_min_tissue_area.setRange(0.0, 10_000_000.0)
+        self.spin_min_tissue_area.setSingleStep(50.0)
+        self.spin_min_tissue_area.setDecimals(0)
+        self.spin_min_tissue_area.setValue(500.0)
+        self.spin_min_tissue_area.setSuffix(" px\u00b2")
+        self.spin_min_tissue_area.setToolTip("Minimum connected tissue island area to retain.")
+        self.spin_min_tissue_area.valueChanged.connect(self._on_intensity_params_changed)
+        int_grid.addWidget(QLabel("Min Tissue:"), 2, 0)
+        int_grid.addWidget(self.spin_min_tissue_area, 2, 1)
+
+        self.spin_min_hole_area = QDoubleSpinBox()
+        self.spin_min_hole_area.setRange(0.0, 10_000_000.0)
+        self.spin_min_hole_area.setSingleStep(25.0)
+        self.spin_min_hole_area.setDecimals(0)
+        self.spin_min_hole_area.setValue(200.0)
+        self.spin_min_hole_area.setSuffix(" px\u00b2")
+        self.spin_min_hole_area.setToolTip("Minimum interior lumen/hole area to preserve as exclusion.")
+        self.spin_min_hole_area.valueChanged.connect(self._on_intensity_params_changed)
+        int_grid.addWidget(QLabel("Min Hole:"), 2, 2)
+        int_grid.addWidget(self.spin_min_hole_area, 2, 3)
+
+        int_grid.setColumnStretch(1, 1)
+        int_grid.setColumnStretch(3, 1)
+        int_layout.addLayout(int_grid)
+
+        int_btn_row = QHBoxLayout()
+        int_btn_row.setContentsMargins(0, 0, 0, 0)
+        int_btn_row.setSpacing(6)
         self.btn_auto_tissue = QPushButton("Generate Mask")
         self.btn_auto_tissue.setMinimumHeight(28)
         self.btn_auto_tissue.clicked.connect(self.run_auto_tissue_mask)
-        int_row.addWidget(self.btn_auto_tissue)
+        int_btn_row.addWidget(self.btn_auto_tissue, 1)
+
+        self.btn_save_tissue_mask = QPushButton("Save Mask")
+        self.btn_save_tissue_mask.setMinimumHeight(28)
+        self.btn_save_tissue_mask.setToolTip(
+            "Save binary mask (.tiff) and editable polygon bundle (.json)"
+        )
+        self.btn_save_tissue_mask.clicked.connect(self._prompt_save_tissue_mask)
+        int_btn_row.addWidget(self.btn_save_tissue_mask)
+
+        self.btn_load_tissue_mask = QPushButton("Load Mask")
+        self.btn_load_tissue_mask.setMinimumHeight(28)
+        self.btn_load_tissue_mask.setToolTip(
+            "Load editable tissue mask bundle (.json or .tiff)"
+        )
+        self.btn_load_tissue_mask.clicked.connect(self._prompt_load_tissue_mask)
+        int_btn_row.addWidget(self.btn_load_tissue_mask)
+        int_layout.addLayout(int_btn_row)
+
         self.mode_controls_stack.addWidget(int_page)
 
         custom_page = QWidget()
@@ -2147,8 +2402,8 @@ class CellDensityWidget(QWidget):
         custom_row.addWidget(self.btn_clear_rois)
         self.mode_controls_stack.addWidget(custom_page)
 
-        self.mode_controls_stack.setMaximumHeight(36)
         roi_layout.addWidget(self.mode_controls_stack)
+        self._sync_mode_stack_height()
 
         self.lbl_roi_status = QLabel("Active ROIs: Auto concave hull per sample")
         style_section_header(self.lbl_roi_status, subtitle=True)
@@ -2177,14 +2432,33 @@ class CellDensityWidget(QWidget):
         cv_form = QFormLayout()
         cv_form.setSpacing(6)
         self.combo_canvas_overlay = QComboBox()
-        self.combo_canvas_overlay.addItems(
-            ["Local Cell Density", "Voronoi Local Cell Density", "ROI Density Choropleth"]
-        )
-        cv_form.addRow("Overlay:", self.combo_canvas_overlay)
+        self.combo_canvas_overlay.addItems(["Local Cell Density"])
+        self.combo_canvas_overlay.setVisible(False)
+        cv_layout.addWidget(self.combo_canvas_overlay)
+        self.lbl_canvas_overlay_value = QLabel("Local Cell Density")
+        cv_form.addRow("Overlay:", self.lbl_canvas_overlay_value)
 
         self.combo_render_geometry = _GeometryComboBox()
         self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        self.combo_render_geometry.configure_geometry_sync(
+            auto_resolver=lambda: select_best_available_geometry(
+                self.ctx, self.df, scoped_samples=self._scoped_samples
+            ),
+            on_user_select=self._set_user_selected_geometry,
+        )
         cv_form.addRow("Geometry:", self.combo_render_geometry)
+
+        self.lbl_voronoi_radius = QLabel("Max Voronoi Radius (px):")
+        self.spin_voronoi_radius = QDoubleSpinBox()
+        self.spin_voronoi_radius.setRange(1.0, 100_000.0)
+        self.spin_voronoi_radius.setDecimals(1)
+        self.spin_voronoi_radius.setSingleStep(5.0)
+        self.spin_voronoi_radius.setValue(50.0)
+        self.spin_voronoi_radius.setSuffix(" px")
+        self.spin_voronoi_radius.setToolTip(
+            "Maximum radius used to clip Voronoi territories and compute local cell density."
+        )
+        cv_form.addRow(self.lbl_voronoi_radius, self.spin_voronoi_radius)
 
         self.combo_canvas_celltype = QComboBox()
         self.combo_canvas_celltype.addItem("All Cells")
@@ -2237,6 +2511,73 @@ class CellDensityWidget(QWidget):
 
         self._populate_channel_combo()
 
+    def _sync_mode_stack_height(self) -> None:
+        if not hasattr(self, "mode_controls_stack"):
+            return
+        cur = self.mode_controls_stack.currentWidget()
+        for i in range(self.mode_controls_stack.count()):
+            pg = self.mode_controls_stack.widget(i)
+            if pg is cur:
+                pg.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            else:
+                pg.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        if cur is not None:
+            if cur.layout() is not None:
+                cur.layout().activate()
+            h = max(32, int(cur.sizeHint().height()))
+            self.mode_controls_stack.setMinimumHeight(h)
+            self.mode_controls_stack.setMaximumHeight(max(h + 8, 36))
+        self.mode_controls_stack.updateGeometry()
+
+    def _set_user_selected_geometry(self, explicit: bool) -> None:
+        self._user_selected_geometry = bool(explicit)
+
+    def _auto_select_render_geometry(self) -> str:
+        if self._user_selected_geometry:
+            return normalize_render_geometry(
+                self.combo_render_geometry.currentText(),
+                ctx=self.ctx,
+                df=self.df,
+                scoped_samples=self._scoped_samples,
+            )
+        best = select_best_available_geometry(
+            self.ctx,
+            self.df,
+            scoped_samples=self._scoped_samples,
+        )
+        if hasattr(self, "combo_render_geometry"):
+            self.combo_render_geometry.set_auto_selection_text(best)
+        return best
+
+    def _get_voronoi_radius_px(self) -> float:
+        val = float(self.spin_voronoi_radius.value()) if hasattr(self, "spin_voronoi_radius") else 50.0
+        eff = self._effective_scale()
+        return max(1.0, val / eff) if eff > 0.0 else max(1.0, val)
+
+    def _intensity_params_px(self) -> Tuple[List[int], str, float, float, int, int]:
+        eff = self._effective_scale()
+        channels = self.get_selected_tissue_channels()
+        if not channels:
+            ch_data = self.combo_channel.currentData()
+            ch_idx = int(ch_data) if ch_data is not None else max(0, self.combo_channel.currentIndex())
+            channels = [ch_idx] if self.combo_channel.count() > 0 else [0]
+        method = self.combo_thresh.currentText() if hasattr(self, "combo_thresh") else "otsu"
+        t_scale = float(self.spin_thresh_scale.value()) if hasattr(self, "spin_thresh_scale") else 1.0
+        sigma_val = float(self.spin_tissue_sigma.value()) if hasattr(self, "spin_tissue_sigma") else 2.0
+        min_tissue_val = (
+            float(self.spin_min_tissue_area.value()) if hasattr(self, "spin_min_tissue_area") else 500.0
+        )
+        min_hole_val = (
+            float(self.spin_min_hole_area.value()) if hasattr(self, "spin_min_hole_area") else 200.0
+        )
+        sigma_px = max(0.0, sigma_val / eff)
+        min_area_px = max(0, int(round(min_tissue_val / (eff ** 2))))
+        min_hole_px = max(0, int(round(min_hole_val / (eff ** 2))))
+        return channels, method, t_scale, sigma_px, min_area_px, min_hole_px
+
+    def _on_intensity_params_changed(self, *_args: Any) -> None:
+        self._intensity_key = None
+
     def _select_area_mode_silent(self, mode_text: str) -> None:
         idx = self.combo_area_mode.findText(mode_text)
         if idx < 0:
@@ -2247,11 +2588,13 @@ class CellDensityWidget(QWidget):
             self.mode_controls_stack.setCurrentIndex(idx)
         finally:
             self.combo_area_mode.blockSignals(False)
+        self._sync_mode_stack_height()
 
     def _on_area_mode_changed(self, mode_text: str) -> None:
         idx = self.combo_area_mode.findText(mode_text)
         if idx >= 0:
             self.mode_controls_stack.setCurrentIndex(idx)
+        self._sync_mode_stack_height()
         self._intensity_key = None
         if self._roi_source_mode != "explicit":
             self.rois = []
@@ -2265,7 +2608,103 @@ class CellDensityWidget(QWidget):
             return
         self._update_roi_status_label()
 
+    def _sync_tissue_channel_button_label(self) -> None:
+        selected = self.get_selected_tissue_channels()
+        if not hasattr(self, "btn_tissue_channels"):
+            return
+        if not selected:
+            self.btn_tissue_channels.setText("Select Channels (0)")
+            return
+        names = [self.combo_channel.itemText(i) for i in selected if 0 <= i < self.combo_channel.count()]
+        if not names:
+            names = [f"Ch {i}" for i in selected]
+        if len(names) == 1:
+            self.btn_tissue_channels.setText(names[0])
+        elif len(names) == 2:
+            self.btn_tissue_channels.setText(f"{names[0]}, {names[1]}")
+        else:
+            self.btn_tissue_channels.setText(f"{len(names)} ch ({names[0]}, ...)")
+        self.btn_tissue_channels.setToolTip("Selected channels: " + ", ".join(names))
+
+    def _on_tissue_channel_action_toggled(self, _checked: bool = False) -> None:
+        if self._syncing_tissue_channels:
+            return
+        selected = [
+            int(act.data())
+            for act in self._tissue_channel_actions
+            if act.isChecked() and act.data() is not None
+        ]
+        self._selected_tissue_channels = selected
+        self._syncing_tissue_channels = True
+        try:
+            if selected and 0 <= selected[0] < self.combo_channel.count():
+                self.combo_channel.setCurrentIndex(selected[0])
+        finally:
+            self._syncing_tissue_channels = False
+        self._sync_tissue_channel_button_label()
+        self._intensity_key = None
+        self._update_roi_status_label()
+
+    def _on_legacy_channel_combo_changed(self, idx: int) -> None:
+        if self._syncing_tissue_channels or idx < 0:
+            return
+        self.set_selected_tissue_channels([idx])
+
+    def get_selected_tissue_channels(self) -> List[int]:
+        """Return currently checked channel indices for multi-channel tissue masking."""
+        if self._tissue_channel_actions:
+            return [
+                int(act.data())
+                for act in self._tissue_channel_actions
+                if act.isChecked() and act.data() is not None
+            ]
+        return list(self._selected_tissue_channels)
+
+    def set_selected_tissue_channels(self, channels: Sequence[Union[int, str]]) -> None:
+        """Programmatically check tissue mask channel indices or names."""
+        target_indices: List[int] = []
+        name_to_idx = {
+            self.combo_channel.itemText(i): i for i in range(self.combo_channel.count())
+        }
+        lower_to_idx = {k.lower(): v for k, v in name_to_idx.items()}
+        for item in channels:
+            if isinstance(item, (int, np.integer)):
+                idx = int(item)
+                if 0 <= idx < self.combo_channel.count() and idx not in target_indices:
+                    target_indices.append(idx)
+            else:
+                s_item = str(item).strip()
+                matched = name_to_idx.get(s_item, lower_to_idx.get(s_item.lower()))
+                if matched is not None and matched not in target_indices:
+                    target_indices.append(matched)
+
+        target_set = set(target_indices)
+        self._syncing_tissue_channels = True
+        try:
+            for act in self._tissue_channel_actions:
+                act.setChecked(int(act.data()) in target_set)
+            self._selected_tissue_channels = list(target_indices)
+            if target_indices and 0 <= target_indices[0] < self.combo_channel.count():
+                self.combo_channel.setCurrentIndex(target_indices[0])
+        finally:
+            self._syncing_tissue_channels = False
+        self._sync_tissue_channel_button_label()
+        self._intensity_key = None
+        self._update_roi_status_label()
+
+    def _select_all_tissue_channels(self) -> None:
+        self.set_selected_tissue_channels(list(range(self.combo_channel.count())))
+
+    def _clear_tissue_channels(self) -> None:
+        self.set_selected_tissue_channels([])
+
     def _populate_channel_combo(self) -> None:
+        prev_selected_names = [
+            self.combo_channel.itemText(i)
+            for i in self.get_selected_tissue_channels()
+            if 0 <= i < self.combo_channel.count()
+        ]
+        prev_selected_indices = self.get_selected_tissue_channels()
         prev_text = self.combo_channel.currentText()
         prev_idx = self.combo_channel.currentData()
 
@@ -2274,34 +2713,80 @@ class CellDensityWidget(QWidget):
         if not markers and state is not None:
             markers = list(getattr(state, "markers", None) or [])
 
+        labels: List[str] = []
+        dapi_idx: Optional[int] = None
+        if markers:
+            for i, m in enumerate(markers):
+                label = str(m).strip() or f"Ch {i}"
+                labels.append(label)
+                low = label.lower()
+                if dapi_idx is None and any(tok in low for tok in ("dapi", "dna", "hoechst")):
+                    dapi_idx = i
+        else:
+            n_ch = 1
+            if state is not None:
+                multi = getattr(state, "multi_sample_images", None) or {}
+                sample_arr = (
+                    next(iter(multi.values()), None)
+                    if multi
+                    else getattr(state, "raw_image", None)
+                )
+                if sample_arr is not None and getattr(sample_arr, "ndim", 0) == 3:
+                    n_ch = max(1, int(sample_arr.shape[0]))
+            labels = [f"Ch {i}" for i in range(n_ch)]
+
+        self._syncing_tissue_channels = True
         self.combo_channel.blockSignals(True)
         try:
             self.combo_channel.clear()
-            if markers:
-                dapi_idx: Optional[int] = None
-                for i, m in enumerate(markers):
-                    label = str(m).strip() or f"Ch {i}"
-                    self.combo_channel.addItem(label, i)
-                    low = label.lower()
-                    if dapi_idx is None and any(tok in low for tok in ("dapi", "dna", "hoechst")):
-                        dapi_idx = i
-                if prev_text and self.combo_channel.findText(prev_text) >= 0:
-                    self.combo_channel.setCurrentText(prev_text)
-                elif dapi_idx is not None:
-                    self.combo_channel.setCurrentIndex(dapi_idx)
-            else:
-                n_ch = 1
-                if state is not None:
-                    multi = getattr(state, "multi_sample_images", None) or {}
-                    sample_arr = next(iter(multi.values()), None) if multi else getattr(state, "raw_image", None)
-                    if sample_arr is not None and getattr(sample_arr, "ndim", 0) == 3:
-                        n_ch = max(1, int(sample_arr.shape[0]))
-                for i in range(n_ch):
-                    self.combo_channel.addItem(f"Ch {i}", i)
-                if isinstance(prev_idx, int) and 0 <= prev_idx < self.combo_channel.count():
-                    self.combo_channel.setCurrentIndex(prev_idx)
+            for i, label in enumerate(labels):
+                self.combo_channel.addItem(label, i)
+
+            if hasattr(self, "_tissue_channels_menu"):
+                self._tissue_channels_menu.clear()
+                self._tissue_channel_actions = []
+
+                act_all = QAction("Select All", self._tissue_channels_menu)
+                act_all.triggered.connect(self._select_all_tissue_channels)
+                self._tissue_channels_menu.addAction(act_all)
+
+                act_clear = QAction("Clear", self._tissue_channels_menu)
+                act_clear.triggered.connect(self._clear_tissue_channels)
+                self._tissue_channels_menu.addAction(act_clear)
+                self._tissue_channels_menu.addSeparator()
+
+                for i, label in enumerate(labels):
+                    act = QAction(label, self._tissue_channels_menu)
+                    act.setCheckable(True)
+                    act.setData(i)
+                    act.triggered.connect(self._on_tissue_channel_action_toggled)
+                    self._tissue_channels_menu.addAction(act)
+                    self._tissue_channel_actions.append(act)
+
+            chosen: List[int] = []
+            if prev_selected_names:
+                chosen = [i for i, lbl in enumerate(labels) if lbl in prev_selected_names]
+            if not chosen and prev_selected_indices:
+                chosen = [i for i in prev_selected_indices if 0 <= i < len(labels)]
+            if not chosen and prev_text and prev_text in labels:
+                chosen = [labels.index(prev_text)]
+            if not chosen and dapi_idx is not None:
+                chosen = [dapi_idx]
+            if not chosen and isinstance(prev_idx, int) and 0 <= prev_idx < len(labels):
+                chosen = [prev_idx]
+            if not chosen and labels:
+                chosen = [0]
+
+            chosen_set = set(chosen)
+            for act in self._tissue_channel_actions:
+                act.setChecked(int(act.data()) in chosen_set)
+            self._selected_tissue_channels = list(chosen)
+            if chosen:
+                self.combo_channel.setCurrentIndex(chosen[0])
         finally:
             self.combo_channel.blockSignals(False)
+            self._syncing_tissue_channels = False
+        self._sync_tissue_channel_button_label()
 
     def set_sample_scope(
         self,
@@ -2331,9 +2816,60 @@ class CellDensityWidget(QWidget):
         return filter_rois_for_samples(rois, active)
 
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
-        """Update physical scale (µm/px), density units, and viewer ROI layer scale."""
+        """Update physical scale (µm/px), density units, spinboxes, and viewer ROI layer scale."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
+        prev_eff = self._effective_scale()
+        new_eff = sf if is_cal else 1.0
+        ratio = new_eff / prev_eff
+        area_ratio = ratio ** 2
+
+        unit = "\u00b5m" if is_cal else "px"
+        area_unit = "\u00b5m\u00b2" if is_cal else "px\u00b2"
+
+        if hasattr(self, "spin_voronoi_radius"):
+            self.spin_voronoi_radius.blockSignals(True)
+            try:
+                v_val = float(self.spin_voronoi_radius.value())
+                self.spin_voronoi_radius.setDecimals(2 if is_cal else 1)
+                self.spin_voronoi_radius.setSuffix(f" {unit}")
+                if v_val > 0.0:
+                    nv = v_val * ratio
+                    self.spin_voronoi_radius.setValue(nv if is_cal else round(nv, 1))
+            finally:
+                self.spin_voronoi_radius.blockSignals(False)
+        if hasattr(self, "lbl_voronoi_radius"):
+            self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
+
+        if hasattr(self, "spin_tissue_sigma"):
+            self.spin_tissue_sigma.blockSignals(True)
+            try:
+                s_val = float(self.spin_tissue_sigma.value())
+                self.spin_tissue_sigma.setDecimals(2 if is_cal else 1)
+                self.spin_tissue_sigma.setSuffix(f" {unit}")
+                if s_val > 0.0:
+                    ns = s_val * ratio
+                    self.spin_tissue_sigma.setValue(ns if is_cal else round(ns, 1))
+            finally:
+                self.spin_tissue_sigma.blockSignals(False)
+
+        for area_spin in (
+            getattr(self, "spin_min_tissue_area", None),
+            getattr(self, "spin_min_hole_area", None),
+        ):
+            if area_spin is None:
+                continue
+            area_spin.blockSignals(True)
+            try:
+                a_val = float(area_spin.value())
+                area_spin.setDecimals(1 if is_cal else 0)
+                area_spin.setSuffix(f" {area_unit}")
+                if a_val > 0.0:
+                    na = a_val * area_ratio
+                    area_spin.setValue(round(na, 1) if is_cal else round(na, 0))
+            finally:
+                area_spin.blockSignals(False)
+
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
@@ -2412,6 +2948,7 @@ class CellDensityWidget(QWidget):
         self._populate_channel_combo()
         self._populate_canvas_celltype_combo()
         self.set_scale_calibration(sf, is_cal)
+        self._auto_select_render_geometry()
         self._render_preview()
 
     def _populate_canvas_celltype_combo(self) -> None:
@@ -2452,6 +2989,7 @@ class CellDensityWidget(QWidget):
         """Clear explicit ROIs and revert to auto concave-hull tissue area estimation."""
         self._intensity_key = None
         self.set_rois([], source_mode=None)
+        self._push_rois_to_viewer([])
         iris_log("IRIS-Analyzer", "Cell Density", "Cleared explicit ROIs.", flush=True)
 
     def _update_roi_status_label(self) -> None:
@@ -2460,7 +2998,11 @@ class CellDensityWidget(QWidget):
             if mode == "Viewer Boundary & QC Mask":
                 self.lbl_roi_status.setText("Active ROIs: Syncing Viewer Boundary & QC Mask")
             elif mode == "Auto Intensity Mask":
-                ch_lbl = self.combo_channel.currentText() or "Ch 0"
+                ch_lbl = (
+                    self.btn_tissue_channels.text()
+                    if hasattr(self, "btn_tissue_channels")
+                    else (self.combo_channel.currentText() or "Ch 0")
+                )
                 self.lbl_roi_status.setText(f"Active ROIs: Auto Intensity Mask ({ch_lbl})")
             elif mode == "Custom Drawn / JSON ROIs":
                 self.lbl_roi_status.setText("Active ROIs: Draw polygon or import JSON")
@@ -2528,7 +3070,26 @@ class CellDensityWidget(QWidget):
             eff = self._effective_scale()
             if hasattr(layer, "scale"):
                 layer.scale = (eff, eff)
+        meta = (
+            dict(getattr(layer, "metadata", None) or {})
+            if isinstance(getattr(layer, "metadata", None), dict)
+            else {}
+        )
+        meta["layer_type"] = "roi_preview"
+        meta["base_name"] = layer_name
+        layer.metadata = meta
         self._bind_layer_events(layer)
+        legend = getattr(self.ctx, "legend_widget", None) if self.ctx is not None else None
+        if legend is not None and hasattr(legend, "add_segmentation_row"):
+            try:
+                legend.add_segmentation_row(
+                    layer,
+                    getattr(layer, "name", layer_name),
+                    edge_color,
+                    layer_type="shapes",
+                )
+            except Exception:
+                pass
         return layer
 
     def _bind_layer_events(self, layer: Any) -> None:
@@ -2560,13 +3121,20 @@ class CellDensityWidget(QWidget):
             scope_mode=self._scope_mode,
             current_sample=cur_sample,
         )
+        cur_mode = self.combo_area_mode.currentText()
         if rois:
-            self._select_area_mode_silent("Custom Drawn / JSON ROIs")
-        self.set_rois(rois, source_mode="Custom Drawn / JSON ROIs" if rois else None)
+            if cur_mode == "Auto Intensity Mask":
+                self.set_rois(rois, source_mode="explicit")
+            else:
+                self._select_area_mode_silent("Custom Drawn / JSON ROIs")
+                self.set_rois(rois, source_mode="Custom Drawn / JSON ROIs")
+        else:
+            self.set_rois([], source_mode=None)
 
     def draw_inclusion_polygon(self) -> Any:
         """Activate polygon drawing on the ``Density Inclusion ROIs`` napari shapes layer."""
-        self._select_area_mode_silent("Custom Drawn / JSON ROIs")
+        if self.combo_area_mode.currentText() != "Auto Intensity Mask":
+            self._select_area_mode_silent("Custom Drawn / JSON ROIs")
         layer = self._get_or_create_shapes_layer(
             "Density Inclusion ROIs",
             edge_color="#00E5FF",
@@ -2585,7 +3153,8 @@ class CellDensityWidget(QWidget):
 
     def draw_exclusion_hole(self) -> Any:
         """Activate polygon drawing on the ``Density Exclusion Holes`` napari shapes layer."""
-        self._select_area_mode_silent("Custom Drawn / JSON ROIs")
+        if self.combo_area_mode.currentText() != "Auto Intensity Mask":
+            self._select_area_mode_silent("Custom Drawn / JSON ROIs")
         layer = self._get_or_create_shapes_layer(
             "Density Exclusion Holes",
             edge_color="#FF5252",
@@ -2611,18 +3180,16 @@ class CellDensityWidget(QWidget):
 
         incl_lyr = None
         excl_lyr = None
-        has_incl = any(r.inclusion_polygons for r in rois)
-        has_excl = any(r.exclusion_polygons for r in rois)
+        has_any_roi = bool(rois)
 
         self._syncing_viewer = True
         try:
-            if has_incl:
+            if has_any_roi:
                 incl_lyr = self._get_or_create_shapes_layer(
                     "Density Inclusion ROIs",
                     edge_color="#00E5FF",
                     face_color=[0.0, 0.9, 1.0, 0.15],
                 )
-            if has_excl:
                 excl_lyr = self._get_or_create_shapes_layer(
                     "Density Exclusion Holes",
                     edge_color="#FF5252",
@@ -2667,6 +3234,10 @@ class CellDensityWidget(QWidget):
 
             if incl_lyr is not None:
                 incl_lyr.data = incl_all
+            elif not incl_all:
+                for lyr in getattr(viewer, "layers", []):
+                    if getattr(lyr, "name", "") == "Density Inclusion ROIs":
+                        lyr.data = []
             if excl_lyr is not None:
                 excl_lyr.data = excl_all
             elif not excl_all:
@@ -2846,17 +3417,27 @@ class CellDensityWidget(QWidget):
             )
             return []
 
-        method = self.combo_thresh.currentText()
-        ch_data = self.combo_channel.currentData()
-        ch_idx = int(ch_data) if ch_data is not None else max(0, self.combo_channel.currentIndex())
-        ch_label = self.combo_channel.currentText() or f"Ch {ch_idx}"
+        channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
+            self._intensity_params_px()
+        )
+        ch_names = [
+            self.combo_channel.itemText(i) or f"Ch {i}"
+            for i in channels
+            if 0 <= i < self.combo_channel.count()
+        ]
+        ch_label = ", ".join(ch_names) if ch_names else ", ".join(f"Ch {i}" for i in channels)
 
         new_rois: List[ROISpec] = []
         for sample_name, img in images.items():
-            incl, excl = generate_intensity_tissue_polygons(
+            _mask, incl, excl = generate_intensity_tissue_mask_and_polygons(
                 img,
-                channel_idx=ch_idx,
-                threshold_method=method,
+                channel_idx=channels[0] if channels else 0,
+                channel_indices=channels,
+                method=method,
+                threshold_scale=t_scale,
+                gaussian_sigma=sigma_px,
+                min_area_px=min_area_px,
+                min_hole_area_px=min_hole_px,
             )
             if incl:
                 new_rois.append(
@@ -2868,17 +3449,189 @@ class CellDensityWidget(QWidget):
                         microns_per_pixel=None,
                     )
                 )
+        scope_key = tuple(sorted(self._active_scope_samples() or images.keys()))
         self._select_area_mode_silent("Auto Intensity Mask")
-        self._intensity_key = (ch_idx, method, tuple(sorted(images.keys())))
+        self._intensity_key = (
+            tuple(channels),
+            method,
+            round(t_scale, 4),
+            round(sigma_px, 4),
+            int(min_area_px),
+            int(min_hole_px),
+            scope_key,
+        )
         self.set_rois(new_rois, source_mode="Auto Intensity Mask" if new_rois else None)
         self._push_rois_to_viewer(new_rois)
         iris_log(
             "IRIS-Analyzer",
             "Cell Density",
-            f"Generated {len(new_rois)} intensity tissue ROI(s) ({method}, {ch_label}).",
+            f"Generated {len(new_rois)} intensity tissue ROI(s) ({method}, scale={t_scale:.2f}x, {ch_label}).",
             flush=True,
         )
         return new_rois
+
+    def _resolve_image_shape_hw(self, sample_name: Optional[str]) -> Optional[Tuple[int, int]]:
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is None:
+            return None
+        img = None
+        multi = getattr(state, "multi_sample_images", None) or {}
+        if multi:
+            if sample_name and sample_name in multi:
+                img = multi[sample_name]
+            elif sample_name:
+                nkey = normalize_sample_key(sample_name)
+                for k, v in multi.items():
+                    if normalize_sample_key(str(k)) == nkey:
+                        img = v
+                        break
+            if img is None and len(multi) == 1:
+                img = next(iter(multi.values()))
+        elif getattr(state, "raw_image", None) is not None:
+            img = state.raw_image
+        if img is None:
+            return None
+        arr = np.asarray(img)
+        if arr.ndim == 2:
+            return (int(arr.shape[0]), int(arr.shape[1]))
+        if arr.ndim == 3:
+            if arr.shape[0] <= 16 or arr.shape[-1] > 16:
+                return (int(arr.shape[1]), int(arr.shape[2]))
+            return (int(arr.shape[0]), int(arr.shape[1]))
+        if arr.ndim >= 2:
+            return (int(arr.shape[-2]), int(arr.shape[-1]))
+        return None
+
+    def _prompt_save_tissue_mask(self) -> None:
+        rois_to_save = self._filter_rois_for_scope(self.rois) or list(self.rois)
+        if not rois_to_save:
+            self.lbl_roi_status.setText(
+                "No tissue ROIs to save; generate or draw ROIs first."
+            )
+            return
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Tissue Mask Bundle",
+            "tissue_mask.tiff",
+            "TIFF Masks (*.tiff *.tif)",
+        )
+        if filepath:
+            self.save_tissue_mask_to_path(filepath)
+
+    def save_tissue_mask_to_path(
+        self, filepath: Union[str, Path]
+    ) -> List[Tuple[Path, Path]]:
+        """Save current editable tissue ROIs as ``<stem>.tiff`` binary mask and ``.json`` bundle."""
+        rois_to_save = self._filter_rois_for_scope(self.rois) or list(self.rois)
+        if not rois_to_save:
+            return []
+
+        channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
+            self._intensity_params_px()
+        )
+        extra_meta = {
+            "channels": list(channels),
+            "method": method,
+            "threshold_scale": float(t_scale),
+            "gaussian_sigma_px": float(sigma_px),
+            "min_area_px": int(min_area_px),
+            "min_hole_area_px": int(min_hole_px),
+        }
+
+        by_sample: Dict[Optional[str], List[ROISpec]] = {}
+        for r in rois_to_save:
+            by_sample.setdefault(r.sample, []).append(r)
+
+        base_path = Path(filepath)
+        stem_path = (
+            base_path
+            if base_path.suffix.lower() in (".tif", ".tiff")
+            else base_path.with_suffix(".tiff")
+        )
+        mpp = float(self.scale_factor) if self.scale_calibrated else None
+        saved_bundles: List[Tuple[Path, Path]] = []
+
+        if len(by_sample) <= 1:
+            sname, group = next(iter(by_sample.items()))
+            incl_all: List[np.ndarray] = []
+            excl_all: List[np.ndarray] = []
+            for r in group:
+                incl_all.extend(r.inclusion_polygons)
+                excl_all.extend(r.exclusion_polygons)
+            shape_hw = self._resolve_image_shape_hw(sname)
+            eff_mpp = mpp if mpp is not None else group[0].microns_per_pixel
+            tiff_p, json_p = save_tissue_mask_bundle(
+                stem_path,
+                incl_all,
+                excl_all,
+                shape_hw=shape_hw,
+                sample_name=sname,
+                microns_per_pixel=eff_mpp,
+                metadata=extra_meta,
+            )
+            saved_bundles.append((tiff_p, json_p))
+        else:
+            for sname, group in by_sample.items():
+                safe = (
+                    "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in str(sname or "sample"))
+                    .strip("_")
+                    or "sample"
+                )
+                target = stem_path.with_name(f"{stem_path.stem}_{safe}{stem_path.suffix}")
+                incl_all = []
+                excl_all = []
+                for r in group:
+                    incl_all.extend(r.inclusion_polygons)
+                    excl_all.extend(r.exclusion_polygons)
+                shape_hw = self._resolve_image_shape_hw(sname)
+                eff_mpp = mpp if mpp is not None else group[0].microns_per_pixel
+                tiff_p, json_p = save_tissue_mask_bundle(
+                    target,
+                    incl_all,
+                    excl_all,
+                    shape_hw=shape_hw,
+                    sample_name=sname,
+                    microns_per_pixel=eff_mpp,
+                    metadata=extra_meta,
+                )
+                saved_bundles.append((tiff_p, json_p))
+
+        self.lbl_roi_status.setText(
+            f"Saved {len(saved_bundles)} tissue mask bundle(s) ({saved_bundles[0][0].name})."
+        )
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Density",
+            f"Saved {len(saved_bundles)} tissue mask bundle(s) starting at {stem_path.name}.",
+            flush=True,
+        )
+        return saved_bundles
+
+    def _prompt_load_tissue_mask(self) -> None:
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Tissue Mask Bundle",
+            "",
+            "Tissue Mask Bundles (*.json *.tiff *.tif);;JSON Polygons (*.json);;TIFF Masks (*.tiff *.tif)",
+        )
+        if filepath:
+            self.load_tissue_mask_from_path(filepath)
+
+    def load_tissue_mask_from_path(self, filepath: Union[str, Path]) -> List[ROISpec]:
+        """Load editable tissue ROIs from a saved ``.json`` bundle or ``.tif``/``.tiff`` mask."""
+        bundle = load_tissue_mask_bundle(filepath)
+        loaded_rois = list(bundle.get("rois") or [])
+        if loaded_rois:
+            self._select_area_mode_silent("Auto Intensity Mask")
+        self.set_rois(loaded_rois, source_mode="explicit" if loaded_rois else None)
+        self._push_rois_to_viewer(loaded_rois)
+        iris_log(
+            "IRIS-Analyzer",
+            "Cell Density",
+            f"Loaded {len(loaded_rois)} tissue ROI(s) from {Path(filepath).name} (source={bundle.get('source', 'file')}).",
+            flush=True,
+        )
+        return loaded_rois
 
     def _prompt_import_json(self) -> None:
         filepath, _ = QFileDialog.getOpenFileName(
@@ -2966,10 +3719,18 @@ class CellDensityWidget(QWidget):
             self.sync_viewer_boundary_rois()
             effective_rois = self._filter_rois_for_scope(self.rois)
         elif area_mode == "Auto Intensity Mask":
-            ch_data = self.combo_channel.currentData()
-            ch_idx = int(ch_data) if ch_data is not None else max(0, self.combo_channel.currentIndex())
-            method = self.combo_thresh.currentText()
-            cur_key = (ch_idx, method, tuple(sorted(self._active_scope_samples())))
+            channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
+                self._intensity_params_px()
+            )
+            cur_key = (
+                tuple(channels),
+                method,
+                round(t_scale, 4),
+                round(sigma_px, 4),
+                int(min_area_px),
+                int(min_hole_px),
+                tuple(sorted(self._active_scope_samples())),
+            )
             if (
                 self._roi_source_mode != "Auto Intensity Mask"
                 or not self.rois
@@ -3099,15 +3860,18 @@ class CellDensityWidget(QWidget):
         self.canvas.draw_idle()
 
     def clear_canvas_overlays(self) -> int:
-        """Clear Density Voronoi and ROI Choropleth overlays from the Napari canvas."""
+        """Clear Local Cell Density spatial overlays from the Napari canvas."""
         return clear_canvas_overlays(self.ctx, "density")
 
     def show_overlay_on_canvas(self) -> List[Any]:
-        """Render local density (mask/Voronoi/centroid) or ROI choropleth onto Napari."""
+        """Render Local Cell Density (mask/Voronoi/centroid) onto the Napari canvas."""
         self.clear_canvas_overlays()
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
         if viewer is None or self.df is None or self.df.empty:
             return []
+
+        if not self._user_selected_geometry:
+            self._auto_select_render_geometry()
 
         canvas_ctx = resolve_spatial_canvas_context(
             self.ctx,
@@ -3117,25 +3881,19 @@ class CellDensityWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
-        mode = self.combo_canvas_overlay.currentText()
-        if mode == "ROI Density Choropleth":
-            created = self._render_roi_choropleth_overlay(viewer, canvas_ctx)
-        elif mode == "Voronoi Local Cell Density":
-            geom = (
-                normalize_render_geometry(self.combo_render_geometry.currentText())
-                if hasattr(self, "combo_render_geometry")
-                else GEOMETRY_VORONOI
+        eff_geom = (
+            normalize_render_geometry(
+                self.combo_render_geometry.currentText(),
+                ctx=self.ctx,
+                df=self.df,
+                scoped_samples=self._scoped_samples,
             )
-            eff_geom = GEOMETRY_MASK if geom == GEOMETRY_MASK else GEOMETRY_VORONOI
-            created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
-        else:
-            eff_geom = (
-                normalize_render_geometry(self.combo_render_geometry.currentText())
-                if hasattr(self, "combo_render_geometry")
-                else GEOMETRY_AUTO
+            if hasattr(self, "combo_render_geometry")
+            else select_best_available_geometry(
+                self.ctx, self.df, scoped_samples=self._scoped_samples
             )
-            created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
-
+        )
+        created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
         if created:
             _refresh_outer_contours_if_present(self.ctx)
         return created
@@ -3159,19 +3917,12 @@ class CellDensityWidget(QWidget):
                 return work_df.loc[mask].reset_index(drop=True), s_col
         return work_df.reset_index(drop=True), s_col
 
-    def _render_voronoi_density_overlay(
-        self,
-        viewer: Any,
-        canvas_ctx: SpatialCanvasContext,
-    ) -> List[Any]:
-        return self._render_local_density_overlay(viewer, canvas_ctx, geometry=GEOMETRY_VORONOI)
-
     def _render_local_density_overlay(
         self,
         viewer: Any,
         canvas_ctx: SpatialCanvasContext,
         *,
-        geometry: str = GEOMETRY_AUTO,
+        geometry: str = GEOMETRY_VORONOI,
     ) -> List[Any]:
         work_df = self.df.copy()
         focus = self.combo_canvas_celltype.currentText().strip() or "All Cells"
@@ -3183,6 +3934,10 @@ class CellDensityWidget(QWidget):
             return []
 
         work_df, s_col = self._filter_df_to_active_canvas_samples(work_df, canvas_ctx)
+        radius_px = self._get_voronoi_radius_px()
+        vor_radius_arg = (
+            radius_px * float(canvas_ctx.scale_val) if canvas_ctx.calibrated else radius_px
+        )
         vor = compute_clipped_voronoi_cells(
             work_df,
             sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
@@ -3190,7 +3945,7 @@ class CellDensityWidget(QWidget):
             y_col=COL_Y,
             pixel_size_um=float(canvas_ctx.scale_val),
             calibrated=bool(canvas_ctx.calibrated),
-            max_cell_radius_um=50.0,
+            max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
         )
@@ -3203,7 +3958,12 @@ class CellDensityWidget(QWidget):
         vmin = float(np.min(log_global))
         vmax = float(np.max(log_global))
 
-        geom = normalize_render_geometry(geometry)
+        geom = normalize_render_geometry(
+            geometry,
+            ctx=self.ctx,
+            df=work_df,
+            scoped_samples=self._scoped_samples,
+        )
         created: List[Any] = []
         n_samples = len(vor.sample_slices)
         multi = n_samples > 1
@@ -3213,7 +3973,7 @@ class CellDensityWidget(QWidget):
             sub_dens = dens_all[idx_arr]
             trans = canvas_ctx.translation_for(s_name)
 
-            if geom in (GEOMETRY_AUTO, GEOMETRY_MASK) and hasattr(viewer, "add_image"):
+            if geom == GEOMETRY_MASK and hasattr(viewer, "add_image"):
                 mask_2d = resolve_sample_nuclear_mask(
                     self.ctx, s_name, total_candidates=max(1, n_samples)
                 )
@@ -3253,11 +4013,8 @@ class CellDensityWidget(QWidget):
                                 },
                             )
                             created.append(lyr)
-                            continue
-                if geom == GEOMETRY_MASK:
-                    continue
 
-            if geom in (GEOMETRY_AUTO, GEOMETRY_VORONOI) and hasattr(viewer, "add_shapes"):
+            elif geom == GEOMETRY_VORONOI and hasattr(viewer, "add_shapes"):
                 polys: List[np.ndarray] = []
                 log_vals_list: List[float] = []
                 for idx in idx_arr:
@@ -3302,12 +4059,9 @@ class CellDensityWidget(QWidget):
                         },
                     )
                     created.append(lyr)
-                    continue
-                if geom == GEOMETRY_VORONOI:
-                    continue
 
-            if (
-                geom in (GEOMETRY_AUTO, GEOMETRY_CENTROID)
+            elif (
+                geom == GEOMETRY_CENTROID
                 and hasattr(viewer, "add_points")
                 and {COL_X, COL_Y}.issubset(sub_df.columns)
             ):
@@ -3368,141 +4122,6 @@ class CellDensityWidget(QWidget):
         )
         return created
 
-    def _render_roi_choropleth_overlay(
-        self,
-        viewer: Any,
-        canvas_ctx: SpatialCanvasContext,
-    ) -> List[Any]:
-        if viewer is None or not hasattr(viewer, "add_shapes"):
-            return []
-        if self.last_result is None:
-            self.compute_density()
-        if self.last_result is None or self.last_result.replicates_df.empty:
-            return []
-
-        focus = self.combo_canvas_celltype.currentText().strip() or "All Cells"
-        rep = self.last_result.replicates_df.copy()
-        rep["Density"] = pd.to_numeric(rep["Density"], errors="coerce")
-        sub_rep = rep[rep["cell_type"] == focus]
-        if sub_rep.empty:
-            sub_rep = rep[rep["cell_type"] == "All Cells"]
-        if sub_rep.empty:
-            return []
-
-        scoped_rois = self._filter_rois_for_scope(self.rois)
-        sample_roi_entries: List[Tuple[str, str, List[np.ndarray]]] = []
-        if scoped_rois:
-            for r in scoped_rois:
-                sname = r.sample
-                if not sname:
-                    sname = (
-                        canvas_ctx.active_samples[0]
-                        if len(canvas_ctx.active_samples) == 1
-                        else str(sub_rep[COL_SAMPLE].iloc[0])
-                    )
-                if r.inclusion_polygons:
-                    sample_roi_entries.append((str(sname), str(r.name), list(r.inclusion_polygons)))
-        else:
-            work_df, s_col = self._filter_df_to_active_canvas_samples(self.df.copy(), canvas_ctx)
-            alpha = float(self.spin_alpha.value())
-            for sname in canvas_ctx.active_samples:
-                clip_polys = canvas_ctx.clip_polygons_for(sname)
-                if clip_polys:
-                    sample_roi_entries.append((sname, f"{sname} Boundary", list(clip_polys)))
-                    continue
-                if s_col in work_df.columns:
-                    sub = work_df[
-                        work_df[s_col].astype(str).map(normalize_sample_key)
-                        == normalize_sample_key(sname)
-                    ]
-                else:
-                    sub = work_df
-                if len(sub) >= 3:
-                    hull_incl, _ = _concave_hull_region_compat(sub, alpha_ratio=alpha)
-                    if hull_incl:
-                        sample_roi_entries.append((sname, f"{sname} Concave Hull", hull_incl))
-
-        if not sample_roi_entries:
-            return []
-
-        def _lookup_roi_density(sname: str, rname: str) -> float:
-            nkey = normalize_sample_key(sname)
-            s_match = sub_rep[
-                (sub_rep[COL_SAMPLE].astype(str) == sname)
-                | (sub_rep[COL_SAMPLE].astype(str).map(normalize_sample_key) == nkey)
-            ]
-            if s_match.empty:
-                return float("nan")
-            if "ROI" in s_match.columns:
-                r_match = s_match[s_match["ROI"].astype(str) == rname]
-                if not r_match.empty:
-                    return float(np.nanmean(r_match["Density"].to_numpy(dtype=float)))
-            return float(np.nanmean(s_match["Density"].to_numpy(dtype=float)))
-
-        per_sample_polys: Dict[str, List[np.ndarray]] = {}
-        per_sample_vals: Dict[str, List[float]] = {}
-        all_vals: List[float] = []
-        for sname, rname, polys in sample_roi_entries:
-            d_val = _lookup_roi_density(sname, rname)
-            if not np.isfinite(d_val):
-                continue
-            score = float(np.log10(max(d_val, 0.0) + 1.0))
-            for poly in polys:
-                arr = np.asarray(poly, dtype=float)
-                if arr.ndim == 2 and len(arr) >= 3:
-                    per_sample_polys.setdefault(sname, []).append(arr[:, :2])
-                    per_sample_vals.setdefault(sname, []).append(score)
-                    all_vals.append(score)
-
-        if not all_vals:
-            return []
-        vmin, vmax = float(min(all_vals)), float(max(all_vals))
-
-        created: List[Any] = []
-        multi = len(per_sample_polys) > 1
-        for sname, polys in per_sample_polys.items():
-            rgba = map_values_to_rgba(
-                np.asarray(per_sample_vals[sname], dtype=np.float64),
-                cmap_name="magma",
-                vmin=vmin,
-                vmax=vmax,
-                alpha=0.55,
-            )
-            layer_name = (
-                f"ROI Density Choropleth - {sname}" if multi else "ROI Density Choropleth"
-            )
-            trans = canvas_ctx.translation_for(sname)
-            lyr = viewer.add_shapes(
-                polys,
-                shape_type="polygon",
-                face_color=rgba,
-                edge_color="#FFFFFF",
-                edge_width=1.5,
-                opacity=0.72,
-                name=layer_name,
-                scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
-                translate=trans,
-            )
-            register_spatial_overlay_layer(
-                self.ctx,
-                lyr,
-                sample_name=sname,
-                tab_key="density",
-                base_name="ROI Density Choropleth",
-                legend_color="#FE9F6D",
-                layer_type="shapes",
-                extra_metadata={"target_cell_type": focus},
-            )
-            created.append(lyr)
-
-        iris_log(
-            "IRIS-Analyzer",
-            "Cell Density",
-            f"Rendered ROI Density Choropleth ({focus}) across {len(created)} sample(s).",
-            flush=True,
-        )
-        return created
-
     def _on_canvas_double_click(self, _event: Any) -> None:
         """Open Figure Studio on canvas double-click without returning a Qt value."""
         self.open_popup_window()
@@ -3554,7 +4173,10 @@ __all__ = [
     "SPATIAL_OVERLAY_LAYER_TYPE",
     "SpatialCanvasContext",
     "make_transparent_scroll_area",
+    "is_auto_geometry_alias",
+    "select_best_available_geometry",
     "normalize_render_geometry",
+    "_GeometryComboBox",
     "resolve_sample_nuclear_mask",
     "resolve_cell_mask_ids",
     "render_scalar_values_on_mask",

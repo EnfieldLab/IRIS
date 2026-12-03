@@ -10,8 +10,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import matplotlib.colors as mcolors
 import numpy as np
 from napari.utils.colormaps import Colormap
-from qtpy.QtCore import Qt, Signal
-from qtpy.QtGui import QColor
+from qtpy.QtCore import QSize, Qt, Signal
+from qtpy.QtGui import QColor, QFontMetrics, QPainter, QPalette
 from qtpy.QtWidgets import (
     QAction,
     QCheckBox,
@@ -29,6 +29,7 @@ from qtpy.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -74,7 +75,7 @@ _FILTER_TOGGLE_STYLE = """
         color: #C8D0DC;
         border: 1px solid #4B5364;
         border-radius: 4px;
-        padding: 3px 8px;
+        padding: 2px 7px;
         font-size: 11px;
         font-weight: bold;
     }
@@ -86,6 +87,26 @@ _FILTER_TOGGLE_STYLE = """
         background-color: #3A6A9A;
         color: #FFFFFF;
         border: 1px solid #5B9BD5;
+    }
+"""
+
+_COMPACT_LEGEND_BTN_STYLE = """
+    QPushButton {
+        background-color: #2D333F;
+        color: #E0E0E0;
+        font-weight: bold;
+        border-radius: 4px;
+        padding: 2px 6px;
+        font-size: 11px;
+        border: 1px solid #444C5C;
+    }
+    QPushButton:hover {
+        background-color: #3D4454;
+    }
+    QPushButton:disabled {
+        background-color: #2A3A4A;
+        color: #777777;
+        border-color: #3c4352;
     }
 """
 
@@ -257,6 +278,84 @@ class _TriStateCheckBox(QCheckBox):
             self.setCheckState(Qt.Checked)
 
 
+class _ElidedLegendLabel(QLabel):
+    """Single-line legend label that elides right while preserving full text()."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        self._full_text = "" if text is None else str(text)
+        super().__init__(self._full_text, parent)
+        self.setTextFormat(Qt.PlainText)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
+        if self._full_text:
+            self.setToolTip(self._full_text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = "" if text is None else str(text)
+        super().setText(self._full_text)
+        self.setToolTip(self._full_text)
+        self.updateGeometry()
+        self.update()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def displayed_text(self) -> str:
+        """Return the width-elided text rendered inside the label's contents rect."""
+        self.ensurePolished()
+        avail = self.contentsRect().width() or self.width()
+        return QFontMetrics(self.font()).elidedText(
+            self._full_text, Qt.ElideRight, max(16, int(avail))
+        )
+
+    def minimumSizeHint(self) -> QSize:
+        self.ensurePolished()
+        base_h = super().minimumSizeHint().height()
+        return QSize(36, max(16, base_h))
+
+    def sizeHint(self) -> QSize:
+        self.ensurePolished()
+        sh = super().sizeHint()
+        return QSize(min(sh.width(), 170), max(16, sh.height()))
+
+    def paintEvent(self, event: Any) -> None:
+        self.ensurePolished()
+        if event is None:
+            return None
+        rect = self.contentsRect()
+        if not rect.isValid() or rect.width() <= 0 or rect.height() <= 0:
+            return None
+        painter = QPainter(self)
+        if not painter.isActive():
+            return None
+        try:
+            painter.setFont(self.font())
+            color = (
+                self.palette().color(QPalette.WindowText)
+                if self.isEnabled()
+                else self.palette().color(QPalette.Disabled, QPalette.WindowText)
+            )
+            if not color.isValid():
+                color = QColor("#E0E0E0")
+            painter.setPen(color)
+            painter.drawText(
+                rect,
+                int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine),
+                self.displayed_text(),
+            )
+        finally:
+            painter.end()
+        return None
+
+    def mousePressEvent(self, event: Any) -> None:
+        super().mousePressEvent(event)
+        return None
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        super().mouseDoubleClickEvent(event)
+        return None
+
+
 class ViewerLegendRow(QWidget):
     """Single row in the legend panel with color swatch and visibility toggle."""
 
@@ -283,13 +382,15 @@ class ViewerLegendRow(QWidget):
         self._shapes_click_wired = False
         self._channel_group_name: Optional[str] = None
 
+        self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
         self.layout = QHBoxLayout()
         self.layout.setContentsMargins(2, 2, 2, 2)
-        self.layout.setSpacing(8)
+        self.layout.setSpacing(6)
         self.setLayout(self.layout)
         self.setStyleSheet("QWidget { background-color: transparent; color: #E0E0E0; }")
 
         self.checkbox = _TriStateCheckBox()
+        self.checkbox.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed))
         self.checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
         if tristate:
             self.checkbox.setTristate(True)
@@ -306,14 +407,13 @@ class ViewerLegendRow(QWidget):
             self.swatch.setCursor(Qt.PointingHandCursor)
         self.layout.addWidget(self.swatch)
 
-        self.label = QLabel(name)
+        self.label = _ElidedLegendLabel(name)
         self.label.setStyleSheet(
             "color: #E0E0E0; font-size: 12px; font-weight: bold; background-color: transparent;"
         )
         self.label.mousePressEvent = self._on_label_click
         self.label.mouseDoubleClickEvent = self._on_double_click
-        self.layout.addWidget(self.label)
-        self.layout.addStretch()
+        self.layout.addWidget(self.label, 1)
 
     @property
     def color_btn(self) -> QLabel:
@@ -340,14 +440,42 @@ class ViewerLegendRow(QWidget):
         self.set_check_state_silent(Qt.Checked if checked else Qt.Unchecked)
 
     def _on_label_click(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if hasattr(event, "button") and event.button() == Qt.LeftButton:
             self.layerClicked.emit(self.name)
         QLabel.mousePressEvent(self.label, event)
+        if hasattr(event, "accept"):
+            event.accept()
+        return None
 
     def _on_double_click(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if hasattr(event, "button") and event.button() == Qt.LeftButton:
             self.layerDoubleClicked.emit(self.name)
         QLabel.mouseDoubleClickEvent(self.label, event)
+        if hasattr(event, "accept"):
+            event.accept()
+        return None
+
+    def mousePressEvent(self, event: Any) -> None:
+        if hasattr(event, "button") and event.button() == Qt.LeftButton:
+            pos = event.pos()
+            if (
+                not self.checkbox.geometry().contains(pos)
+                and not self.swatch.geometry().contains(pos)
+            ):
+                self.layerClicked.emit(self.name)
+        super().mousePressEvent(event)
+        return None
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        if hasattr(event, "button") and event.button() == Qt.LeftButton:
+            pos = event.pos()
+            if (
+                not self.checkbox.geometry().contains(pos)
+                and not self.swatch.geometry().contains(pos)
+            ):
+                self.layerDoubleClicked.emit(self.name)
+        super().mouseDoubleClickEvent(event)
+        return None
 
     def update_swatch_display(self, color_val: Any) -> None:
         """Update the color swatch widget dynamically."""
@@ -515,6 +643,7 @@ class _ChannelGroupSection(QFrame):
 
         self.setObjectName("LegendSubGroup")
         self.setStyleSheet(_GROUP_CONTAINER_STYLE)
+        self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 5, 6, 5)
@@ -533,11 +662,12 @@ class _ChannelGroupSection(QFrame):
         header.addWidget(self.btn_expand)
 
         self.checkbox = _TriStateCheckBox()
+        self.checkbox.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed))
         self.checkbox.setTristate(True)
         self.checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
         header.addWidget(self.checkbox)
 
-        self.lbl_title = QLabel(f"{group_name} (0/0)")
+        self.lbl_title = _ElidedLegendLabel(f"{group_name} (0/0)")
         self.lbl_title.setStyleSheet(
             "color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent;"
         )
@@ -546,7 +676,7 @@ class _ChannelGroupSection(QFrame):
         self.btn_solo: Optional[QPushButton] = None
         if show_solo:
             self.btn_solo = QPushButton("Solo")
-            self.btn_solo.setStyleSheet(BUTTON_SECONDARY)
+            self.btn_solo.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
             self.btn_solo.setFixedHeight(20)
             self.btn_solo.setToolTip(f"Show only channels in '{group_name}'")
             header.addWidget(self.btn_solo)
@@ -556,7 +686,7 @@ class _ChannelGroupSection(QFrame):
         self.body_widget = QWidget()
         self.body_widget.setStyleSheet("background-color: transparent;")
         self.body_layout = QVBoxLayout(self.body_widget)
-        self.body_layout.setContentsMargins(14, 2, 2, 2)
+        self.body_layout.setContentsMargins(10, 2, 2, 2)
         self.body_layout.setSpacing(2)
         self.body_widget.setVisible(expanded)
         outer.addWidget(self.body_widget)
@@ -604,6 +734,7 @@ class _SampleMaskGroupWidget(QFrame):
 
         self.setObjectName("LegendSubGroup")
         self.setStyleSheet(_GROUP_CONTAINER_STYLE)
+        self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 4, 6, 4)
@@ -611,7 +742,7 @@ class _SampleMaskGroupWidget(QFrame):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(5)
+        header.setSpacing(4)
 
         self.btn_expand = QPushButton(_CHEVRON_COLLAPSED)
         self.btn_expand.setStyleSheet(_COMPACT_ICON_BTN_STYLE)
@@ -620,12 +751,13 @@ class _SampleMaskGroupWidget(QFrame):
         header.addWidget(self.btn_expand)
 
         self.master_checkbox = _TriStateCheckBox()
+        self.master_checkbox.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed))
         self.master_checkbox.setTristate(True)
         self.master_checkbox.setStyleSheet(_TRISTATE_CHECKBOX_STYLE)
         self.master_checkbox.stateChanged.connect(self._handle_master_state_changed)
         header.addWidget(self.master_checkbox)
 
-        self.lbl_name = QLabel(sample_name)
+        self.lbl_name = _ElidedLegendLabel(sample_name)
         self.lbl_name.setToolTip(sample_name)
         self.lbl_name.setStyleSheet(
             "color: #F0F2F5; font-size: 11px; font-weight: bold; background-color: transparent;"
@@ -633,7 +765,7 @@ class _SampleMaskGroupWidget(QFrame):
         header.addWidget(self.lbl_name, stretch=1)
 
         self.btn_zoom = QPushButton("Zoom")
-        self.btn_zoom.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_zoom.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
         self.btn_zoom.setFixedHeight(20)
         self.btn_zoom.setToolTip(f"Zoom canvas to '{sample_name}'")
         self.btn_zoom.clicked.connect(lambda: on_zoom(self.sample_name))
@@ -644,7 +776,7 @@ class _SampleMaskGroupWidget(QFrame):
         self.body_widget = QWidget()
         self.body_widget.setStyleSheet("background-color: transparent;")
         self.body_layout = QVBoxLayout(self.body_widget)
-        self.body_layout.setContentsMargins(14, 2, 2, 2)
+        self.body_layout.setContentsMargins(10, 2, 2, 2)
         self.body_layout.setSpacing(2)
         self.body_widget.setVisible(False)
         outer.addWidget(self.body_widget)
@@ -702,7 +834,9 @@ class ViewerLegendWidget(QWidget):
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
         self.viewer = viewer
+        self._viewer = viewer
         self.setStyleSheet(SHARED_DARK_THEME)
+        self.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding))
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
         self._centroid_mode_active: bool = False
@@ -728,11 +862,12 @@ class ViewerLegendWidget(QWidget):
         self._syncing_seg_vis = False
 
         self.main_layout = QVBoxLayout()
-        self.main_layout.setContentsMargins(10, 10, 10, 10)
-        self.main_layout.setSpacing(8)
+        self.main_layout.setContentsMargins(6, 8, 6, 8)
+        self.main_layout.setSpacing(6)
         self.setLayout(self.main_layout)
 
         self.scroll = QScrollArea()
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setStyleSheet(
@@ -747,13 +882,15 @@ class ViewerLegendWidget(QWidget):
             )
         self.content_widget = QWidget()
         self.content_widget.setObjectName("LegendScrollContent")
+        self.content_widget.setMinimumWidth(0)
+        self.content_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.content_widget.setAutoFillBackground(False)
         self.content_widget.setStyleSheet(
             "QWidget#LegendScrollContent { background-color: transparent; }"
         )
         self.content_layout = QVBoxLayout()
         self.content_layout.setContentsMargins(0, 0, 0, 0)
-        self.content_layout.setSpacing(10)
+        self.content_layout.setSpacing(8)
         self.content_layout.setAlignment(Qt.AlignTop)
         self.content_widget.setLayout(self.content_layout)
         self.scroll.setWidget(self.content_widget)
@@ -793,6 +930,14 @@ class ViewerLegendWidget(QWidget):
             "Cellular Neighborhoods"
         )
 
+    def sizeHint(self) -> QSize:
+        """Return compact default dock dimensions for the left Legend panel."""
+        return QSize(260, 600)
+
+    def minimumSizeHint(self) -> QSize:
+        """Keep minimum dock width compact so narrow panes do not squeeze the canvas."""
+        return QSize(185, 200)
+
     @property
     def celltype_rows(self) -> List[ViewerLegendRow]:
         """Compatibility alias returning phenotype/cell-type rows."""
@@ -800,21 +945,21 @@ class ViewerLegendWidget(QWidget):
 
     def _create_group(self, title_text: str, return_vbox: bool = False):
         """Create a Control-styled card group with Show/Hide All buttons."""
-        group, vbox = create_section_card(margins=(10, 6, 10, 10), spacing=8)
+        group, vbox = create_section_card(margins=(8, 6, 8, 8), spacing=6)
+        group.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
 
         header = QHBoxLayout()
-        header.setSpacing(6)
-        label = QLabel(title_text)
+        header.setSpacing(4)
+        label = _ElidedLegendLabel(title_text)
         label.setStyleSheet(SECTION_TITLE_STYLE)
-        header.addWidget(label)
-        header.addStretch()
+        header.addWidget(label, 1)
 
         btn_show = QPushButton("Show All")
         btn_hide = QPushButton("Hide All")
-        btn_show.setStyleSheet(BUTTON_SECONDARY)
-        btn_hide.setStyleSheet(BUTTON_SECONDARY)
-        btn_show.setFixedHeight(24)
-        btn_hide.setFixedHeight(24)
+        btn_show.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        btn_hide.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        btn_show.setFixedHeight(22)
+        btn_hide.setFixedHeight(22)
         header.addWidget(btn_show)
         header.addWidget(btn_hide)
         vbox.addLayout(header)
@@ -839,9 +984,10 @@ class ViewerLegendWidget(QWidget):
         """Insert the persistent channel search / Active / + Group bar into Channels card."""
         ctrl_bar = QHBoxLayout()
         ctrl_bar.setContentsMargins(0, 0, 0, 0)
-        ctrl_bar.setSpacing(5)
+        ctrl_bar.setSpacing(4)
 
         self.txt_channel_search = QLineEdit()
+        self.txt_channel_search.setMinimumWidth(0)
         self.txt_channel_search.setPlaceholderText("Filter markers...")
         self.txt_channel_search.setClearButtonEnabled(True)
         self.txt_channel_search.textChanged.connect(lambda _t: self._apply_channel_filters())
@@ -849,7 +995,7 @@ class ViewerLegendWidget(QWidget):
 
         self.btn_filter_active_channels = QPushButton("Active")
         self.btn_filter_active_channels.setCheckable(True)
-        self.btn_filter_active_channels.setFixedHeight(24)
+        self.btn_filter_active_channels.setFixedHeight(22)
         self.btn_filter_active_channels.setStyleSheet(_FILTER_TOGGLE_STYLE)
         self.btn_filter_active_channels.setToolTip("Show only currently visible markers")
         self.btn_filter_active_channels.toggled.connect(
@@ -858,8 +1004,8 @@ class ViewerLegendWidget(QWidget):
         ctrl_bar.addWidget(self.btn_filter_active_channels)
 
         self.btn_new_channel_group = QPushButton("+ Group")
-        self.btn_new_channel_group.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_new_channel_group.setFixedHeight(24)
+        self.btn_new_channel_group.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_new_channel_group.setFixedHeight(22)
         self.btn_new_channel_group.setToolTip("Create a custom channel marker group")
         self.btn_new_channel_group.clicked.connect(self._on_new_channel_group_clicked)
         ctrl_bar.addWidget(self.btn_new_channel_group)
@@ -871,9 +1017,12 @@ class ViewerLegendWidget(QWidget):
         """Populate mask render mode, opacity controls, and independent outer contour row."""
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(5)
-        lbl_mode = QLabel("Mask Mode:")
-        lbl_mode.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
+        mode_row.setSpacing(4)
+        lbl_mode = _ElidedLegendLabel("Mask Mode:")
+        lbl_mode.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred))
+        lbl_mode.setStyleSheet(
+            f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold; background-color: transparent;"
+        )
         mode_row.addWidget(lbl_mode)
 
         self.btn_mask_filled = QPushButton("Filled")
@@ -896,7 +1045,7 @@ class ViewerLegendWidget(QWidget):
 
         opac_row = QHBoxLayout()
         opac_row.setContentsMargins(0, 0, 0, 0)
-        opac_row.setSpacing(6)
+        opac_row.setSpacing(4)
 
         lbl_nuc = QLabel("Nuc:")
         lbl_nuc.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;")
@@ -907,7 +1056,8 @@ class ViewerLegendWidget(QWidget):
         self.spin_nuc_opacity.setSingleStep(0.05)
         self.spin_nuc_opacity.setDecimals(2)
         self.spin_nuc_opacity.setValue(0.80)
-        self.spin_nuc_opacity.setFixedWidth(64)
+        self.spin_nuc_opacity.setMinimumWidth(52)
+        self.spin_nuc_opacity.setMaximumWidth(64)
         self.spin_nuc_opacity.valueChanged.connect(
             lambda val: self._apply_mask_opacity("nuclear", float(val))
         )
@@ -922,7 +1072,8 @@ class ViewerLegendWidget(QWidget):
         self.spin_cyto_opacity.setSingleStep(0.05)
         self.spin_cyto_opacity.setDecimals(2)
         self.spin_cyto_opacity.setValue(0.50)
-        self.spin_cyto_opacity.setFixedWidth(64)
+        self.spin_cyto_opacity.setMinimumWidth(52)
+        self.spin_cyto_opacity.setMaximumWidth(64)
         self.spin_cyto_opacity.valueChanged.connect(
             lambda val: self._apply_mask_opacity("cytoplasm", float(val))
         )
@@ -932,9 +1083,10 @@ class ViewerLegendWidget(QWidget):
 
         contour_row = QHBoxLayout()
         contour_row.setContentsMargins(0, 0, 0, 0)
-        contour_row.setSpacing(6)
+        contour_row.setSpacing(4)
 
         self.chk_outer_contour = QCheckBox("Outer Contour")
+        self.chk_outer_contour.setMinimumWidth(0)
         self.chk_outer_contour.setChecked(False)
         self.chk_outer_contour.setToolTip(
             "Overlay an independent outer cell boundary contour above mask, phenotype, and analyzer layers"
@@ -956,7 +1108,8 @@ class ViewerLegendWidget(QWidget):
         self.spin_outer_contour_width.setRange(1, 5)
         self.spin_outer_contour_width.setValue(1)
         self.spin_outer_contour_width.setSuffix(" px")
-        self.spin_outer_contour_width.setFixedWidth(64)
+        self.spin_outer_contour_width.setMinimumWidth(52)
+        self.spin_outer_contour_width.setMaximumWidth(64)
         self.spin_outer_contour_width.setToolTip("Outer contour thickness in pixels")
         self.spin_outer_contour_width.valueChanged.connect(
             lambda _val: self._emit_outer_contour_changed()
@@ -1044,25 +1197,24 @@ class ViewerLegendWidget(QWidget):
 
         sample_hdr = QHBoxLayout()
         sample_hdr.setContentsMargins(0, 0, 0, 0)
-        sample_hdr.setSpacing(6)
-        self.lbl_samples_header = QLabel("Samples (0)")
+        sample_hdr.setSpacing(4)
+        self.lbl_samples_header = _ElidedLegendLabel("Samples (0)")
         self.lbl_samples_header.setStyleSheet(
-            f"color: {COLOR_PRIMARY}; font-size: 12px; font-weight: bold;"
+            f"color: {COLOR_PRIMARY}; font-size: 12px; font-weight: bold; background-color: transparent;"
         )
-        sample_hdr.addWidget(self.lbl_samples_header)
-        sample_hdr.addStretch()
+        sample_hdr.addWidget(self.lbl_samples_header, 1)
 
         self.btn_show_all_samples = QPushButton("Show All")
-        self.btn_show_all_samples.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_show_all_samples.setFixedHeight(24)
+        self.btn_show_all_samples.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_show_all_samples.setFixedHeight(22)
         self.btn_show_all_samples.clicked.connect(
             lambda: self.set_all_samples_visibility(True)
         )
         sample_hdr.addWidget(self.btn_show_all_samples)
 
         self.btn_hide_all_samples = QPushButton("Hide All")
-        self.btn_hide_all_samples.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_hide_all_samples.setFixedHeight(24)
+        self.btn_hide_all_samples.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_hide_all_samples.setFixedHeight(22)
         self.btn_hide_all_samples.clicked.connect(
             lambda: self.set_all_samples_visibility(False)
         )
@@ -1070,6 +1222,7 @@ class ViewerLegendWidget(QWidget):
         sample_vbox.addLayout(sample_hdr)
 
         self.txt_sample_search = QLineEdit()
+        self.txt_sample_search.setMinimumWidth(0)
         self.txt_sample_search.setPlaceholderText("Filter samples...")
         self.txt_sample_search.setClearButtonEnabled(True)
         self.txt_sample_search.textChanged.connect(self._filter_sample_groups)
@@ -1089,11 +1242,14 @@ class ViewerLegendWidget(QWidget):
         self.centroid_size_container.setStyleSheet("background-color: transparent;")
         row = QHBoxLayout(self.centroid_size_container)
         row.setContentsMargins(0, 0, 0, 2)
-        row.setSpacing(6)
+        row.setSpacing(4)
 
-        self.lbl_centroid_size = QLabel("Centroid Size (px):")
+        self.lbl_centroid_size = _ElidedLegendLabel("Centroid Size (px):")
+        self.lbl_centroid_size.setSizePolicy(
+            QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        )
         self.lbl_centroid_size.setStyleSheet(
-            f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold;"
+            f"color: {COLOR_MUTED}; font-size: 11px; font-weight: bold; background-color: transparent;"
         )
         row.addWidget(self.lbl_centroid_size)
 
@@ -1103,7 +1259,8 @@ class ViewerLegendWidget(QWidget):
         self.spin_centroid_size.setSingleStep(1.0)
         self.spin_centroid_size.setSuffix(" px")
         self.spin_centroid_size.setValue(6.0)
-        self.spin_centroid_size.setFixedWidth(84)
+        self.spin_centroid_size.setMinimumWidth(68)
+        self.spin_centroid_size.setMaximumWidth(84)
         self.spin_centroid_size.setToolTip(
             "Point diameter (px) for maskless centroid phenotype layers"
         )
@@ -1245,12 +1402,66 @@ class ViewerLegendWidget(QWidget):
             layer.events.visible.connect(on_layer_vis_change)
             row._vis_callback = on_layer_vis_change
 
+    def _activate_bound_shapes_layer(self, row: ViewerLegendRow) -> None:
+        """Select and activate the bound Shapes layer so the user can edit polygons directly."""
+        viewer = getattr(self, "viewer", None) or getattr(self, "_viewer", None)
+        if viewer is None or not hasattr(viewer, "layers"):
+            return
+        layers = viewer.layers
+        layer = getattr(row, "_bound_layer", None)
+        if layer is None or (hasattr(layers, "__contains__") and layer not in layers):
+            for candidate in layers:
+                if (
+                    get_layer_base_name(candidate) == row.name
+                    or getattr(candidate, "name", "") == row.name
+                ):
+                    layer = candidate
+                    row._bound_layer = candidate
+                    break
+        if layer is None:
+            return
+        sel = getattr(layers, "selection", None)
+        if sel is not None:
+            try:
+                if hasattr(sel, "clear"):
+                    sel.clear()
+                if hasattr(sel, "add"):
+                    sel.add(layer)
+                sel.active = layer
+            except Exception:
+                try:
+                    sel.active = layer
+                except Exception:
+                    pass
+        layer_name = str(getattr(layer, "name", "") or row.name)
+        if row.name in (
+            "Segmentation Preview ROI",
+            "Curation Selection ROI",
+            "Density Inclusion ROIs",
+            "Density Exclusion Holes",
+        ) or layer_name in (
+            "Segmentation Preview ROI",
+            "Curation Selection ROI",
+            "Density Inclusion ROIs",
+            "Density Exclusion Holes",
+        ):
+            try:
+                layer.visible = True
+                if hasattr(layer, "mode"):
+                    layer.mode = "select"
+            except Exception:
+                pass
+
     def _wire_shapes_click(self, row: ViewerLegendRow) -> None:
         if not getattr(row, "_shapes_click_wired", False):
+            row.layerClicked.connect(
+                lambda _name, target_row=row: self._activate_bound_shapes_layer(target_row)
+            )
             row.layerClicked.connect(self.layerSelected.emit)
             row._shapes_click_wired = True
+            row.setCursor(Qt.PointingHandCursor)
             row.label.setCursor(Qt.PointingHandCursor)
-            row.label.setToolTip("Click to select and edit ROI on canvas")
+            row.label.setToolTip(f"{row.label.text()} - Click to select and edit ROI on canvas")
 
     # Part A: Non-Exclusive User-Defined Channel Grouping
 
@@ -2311,11 +2522,17 @@ class ViewerLegendWidget(QWidget):
                         "Boundary -",
                         "Review BBox",
                         "Segmentation Preview ROI",
+                        "Curation Selection ROI",
                     )
+                )
+                is_density_roi = layer_name in (
+                    "Density Inclusion ROIs",
+                    "Density Exclusion Holes",
                 )
                 is_filled_polygon = (
                     not is_line
                     and not is_roi_outline
+                    and not is_density_roi
                     and (
                         shapes_style == "filled_polygon"
                         or layer_type_meta == "spatial_overlay"
@@ -2340,9 +2557,18 @@ class ViewerLegendWidget(QWidget):
                 except Exception:
                     existing_alpha = None
 
+                if existing_alpha is None:
+                    try:
+                        cur_fc = getattr(target_layer, "current_face_color", None)
+                        if cur_fc is not None:
+                            existing_alpha = float(mcolors.to_rgba(cur_fc)[3])
+                    except Exception:
+                        existing_alpha = None
+
                 if (
                     not is_line
                     and not is_roi_outline
+                    and not is_density_roi
                     and not is_filled_polygon
                     and existing_alpha is not None
                     and existing_alpha >= 0.2
@@ -2357,10 +2583,25 @@ class ViewerLegendWidget(QWidget):
                         target_layer.current_edge_color = hex_c
                     if has_items:
                         target_layer.edge_color = hex_c
+                elif is_density_roi:
+                    default_alpha = 0.20 if "Exclusion" in layer_name else 0.15
+                    alpha = (
+                        existing_alpha
+                        if (existing_alpha is not None and existing_alpha > 0.05)
+                        else default_alpha
+                    )
+                    rgba = list(mcolors.to_rgb(hex_c)) + [alpha]
+                    if hasattr(target_layer, "current_edge_color"):
+                        target_layer.current_edge_color = hex_c
+                    if hasattr(target_layer, "current_face_color"):
+                        target_layer.current_face_color = rgba
+                    if has_items:
+                        target_layer.edge_color = hex_c
+                        target_layer.face_color = rgba
                 elif is_filled_polygon:
                     alpha = (
                         existing_alpha
-                        if (existing_alpha is not None and existing_alpha >= 0.2)
+                        if (existing_alpha is not None and existing_alpha > 0.10)
                         else 0.68
                     )
                     rgba = list(mcolors.to_rgb(hex_c)) + [alpha]
@@ -2403,6 +2644,11 @@ class ViewerLegendWidget(QWidget):
     ) -> ViewerLegendRow:
         self.seg_group.show()
         resolved_color = initial_color or "#888888"
+        effective_type = (
+            "shapes"
+            if (layer_type == "shapes" or (layer is not None and hasattr(layer, "shape_type")))
+            else layer_type
+        )
         if layer is not None:
             tracked = self._global_seg_layers.setdefault(global_name, [])
             if all(lyr is not layer for lyr in tracked):
@@ -2411,14 +2657,14 @@ class ViewerLegendWidget(QWidget):
 
         for existing in self.seg_rows:
             if existing.name == global_name:
-                existing._layer_type = layer_type
-                if layer is not None and existing._bound_layer is None:
+                existing._layer_type = effective_type
+                if layer is not None:
                     existing._bound_layer = layer
                 if initial_color:
                     existing.update_swatch_display(initial_color)
                 elif not existing.hex_color:
                     existing.update_swatch_display(resolved_color)
-                if layer_type == "shapes":
+                if effective_type == "shapes":
                     self._wire_shapes_click(existing)
                 self._refresh_tier1_seg_checkboxes(only_name=global_name)
                 return existing
@@ -2432,10 +2678,10 @@ class ViewerLegendWidget(QWidget):
             initial_visible=initial_vis,
             tristate=True,
         )
-        row._layer_type = layer_type
+        row._layer_type = effective_type
         row._bound_layer = layer
         row.layerDoubleClicked.connect(self.layerSelected.emit)
-        if layer_type == "shapes":
+        if effective_type == "shapes":
             self._wire_shapes_click(row)
 
         row.visibilityChanged.connect(
@@ -2443,7 +2689,7 @@ class ViewerLegendWidget(QWidget):
         )
         row.colorChanged.connect(
             lambda n, hex_c, r=row: self._on_seg_color_changed(
-                n, hex_c, getattr(r, "_layer_type", layer_type)
+                n, hex_c, getattr(r, "_layer_type", effective_type)
             )
         )
         self.seg_layout.addWidget(row)

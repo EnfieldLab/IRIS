@@ -14,19 +14,25 @@ import numpy as np
 from napari.qt import thread_worker
 from napari.utils.colormaps import Colormap
 from qtpy.QtCore import Qt
-from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog
+from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
 
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.color_service import ColorService
 from iris_viewer.engine.pipeline import _count_labels, _has_positive_labels
 from iris_viewer.io.loaders import (
     SampleImageSource,
+    _align_channel_names,
+    _collect_source_input_paths,
     deduplicate_marker_names,
     discover_sample_sources,
     load_existing_mask,
     load_multichannel_tiff,
     probe_channel_count,
+    probe_ome_channel_names,
     probe_panel_metadata,
+    select_reference_sample_name,
+    strip_subset_suffix,
+    validate_directory_sample_sources,
     write_standardized_image_tiff,
 )
 from iris_viewer.widgets.config_dialogs import ViewerPanelConfigDialog
@@ -50,6 +56,29 @@ def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
     return [lo, hi]
 
 
+def _resolve_qt_parent(ctx: Any) -> Optional[QWidget]:
+    """Return a valid QWidget parent from *ctx* for modal dialogs."""
+    cw = getattr(ctx, "control_widget", None)
+    if isinstance(cw, QWidget):
+        return cw
+    viewer = getattr(ctx, "viewer", None)
+    window = getattr(viewer, "window", None)
+    qt_win = getattr(window, "_qt_window", None)
+    if isinstance(qt_win, QWidget):
+        return qt_win
+    return None
+
+
+def _show_source_conflict_warning(ctx: Any, conflict: Dict[str, Any]) -> None:
+    """Display a QMessageBox warning describing directory subset or channel conflicts."""
+    title = (
+        "Conflicting Subset Images Found"
+        if conflict.get("kind") == "subset_conflict"
+        else "Channel Count Mismatch"
+    )
+    QMessageBox.warning(_resolve_qt_parent(ctx), title, str(conflict.get("message", "")))
+
+
 def _sample_channel_count(src: SampleImageSource) -> int:
     """Return total source channel count for a discovered ``SampleImageSource``."""
     channel_paths = getattr(src, "channel_paths", None)
@@ -71,28 +100,96 @@ def _sample_needs_standardization(
     return [int(i) for i in selected_indices] != list(range(n_ch))
 
 
+def _resolve_standardization_target_path(
+    sample_name: str,
+    src: SampleImageSource,
+) -> Path:
+    """Resolve standardized/subset target path without stacking ``_subset`` suffixes."""
+    if getattr(src, "is_standardized", False):
+        clean_stem = strip_subset_suffix(sample_name) or sample_name
+        return Path(src.output_dir) / f"{clean_stem}_subset_image.tiff"
+    return Path(src.standardized_image_path)
+
+
+def _can_reuse_existing_standardized_target(
+    src: SampleImageSource,
+    target_path: Path,
+    sel_list: Optional[List[int]],
+    marker_names: Optional[Sequence[str]],
+) -> bool:
+    """Return True if *target_path* already exists with matching channel count and OME names."""
+    if not target_path.is_file():
+        return False
+    try:
+        if target_path.resolve() in _collect_source_input_paths(src):
+            return False
+    except OSError:
+        return False
+
+    src_ch = _sample_channel_count(src)
+    if sel_list is not None:
+        if not sel_list or any(idx < 0 or idx >= src_ch for idx in sel_list):
+            return False
+        expected_ch = len(sel_list)
+    else:
+        expected_ch = src_ch
+    if expected_ch <= 0:
+        return False
+
+    try:
+        existing_ch = int(probe_channel_count(target_path))
+        if existing_ch != expected_ch:
+            return False
+        existing_names = probe_ome_channel_names(target_path)
+    except Exception:
+        return False
+
+    if not existing_names or len(existing_names) != expected_ch:
+        return False
+
+    if marker_names:
+        provided = list(marker_names)
+        if (
+            sel_list is not None
+            and len(provided) == src_ch
+            and len(sel_list) != src_ch
+            and all(0 <= idx < len(provided) for idx in sel_list)
+        ):
+            chosen_names = [provided[idx] for idx in sel_list]
+        else:
+            chosen_names = provided
+        expected_names = _align_channel_names(chosen_names, expected_ch)
+        if existing_names != expected_names:
+            return False
+
+    return True
+
+
 def standardize_directory_samples(
     sources: Dict[str, SampleImageSource],
     selected_indices: Optional[Sequence[int]],
-    marker_names: Sequence[str],
+    marker_names: Optional[Sequence[str]],
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Path]:
     """Ensure every sample has a standardized OME-TIFF without overwriting raw files.
 
+    - Reuses already-standardized full-panel and matching target files with zero rewriting
     - Converts non-standardized or channel-subsetted samples via ``write_standardized_image_tiff``
-    - Leaves already-standardized full-panel ``*_image.tiff`` files untouched
     """
     out_paths: Dict[str, Path] = {}
     to_convert: List[tuple[str, SampleImageSource, Path, Optional[List[int]]]] = []
     sel_list = [int(i) for i in selected_indices] if selected_indices is not None else None
+    marker_list = list(marker_names) if marker_names is not None else None
 
     for sample_name, src in sources.items():
         if _sample_needs_standardization(src, sel_list):
-            if getattr(src, "is_standardized", False):
-                target_path = src.output_dir / f"{sample_name}_subset_image.tiff"
+            target_path = _resolve_standardization_target_path(sample_name, src)
+            if _can_reuse_existing_standardized_target(
+                src, target_path, sel_list, marker_list
+            ):
+                out_paths[sample_name] = target_path
             else:
-                target_path = src.standardized_image_path
-            to_convert.append((sample_name, src, target_path, sel_list))
+                to_convert.append((sample_name, src, target_path, sel_list))
         else:
             out_paths[sample_name] = src.primary_path
 
@@ -104,7 +201,7 @@ def standardize_directory_samples(
             src,
             target_path,
             selected_indices=sel,
-            channel_names=list(marker_names),
+            channel_names=list(marker_list) if marker_list is not None else None,
         )
         out_paths[sample_name] = Path(written)
 
@@ -247,14 +344,15 @@ class ImageService:
     ) -> None:
         """Discover images, prompt for panel mapping/subsetting, and standardize."""
         ctx = self.ctx
-        ctx.state.image_dir = Path(dir_path)
-        sources = discover_sample_sources(ctx.state.image_dir)
-        ctx.state.sample_sources = sources
-        ctx.state.file_map = {name: src.primary_path for name, src in sources.items()}
+        target_dir = Path(dir_path)
+        sources = discover_sample_sources(target_dir)
 
-        if not ctx.state.file_map:
+        if not sources:
+            ctx.state.image_dir = target_dir
+            ctx.state.sample_sources = sources
+            ctx.state.file_map = {}
             QMessageBox.warning(
-                ctx.control_widget,
+                _resolve_qt_parent(ctx),
                 "No Images Found",
                 f"No supported TIFF images found in:\n{dir_path}\n\n"
                 "Expected *_image.tiff, *.ome.tiff, *.qptiff, *.tiff/*.tif, "
@@ -262,7 +360,13 @@ class ImageService:
             )
             return
 
+        initial_conflict = validate_directory_sample_sources(sources)
+        if initial_conflict is not None:
+            _show_source_conflict_warning(ctx, initial_conflict)
+            return
+
         sample_names = sorted(sources.keys())
+        ref_sample_name = select_reference_sample_name(sources) or sample_names[0]
         sel_indices: Optional[Sequence[int]] = selected_indices
         already_loaded = bool(getattr(ctx.state, "_directory_loaded_once", False))
         skip_dialog = (markers_override is not None) or (
@@ -270,33 +374,46 @@ class ImageService:
         )
 
         if markers_override is not None:
-            ctx.state.markers = deduplicate_marker_names(list(markers_override))
+            resolved_markers = deduplicate_marker_names(list(markers_override))
         elif not skip_dialog:
             meta = probe_panel_metadata(
-                sources[sample_names[0]], directory=ctx.state.image_dir
+                sources[ref_sample_name], directory=target_dir
             )
             num_channels = int(meta.get("num_channels") or 1)
             initial_markers = list(meta.get("channel_names") or [])
             dialog = ViewerPanelConfigDialog(
                 num_channels,
-                parent=ctx.control_widget,
+                parent=_resolve_qt_parent(ctx),
                 initial_markers=initial_markers,
             )
             if not dialog.exec_():
                 QMessageBox.warning(
-                    ctx.control_widget,
+                    _resolve_qt_parent(ctx),
                     "Cancelled",
                     "Channel assignment was cancelled.  No images loaded.",
                 )
                 return
 
-            ctx.state.markers = list(dialog.marker_panel)
+            resolved_markers = list(dialog.marker_panel)
             sel_indices = list(dialog.selected_channel_indices)
+        else:
+            resolved_markers = list(ctx.state.markers)
 
-        ctx.state._directory_loaded_once = True
+        post_conflict = validate_directory_sample_sources(sources, sel_indices)
+        if post_conflict is not None:
+            _show_source_conflict_warning(ctx, post_conflict)
+            return
 
+        sel_list = [int(i) for i in sel_indices] if sel_indices is not None else None
         needs_conversion = any(
-            _sample_needs_standardization(src, sel_indices) for src in sources.values()
+            _sample_needs_standardization(src, sel_list)
+            and not _can_reuse_existing_standardized_target(
+                src,
+                _resolve_standardization_target_path(sn, src),
+                sel_list,
+                resolved_markers,
+            )
+            for sn, src in sources.items()
         )
         progress_dlg = None
         cw = getattr(ctx, "control_widget", None)
@@ -330,16 +447,38 @@ class ImageService:
                 )
             QApplication.processEvents()
 
+        std_error: Optional[Exception] = None
+        file_map: Dict[str, Path] = {}
         try:
-            ctx.state.file_map = standardize_directory_samples(
+            file_map = standardize_directory_samples(
                 sources,
                 sel_indices,
-                ctx.state.markers,
+                resolved_markers,
                 progress_callback=_on_std_progress if progress_dlg is not None else None,
             )
+        except (IndexError, ValueError) as exc:
+            std_error = exc
         finally:
             if progress_dlg is not None:
                 progress_dlg.close()
+
+        if std_error is not None:
+            log_warn(
+                "IRIS-Viewer",
+                "ImageLoader",
+                f"Standardization aborted for {dir_path}: {std_error}",
+            )
+            QMessageBox.warning(
+                _resolve_qt_parent(ctx),
+                "Image Standardization Error",
+                f"Unable to standardize the selected image folder:\n{std_error}",
+            )
+            return
+
+        ctx.state.image_dir = target_dir
+        ctx.state.markers = resolved_markers
+        ctx.state._directory_loaded_once = True
+        ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
 
         if ctx.state.markers:

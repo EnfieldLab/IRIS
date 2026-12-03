@@ -48,7 +48,6 @@ from iris_analyzer.neighborhoods import (
     run_spatial_lda,
 )
 from iris_analyzer.widgets.density_widget import (
-    GEOMETRY_AUTO,
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
@@ -69,6 +68,7 @@ from iris_analyzer.widgets.density_widget import (
     resolve_ctx_celltype_colors,
     resolve_sample_nuclear_mask,
     resolve_spatial_canvas_context,
+    select_best_available_geometry,
 )
 from iris_common.logging import iris_log
 from iris_common.schema import (
@@ -934,6 +934,7 @@ class CellularNeighborhoodsWidget(QWidget):
         self._scope_mode: str = SCOPE_ALL
         self._scoped_samples: List[str] = []
         self._all_scope_samples: List[str] = []
+        self._user_selected_geometry: bool = False
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
@@ -1101,9 +1102,37 @@ class CellularNeighborhoodsWidget(QWidget):
         geom_row.addWidget(QLabel("Geometry:"))
         self.combo_render_geometry = _GeometryComboBox()
         self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        self.combo_render_geometry.configure_geometry_sync(
+            auto_resolver=lambda: select_best_available_geometry(
+                self.ctx,
+                self.last_result.updated_df
+                if (self.df is None and self.last_result is not None)
+                else self.df,
+                scoped_samples=self._scoped_samples,
+            ),
+            on_user_select=self._set_user_selected_geometry,
+        )
         self.combo_render_geometry.currentIndexChanged.connect(self.render_canvas_overlay)
         geom_row.addWidget(self.combo_render_geometry, 1)
         ov_layout.addLayout(geom_row)
+
+        vor_row = QHBoxLayout()
+        vor_row.setSpacing(8)
+        self.lbl_voronoi_radius = QLabel("Max Voronoi Radius (px):")
+        vor_row.addWidget(self.lbl_voronoi_radius)
+        self.spin_voronoi_radius = QDoubleSpinBox()
+        self.spin_voronoi_radius.setRange(1.0, 100_000.0)
+        self.spin_voronoi_radius.setDecimals(1)
+        self.spin_voronoi_radius.setSingleStep(5.0)
+        self.spin_voronoi_radius.setValue(50.0)
+        self.spin_voronoi_radius.setSuffix(" px")
+        self.spin_voronoi_radius.setKeyboardTracking(False)
+        self.spin_voronoi_radius.setToolTip(
+            "Maximum radius used for Voronoi cell clipping on spatial canvas overlays."
+        )
+        self.spin_voronoi_radius.valueChanged.connect(self._on_voronoi_radius_changed)
+        vor_row.addWidget(self.spin_voronoi_radius, 1)
+        ov_layout.addLayout(vor_row)
 
         topic_row = QHBoxLayout()
         topic_row.setSpacing(8)
@@ -1211,6 +1240,59 @@ class CellularNeighborhoodsWidget(QWidget):
             str(s).strip() for s in (all_samples or []) if str(s).strip()
         ]
 
+    def _effective_scale(self) -> float:
+        return float(self.scale_factor) if self.scale_calibrated else 1.0
+
+    def _set_user_selected_geometry(self, explicit: bool) -> None:
+        self._user_selected_geometry = bool(explicit)
+
+    def _auto_select_render_geometry(self) -> str:
+        eff_df = (
+            self.last_result.updated_df
+            if (self.df is None and self.last_result is not None)
+            else self.df
+        )
+        if self._user_selected_geometry:
+            return normalize_render_geometry(
+                self.combo_render_geometry.currentText(),
+                ctx=self.ctx,
+                df=eff_df,
+                scoped_samples=self._scoped_samples,
+            )
+        best = select_best_available_geometry(
+            self.ctx,
+            eff_df,
+            scoped_samples=self._scoped_samples,
+        )
+        if hasattr(self, "combo_render_geometry"):
+            self.combo_render_geometry.set_auto_selection_text(best)
+        return best
+
+    def _get_voronoi_radius_px(self) -> float:
+        val = (
+            float(self.spin_voronoi_radius.value())
+            if hasattr(self, "spin_voronoi_radius")
+            else 50.0
+        )
+        eff = self._effective_scale()
+        return max(1.0, val / eff) if eff > 0.0 else max(1.0, val)
+
+    def _on_voronoi_radius_changed(self, _value: float = 0.0) -> None:
+        if (
+            self.last_result is not None
+            and self.ctx is not None
+            and getattr(self.ctx, "viewer", None) is not None
+            and hasattr(self, "combo_render_geometry")
+            and normalize_render_geometry(
+                self.combo_render_geometry.currentText(),
+                ctx=self.ctx,
+                df=self.df,
+                scoped_samples=self._scoped_samples,
+            )
+            == GEOMETRY_VORONOI
+        ):
+            self.render_canvas_overlay()
+
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Update physical scale (µm/px) and rescale neighborhood window radii between px and µm."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
@@ -1222,7 +1304,10 @@ class CellularNeighborhoodsWidget(QWidget):
         unit = "\u00b5m" if is_cal else "px"
         decimals = 2 if is_cal else 1
 
-        for spin in (self.spin_mw_radius, self.spin_lda_radius):
+        spins_to_rescale = [self.spin_mw_radius, self.spin_lda_radius]
+        if hasattr(self, "spin_voronoi_radius"):
+            spins_to_rescale.append(self.spin_voronoi_radius)
+        for spin in spins_to_rescale:
             spin.blockSignals(True)
             try:
                 val = float(spin.value())
@@ -1238,6 +1323,8 @@ class CellularNeighborhoodsWidget(QWidget):
 
         self.lbl_mw_radius.setText(f"Radius ({unit}):")
         self.lbl_lda_radius.setText(f"Radius ({unit}):")
+        if hasattr(self, "lbl_voronoi_radius"):
+            self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
 
         mw_idx = self.combo_mw_mode.currentIndex()
         self.combo_mw_mode.blockSignals(True)
@@ -1299,6 +1386,7 @@ class CellularNeighborhoodsWidget(QWidget):
 
         self.set_scale_calibration(sf, is_cal)
         self._refresh_phenotype_colors()
+        self._auto_select_render_geometry()
 
         n_rows = len(self.df) if self.df is not None else 0
         if self.last_result is not None and len(self.last_result.updated_df) != n_rows:
@@ -1952,13 +2040,23 @@ class CellularNeighborhoodsWidget(QWidget):
         if df.empty:
             return []
 
+        if not self._user_selected_geometry:
+            self._auto_select_render_geometry()
+
         mode = self.combo_overlay_mode.currentText()
         raw_geom = (
             self.combo_render_geometry.currentText()
             if hasattr(self, "combo_render_geometry")
-            else GEOMETRY_AUTO
+            else select_best_available_geometry(
+                self.ctx, df, scoped_samples=self._scoped_samples
+            )
         )
-        geom_mode = normalize_render_geometry(raw_geom)
+        geom_mode = normalize_render_geometry(
+            raw_geom,
+            ctx=self.ctx,
+            df=df,
+            scoped_samples=self._scoped_samples,
+        )
         sample_col = find_sample_column(df)
         canvas_ctx = resolve_spatial_canvas_context(
             self.ctx,
@@ -2014,7 +2112,6 @@ class CellularNeighborhoodsWidget(QWidget):
                 target_samples = [COL_SAMPLE]
 
         niche_colors = self._build_visible_niche_colors()
-        centroid_fallback_samples: List[str] = []
 
         if geom_mode != GEOMETRY_CENTROID:
             can_render_mask = hasattr(viewer, "add_labels") or hasattr(viewer, "add_image")
@@ -2044,8 +2141,6 @@ class CellularNeighborhoodsWidget(QWidget):
                 valid_mask = obj_ids > 0
 
                 if not (mask_2d is not None and np.any(valid_mask)):
-                    if geom_mode == GEOMETRY_AUTO:
-                        voronoi_samples.append(sname)
                     continue
 
                 translation = _find_sample_translation(sname)
@@ -2181,16 +2276,6 @@ class CellularNeighborhoodsWidget(QWidget):
                         canvas_ctx,
                     )
                     created_layers.extend(vor_layers)
-                    if geom_mode == GEOMETRY_AUTO:
-                        vor_done = {
-                            normalize_sample_key((getattr(l, "metadata", None) or {}).get("sample_name"))
-                            for l in vor_layers
-                        }
-                        centroid_fallback_samples = [
-                            s for s in voronoi_samples if normalize_sample_key(s) not in vor_done
-                        ]
-                elif geom_mode == GEOMETRY_AUTO:
-                    centroid_fallback_samples = list(voronoi_samples)
 
             if mode == OVERLAY_DISCRETE and created_layers:
                 self._register_cn_legend_rows(created_layers)
@@ -2207,27 +2292,23 @@ class CellularNeighborhoodsWidget(QWidget):
                             lyr, getattr(lyr, "name", "CN"), leg_c, layer_type="image"
                         )
 
-        if (geom_mode == GEOMETRY_CENTROID or centroid_fallback_samples) and hasattr(
-            viewer, "add_points"
-        ) and {COL_X, COL_Y}.issubset(df.columns):
-            if geom_mode == GEOMETRY_CENTROID or sample_col is None or sample_col not in df.columns:
-                pts_df = df
-            else:
-                fb_norm = {normalize_sample_key(s) for s in centroid_fallback_samples}
-                pts_df = df[df[sample_col].astype(str).map(normalize_sample_key).isin(fb_norm)]
-            if not pts_df.empty:
-                pts_layers = self._render_centroid_neighborhood_overlays(
-                    viewer,
-                    pts_df,
-                    sample_col,
-                    mode,
-                    eff_scale,
-                    bounds_translations,
-                    _find_sample_translation,
-                    niche_colors,
-                    legend_w,
-                )
-                created_layers.extend(pts_layers)
+        if (
+            geom_mode == GEOMETRY_CENTROID
+            and hasattr(viewer, "add_points")
+            and {COL_X, COL_Y}.issubset(df.columns)
+        ):
+            pts_layers = self._render_centroid_neighborhood_overlays(
+                viewer,
+                df,
+                sample_col,
+                mode,
+                eff_scale,
+                bounds_translations,
+                _find_sample_translation,
+                niche_colors,
+                legend_w,
+            )
+            created_layers.extend(pts_layers)
 
         if created_layers:
             _refresh_outer_contours_if_present(self.ctx)
@@ -2376,6 +2457,12 @@ class CellularNeighborhoodsWidget(QWidget):
             return []
 
         s_col = sample_col if (sample_col is not None and sample_col in vor_df.columns) else COL_SAMPLE
+        radius_px = self._get_voronoi_radius_px()
+        vor_radius_arg = (
+            radius_px * float(canvas_ctx.scale_val)
+            if canvas_ctx.calibrated
+            else radius_px
+        )
         vor = compute_clipped_voronoi_cells(
             vor_df,
             sample_col=s_col,
@@ -2383,7 +2470,7 @@ class CellularNeighborhoodsWidget(QWidget):
             y_col=COL_Y,
             pixel_size_um=float(canvas_ctx.scale_val),
             calibrated=bool(canvas_ctx.calibrated),
-            max_cell_radius_um=50.0,
+            max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
         )

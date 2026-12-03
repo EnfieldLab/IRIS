@@ -27,6 +27,7 @@ from iris_analyzer.widgets.density_widget import (
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
+    RENDER_GEOMETRY_CHOICES,
     render_scalar_values_on_mask,
 )
 from iris_analyzer.widgets.interactions_widget import (
@@ -578,10 +579,18 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
                 and lyr.metadata.get("analyzer_tab") == tab_key
             ]
 
-        # 1. With Nuclear Mask loaded: default Auto geometry renders Mask overlays on all 4 tabs
+        # 1. With Nuclear Mask loaded: default geometry auto-selects Mask overlays on all 4 tabs
         panel.switch_tab(0)
         dw = panel.density_widget
-        assert dw.combo_render_geometry.currentText() == GEOMETRY_AUTO
+        assert [
+            dw.combo_render_geometry.itemText(i)
+            for i in range(dw.combo_render_geometry.count())
+        ] == list(RENDER_GEOMETRY_CHOICES)
+        assert GEOMETRY_AUTO not in [
+            dw.combo_render_geometry.itemText(i)
+            for i in range(dw.combo_render_geometry.count())
+        ]
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_MASK
         dw.compute_density()
         dens_mask_layers = dw.show_overlay_on_canvas()
         assert len(dens_mask_layers) == 2
@@ -591,10 +600,10 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
 
         panel.switch_tab(1)
         pw = panel.proportion_widget
-        assert pw.combo_render_geometry.currentText() == GEOMETRY_AUTO
+        assert pw.combo_render_geometry.currentText() == GEOMETRY_MASK
         pw.compute_proportions()
         prop_mask_layers = pw.show_overlay_on_canvas()
-        assert len(prop_mask_layers) >= 4
+        assert len(prop_mask_layers) == 2
         assert all(lyr.__class__.__name__ == "Image" for lyr in prop_mask_layers)
         assert all(lyr.metadata.get("geometry") == GEOMETRY_MASK for lyr in prop_mask_layers)
 
@@ -605,6 +614,7 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         iw.combo_overlay_kind.setCurrentText("1-, 2-, and 3-Layer Neighbor Shells")
         iw.combo_source_type.setCurrentText("Tumor")
         iw.combo_shell_layers.setCurrentText(next(iter(SHELL_LAYER_DEPTH_CHOICES.keys())))
+        assert len(SHELL_GEOMETRY_CHOICES) == 3
         assert iw.combo_shell_geometry.currentText() == SHELL_GEOMETRY_CHOICES[0]
         iw.highlight_edges_on_canvas()
         qapp.processEvents()
@@ -640,7 +650,7 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         # Item 5 & Item 8: Neighborhoods default Mask mode -> CN Labels + live Active Legend sync
         panel.switch_tab(3)
         nw = panel.neighborhoods_widget
-        assert nw.combo_render_geometry.currentText() == GEOMETRY_AUTO
+        assert nw.combo_render_geometry.currentText() == GEOMETRY_MASK
         nw.set_method(METHOD_MOVING_WINDOW)
         nw.spin_mw_niches.setValue(3)
         nw.combo_overlay_mode.setCurrentText(OVERLAY_DISCRETE)
@@ -743,22 +753,28 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         qapp.processEvents()
 
         panel.switch_tab(0)
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         dw.combo_render_geometry.setCurrentText(GEOMETRY_AUTO)
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         dens_vor = dw.show_overlay_on_canvas()
         assert len(dens_vor) == 2
         assert all(lyr.__class__.__name__ == "Shapes" for lyr in dens_vor)
         assert all(lyr.metadata.get("geometry") == GEOMETRY_VORONOI for lyr in dens_vor)
 
         panel.switch_tab(1)
+        assert pw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         pw.combo_render_geometry.setCurrentText(GEOMETRY_AUTO)
+        assert pw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         prop_vor = pw.show_overlay_on_canvas()
         assert len(prop_vor) == 2
         assert all(lyr.__class__.__name__ == "Shapes" for lyr in prop_vor)
         assert all(lyr.metadata.get("geometry") == GEOMETRY_VORONOI for lyr in prop_vor)
 
         panel.switch_tab(2)
+        assert iw.combo_shell_geometry.currentText() == SHELL_GEOMETRY_CHOICES[1]
         iw.combo_overlay_kind.setCurrentText("1-, 2-, and 3-Layer Neighbor Shells")
-        iw.combo_shell_geometry.setCurrentText(SHELL_GEOMETRY_CHOICES[0])
+        iw.combo_shell_geometry.setCurrentText(GEOMETRY_AUTO)
+        assert iw.combo_shell_geometry.currentText() == SHELL_GEOMETRY_CHOICES[1]
         iw.highlight_edges_on_canvas()
         qapp.processEvents()
 
@@ -796,7 +812,9 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         panel.switch_tab(3)
         nw.set_method(METHOD_MOVING_WINDOW)
         nw.combo_overlay_mode.setCurrentText(OVERLAY_DISCRETE)
+        assert nw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         nw.combo_render_geometry.setCurrentText(GEOMETRY_AUTO)
+        assert nw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
         nw.extract_neighborhoods(sync=True)
         qapp.processEvents()
         cn_vor_layers = [
@@ -823,7 +841,8 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         assert all(lyr.__class__.__name__ == "Points" for lyr in prop_pts)
 
         panel.switch_tab(2)
-        iw.combo_shell_geometry.setCurrentText(SHELL_GEOMETRY_CHOICES[3])
+        assert SHELL_GEOMETRY_CHOICES[2] == "Centroids + Hop Lines"
+        iw.combo_shell_geometry.setCurrentText(SHELL_GEOMETRY_CHOICES[2])
         iw.highlight_edges_on_canvas()
         qapp.processEvents()
         shell_pts = [

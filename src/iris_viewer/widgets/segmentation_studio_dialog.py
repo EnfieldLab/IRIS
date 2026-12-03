@@ -2474,7 +2474,7 @@ class SegmentationStudioDialog(QDialog):
             else pd.DataFrame()
         )
 
-        def _plot_disagreement(fig: Figure, cfg: PlotStyleConfig) -> None:
+        def _plot_disagreement(fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
             has_iou_matrix = not pairwise_iou.empty
             ax1 = fig.add_subplot(1, 2 if has_iou_matrix else 1, 1)
 
@@ -2525,6 +2525,8 @@ class SegmentationStudioDialog(QDialog):
                             fontsize=max(7, int(cfg.stat_size)),
                         )
                 fig.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
+                return [ax1, ax2]
+            return [ax1]
 
         if self.publication_dialog is not None:
             try:

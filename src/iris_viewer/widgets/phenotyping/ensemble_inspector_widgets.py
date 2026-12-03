@@ -46,6 +46,7 @@ from skimage.measure import find_contours
 from skimage.segmentation import find_boundaries
 
 from iris_common.logging import iris_log
+from iris_common.widgets.publication_studio import create_safe_navigation_toolbar
 from iris_common.widgets.theme import (
     BUTTON_DANGER,
     BUTTON_PRIMARY,
@@ -76,11 +77,6 @@ from iris_phenotyper.hitl_ensemble.schema_bridge import (
     save_prior_marker_info,
 )
 from iris_viewer.engine.disagreement import compose_multichannel_patch_rgb
-
-try:
-    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
-except ImportError:
-    NavigationToolbar = None
 
 _PRIOR_STYLES: Dict[str, Tuple[str, str, str]] = {
     "ignore": ("Ignore", "#2C313C", "#9AA4B2"),
@@ -1079,9 +1075,8 @@ class QuantitativeProfileWidget(QWidget):
         self.canvas.setMinimumHeight(230)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        self.toolbar = None
-        if NavigationToolbar is not None:
-            self.toolbar = NavigationToolbar(self.canvas, self)
+        self.toolbar = create_safe_navigation_toolbar(self.canvas, self)
+        if self.toolbar is not None:
             self.toolbar.setStyleSheet(
                 f"QToolBar {{ background-color: {COLOR_CARD_BG}; border: 1px solid {COLOR_CARD_BORDER}; "
                 "spacing: 4px; padding: 2px; } "

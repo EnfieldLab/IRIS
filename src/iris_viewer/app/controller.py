@@ -225,6 +225,14 @@ class ViewerController:
                     leg_wrapper.raise_()
                 break
 
+        if leg_wrapper is not None:
+            try:
+                if hasattr(leg_wrapper, "setMinimumWidth"):
+                    leg_wrapper.setMinimumWidth(185)
+                qt.resizeDocks([leg_wrapper], [260], Qt.Horizontal)
+            except Exception:
+                pass
+
         # Adjust Main Window Size
         def enforce_window_size():
             screen = qt.screen()
@@ -233,8 +241,15 @@ class ViewerController:
                 qt.resize(int(geom.width() * 0.85), int(geom.height() * 0.85))
                 qt.move(geom.center() - qt.rect().center())
             qt.showMaximized()
-            if leg_wrapper is not None and hasattr(leg_wrapper, "raise_"):
-                leg_wrapper.raise_()
+            if leg_wrapper is not None:
+                if hasattr(leg_wrapper, "raise_"):
+                    leg_wrapper.raise_()
+                try:
+                    if hasattr(leg_wrapper, "setMinimumWidth"):
+                        leg_wrapper.setMinimumWidth(185)
+                    qt.resizeDocks([leg_wrapper], [260], Qt.Horizontal)
+                except Exception:
+                    pass
             self._sync_iris_welcome_overlay()
 
         # Delay the resize slightly so it overrides napari's internal settings restoration
@@ -1695,12 +1710,22 @@ class ViewerController:
         self.viewer.layers.selection.clear()
         for layer in self.viewer.layers:
             base = get_layer_base_name(layer)
-            if base == layer_name:
+            if base == layer_name or getattr(layer, "name", "") == layer_name:
                 self.viewer.layers.selection.add(layer)
-                if layer_name in ("Segmentation Preview ROI", "Curation Selection ROI"):
+                try:
+                    self.viewer.layers.selection.active = layer
+                except Exception:
+                    pass
+                if layer_name in (
+                    "Segmentation Preview ROI",
+                    "Curation Selection ROI",
+                    "Density Inclusion ROIs",
+                    "Density Exclusion Holes",
+                ):
                     try:
                         layer.visible = True
-                        layer.mode = "select"
+                        if hasattr(layer, "mode"):
+                            layer.mode = "select"
                     except Exception:
                         pass
                 break

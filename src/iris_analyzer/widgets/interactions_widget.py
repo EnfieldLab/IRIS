@@ -54,12 +54,15 @@ from iris_analyzer.widgets.density_widget import (
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
+    _GeometryComboBox,
     _layer_scale_and_translate,
     _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
     hex_colors_to_rgba,
+    is_auto_geometry_alias,
     make_transparent_scroll_area,
+    normalize_render_geometry,
     normalize_sample_key,
     register_spatial_overlay_layer,
     render_binary_mask_layer,
@@ -67,6 +70,7 @@ from iris_analyzer.widgets.density_widget import (
     resolve_ctx_celltype_colors,
     resolve_sample_nuclear_mask,
     resolve_spatial_canvas_context,
+    select_best_available_geometry,
 )
 from iris_common.logging import iris_log
 from iris_common.schema import (
@@ -127,7 +131,6 @@ SHELL_LAYER_DEPTH_CHOICES: Dict[str, int] = {
 }
 
 SHELL_GEOMETRY_CHOICES: Tuple[str, ...] = (
-    "Auto (Mask -> Voronoi -> Centroid) + Hop Lines",
     "Nuclear Mask + Hop Lines",
     "Voronoi Cells + Hop Lines",
     "Centroids + Hop Lines",
@@ -135,25 +138,44 @@ SHELL_GEOMETRY_CHOICES: Tuple[str, ...] = (
 
 _SHELL_GEOMETRY_ALIASES: Dict[str, str] = {
     SHELL_GEOMETRY_CHOICES[0]: SHELL_GEOMETRY_CHOICES[0],
-    "auto": SHELL_GEOMETRY_CHOICES[0],
-    "auto (mask or voronoi) + hop lines": SHELL_GEOMETRY_CHOICES[0],
+    "nuclear mask + hop lines": SHELL_GEOMETRY_CHOICES[0],
+    "segmentation mask + hop lines": SHELL_GEOMETRY_CHOICES[0],
+    "nuclear segmentation mask": SHELL_GEOMETRY_CHOICES[0],
     SHELL_GEOMETRY_CHOICES[1]: SHELL_GEOMETRY_CHOICES[1],
-    "nuclear mask + hop lines": SHELL_GEOMETRY_CHOICES[1],
-    "segmentation mask + hop lines": SHELL_GEOMETRY_CHOICES[1],
+    "voronoi cells + hop lines": SHELL_GEOMETRY_CHOICES[1],
+    "voronoi diagram (cells)": SHELL_GEOMETRY_CHOICES[1],
     SHELL_GEOMETRY_CHOICES[2]: SHELL_GEOMETRY_CHOICES[2],
-    "voronoi cells + hop lines": SHELL_GEOMETRY_CHOICES[2],
-    SHELL_GEOMETRY_CHOICES[3]: SHELL_GEOMETRY_CHOICES[3],
-    "centroids + hop lines": SHELL_GEOMETRY_CHOICES[3],
+    "centroids + hop lines": SHELL_GEOMETRY_CHOICES[2],
+    "centroid points": SHELL_GEOMETRY_CHOICES[2],
+}
+
+_BASE_TO_SHELL_GEOMETRY: Dict[str, str] = {
+    GEOMETRY_MASK: SHELL_GEOMETRY_CHOICES[0],
+    GEOMETRY_VORONOI: SHELL_GEOMETRY_CHOICES[1],
+    GEOMETRY_CENTROID: SHELL_GEOMETRY_CHOICES[2],
 }
 
 
-def _normalize_shell_geometry(text: Optional[str]) -> str:
-    if not text:
-        return SHELL_GEOMETRY_CHOICES[0]
+def _normalize_shell_geometry(
+    text: Optional[str],
+    *,
+    ctx: Any = None,
+    df: Optional[pd.DataFrame] = None,
+    scoped_samples: Sequence[str] = (),
+) -> str:
+    if is_auto_geometry_alias(text):
+        if ctx is not None or df is not None:
+            best = select_best_available_geometry(ctx, df, scoped_samples=scoped_samples)
+            return _BASE_TO_SHELL_GEOMETRY.get(best, SHELL_GEOMETRY_CHOICES[1])
+        return SHELL_GEOMETRY_CHOICES[1]
     clean = str(text).strip()
     if clean in _SHELL_GEOMETRY_ALIASES:
         return _SHELL_GEOMETRY_ALIASES[clean]
-    return _SHELL_GEOMETRY_ALIASES.get(clean.lower(), SHELL_GEOMETRY_CHOICES[0])
+    matched = _SHELL_GEOMETRY_ALIASES.get(clean.lower())
+    if matched is not None:
+        return matched
+    mapped = normalize_render_geometry(clean, ctx=ctx, df=df, scoped_samples=scoped_samples)
+    return _BASE_TO_SHELL_GEOMETRY.get(mapped, SHELL_GEOMETRY_CHOICES[1])
 
 SHELL_LAYER_SPECS: Dict[int, Tuple[str, str]] = {
     0: ("#FF5252", "Anchor (Layer 0)"),
@@ -1153,6 +1175,7 @@ class PairwiseInteractionsWidget(QWidget):
         self._scope_mode: str = SCOPE_ALL
         self._scoped_samples: List[str] = []
         self._all_scope_samples: List[str] = []
+        self._user_selected_geometry: bool = False
 
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui()
@@ -1262,9 +1285,28 @@ class PairwiseInteractionsWidget(QWidget):
         ov_form.addRow(self.lbl_shell_layers, self.combo_shell_layers)
 
         self.lbl_shell_geometry = QLabel("Shell Geometry:")
-        self.combo_shell_geometry = QComboBox()
+        self.combo_shell_geometry = _GeometryComboBox()
         self.combo_shell_geometry.addItems(list(SHELL_GEOMETRY_CHOICES))
+        self.combo_shell_geometry.configure_geometry_sync(
+            auto_resolver=lambda: select_best_available_geometry(
+                self.ctx, self.df, scoped_samples=self._scoped_samples
+            ),
+            choice_map=_BASE_TO_SHELL_GEOMETRY,
+            on_user_select=self._set_user_selected_geometry,
+        )
         ov_form.addRow(self.lbl_shell_geometry, self.combo_shell_geometry)
+
+        self.lbl_voronoi_radius = QLabel("Max Voronoi Radius (px):")
+        self.spin_voronoi_radius = QDoubleSpinBox()
+        self.spin_voronoi_radius.setRange(1.0, 100_000.0)
+        self.spin_voronoi_radius.setDecimals(1)
+        self.spin_voronoi_radius.setSingleStep(5.0)
+        self.spin_voronoi_radius.setValue(50.0)
+        self.spin_voronoi_radius.setSuffix(" px")
+        self.spin_voronoi_radius.setToolTip(
+            "Maximum radius used for Voronoi cell clipping on spatial canvas overlays."
+        )
+        ov_form.addRow(self.lbl_voronoi_radius, self.spin_voronoi_radius)
         edge_layout.addLayout(ov_form)
 
         pair_row = QHBoxLayout()
@@ -1377,6 +1419,39 @@ class PairwiseInteractionsWidget(QWidget):
         self.lbl_radius.setVisible(show_radius)
         self.spin_radius.setVisible(show_radius)
 
+    def _effective_scale(self) -> float:
+        return float(self.scale_factor) if self.scale_calibrated else 1.0
+
+    def _set_user_selected_geometry(self, explicit: bool) -> None:
+        self._user_selected_geometry = bool(explicit)
+
+    def _auto_select_shell_geometry(self) -> str:
+        if self._user_selected_geometry:
+            return _normalize_shell_geometry(
+                self.combo_shell_geometry.currentText(),
+                ctx=self.ctx,
+                df=self.df,
+                scoped_samples=self._scoped_samples,
+            )
+        best = select_best_available_geometry(
+            self.ctx,
+            self.df,
+            scoped_samples=self._scoped_samples,
+        )
+        target = _BASE_TO_SHELL_GEOMETRY.get(best, SHELL_GEOMETRY_CHOICES[1])
+        if hasattr(self, "combo_shell_geometry"):
+            self.combo_shell_geometry.set_auto_selection_text(target)
+        return target
+
+    def _get_voronoi_radius_px(self) -> float:
+        val = (
+            float(self.spin_voronoi_radius.value())
+            if hasattr(self, "spin_voronoi_radius")
+            else 50.0
+        )
+        eff = self._effective_scale()
+        return max(1.0, val / eff) if eff > 0.0 else max(1.0, val)
+
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Update physical scale (µm/px) and rescale spatial graph distances between px and µm."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
@@ -1388,7 +1463,10 @@ class PairwiseInteractionsWidget(QWidget):
         unit = "\u00b5m" if is_cal else "px"
         decimals = 2 if is_cal else 1
 
-        for spin in (self.spin_radius, self.spin_max_edge):
+        spins_to_rescale = [self.spin_radius, self.spin_max_edge]
+        if hasattr(self, "spin_voronoi_radius"):
+            spins_to_rescale.append(self.spin_voronoi_radius)
+        for spin in spins_to_rescale:
             spin.blockSignals(True)
             try:
                 val = float(spin.value())
@@ -1404,6 +1482,8 @@ class PairwiseInteractionsWidget(QWidget):
 
         self.lbl_max_edge.setText(f"Max Edge ({unit}):")
         self.lbl_radius.setText(f"Radius ({unit}):")
+        if hasattr(self, "lbl_voronoi_radius"):
+            self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
@@ -1447,6 +1527,7 @@ class PairwiseInteractionsWidget(QWidget):
             is_cal = bool(self.scale_calibrated)
 
         self.set_scale_calibration(sf, is_cal)
+        self._auto_select_shell_geometry()
 
         types = _extract_unique_types(self.df, self.celltype_col)
         prev_src = self.combo_source_type.currentText()
@@ -1762,6 +1843,12 @@ class PairwiseInteractionsWidget(QWidget):
         if viewer is None or not hasattr(viewer, "add_shapes"):
             return []
         s_col = find_sample_column(self.df) or COL_SAMPLE
+        radius_px = self._get_voronoi_radius_px()
+        vor_radius_arg = (
+            radius_px * float(canvas_ctx.scale_val)
+            if canvas_ctx.calibrated
+            else radius_px
+        )
         vor = compute_clipped_voronoi_cells(
             self.df,
             sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
@@ -1769,7 +1856,7 @@ class PairwiseInteractionsWidget(QWidget):
             y_col=COL_Y,
             pixel_size_um=float(canvas_ctx.scale_val),
             calibrated=bool(canvas_ctx.calibrated),
-            max_cell_radius_um=50.0,
+            max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
         )
@@ -1924,10 +2011,15 @@ class PairwiseInteractionsWidget(QWidget):
             return np.empty((0, 2, 2), dtype=np.float64)
 
         max_layers = SHELL_LAYER_DEPTH_CHOICES.get(self.combo_shell_layers.currentText(), 3)
-        shell_geom = _normalize_shell_geometry(self.combo_shell_geometry.currentText())
-        want_mask = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[1])
-        allow_voronoi = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[2])
-        allow_centroid = shell_geom in (SHELL_GEOMETRY_CHOICES[0], SHELL_GEOMETRY_CHOICES[3])
+        shell_geom = _normalize_shell_geometry(
+            self.combo_shell_geometry.currentText(),
+            ctx=self.ctx,
+            df=self.df,
+            scoped_samples=self._scoped_samples,
+        )
+        want_mask = shell_geom == SHELL_GEOMETRY_CHOICES[0]
+        allow_voronoi = shell_geom == SHELL_GEOMETRY_CHOICES[1]
+        allow_centroid = shell_geom == SHELL_GEOMETRY_CHOICES[2]
 
         g_res = self._get_or_build_graph(force_1hop_delaunay=False)
         if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
@@ -2027,6 +2119,12 @@ class PairwiseInteractionsWidget(QWidget):
             ):
                 if vor is None:
                     s_col = find_sample_column(self.df) or COL_SAMPLE
+                    radius_px = self._get_voronoi_radius_px()
+                    vor_radius_arg = (
+                        radius_px * float(canvas_ctx.scale_val)
+                        if canvas_ctx.calibrated
+                        else radius_px
+                    )
                     vor = compute_clipped_voronoi_cells(
                         self.df,
                         sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
@@ -2034,7 +2132,7 @@ class PairwiseInteractionsWidget(QWidget):
                         y_col=COL_Y,
                         pixel_size_um=float(canvas_ctx.scale_val),
                         calibrated=bool(canvas_ctx.calibrated),
-                        max_cell_radius_um=50.0,
+                        max_cell_radius_um=vor_radius_arg,
                         clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
                         image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
                     )
@@ -2237,6 +2335,8 @@ class PairwiseInteractionsWidget(QWidget):
             return segs
 
         if kind == "1-, 2-, and 3-Layer Neighbor Shells":
+            if not self._user_selected_geometry:
+                self._auto_select_shell_geometry()
             segs = self._render_concentric_shells_overlay(viewer, canvas_ctx)
             anchor = self.combo_source_type.currentText().strip()
             self.last_highlighted_edges = segs

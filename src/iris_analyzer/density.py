@@ -3,23 +3,28 @@
 - ``ROISpec`` & ``build_shapely_region``: polygonal inclusion/exclusion ROI unions in ``(Y, X)`` px
 - ``compute_polygon_area_and_filter``: boundary-inclusive ROI filtering and calibrated area (``um2``/``mm2``)
 - ``generate_concave_hull_region`` & ``generate_concave_hull_polygon``: MultiPolygon + hole concave hulls
-- ``generate_intensity_tissue_polygons``: Otsu/Triangle/Li nuclear tissue and lumen hole extraction
+- ``generate_intensity_tissue_mask_and_polygons`` & ``generate_intensity_tissue_polygons``: multi-channel Otsu/Triangle/Li tissue extraction
+- ``rasterize_roi_polygons_to_mask``, ``save_tissue_mask_bundle``, ``load_tissue_mask_bundle``, ``generate_mask_roi_polygons``: tissue mask bundle persistence
 - ``compute_cell_density``: sample- and ROI-level density quantification with cohort statistics
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+import tifffile
 from scipy.ndimage import binary_fill_holes
 from scipy.spatial import ConvexHull, QhullError
 from shapely import MultiPoint, concave_hull, contains_xy, intersects_xy
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
-from skimage import filters, measure, morphology
+from skimage import filters, measure, morphology, transform
+from skimage.draw import polygon as _draw_polygon
 
 from iris_common.engine.statistics import (
     adjust_p_values,
@@ -399,9 +404,16 @@ def _extract_2d_channel(raw_image: np.ndarray, channel_idx: int) -> np.ndarray:
     while arr.ndim > 3:
         arr = arr[0]
     if arr.ndim == 2:
+        if int(channel_idx) != 0:
+            raise IndexError(
+                f"channel_idx={channel_idx} out of range for 2D image shape {arr.shape}."
+            )
         img2d = arr
     elif arr.ndim == 3:
-        if 0 <= channel_idx < arr.shape[0]:
+        is_hwc = arr.shape[2] <= 32 and arr.shape[0] > 32 and arr.shape[1] > 32
+        if is_hwc and 0 <= channel_idx < arr.shape[2]:
+            img2d = arr[:, :, channel_idx]
+        elif not is_hwc and 0 <= channel_idx < arr.shape[0]:
             img2d = arr[channel_idx]
         elif arr.shape[0] > 32 and 0 <= channel_idx < arr.shape[2]:
             img2d = arr[:, :, channel_idx]
@@ -415,9 +427,24 @@ def _extract_2d_channel(raw_image: np.ndarray, channel_idx: int) -> np.ndarray:
     return np.nan_to_num(img2d, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def _normalize_plane_percentile(plane: np.ndarray) -> np.ndarray:
+    """Robustly normalize a 2D plane to ``[0.0, 1.0]`` using ``[p1, p99.5]`` percentiles."""
+    clean = np.nan_to_num(np.asarray(plane, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    if clean.size == 0:
+        return clean
+    lo, hi = np.percentile(clean, [1.0, 99.5])
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + 1e-12:
+        lo = float(np.min(clean))
+        hi = float(np.max(clean))
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + 1e-12:
+        return np.zeros_like(clean, dtype=np.float64)
+    return np.clip((clean - float(lo)) / float(hi - lo), 0.0, 1.0)
+
+
 def _extract_contours_from_binary(
     binary_mask: np.ndarray,
     min_poly_area: float = 1.0,
+    simplify_tolerance: float = 0.5,
 ) -> List[np.ndarray]:
     """Extract simplified valid ``(K, 2)`` polygon contours from a binary mask."""
     if not np.any(binary_mask):
@@ -426,11 +453,12 @@ def _extract_contours_from_binary(
     padded = np.pad(binary_mask.astype(np.float32), pad_width=1, mode="constant", constant_values=0)
     raw_contours = measure.find_contours(padded, level=0.5)
 
+    tol = max(0.0, float(simplify_tolerance))
     scored: List[Tuple[float, np.ndarray]] = []
     for contour in raw_contours:
         pts = contour - 1.0
-        if len(pts) > 12:
-            pts = measure.approximate_polygon(pts, tolerance=0.5)
+        if len(pts) > 12 and tol > 0.0:
+            pts = measure.approximate_polygon(pts, tolerance=tol)
         if len(pts) > 3 and np.allclose(pts[0], pts[-1]):
             pts = pts[:-1]
         poly = _to_valid_polygon(pts)
@@ -441,6 +469,220 @@ def _extract_contours_from_binary(
     return [pts for _, pts in scored]
 
 
+def _coerce_2d_binary_mask(mask: np.ndarray) -> np.ndarray:
+    """Coerce a 2D or singleton-channel mask array to boolean ``(H, W)``."""
+    arr = np.asarray(mask)
+    if arr.size == 0:
+        return np.zeros((0, 0), dtype=bool)
+    while arr.ndim > 2:
+        arr = arr[0] if arr.shape[0] <= arr.shape[-1] else arr[..., 0]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D mask array, got shape {arr.shape}.")
+    return arr > 0
+
+
+def generate_mask_roi_polygons(
+    mask: np.ndarray,
+    *,
+    min_area_px: int = 10,
+    min_hole_area_px: int = 10,
+    simplify_tolerance: float = 1.5,
+    subtract_holes: bool = True,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Extract inclusion and exclusion hole polygons from a 2D binary/label tissue mask."""
+    fg_mask = _coerce_2d_binary_mask(mask)
+    if fg_mask.size == 0 or not np.any(fg_mask):
+        return [], []
+
+    if min_area_px > 0:
+        fg_mask = morphology.remove_small_objects(fg_mask, min_size=int(min_area_px))
+    if not np.any(fg_mask):
+        return [], []
+
+    if subtract_holes:
+        if min_hole_area_px > 0:
+            fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=int(min_hole_area_px))
+        filled_mask = binary_fill_holes(fg_mask)
+        holes_mask = filled_mask & (~fg_mask)
+    else:
+        filled_mask = binary_fill_holes(fg_mask)
+        holes_mask = None
+
+    min_incl_area = max(1.0, float(min_area_px) * 0.25) if min_area_px > 0 else 1.0
+    inclusion_polys = _extract_contours_from_binary(
+        filled_mask,
+        min_poly_area=min_incl_area,
+        simplify_tolerance=simplify_tolerance,
+    )
+
+    exclusion_polys: List[np.ndarray] = []
+    if holes_mask is not None and np.any(holes_mask):
+        min_excl_area = max(1.0, float(min_hole_area_px) * 0.25) if min_hole_area_px > 0 else 1.0
+        exclusion_polys = _extract_contours_from_binary(
+            holes_mask,
+            min_poly_area=min_excl_area,
+            simplify_tolerance=simplify_tolerance,
+        )
+
+    return inclusion_polys, exclusion_polys
+
+
+def generate_intensity_tissue_mask_and_polygons(
+    image: np.ndarray,
+    channel_idx: int = 0,
+    *,
+    channel_indices: Optional[Sequence[int]] = None,
+    method: str = "otsu",
+    threshold_scale: float = 1.0,
+    gaussian_sigma: float = 2.0,
+    min_area_px: int = 500,
+    min_hole_area_px: int = 200,
+    simplify_tolerance: float = 1.5,
+    max_working_dim: Optional[int] = 1024,
+    subtract_holes: bool = True,
+) -> Tuple[np.ndarray, List[np.ndarray], List[np.ndarray]]:
+    """Extract multi-channel tissue mask and editable inclusion/exclusion polygons.
+
+    Normalizes each selected channel to ``[p1, p99.5]``, projects pixelwise maximum
+    across channels, applies Gaussian smoothing, thresholds via Otsu/Triangle/Li scaled
+    by ``threshold_scale``, filters small objects/holes, and returns
+    ``(binary_mask_uint8_hw, inclusion_polygons_yx, exclusion_polygons_yx)``.
+    """
+    selected = (
+        list(dict.fromkeys(int(c) for c in channel_indices))
+        if (channel_indices is not None and len(channel_indices) > 0)
+        else [int(channel_idx)]
+    )
+    planes = [_extract_2d_channel(image, c) for c in selected]
+    h, w = planes[0].shape
+    if h == 0 or w == 0:
+        return np.zeros((0, 0), dtype=np.uint8), [], []
+
+    method_key = str(method).strip().lower()
+    thresh_fns = {
+        "otsu": filters.threshold_otsu,
+        "triangle": filters.threshold_triangle,
+        "li": filters.threshold_li,
+    }
+    if method_key not in thresh_fns:
+        raise ValueError(
+            f"Unsupported threshold method {method!r}. Expected one of {tuple(thresh_fns.keys())}."
+        )
+
+    t_scale = float(threshold_scale)
+    if not np.isfinite(t_scale) or t_scale < 0.0:
+        raise ValueError(f"threshold_scale must be finite and >= 0, got {threshold_scale!r}.")
+
+    sy = 1.0
+    sx = 1.0
+    h_w, w_w = h, w
+    if max_working_dim is not None and int(max_working_dim) > 0 and max(h, w) > int(max_working_dim):
+        scale_down = float(max_working_dim) / float(max(h, w))
+        h_w = max(1, int(round(h * scale_down)))
+        w_w = max(1, int(round(w * scale_down)))
+        sy = float(h) / float(h_w)
+        sx = float(w) / float(w_w)
+        work_planes = [
+            transform.resize(
+                p,
+                (h_w, w_w),
+                order=1,
+                preserve_range=True,
+                anti_aliasing=True,
+            )
+            for p in planes
+        ]
+    else:
+        work_planes = planes
+
+    norm_planes = [_normalize_plane_percentile(p) for p in work_planes]
+    projected = norm_planes[0] if len(norm_planes) == 1 else np.maximum.reduce(norm_planes)
+
+    dim_scale = max(1.0, 0.5 * (sy + sx))
+    eff_sigma = float(gaussian_sigma) / dim_scale if float(gaussian_sigma) > 0.0 else 0.0
+    smoothed = (
+        filters.gaussian(projected, sigma=eff_sigma, preserve_range=True)
+        if eff_sigma > 0.0
+        else projected
+    )
+    if np.isclose(float(np.min(smoothed)), float(np.max(smoothed))):
+        return np.zeros((h, w), dtype=np.uint8), [], []
+
+    raw_t = float(thresh_fns[method_key](smoothed))
+    eff_t = raw_t * t_scale
+    fg_mask = smoothed > eff_t
+
+    area_scale = sy * sx
+    eff_min_area = (
+        max(1, int(round(float(min_area_px) / area_scale))) if int(min_area_px) > 0 else 0
+    )
+    eff_min_hole = (
+        max(1, int(round(float(min_hole_area_px) / area_scale)))
+        if int(min_hole_area_px) > 0
+        else 0
+    )
+
+    if eff_min_area > 0:
+        fg_mask = morphology.remove_small_objects(fg_mask, min_size=eff_min_area)
+    if not np.any(fg_mask):
+        return np.zeros((h, w), dtype=np.uint8), [], []
+
+    if subtract_holes:
+        if eff_min_hole > 0:
+            fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=eff_min_hole)
+        filled_mask = binary_fill_holes(fg_mask)
+        holes_mask: Optional[np.ndarray] = filled_mask & (~fg_mask)
+    else:
+        filled_mask = binary_fill_holes(fg_mask)
+        fg_mask = filled_mask
+        holes_mask = None
+
+    tol_w = float(simplify_tolerance) / dim_scale if float(simplify_tolerance) > 0.0 else 0.0
+    min_incl_area_w = max(1.0, float(eff_min_area) * 0.25) if eff_min_area > 0 else 1.0
+    inclusion_polys = _extract_contours_from_binary(
+        filled_mask,
+        min_poly_area=min_incl_area_w,
+        simplify_tolerance=tol_w,
+    )
+
+    exclusion_polys: List[np.ndarray] = []
+    if holes_mask is not None and np.any(holes_mask):
+        min_excl_area_w = max(1.0, float(eff_min_hole) * 0.25) if eff_min_hole > 0 else 1.0
+        exclusion_polys = _extract_contours_from_binary(
+            holes_mask,
+            min_poly_area=min_excl_area_w,
+            simplify_tolerance=tol_w,
+        )
+
+    if sy != 1.0 or sx != 1.0:
+        scaled_incl: List[np.ndarray] = []
+        for poly in inclusion_polys:
+            arr = np.asarray(poly, dtype=float).copy()
+            arr[:, 0] = np.clip(arr[:, 0] * sy, 0.0, float(h))
+            arr[:, 1] = np.clip(arr[:, 1] * sx, 0.0, float(w))
+            scaled_incl.append(arr)
+        scaled_excl: List[np.ndarray] = []
+        for poly in exclusion_polys:
+            arr = np.asarray(poly, dtype=float).copy()
+            arr[:, 0] = np.clip(arr[:, 0] * sy, 0.0, float(h))
+            arr[:, 1] = np.clip(arr[:, 1] * sx, 0.0, float(w))
+            scaled_excl.append(arr)
+        inclusion_polys = scaled_incl
+        exclusion_polys = scaled_excl
+        full_mask = transform.resize(
+            fg_mask.astype(np.uint8),
+            (h, w),
+            order=0,
+            preserve_range=True,
+            anti_aliasing=False,
+        )
+        binary_mask = (full_mask > 0).astype(np.uint8)
+    else:
+        binary_mask = fg_mask.astype(np.uint8)
+
+    return binary_mask, inclusion_polys, exclusion_polys
+
+
 def generate_intensity_tissue_polygons(
     raw_image: np.ndarray,
     channel_idx: int = 0,
@@ -449,64 +691,317 @@ def generate_intensity_tissue_polygons(
     min_area_px: int = 500,
     subtract_holes: bool = True,
     min_hole_area_px: int = 200,
+    *,
+    channel_indices: Optional[Sequence[int]] = None,
+    method: Optional[str] = None,
+    threshold_scale: float = 1.0,
+    simplify_tolerance: float = 1.5,
+    max_working_dim: Optional[int] = 1024,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Extract outer tissue polygons and interior holes from ``(H, W)`` or ``(C, H, W)`` intensity.
 
     Returns:
         Tuple ``(inclusion_polygons, exclusion_polygons)`` of ``(K, 2)`` arrays in ``(Y, X)`` px.
     """
-    img2d = _extract_2d_channel(raw_image, int(channel_idx))
-    if img2d.size == 0:
-        return [], []
-
-    smoothed = (
-        filters.gaussian(img2d, sigma=float(gaussian_sigma), preserve_range=True)
-        if gaussian_sigma > 0
-        else img2d
+    eff_method = method if method is not None else threshold_method
+    _, inclusion_polys, exclusion_polys = generate_intensity_tissue_mask_and_polygons(
+        raw_image,
+        channel_idx=channel_idx,
+        channel_indices=channel_indices,
+        method=eff_method,
+        threshold_scale=threshold_scale,
+        gaussian_sigma=gaussian_sigma,
+        min_area_px=min_area_px,
+        min_hole_area_px=min_hole_area_px,
+        simplify_tolerance=simplify_tolerance,
+        max_working_dim=max_working_dim,
+        subtract_holes=subtract_holes,
     )
-    if np.isclose(float(np.min(smoothed)), float(np.max(smoothed))):
-        return [], []
-
-    method_key = str(threshold_method).strip().lower()
-    thresh_fns = {
-        "otsu": filters.threshold_otsu,
-        "triangle": filters.threshold_triangle,
-        "li": filters.threshold_li,
-    }
-    if method_key not in thresh_fns:
-        raise ValueError(
-            f"Unsupported threshold_method {threshold_method!r}. "
-            f"Expected one of {tuple(thresh_fns.keys())}."
-        )
-
-    thresh = float(thresh_fns[method_key](smoothed))
-    fg_mask = smoothed > thresh
-    if min_area_px > 0:
-        fg_mask = morphology.remove_small_objects(fg_mask, min_size=int(min_area_px))
-    if not np.any(fg_mask):
-        return [], []
-
-    filled_mask = binary_fill_holes(fg_mask)
-    inclusion_polys = _extract_contours_from_binary(
-        filled_mask,
-        min_poly_area=max(1.0, float(min_area_px) * 0.25),
-    )
-
-    exclusion_polys: List[np.ndarray] = []
-    if subtract_holes:
-        holes_mask = filled_mask & (~fg_mask)
-        if min_hole_area_px > 0:
-            holes_mask = morphology.remove_small_objects(
-                holes_mask,
-                min_size=int(min_hole_area_px),
-            )
-        holes_mask = binary_fill_holes(holes_mask)
-        exclusion_polys = _extract_contours_from_binary(
-            holes_mask,
-            min_poly_area=max(1.0, float(min_hole_area_px) * 0.25),
-        )
-
     return inclusion_polys, exclusion_polys
+
+
+def rasterize_roi_polygons_to_mask(
+    shape_hw: Tuple[int, int],
+    inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
+    exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
+) -> np.ndarray:
+    """Rasterize ``(Y, X)`` inclusion polygons minus exclusion holes into a ``uint8`` binary mask."""
+    if len(shape_hw) < 2:
+        raise ValueError(f"shape_hw must contain at least (height, width), got {shape_hw!r}.")
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"shape_hw dimensions must be positive, got {shape_hw!r}.")
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    for poly in _normalize_polygon_list(inclusion_polygons):
+        finite = poly[np.all(np.isfinite(poly), axis=1)]
+        if len(finite) < 3:
+            continue
+        rr, cc = _draw_polygon(finite[:, 0], finite[:, 1], shape=(h, w))
+        mask[rr, cc] = 1
+
+    for hole in _normalize_polygon_list(exclusion_polygons):
+        finite = hole[np.all(np.isfinite(hole), axis=1)]
+        if len(finite) < 3:
+            continue
+        rr, cc = _draw_polygon(finite[:, 0], finite[:, 1], shape=(h, w))
+        mask[rr, cc] = 0
+
+    return mask
+
+
+def _infer_polygon_shape_hw(
+    inclusion_polygons: Sequence[np.ndarray],
+    exclusion_polygons: Sequence[np.ndarray],
+) -> Tuple[int, int]:
+    """Infer minimal positive ``(H, W)`` raster dimensions enclosing polygon coordinates."""
+    max_y = 0.0
+    max_x = 0.0
+    has_pts = False
+    for poly in list(inclusion_polygons) + list(exclusion_polygons):
+        arr = np.asarray(poly, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] >= 2 and len(arr) > 0:
+            finite = arr[np.all(np.isfinite(arr[:, :2]), axis=1)]
+            if len(finite) > 0:
+                has_pts = True
+                max_y = max(max_y, float(np.max(finite[:, 0])))
+                max_x = max(max_x, float(np.max(finite[:, 1])))
+    if not has_pts:
+        return (1, 1)
+    return (max(1, int(np.ceil(max_y)) + 1), max(1, int(np.ceil(max_x)) + 1))
+
+
+def _serialize_polygons(polygons: Sequence[np.ndarray]) -> List[List[List[float]]]:
+    """Serialize ``(K, 2)`` polygon arrays into JSON-friendly float lists."""
+    out: List[List[List[float]]] = []
+    for poly in polygons:
+        arr = np.asarray(poly, dtype=float)[:, :2]
+        arr = arr[np.all(np.isfinite(arr), axis=1)]
+        if len(arr) >= 3:
+            out.append([[float(y), float(x)] for y, x in arr])
+    return out
+
+
+def _json_default(obj: Any) -> Any:
+    """Convert NumPy scalars, arrays, and Paths cleanly for JSON serialization."""
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if hasattr(obj, "item"):
+        return obj.item()
+    return str(obj)
+
+
+def save_tissue_mask_bundle(
+    mask_tiff_path: Union[str, Path],
+    inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
+    exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
+    *,
+    shape_hw: Optional[Tuple[int, int]] = None,
+    sample_name: Optional[str] = None,
+    microns_per_pixel: Optional[float] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, Path]:
+    """Save tissue mask as ``<stem>.tiff`` binary raster plus ``<stem>.json`` editable polygons."""
+    raw_path = Path(mask_tiff_path)
+    if raw_path.suffix.lower() in (".tif", ".tiff"):
+        tiff_path = raw_path
+    else:
+        tiff_path = raw_path.with_suffix(".tiff")
+    json_path = tiff_path.with_suffix(".json")
+    tiff_path.parent.mkdir(parents=True, exist_ok=True)
+
+    incl_list = _normalize_polygon_list(inclusion_polygons)
+    excl_list = _normalize_polygon_list(exclusion_polygons)
+    resolved_hw = (
+        (int(shape_hw[0]), int(shape_hw[1]))
+        if shape_hw is not None
+        else _infer_polygon_shape_hw(incl_list, excl_list)
+    )
+    binary_mask = rasterize_roi_polygons_to_mask(resolved_hw, incl_list, excl_list)
+    tifffile.imwrite(str(tiff_path), binary_mask, compression="zlib")
+
+    mpp = float(microns_per_pixel) if microns_per_pixel is not None else None
+    ser_incl = _serialize_polygons(incl_list)
+    ser_excl = _serialize_polygons(excl_list)
+    roi_name = f"{sample_name} Tissue Mask" if sample_name else "Tissue Mask"
+    payload: Dict[str, Any] = {
+        "format": "iris_tissue_mask_bundle_v1",
+        "sample_name": sample_name,
+        "shape_hw": [int(resolved_hw[0]), int(resolved_hw[1])],
+        "microns_per_pixel": mpp,
+        "inclusion_polygons": ser_incl,
+        "exclusion_polygons": ser_excl,
+        "rois": [
+            {
+                "name": roi_name,
+                "sample": sample_name,
+                "inclusion_polygons": ser_incl,
+                "exclusion_polygons": ser_excl,
+                "microns_per_pixel": mpp,
+            }
+        ],
+        "metadata": dict(metadata or {}),
+    }
+    json_path.write_text(
+        json.dumps(payload, indent=2, default=_json_default),
+        encoding="utf-8",
+    )
+    return tiff_path, json_path
+
+
+def load_tissue_mask_bundle(
+    filepath: Union[str, Path],
+    *,
+    simplify_tolerance: float = 1.5,
+) -> Dict[str, Any]:
+    """Load editable tissue mask polygons from a ``.json`` sidecar or ``.tif``/``.tiff`` mask."""
+    path = Path(filepath)
+    is_json = path.suffix.lower() == ".json"
+    sibling_json = path.with_suffix(".json")
+
+    json_path: Optional[Path] = None
+    tiff_path: Optional[Path] = None
+    if is_json:
+        if not path.is_file():
+            raise FileNotFoundError(f"Tissue mask JSON file not found: {path}")
+        json_path = path
+        for cand in (path.with_suffix(".tiff"), path.with_suffix(".tif")):
+            if cand.is_file():
+                tiff_path = cand
+                break
+    else:
+        if path.is_file():
+            tiff_path = path
+        if sibling_json.is_file():
+            json_path = sibling_json
+        elif tiff_path is None:
+            raise FileNotFoundError(f"Tissue mask file not found: {path}")
+
+    if json_path is not None:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        sample_name = payload.get("sample_name") if isinstance(payload, dict) else None
+        raw_mpp = payload.get("microns_per_pixel") if isinstance(payload, dict) else None
+        mpp = float(raw_mpp) if raw_mpp is not None else None
+        raw_shape = payload.get("shape_hw") if isinstance(payload, dict) else None
+        shape_hw: Optional[Tuple[int, int]] = (
+            (int(raw_shape[0]), int(raw_shape[1]))
+            if isinstance(raw_shape, (list, tuple)) and len(raw_shape) >= 2
+            else None
+        )
+        extra_meta = dict(payload.get("metadata") or {}) if isinstance(payload, dict) else {}
+
+        rois: List[ROISpec] = []
+        if isinstance(payload, dict) and "inclusion_polygons" in payload:
+            incl_polys = _normalize_polygon_list(payload.get("inclusion_polygons"))
+            excl_polys = _normalize_polygon_list(payload.get("exclusion_polygons"))
+            roi_items = payload.get("rois")
+            if isinstance(roi_items, list) and roi_items:
+                for idx, item in enumerate(roi_items):
+                    if not isinstance(item, dict):
+                        continue
+                    item_mpp = item.get("microns_per_pixel", mpp)
+                    rois.append(
+                        ROISpec(
+                            name=str(item.get("name", f"ROI_{idx + 1}")),
+                            sample=item.get("sample", sample_name),
+                            inclusion_polygons=item.get("inclusion_polygons", []),
+                            exclusion_polygons=item.get("exclusion_polygons", []),
+                            microns_per_pixel=float(item_mpp) if item_mpp is not None else None,
+                        )
+                    )
+            elif incl_polys:
+                rois.append(
+                    ROISpec(
+                        name=f"{sample_name} Tissue Mask" if sample_name else "Tissue Mask",
+                        sample=sample_name,
+                        inclusion_polygons=incl_polys,
+                        exclusion_polygons=excl_polys,
+                        microns_per_pixel=mpp,
+                    )
+                )
+        else:
+            items = (
+                payload.get("rois", [])
+                if isinstance(payload, dict) and "rois" in payload
+                else (payload if isinstance(payload, list) else [])
+            )
+            incl_polys = []
+            excl_polys = []
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                item_mpp = item.get("microns_per_pixel", mpp)
+                roi_spec = ROISpec(
+                    name=str(item.get("name", f"ROI_{idx + 1}")),
+                    sample=item.get("sample", sample_name),
+                    inclusion_polygons=item.get("inclusion_polygons", []),
+                    exclusion_polygons=item.get("exclusion_polygons", []),
+                    microns_per_pixel=float(item_mpp) if item_mpp is not None else None,
+                )
+                rois.append(roi_spec)
+                incl_polys.extend(roi_spec.inclusion_polygons)
+                excl_polys.extend(roi_spec.exclusion_polygons)
+
+        mask_arr: Optional[np.ndarray] = None
+        if tiff_path is not None and tiff_path.is_file():
+            raw_mask = tifffile.imread(str(tiff_path))
+            mask_arr = _coerce_2d_binary_mask(raw_mask).astype(np.uint8)
+            if shape_hw is None:
+                shape_hw = (int(mask_arr.shape[0]), int(mask_arr.shape[1]))
+        elif shape_hw is not None and shape_hw[0] > 0 and shape_hw[1] > 0:
+            mask_arr = rasterize_roi_polygons_to_mask(shape_hw, incl_polys, excl_polys)
+
+        return {
+            "source": "json",
+            "filepath": str(path),
+            "json_path": str(json_path),
+            "tiff_path": str(tiff_path) if tiff_path is not None else None,
+            "sample_name": sample_name,
+            "microns_per_pixel": mpp,
+            "shape_hw": shape_hw,
+            "inclusion_polygons": incl_polys,
+            "exclusion_polygons": excl_polys,
+            "rois": rois,
+            "mask": mask_arr,
+            "metadata": extra_meta,
+        }
+
+    assert tiff_path is not None
+    raw_mask = tifffile.imread(str(tiff_path))
+    mask_u8 = _coerce_2d_binary_mask(raw_mask).astype(np.uint8)
+    incl_polys, excl_polys = generate_mask_roi_polygons(
+        mask_u8,
+        simplify_tolerance=simplify_tolerance,
+    )
+    rois = (
+        [
+            ROISpec(
+                name=f"{tiff_path.stem} Tissue Mask",
+                sample=None,
+                inclusion_polygons=incl_polys,
+                exclusion_polygons=excl_polys,
+                microns_per_pixel=None,
+            )
+        ]
+        if incl_polys
+        else []
+    )
+    return {
+        "source": "tiff",
+        "filepath": str(path),
+        "json_path": None,
+        "tiff_path": str(tiff_path),
+        "sample_name": None,
+        "microns_per_pixel": None,
+        "shape_hw": (int(mask_u8.shape[0]), int(mask_u8.shape[1])),
+        "inclusion_polygons": incl_polys,
+        "exclusion_polygons": excl_polys,
+        "rois": rois,
+        "mask": mask_u8,
+        "metadata": {},
+    }
 
 
 def _resolve_density_unit(unit: str) -> Tuple[str, float]:
@@ -889,6 +1384,11 @@ __all__ = [
     "compute_polygon_area_and_filter",
     "generate_concave_hull_polygon",
     "generate_concave_hull_region",
+    "generate_mask_roi_polygons",
+    "generate_intensity_tissue_mask_and_polygons",
     "generate_intensity_tissue_polygons",
+    "rasterize_roi_polygons_to_mask",
+    "save_tissue_mask_bundle",
+    "load_tissue_mask_bundle",
     "compute_cell_density",
 ]
