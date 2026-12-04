@@ -2,8 +2,6 @@
 
 Unified, scientifically faithful cell phenotyping implementations and benchmarking utilities for multiplexed imaging data in IRIS (`iris_phenotyper` v`1.0.0`).
 
----
-
 ## Package Architecture
 
 Single-cell phenotyping methods live in standalone subpackages under `src/iris_phenotyper/<method>/`:
@@ -27,7 +25,7 @@ Shared core interfaces and clustering live at the package root (`src/iris_phenot
   - `is_novel: Optional[pd.Series] = None`
   - `marker_positivity: Optional[pd.DataFrame] = None`
   - `metadata: Dict[str, Any]`
-  - Helper methods: `.validate()`, `.to_dataframe(...)`, `.to_legacy_dict()`
+  - Helper methods: `.validate()`, `.to_dataframe(...)`, `.to_legacy_dict()`, `.write_to_anndata(...)`
 - `EvaluationResult`, `evaluate_predictions`, `format_benchmark_report` (`evaluation.py`) -- standardized evaluation and report formatting utilities
 - Headless QThread-safe clustering (`clustering.py`, lazily exposed at package root) -- `build_knn_indices_and_distances`, `build_umap_connectivities`, `build_jaccard_connectivities`, `run_leiden`, `run_phenograph`, `run_minibatch_kmeans`
 
@@ -63,8 +61,6 @@ from iris_phenotyper.nimbus import NimbusPhenotyper
 from iris_phenotyper.stellar import STELLARPhenotyper
 ```
 
----
-
 ## Benchmark Comparison Across Published & Cohort Datasets
 
 External datasets, cloned upstream repositories, SHA-256 manifests, and benchmark outputs are kept outside the `IRIS` repository under `$IRIS_BENCHMARKS_DIR` (or the sibling `../IRIS_Benchmarks/` directory). See `$IRIS_BENCHMARKS_DIR/BENCHMARK_VERIFICATION_REPORT.md` for full provenance and per-cohort breakdowns.
@@ -77,8 +73,6 @@ External datasets, cloned upstream repositories, SHA-256 manifests, and benchmar
 | **CellSighter** | `image_and_mask` | Mendeley `10.17632/zcz8743fcv.2` (CC BY 4.0, 50/50 files, `186,105,832` B) | `downloaded_and_verified` | >0.80 (~0.85 across major types; recalls ~0.93 CD8 T, ~0.88 CD4 T, ~0.83 CD4 Treg, ~0.82 Vessels) | Test FOVs 13-16 (`N=26,286`, 2-model ResNet50 ensemble, `mps`): Acc `0.7711`, Bal-Acc `0.7919`, Weighted-F1 `0.7712`, Kappa `0.7331`, Macro ROC-AUC `0.9795`; recalls CD8 T `0.9250`, CD4 Treg `0.8889`, Vessels `0.9055`, Tumor `0.9850` (F1 `0.9654`) | **PASS** (`7 passed` in `iris`) | None for primary benchmarks (`10.5281/zenodo.6004986` `full_data.zip` 17.93 GB skipped under disk guard) |
 | **ASTIR** | `tabular` | `Astir-Vignette` (`basel_22k_subset.h5ad`, `jackson-2020-markers-v4.yml`) & Zenodo `10.5281/zenodo.5156034` (`astir-manuscript-v1.0.0.zip`) | `downloaded_and_verified` | Jackson 2020 `basel_22k_subset.h5ad` (22,717 cells) vignette counts & official `astir 0.2.0` (assigned `thresh=0.5`, `N=10,757`: Acc `0.9375`, Macro-F1 `0.7730`, Kappa `0.8542`) | Vignette count correlation `r = 0.999972`; Official vs IRIS posterior `r = 0.9988`, `rho = 0.9976`, MAE `0.00334`, label agreement `0.9778` (`thresh=0.5`); Jackson coarse assigned (`N=10,822`): Acc `0.9370`, Macro-F1 `0.7746`, Kappa `0.8525` | **PASS** (`8 passed` in `iris`; `8 passed` in `iris_astir`) | None |
 | **Nimbus** | `image_and_mask` | HuggingFace `JLrumberger/Pan-Multiplex-Gold-Standard` (15 FOVs, 5 cohorts, 92,229 cells, 1,059,159 annotations, 2.8 GB unpacked) + `V1.pt` | `downloaded_and_verified` | `experimental_results.csv` (`V1.pt`, TTA=True, thresh=0.5, 50-FOV norm): Precision `0.8542`, Recall `0.8498`, Specificity `0.9854`, Positive F1 `0.8502` | `V1.pt`, TTA=True, thresh=0.5 (`N=1,059,159`, 3-FOV/dataset norm): Pos Prec `0.8995`, Recall `0.7815`, Specificity `0.9911`, Pos F1 `0.8364`, Acc `0.9718`, Bal-Acc `0.8863`, Binary Macro-F1 `0.9105`, Kappa `0.8210`, Pooled AUROC `0.9886`, AUPRC `0.9158`, Mean AUROC `0.9843` | **PASS** (`8 passed, 1 skipped` in `iris`; `9 passed` in `iris_nimbus`) | None for primary benchmarks (full `Pan-Multiplex` >200 GB corpus skipped under disk budget) |
-
----
 
 ## Environments & Running Tests
 

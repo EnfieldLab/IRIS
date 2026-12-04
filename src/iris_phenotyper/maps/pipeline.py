@@ -686,7 +686,7 @@ class MAPSTrainer:
             if self.results_dir is not None:
                 pd.DataFrame(self.history).to_csv(self.results_dir / "training_logs.csv")
 
-            if counter > self.config.patience and epoch >= self.config.min_epochs:
+            if counter >= self.config.patience and epoch >= self.config.min_epochs:
                 break
 
         if self.best_state_dict is not None:

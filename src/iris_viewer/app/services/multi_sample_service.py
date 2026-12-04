@@ -31,6 +31,7 @@ from iris_viewer.core.layers import (
     get_layer_base_name,
     get_layer_sample_name,
     get_layer_type,
+    layer_prop_differs,
 )
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
@@ -214,6 +215,20 @@ def _sample_names_token_match(cand_clean: str, target_clean: str) -> bool:
     )
 
 
+def _is_single_sample_master_df(df: Optional[pd.DataFrame]) -> bool:
+    """Return True only when *df* represents at most one unique sample ID."""
+    if df is None or df.empty:
+        return False
+    if "Image" not in df.columns:
+        return True
+    non_empty = {
+        str(v).strip()
+        for v in df["Image"].dropna().tolist()
+        if str(v).strip() and str(v).strip().lower() not in {"nan", "none", "<na>"}
+    }
+    return len(non_empty) <= 1
+
+
 def get_sample_sub_df(df: pd.DataFrame, sample_name: str) -> pd.DataFrame:
     """Extract rows belonging to *sample_name* using exact, clean, or token matching."""
     if df is None or df.empty:
@@ -262,6 +277,8 @@ class MultiSampleService:
         self._syncing_colormap   = False
         self._syncing_opacity    = False
         self._syncing_contrast   = False
+        self._syncing_contour    = False
+        self._syncing_blending   = False
         self._suppress_global_vis_sync: bool = False
         self._annotation_svc = getattr(ctx, "annotation_svc", None) or AnnotationService(ctx)
         self._color_svc = getattr(ctx, "color_svc", None) or ColorService(ctx)
@@ -294,8 +311,23 @@ class MultiSampleService:
         if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
             ctc = ctx.state.celltype_colors
             hex_color = ctc.get(t_clean) or ctc.get(t_low)
+            if not hex_color:
+                for k, v in ctc.items():
+                    if v and str(k).strip().lower() == t_low:
+                        hex_color = v
+                        break
         if not hex_color:
             hex_color = self.CELLTYPE_COLORS.get(t_clean) or self.CELLTYPE_COLORS.get(t_low)
+        if not hex_color:
+            lw = getattr(ctx, "legend_widget", None)
+            if lw is not None:
+                for row in getattr(lw, "ref_ct_rows", ()) or ():
+                    r_name = str(getattr(row, "name", "") or "").strip()
+                    if getattr(row, "hex_color", None) and (
+                        r_name == t_clean or r_name.lower() == t_low
+                    ):
+                        hex_color = row.hex_color
+                        break
         if not hex_color:
             hex_color = DEFAULT_CELLTYPE_PALETTE[fallback_idx % len(DEFAULT_CELLTYPE_PALETTE)]
 
@@ -313,6 +345,223 @@ class MultiSampleService:
             ctx.color_svc.celltype_colors[t_clean] = hex_color
             ctx.color_svc.celltype_colors[t_low] = hex_color
         return hex_color
+
+    @staticmethod
+    def _resolve_effective_phenotype_col(sub_df: pd.DataFrame, preferred_col: str) -> str:
+        """Resolve *preferred_col* or fall back to standard phenotype columns present in *sub_df*."""
+        pref = str(preferred_col or "").strip()
+        if pref and pref in sub_df.columns:
+            return pref
+        for cand in (
+            "cell_type",
+            "Verified_CellType",
+            "CellType",
+            "GROUP",
+            "Phenotype",
+            "Label",
+        ):
+            if cand in sub_df.columns:
+                return cand
+        return pref or "cell_type"
+
+    def _resolve_sample_phenotype_palette(
+        self, sub_df: pd.DataFrame, ref_col: str
+    ) -> tuple[str, Dict[str, str]]:
+        """Resolve ordered valid phenotype colors matching ``IrisPhenotypeMapper``."""
+        eff_col = self._resolve_effective_phenotype_col(sub_df, ref_col)
+        if sub_df.empty or eff_col not in sub_df.columns:
+            return eff_col, {}
+        unique_valid_types = sorted(
+            s
+            for s in (str(ct).strip() for ct in sub_df[eff_col].dropna().unique())
+            if s and s.lower() not in _NULL_STRINGS
+        )
+        type_colors = {
+            ct: self._resolve_celltype_hex(ct, fallback_idx=idx)
+            for idx, ct in enumerate(unique_valid_types)
+        }
+        return eff_col, type_colors
+
+    def _prepare_masked_centroids_payload(
+        self,
+        sub_df: pd.DataFrame,
+        ref_col: str,
+        type_colors: Dict[str, str],
+        *,
+        alpha: float = 0.5,
+    ) -> tuple[np.ndarray, np.ndarray, List[str]]:
+        """Build ``(coords_yx, face_rgba, cell_types)`` for masked-mode ``Centroids``."""
+        xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+        ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+        valid_xy = np.isfinite(xs) & np.isfinite(ys)
+        coords = np.column_stack([ys[valid_xy], xs[valid_xy]])
+
+        eff_col = self._resolve_effective_phenotype_col(sub_df, ref_col)
+        if eff_col in sub_df.columns:
+            raw_vals = sub_df.loc[valid_xy, eff_col].tolist()
+        else:
+            raw_vals = [""] * len(coords)
+
+        cell_types_list: List[str] = []
+        face_rgba = np.empty((len(coords), 4), dtype=np.float32)
+        rgb_cache: Dict[str, tuple[float, float, float]] = {}
+
+        for i, val in enumerate(raw_vals):
+            ct = "" if (val is None or pd.isna(val)) else str(val).strip()
+            if not ct or ct.lower() in _NULL_STRINGS:
+                cell_types_list.append("")
+                face_rgba[i] = (0.8, 0.8, 0.8, float(alpha))
+                continue
+            cell_types_list.append(ct)
+            if ct not in rgb_cache:
+                hex_c = type_colors.get(ct) or self._resolve_celltype_hex(ct)
+                try:
+                    r, g, b = mcolors.to_rgb(hex_c)
+                except Exception:
+                    r, g, b = (0.8, 0.8, 0.8)
+                rgb_cache[ct] = (float(r), float(g), float(b))
+            r, g, b = rgb_cache[ct]
+            face_rgba[i] = (r, g, b, float(alpha))
+
+        return coords, face_rgba, cell_types_list
+
+    def _upsert_masked_centroids_layer(
+        self,
+        sample_name: str,
+        sample_layers: list,
+        sub_df: pd.DataFrame,
+        ref_col: str,
+        type_colors: Dict[str, str],
+        scale_val: float,
+        *,
+        translation: Optional[tuple] = None,
+        register_sample_mask: bool = False,
+    ) -> Any:
+        """Create or update the masked-mode ``Centroids`` Points layer with alpha=0.5 RGBA."""
+        if not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
+            return None
+        ctx = self.ctx
+        coords, face_rgba, cell_types_list = self._prepare_masked_centroids_payload(
+            sub_df, ref_col, type_colors, alpha=0.5
+        )
+        face_arg: Any = face_rgba if len(coords) > 0 else [0.8, 0.8, 0.8, 0.5]
+
+        existing = next(
+            (
+                l
+                for l in sample_layers
+                if get_layer_type(l) == "centroids" or getattr(l, "name", "") == "Centroids"
+            ),
+            None,
+        )
+        if existing is not None:
+            meta = getattr(existing, "metadata", None)
+            if not isinstance(meta, dict):
+                meta = {}
+                existing.metadata = meta
+            meta.update(
+                {
+                    "sample_name": sample_name,
+                    "base_name": "Centroids",
+                    "layer_type": "centroids",
+                    "cell_phenotypes": cell_types_list,
+                    "phenotype_alpha": 0.5,
+                }
+            )
+            try:
+                cur_data = getattr(existing, "data", None)
+                cur_arr = (
+                    np.asarray(cur_data, dtype=float)
+                    if cur_data is not None
+                    else np.empty((0, 2), dtype=float)
+                )
+                coords_arr = np.asarray(coords, dtype=float)
+                if (
+                    cur_data is None
+                    or cur_arr.shape != coords_arr.shape
+                    or (
+                        coords_arr.size > 0
+                        and not np.allclose(cur_arr, coords_arr, atol=1e-6)
+                    )
+                ):
+                    existing.data = coords
+                if len(coords) > 0 and hasattr(existing, "face_color"):
+                    existing.face_color = face_rgba
+                if hasattr(existing, "scale"):
+                    existing.scale = (scale_val, scale_val)
+                target_tr = translation
+                if target_tr is None:
+                    ref_lyr = next(
+                        (
+                            lyr
+                            for lyr in sample_layers
+                            if lyr is not existing
+                            and (
+                                getattr(lyr, "name", "") == f"Bounds - {sample_name}"
+                                or get_layer_type(lyr) == "channel"
+                            )
+                        ),
+                        None,
+                    )
+                    if ref_lyr is not None and hasattr(ref_lyr, "translate"):
+                        target_tr = tuple(getattr(ref_lyr, "translate", (0.0, 0.0)))
+                if target_tr is not None and hasattr(existing, "translate"):
+                    existing.translate = target_tr
+                if hasattr(existing, "opacity"):
+                    existing.opacity = 1.0
+                if hasattr(existing, "border_color"):
+                    existing.border_color = "#1F232B"
+                if hasattr(existing, "border_width"):
+                    existing.border_width = 0.05
+                if hasattr(existing, "border_width_is_relative"):
+                    existing.border_width_is_relative = True
+            except Exception:
+                pass
+            return existing
+
+        pts = ctx.viewer.add_points(
+            coords,
+            name="Centroids",
+            size=5,
+            face_color=face_arg,
+            border_color="#1F232B",
+            border_width=0.05,
+            border_width_is_relative=True,
+            opacity=1.0,
+            visible=True,
+            scale=(scale_val, scale_val),
+            metadata={
+                "sample_name": sample_name,
+                "base_name": "Centroids",
+                "layer_type": "centroids",
+                "cell_phenotypes": cell_types_list,
+                "phenotype_alpha": 0.5,
+            },
+        )
+        if translation is not None:
+            pts.translate = translation
+        sample_layers.append(pts)
+        self._register_layer(pts, "Centroids")
+
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None:
+            if hasattr(lw, "seg_rows"):
+                has_centroid_legend = any(r.name == "Centroids" for r in lw.seg_rows)
+            else:
+                has_centroid_legend = "Centroids" in self._added_master_legends
+
+            if not has_centroid_legend and hasattr(lw, "add_ref_row"):
+                lw.add_ref_row(pts, "Centroids", "#FFFFFF", layer_type="points")
+                self._added_master_legends.add("Centroids")
+            elif register_sample_mask and hasattr(lw, "register_sample_mask_layer"):
+                lw.register_sample_mask_layer(
+                    sample_name,
+                    pts,
+                    "Centroids",
+                    "#FFFFFF",
+                    layer_type="points",
+                )
+        return pts
 
     def _ensure_sample_object_numbers(
         self, sample_name: str, sub_df: pd.DataFrame
@@ -396,6 +645,12 @@ class MultiSampleService:
 
         valid_df = work_df.loc[valid_mask].copy()
         valid_labels = label_strs.loc[valid_mask]
+        unique_valid_types = sorted(
+            s
+            for s in (str(ct).strip() for ct in work_df[ref_col].dropna().unique())
+            if s and s.lower() not in _NULL_STRINGS
+        )
+        type_to_idx = {ct: i for i, ct in enumerate(unique_valid_types)}
         unique_types = sorted(valid_labels.unique())
         pt_size = float(getattr(ctx.state, "centroid_point_size", 6) or 6)
 
@@ -420,17 +675,25 @@ class MultiSampleService:
                 .astype(np.int64)
                 .tolist()
             ]
-            hex_color = self._resolve_celltype_hex(type_name, fallback_idx=idx)
+            fallback_idx = type_to_idx.get(type_name, idx)
+            hex_color = self._resolve_celltype_hex(type_name, fallback_idx=fallback_idx)
+            rgb = mcolors.to_rgb(hex_color)
+            rgba_single = [float(rgb[0]), float(rgb[1]), float(rgb[2]), 0.5]
+            face_rgba: Any = (
+                np.tile(np.array(rgba_single, dtype=np.float32), (len(coords), 1))
+                if len(coords) > 0
+                else rgba_single
+            )
 
             pts = ctx.viewer.add_points(
                 coords,
                 name=type_name,
                 size=pt_size,
-                face_color=hex_color,
+                face_color=face_rgba,
                 border_width=0.05,
                 border_width_is_relative=True,
                 border_color="transparent",
-                opacity=0.9,
+                opacity=1.0,
                 visible=True,
                 scale=(scale_val, scale_val),
                 translate=translation,
@@ -442,8 +705,14 @@ class MultiSampleService:
                     "representation": "centroid",
                     "legend_color": hex_color,
                     "object_ids": obj_ids,
+                    "cell_phenotypes": [type_name] * len(coords),
+                    "phenotype_alpha": 0.5,
                 },
             )
+            try:
+                pts.current_face_color = rgba_single
+            except Exception:
+                pass
             try:
                 pts.translate = translation
             except Exception:
@@ -512,7 +781,7 @@ class MultiSampleService:
             if cw is not None and hasattr(cw, "combo_ref")
             else ""
         ) or getattr(ctx.state, "selected_phenotype_col", "cell_type") or "cell_type"
-        scale_val = cw.spin_scale.value() if cw is not None and hasattr(cw, "spin_scale") else 1.0
+        scale_val = self._get_effective_scale()
         removed_pheno_names: set[str] = set()
         removed_any_centroids = False
 
@@ -523,7 +792,11 @@ class MultiSampleService:
             has_mask = _has_positive_labels(mask)
 
             sub_df = get_sample_sub_df(ctx.state.master_df, sample_name)
-            if sub_df.empty and len(ctx.state.sample_layers_map) == 1:
+            if (
+                sub_df.empty
+                and len(ctx.state.sample_layers_map) == 1
+                and _is_single_sample_master_df(ctx.state.master_df)
+            ):
                 sub_df = ctx.state.master_df.copy()
                 try:
                     ensure_spatial_coordinates(sub_df)
@@ -589,28 +862,20 @@ class MultiSampleService:
                 ctx.state.resolved_dfs[sample_name] = resolved_df
                 continue
 
-            # Masked mode: keep Centroids + binary phenotype overlays
-            has_centroids = any(l.name == "Centroids" for l in sample_layers)
-            if not has_centroids and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
-                coords = sub_df[["Pos_Y", "Pos_X"]].values
-                pts = ctx.viewer.add_points(
-                    coords, name="Centroids", size=5,
-                    visible=True, scale=(scale_val, scale_val),
-                    metadata={"sample_name": sample_name, "layer_type": "centroids"},
-                )
-                pts.face_color = "white"
-                pts.translate = translation
-                sample_layers.append(pts)
-                self._register_layer(pts, "Centroids")
-                has_centroid_legend = False
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "seg_rows"):
-                    has_centroid_legend = any(r.name == "Centroids" for r in ctx.legend_widget.seg_rows)
-                else:
-                    has_centroid_legend = "Centroids" in self._added_master_legends
-
-                if not has_centroid_legend:
-                    ctx.legend_widget.add_ref_row(pts, "Centroids", "#FFFFFF", layer_type="points")
-                    self._added_master_legends.add("Centroids")
+            # Masked mode: resolve consistent palette, upsert Centroids + binary phenotype overlays
+            eff_ref_col, type_colors = self._resolve_sample_phenotype_palette(
+                sub_df, ref_col
+            )
+            self._upsert_masked_centroids_layer(
+                sample_name,
+                sample_layers,
+                sub_df,
+                eff_ref_col,
+                type_colors,
+                scale_val,
+                translation=translation,
+                register_sample_mask=True,
+            )
 
             # Remove only phenotype layers for this sample; defer shared legend cleanup
             layers_to_remove = [
@@ -626,7 +891,7 @@ class MultiSampleService:
                     sample_layers.remove(l)
 
             # Check and add Cell Phenotypes via IrisPhenotypeMapper
-            mapper = IrisPhenotypeMapper(mask, sub_df, target_col=ref_col)
+            mapper = IrisPhenotypeMapper(mask, sub_df, target_col=eff_ref_col)
             layer_data_ref = mapper.get_masks_by_type()
 
             iris_log(
@@ -635,16 +900,15 @@ class MultiSampleService:
                 f"Mapped {len(layer_data_ref)} phenotype layer(s) for '{sample_name}'.",
             )
 
-            for type_name in sorted(layer_data_ref.keys()):
+            for idx, type_name in enumerate(sorted(layer_data_ref.keys())):
                 # Skip if a layer with this phenotype name already exists in this sample's group
                 if any(get_layer_base_name(l) == type_name for l in sample_layers):
                     continue
 
-                mask_bin, hex_color = layer_data_ref[type_name]
-                if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors") and type_name.lower() in ctx.state.celltype_colors:
-                    hex_color = ctx.state.celltype_colors[type_name.lower()]
-                elif type_name.lower() in self.CELLTYPE_COLORS:
-                    hex_color = self.CELLTYPE_COLORS[type_name.lower()]
+                mask_bin, _mapper_hex = layer_data_ref[type_name]
+                hex_color = type_colors.get(type_name) or self._resolve_celltype_hex(
+                    type_name, fallback_idx=idx
+                )
 
                 colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1]])
                 lyr = ctx.viewer.add_image(
@@ -714,6 +978,18 @@ class MultiSampleService:
             getattr(ctx, "refresh_outer_contours", None)
         ):
             ctx.refresh_outer_contours()
+
+        color_svc = getattr(ctx, "color_svc", None) or self._color_svc
+        if color_svc is not None and hasattr(color_svc, "refresh_phenotype_linked_layers"):
+            color_svc.refresh_phenotype_linked_layers()
+
+        if hasattr(ctx.state, "sync_master_anndata") and getattr(
+            ctx.state, "master_adata", None
+        ) is not None:
+            try:
+                ctx.state.sync_master_anndata()
+            except Exception:
+                pass
 
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
@@ -820,7 +1096,7 @@ class MultiSampleService:
 
         sample_names = pending_names
 
-        scale_val = ctx.control_widget.spin_scale.value()
+        scale_val = self._get_effective_scale()
 
         # Snapshot everything the worker needs to avoid Qt calls in the thread
         master_df_snap = ctx.state.master_df.copy() if ctx.state.master_df is not None else None
@@ -846,7 +1122,12 @@ class MultiSampleService:
 
                 # Sub-DataFrame
                 sub_df = get_sample_sub_df(master_df_snap, sample_name)
-                if sub_df.empty and master_df_snap is not None and len(sample_names) == 1:
+                if (
+                    sub_df.empty
+                    and master_df_snap is not None
+                    and len(sample_names) == 1
+                    and _is_single_sample_master_df(master_df_snap)
+                ):
                     sub_df = master_df_snap.copy()
                     try:
                         ensure_spatial_coordinates(sub_df)
@@ -1683,64 +1964,42 @@ class MultiSampleService:
                 active_mask_list and _has_positive_labels(active_mask_list[0])
             )
 
-            # Centroids (masked mode only; maskless uses colored per-phenotype Points)
-            if (
-                has_positive_mask
-                and not sub_df.empty
-                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
-            ):
-                coords = sub_df[["Pos_Y", "Pos_X"]].values
-                pts = ctx.viewer.add_points(
-                    coords,
-                    name="Centroids",
-                    size=5,
-                    visible=True,
-                    scale=(scale_val, scale_val),
-                    metadata={
-                        "sample_name": sample_name,
-                        "base_name": "Centroids",
-                        "layer_type": "centroids",
-                    },
-                )
-                pts.face_color = "white"
-                sample_layers.append(pts)
-                self._register_layer(pts, "Centroids")
-                has_centroid_legend = False
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "seg_rows"):
-                    has_centroid_legend = any(r.name == "Centroids" for r in ctx.legend_widget.seg_rows)
-                else:
-                    has_centroid_legend = "Centroids" in self._added_master_legends
-
-                if not has_centroid_legend:
-                    ctx.legend_widget.add_ref_row(pts, "Centroids", "#FFFFFF", layer_type="points")
-                    self._added_master_legends.add("Centroids")
-                elif hasattr(ctx.legend_widget, "register_sample_mask_layer"):
-                    ctx.legend_widget.register_sample_mask_layer(
-                        sample_name,
-                        pts,
-                        "Centroids",
-                        "#FFFFFF",
-                        layer_type="points",
-                    )
-
-            # Cell type overlays
+            # Cell type overlays & masked-mode Centroids
             eff_ref_col = (
                 (ref_col_text or "").strip()
                 or getattr(ctx.state, "selected_phenotype_col", "cell_type")
                 or "cell_type"
             )
+            eff_ref_col, type_colors = self._resolve_sample_phenotype_palette(
+                sub_df, eff_ref_col
+            )
+            if (
+                has_positive_mask
+                and not sub_df.empty
+                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+            ):
+                self._upsert_masked_centroids_layer(
+                    sample_name,
+                    sample_layers,
+                    sub_df,
+                    eff_ref_col,
+                    type_colors,
+                    scale_val,
+                    translation=None,
+                    register_sample_mask=True,
+                )
+
             if not sub_df.empty and has_positive_mask:
                 mapper = IrisPhenotypeMapper(
                     active_mask_list[0], sub_df, target_col=eff_ref_col
                 )
                 layer_data_ref = mapper.get_masks_by_type()
 
-                for type_name in sorted(layer_data_ref.keys()):
-                    mask_bin, hex_color = layer_data_ref[type_name]
-                    if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors") and type_name.lower() in ctx.state.celltype_colors:
-                        hex_color = ctx.state.celltype_colors[type_name.lower()]
-                    elif type_name.lower() in self.CELLTYPE_COLORS:
-                        hex_color = self.CELLTYPE_COLORS[type_name.lower()]
+                for idx, type_name in enumerate(sorted(layer_data_ref.keys())):
+                    mask_bin, _mapper_hex = layer_data_ref[type_name]
+                    hex_color = type_colors.get(type_name) or self._resolve_celltype_hex(
+                        type_name, fallback_idx=idx
+                    )
                     colors = np.array(
                         [[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1]]
                     )
@@ -2011,17 +2270,28 @@ class MultiSampleService:
         col_widths  = {c: max((s["w"] for s in parsed if s["c"] == c), default=0)
                        for c in unique_cols}
 
+        ref_scale_y = next(
+            (float(s["scale_y"]) for s in parsed if float(s["scale_y"]) > 0.0),
+            1.0,
+        )
+        ref_scale_x = next(
+            (float(s["scale_x"]) for s in parsed if float(s["scale_x"]) > 0.0),
+            1.0,
+        )
+        gap_y = float(gap) * ref_scale_y
+        gap_x = float(gap) * ref_scale_x
+
         target_y: Dict[int, float] = {}
         cy = 0.0
         for r in unique_rows:
             target_y[r] = cy + row_heights[r] / 2.0
-            cy += row_heights[r] + gap
+            cy += row_heights[r] + gap_y
 
         target_x: Dict[int, float] = {}
         cx = 0.0
         for c in unique_cols:
             target_x[c] = cx + col_widths[c] / 2.0
-            cx += col_widths[c] + gap
+            cx += col_widths[c] + gap_x
 
         for s in parsed:
             ty = target_y[s["r"]] - s["native_cy"] * s["scale_y"]
@@ -2113,12 +2383,7 @@ class MultiSampleService:
                     df=active_df,
                     markers=ctx.state.markers,
                     celltype_col=ref_col,
-                    scale_factor=(
-                        float(ctx.control_widget.spin_scale.value())
-                        if hasattr(ctx, "control_widget")
-                        and hasattr(ctx.control_widget, "spin_scale")
-                        else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
-                    ),
+                    scale_factor=self._get_effective_scale(),
                     ctx=ctx,
                 )
 
@@ -2174,7 +2439,7 @@ class MultiSampleService:
                 @t_lyr.events.data.connect
                 def _on_polygon_change(event):
                     if len(t_lyr.data) > 0:
-                        s_val = ctx.control_widget.spin_scale.value()
+                        s_val = self._get_effective_scale()
                         cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
                         new_a, _ = recompute_area_from_vertices(
                             t_lyr.data[0], m_shape, s_val, calibrated=cal_now
@@ -2192,15 +2457,7 @@ class MultiSampleService:
         if viewer is None or not sample_name:
             return False
 
-        scale_val = 1.0
-        cw = getattr(ctx, "control_widget", None)
-        if cw is not None and hasattr(cw, "spin_scale"):
-            try:
-                val = float(cw.spin_scale.value())
-                if val > 0:
-                    scale_val = val
-            except Exception:
-                pass
+        scale_val = self._get_effective_scale()
 
         bounds_lyr = None
         for lyr in getattr(viewer, "layers", []):
@@ -2344,10 +2601,48 @@ class MultiSampleService:
             return get_layer_type(layer) == "tissue_boundary" or lname.startswith("Boundary - ")
         return False
 
+    def _get_effective_scale(self) -> float:
+        """Return calibrated µm/px factor, or 1.0 whenever scale is uncalibrated."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if not bool(getattr(state, "scale_calibrated", False)):
+            return 1.0
+        cw = getattr(ctx, "control_widget", None)
+        if cw is not None and hasattr(cw, "spin_scale"):
+            try:
+                val = float(cw.spin_scale.value())
+                if np.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        s_val = float(getattr(state, "scale_factor", 1.0) or 1.0)
+        return s_val if (np.isfinite(s_val) and s_val > 0.0) else 1.0
+
+    def _refresh_canvas_legend(self) -> None:
+        """Refresh the Active Legend overlay widget if attached."""
+        ctx = self.ctx
+        lw = getattr(ctx, "legend_widget", None)
+        refresh_fn = getattr(lw, "_refresh_canvas_legend_if_present", None)
+        if callable(refresh_fn):
+            refresh_fn()
+            return
+        cw = getattr(ctx, "control_widget", None)
+        cl = getattr(cw, "canvas_legend", None) if cw is not None else None
+        if cl is not None and hasattr(cl, "refresh"):
+            cl.refresh()
+
     def _register_layer(self, layer, base_name: str) -> None:
-        """Attach visibility / colormap / opacity / contrast sync callbacks."""
+        """Attach visibility / colormap / opacity / contrast / contour / blending sync callbacks."""
+        if layer is None or getattr(layer, "_iris_ms_registered", False):
+            return
+        layer._iris_ms_registered = True
+
         ctx = self.ctx
         settings = ctx.state.persistent_settings
+        meta = getattr(layer, "metadata", None)
+        is_analyzer_overlay = isinstance(meta, dict) and bool(
+            meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+        )
 
         if base_name not in settings:
             settings[base_name] = {"visible": layer.visible, "opacity": layer.opacity}
@@ -2355,49 +2650,106 @@ class MultiSampleService:
                 settings[base_name]["colormap"] = layer.colormap
             if hasattr(layer, "contrast_limits"):
                 settings[base_name]["contrast_limits"] = layer.contrast_limits
+            if hasattr(layer, "contour"):
+                settings[base_name]["contour"] = layer.contour
+            if hasattr(layer, "blending"):
+                settings[base_name]["blending"] = layer.blending
         else:
             cfg = settings[base_name]
-            if "visible" in cfg:
-                layer.visible = cfg["visible"]
-            if "opacity" in cfg:
-                layer.opacity = cfg["opacity"]
-            if "colormap" in cfg and hasattr(layer, "colormap"):
-                try:
-                    layer.colormap = cfg["colormap"]
-                except Exception:
-                    pass
-            if "contrast_limits" in cfg and hasattr(layer, "contrast_limits"):
-                try:
-                    layer.contrast_limits = cfg["contrast_limits"]
-                except Exception:
-                    pass
+            prev_sync = getattr(layer, "_iris_prop_syncing", False)
+            layer._iris_prop_syncing = True
+            layer._iris_ms_syncing = True
+            try:
+                if "visible" in cfg and layer_prop_differs(layer, "visible", cfg["visible"]):
+                    layer.visible = cfg["visible"]
+                if "opacity" in cfg and layer_prop_differs(layer, "opacity", cfg["opacity"]):
+                    layer.opacity = cfg["opacity"]
+                if hasattr(layer, "colormap"):
+                    if is_analyzer_overlay:
+                        cfg["colormap"] = layer.colormap
+                    elif "colormap" in cfg and layer_prop_differs(
+                        layer, "colormap", cfg["colormap"]
+                    ):
+                        try:
+                            layer.colormap = cfg["colormap"]
+                        except Exception:
+                            pass
+                if hasattr(layer, "contrast_limits"):
+                    if is_analyzer_overlay:
+                        cfg["contrast_limits"] = layer.contrast_limits
+                    elif "contrast_limits" in cfg and layer_prop_differs(
+                        layer, "contrast_limits", cfg["contrast_limits"]
+                    ):
+                        try:
+                            layer.contrast_limits = cfg["contrast_limits"]
+                        except Exception:
+                            pass
+                if (
+                    "contour" in cfg
+                    and hasattr(layer, "contour")
+                    and layer_prop_differs(layer, "contour", cfg["contour"])
+                ):
+                    try:
+                        layer.contour = cfg["contour"]
+                    except Exception:
+                        pass
+                if (
+                    "blending" in cfg
+                    and hasattr(layer, "blending")
+                    and layer_prop_differs(layer, "blending", cfg["blending"])
+                ):
+                    try:
+                        layer.blending = cfg["blending"]
+                    except Exception:
+                        pass
+            finally:
+                layer._iris_ms_syncing = False
+                layer._iris_prop_syncing = prev_sync
 
         @layer.events.visible.connect
         def _vis(event):
-            if self._syncing_visibility or getattr(self, "_suppress_global_vis_sync", False):
+            if (
+                self._syncing_visibility
+                or getattr(self, "_suppress_global_vis_sync", False)
+                or getattr(layer, "_iris_ms_syncing", False)
+            ):
                 return
             self._syncing_visibility = True
             try:
                 is_vis = layer.visible
                 settings.setdefault(base_name, {})["visible"] = is_vis
                 for lyr in ctx.viewer.layers:
-                    if self._matches_base_name(lyr, base_name) and lyr.visible != is_vis:
-                        lyr.visible = is_vis
+                    if (
+                        self._matches_base_name(lyr, base_name)
+                        and lyr is not layer
+                        and layer_prop_differs(lyr, "visible", is_vis)
+                    ):
+                        lyr._iris_ms_syncing = True
+                        try:
+                            lyr.visible = is_vis
+                        finally:
+                            lyr._iris_ms_syncing = False
                 self._sync_legend_checkbox(base_name, is_vis)
+                self._refresh_canvas_legend()
             finally:
                 self._syncing_visibility = False
 
         if hasattr(layer.events, "colormap"):
             @layer.events.colormap.connect
             def _cmap(event):
-                if self._syncing_colormap:
+                if self._syncing_colormap or getattr(layer, "_iris_ms_syncing", False):
                     return
                 self._syncing_colormap = True
                 try:
                     cmap = layer.colormap
                     settings.setdefault(base_name, {})["colormap"] = cmap
                     try:
-                        if hasattr(cmap, "colors") and len(cmap.colors) > 0:
+                        if (
+                            not is_analyzer_overlay
+                            and get_layer_type(layer) == "channel"
+                            and hasattr(cmap, "colors")
+                            and len(cmap.colors) > 0
+                        ):
                             hex_c = mcolors.to_hex(cmap.colors[-1][:3])
                             if hasattr(ctx.state, "channel_colors"):
                                 ctx.state.channel_colors[base_name] = hex_c
@@ -2412,31 +2764,51 @@ class MultiSampleService:
                         if (
                             self._matches_base_name(lyr, base_name)
                             and lyr is not layer
-                            and hasattr(lyr, "colormap")
+                            and layer_prop_differs(lyr, "colormap", cmap)
                         ):
-                            lyr.colormap = cmap
+                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+                            lyr._iris_prop_syncing = True
+                            lyr._iris_ms_syncing = True
+                            try:
+                                lyr.colormap = cmap
+                            finally:
+                                lyr._iris_ms_syncing = False
+                                lyr._iris_prop_syncing = prev_sib
+                    self._refresh_canvas_legend()
                 finally:
                     self._syncing_colormap = False
 
         if hasattr(layer.events, "opacity"):
             @layer.events.opacity.connect
             def _opac(event):
-                if self._syncing_opacity:
+                if self._syncing_opacity or getattr(layer, "_iris_ms_syncing", False):
                     return
                 self._syncing_opacity = True
                 try:
                     op = layer.opacity
                     settings.setdefault(base_name, {})["opacity"] = op
                     for lyr in ctx.viewer.layers:
-                        if self._matches_base_name(lyr, base_name) and lyr is not layer:
-                            lyr.opacity = op
+                        if (
+                            self._matches_base_name(lyr, base_name)
+                            and lyr is not layer
+                            and layer_prop_differs(lyr, "opacity", op)
+                        ):
+                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+                            lyr._iris_prop_syncing = True
+                            lyr._iris_ms_syncing = True
+                            try:
+                                lyr.opacity = op
+                            finally:
+                                lyr._iris_ms_syncing = False
+                                lyr._iris_prop_syncing = prev_sib
+                    self._refresh_canvas_legend()
                 finally:
                     self._syncing_opacity = False
 
         if hasattr(layer.events, "contrast_limits"):
             @layer.events.contrast_limits.connect
             def _clim(event):
-                if self._syncing_contrast:
+                if self._syncing_contrast or getattr(layer, "_iris_ms_syncing", False):
                     return
                 self._syncing_contrast = True
                 try:
@@ -2446,13 +2818,75 @@ class MultiSampleService:
                         if (
                             self._matches_base_name(lyr, base_name)
                             and lyr is not layer
-                            and hasattr(lyr, "contrast_limits")
+                            and layer_prop_differs(lyr, "contrast_limits", clims)
                         ):
-                            lyr.contrast_limits = clims
+                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+                            lyr._iris_prop_syncing = True
+                            lyr._iris_ms_syncing = True
+                            try:
+                                lyr.contrast_limits = clims
+                            finally:
+                                lyr._iris_ms_syncing = False
+                                lyr._iris_prop_syncing = prev_sib
+                    self._refresh_canvas_legend()
                 except Exception:
                     pass
                 finally:
                     self._syncing_contrast = False
+
+        if hasattr(layer.events, "contour") and hasattr(layer, "contour"):
+            @layer.events.contour.connect
+            def _contour(event):
+                if self._syncing_contour or getattr(layer, "_iris_ms_syncing", False):
+                    return
+                self._syncing_contour = True
+                try:
+                    cval = layer.contour
+                    settings.setdefault(base_name, {})["contour"] = cval
+                    for lyr in ctx.viewer.layers:
+                        if (
+                            self._matches_base_name(lyr, base_name)
+                            and lyr is not layer
+                            and layer_prop_differs(lyr, "contour", cval)
+                        ):
+                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+                            lyr._iris_prop_syncing = True
+                            lyr._iris_ms_syncing = True
+                            try:
+                                lyr.contour = cval
+                            finally:
+                                lyr._iris_ms_syncing = False
+                                lyr._iris_prop_syncing = prev_sib
+                    self._refresh_canvas_legend()
+                finally:
+                    self._syncing_contour = False
+
+        if hasattr(layer.events, "blending") and hasattr(layer, "blending"):
+            @layer.events.blending.connect
+            def _blending(event):
+                if self._syncing_blending or getattr(layer, "_iris_ms_syncing", False):
+                    return
+                self._syncing_blending = True
+                try:
+                    bval = layer.blending
+                    settings.setdefault(base_name, {})["blending"] = bval
+                    for lyr in ctx.viewer.layers:
+                        if (
+                            self._matches_base_name(lyr, base_name)
+                            and lyr is not layer
+                            and layer_prop_differs(lyr, "blending", bval)
+                        ):
+                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+                            lyr._iris_prop_syncing = True
+                            lyr._iris_ms_syncing = True
+                            try:
+                                lyr.blending = bval
+                            finally:
+                                lyr._iris_ms_syncing = False
+                                lyr._iris_prop_syncing = prev_sib
+                    self._refresh_canvas_legend()
+                finally:
+                    self._syncing_blending = False
 
     def _sync_legend_checkbox(self, base_name: str, is_vis: bool) -> None:
         lw = self.ctx.legend_widget

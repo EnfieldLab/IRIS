@@ -75,6 +75,7 @@ from iris_viewer.widgets.styles import (
 )
 
 _GENERIC_MARKER_RE = re.compile(r"^(?:ch|channel)[_\s-]*\d+$", re.IGNORECASE)
+_NUCLEAR_ONLY_METHODS = frozenset({"StarDist"})
 
 
 def _is_nuclear_marker(name: str) -> bool:
@@ -614,6 +615,7 @@ class StepWidget(QFrame):
             f"border: 1px solid {COLOR_CARD_BORDER}; margin-bottom: 2px; padding: 6px; }}"
         )
         self.available_methods = list(available_methods)
+        self._preferred_method: str = ""
         self.markers = list(markers)
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
@@ -752,6 +754,7 @@ class StepWidget(QFrame):
         # Wire paramsChanged across all controls
         self._wire_param_signals()
 
+        self._sync_method_combo_for_step_type()
         self._on_method_changed(self.combo_method.currentText())
         self._on_type_changed(self.combo_type.currentText())
 
@@ -1099,6 +1102,10 @@ class StepWidget(QFrame):
         self.spin_is_pixel_size.setDecimals(3)
         self.spin_is_pixel_size.setSpecialValueText("Auto")
         self.spin_is_pixel_size.setValue(0.0)
+        self.spin_is_pixel_size.setToolTip(
+            "Pixel size (µm/px) for InstanSeg rescaling. "
+            "When set to Auto (0.0), uses the calibrated workspace Resolution when set."
+        )
         self.chk_is_cleanup = QCheckBox("Cleanup Fragments")
         self.chk_is_cleanup.setChecked(True)
         row_opts.addWidget(self.spin_is_pixel_size)
@@ -1439,20 +1446,44 @@ class StepWidget(QFrame):
         self.combo_mem.blockSignals(False)
         self.combo_nuc.blockSignals(False)
 
-    def update_available_methods(self, methods: List[str]) -> None:
-        if not methods:
-            return
-        self.available_methods = list(methods)
+    def _sync_method_combo_for_step_type(self) -> None:
+        step_type = self.combo_type.currentText()
+        if step_type == "Cytoplasm (Sequential)":
+            effective = [
+                m for m in self.available_methods if m not in _NUCLEAR_ONLY_METHODS
+            ]
+        else:
+            effective = list(self.available_methods)
+
         curr = self.combo_method.currentText()
         self.combo_method.blockSignals(True)
-        self.combo_method.clear()
-        self.combo_method.addItems(self.available_methods)
-        if curr in self.available_methods:
-            self.combo_method.setCurrentText(curr)
-        self.combo_method.blockSignals(False)
+        try:
+            self.combo_method.clear()
+            if effective:
+                self.combo_method.addItems(effective)
+                if curr in effective:
+                    target = curr
+                elif self._preferred_method in effective:
+                    target = self._preferred_method
+                else:
+                    target = effective[0]
+                self.combo_method.setCurrentText(target)
+                self.combo_method.setToolTip("")
+            else:
+                self.combo_method.setToolTip(
+                    "No compatible segmentation backend installed (run 'iris setup-segmentation')"
+                )
+        finally:
+            self.combo_method.blockSignals(False)
+
+    def update_available_methods(self, methods: List[str]) -> None:
+        self.available_methods = list(methods)
+        self._sync_method_combo_for_step_type()
         self._on_method_changed(self.combo_method.currentText())
 
     def _on_method_changed(self, method_name: str) -> None:
+        if method_name:
+            self._preferred_method = method_name
         if method_name == "Cellpose":
             self.stack.setCurrentWidget(self.page_cp)
             self.adv_stack.setCurrentWidget(self.adv_page_cp)
@@ -1506,6 +1537,7 @@ class StepWidget(QFrame):
             self._on_dilate_mode_changed(self.combo_dilate_mode.currentText())
         else:
             self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
+            self._sync_method_combo_for_step_type()
             self._on_method_changed(self.combo_method.currentText())
 
     def update_markers(self, markers: List[str]) -> None:
@@ -1673,7 +1705,12 @@ class StepWidget(QFrame):
             win_sz = int(self.spin_is_window_size.value())
             params["model_name"] = self.combo_is_model.currentText().strip()
             raw_is_ps = float(self.spin_is_pixel_size.value())
-            params["pixel_size"] = raw_is_ps if raw_is_ps > 0.0 else None
+            if raw_is_ps > 0.0:
+                params["pixel_size"] = raw_is_ps
+            elif self._scale_calibrated and self._scale_factor > 0.0:
+                params["pixel_size"] = float(self._scale_factor)
+            else:
+                params["pixel_size"] = None
             params["cleanup_fragments"] = bool(self.chk_is_cleanup.isChecked())
             params["target"] = self.combo_is_target.currentText()
             params["resolve_cell_and_nucleus"] = bool(self.chk_is_resolve.isChecked())
@@ -1748,6 +1785,8 @@ class StepWidget(QFrame):
                 self.combo_type.setCurrentText("Cytoplasm (Sequential)")
             else:
                 self.combo_type.setCurrentText("Nuclear (Base)")
+
+            self._sync_method_combo_for_step_type()
 
             method = str(cfg.get("method_name") or "")
             if method and self.combo_method.findText(method) >= 0:
@@ -2605,9 +2644,10 @@ class PipelineBuilderWidget(QWidget):
 
     def update_available_methods(self, methods: list) -> None:
         self.available_methods = list(methods)
-        if methods:
-            for i in range(self.tab_widget.count()):
-                self.tab_widget.widget(i).update_available_methods(self.available_methods)
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if widget is not None and hasattr(widget, "update_available_methods"):
+                widget.update_available_methods(self.available_methods)
 
     def update_step_status(self, group_name: str, step_idx: int, status: str) -> None:
         for i in range(self.tab_widget.count()):

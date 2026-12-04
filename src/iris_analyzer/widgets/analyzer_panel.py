@@ -22,7 +22,12 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from iris_analyzer.widgets.density_widget import CellDensityWidget
+from iris_analyzer.widgets.batch_export_dialog import SpatialBatchExportDialog
+from iris_analyzer.widgets.density_widget import (
+    CellDensityWidget,
+    _coerce_df_input,
+    resolve_spatial_canvas_context,
+)
 from iris_analyzer.widgets.interactions_widget import PairwiseInteractionsWidget
 from iris_analyzer.widgets.neighborhoods_widget import CellularNeighborhoodsWidget
 from iris_analyzer.widgets.proportion_widget import CellProportionWidget
@@ -30,6 +35,7 @@ from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
 from iris_common.widgets import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED, SampleScopeBar
 from iris_common.widgets.theme import (
+    BUTTON_SECONDARY,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
     create_section_card,
@@ -47,8 +53,10 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.setStyleSheet(SHARED_DARK_THEME)
         self._ctx: Any = ctx
         self._full_df: Optional[pd.DataFrame] = None
+        self._source_anndata: Any = None
         self._scoped_df: Optional[pd.DataFrame] = None
         self.df: Optional[pd.DataFrame] = None
+        self.batch_export_dialog: Optional[SpatialBatchExportDialog] = None
         self._all_samples: List[str] = []
         self.markers: List[str] = []
         self.celltype_col: str = "cell_type"
@@ -127,6 +135,8 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.btn_nav_density.setChecked(True)
         hb.addLayout(nav_row)
 
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(8)
         self.sample_scope_bar = SampleScopeBar(
             self,
             default_mode=SCOPE_ALL,
@@ -134,7 +144,17 @@ class IrisAnalyzerPanelWidget(QWidget):
             compact=True,
         )
         self.sample_scope_bar.scopeChanged.connect(self._on_scope_changed)
-        hb.addWidget(self.sample_scope_bar)
+        scope_row.addWidget(self.sample_scope_bar, 1)
+
+        self.btn_batch_export = QPushButton("Batch Export")
+        self.btn_batch_export.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_batch_export.setMinimumHeight(28)
+        self.btn_batch_export.setToolTip(
+            "Batch export spatial analysis tables, AnnData (.h5ad), and figures"
+        )
+        self.btn_batch_export.clicked.connect(self.open_batch_export_dialog)
+        scope_row.addWidget(self.btn_batch_export)
+        hb.addLayout(scope_row)
 
         self.lbl_summary = QLabel(
             "Scope: All (0/0 samples) | No cells loaded | Type: cell_type | Scale: Uncalibrated (px)"
@@ -173,6 +193,8 @@ class IrisAnalyzerPanelWidget(QWidget):
 
         self.density_widget.roisChanged.connect(self._on_density_rois_changed)
         self.neighborhoods_widget.analysisCompleted.connect(self._on_neighborhoods_completed)
+        if hasattr(self.neighborhoods_widget, "neighborhoodsUpdated"):
+            self.neighborhoods_widget.neighborhoodsUpdated.connect(self._on_neighborhoods_updated)
 
         main_layout.addWidget(self.stack, 1)
         self._update_nav_styles(0)
@@ -378,37 +400,137 @@ class IrisAnalyzerPanelWidget(QWidget):
                         out.loc[mask, col] = sub_new[col].to_numpy()
         return out
 
-    def _on_neighborhoods_completed(self, result: Any) -> None:
-        updated_df = getattr(result, "updated_df", None)
-        if updated_df is None or not isinstance(updated_df, pd.DataFrame) or updated_df.empty:
+    def _on_neighborhoods_updated(
+        self,
+        updated_df: Any,
+        niche_metadata: Optional[dict] = None,
+    ) -> None:
+        """Merge CN / Spatial-LDA columns live into state, AnnData, combo_ref, and Expression."""
+        coerced = _coerce_df_input(updated_df)
+        if coerced is None or coerced.empty:
             return
         new_cols = [
             c
-            for c in updated_df.columns
+            for c in coerced.columns
             if c in ("Cellular_Neighborhood", "Cellular_Neighborhood_ID")
             or c.startswith("SpatialLDA_")
             or (c.startswith("Topic_") and c.endswith("_Prob"))
         ]
         if not new_cols:
             return
-        self._full_df = self._merge_neighborhood_columns(self._full_df, updated_df, new_cols)
-        self._scoped_df = self._merge_neighborhood_columns(self._scoped_df, updated_df, new_cols)
+
+        self._full_df = self._merge_neighborhood_columns(self._full_df, coerced, new_cols)
+        self._scoped_df = self._merge_neighborhood_columns(self._scoped_df, coerced, new_cols)
         self.df = self._scoped_df
         for child in (self.density_widget, self.proportion_widget, self.interactions_widget):
-            if getattr(child, "df", None) is not None and not child.df.empty:
-                child.df = self._merge_neighborhood_columns(child.df, updated_df, new_cols)
+            child_df = getattr(child, "df", None)
+            if child_df is not None and not child_df.empty:
+                child.df = self._merge_neighborhood_columns(child_df, coerced, new_cols)
+
+        ctx = self._ctx
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        s_col = find_sample_column(coerced)
+        if state is not None:
+            if getattr(state, "master_df", None) is not None:
+                state.master_df = self._merge_neighborhood_columns(
+                    state.master_df, coerced, new_cols
+                )
+                if callable(getattr(state, "sync_master_anndata", None)):
+                    state.sync_master_anndata()
+            if getattr(state, "current_mapped_df", None) is not None:
+                state.current_mapped_df = self._merge_neighborhood_columns(
+                    state.current_mapped_df, coerced, new_cols
+                )
+            if getattr(state, "features_df", None) is not None:
+                state.features_df = self._merge_neighborhood_columns(
+                    state.features_df, coerced, new_cols
+                )
+                if callable(getattr(state, "sync_features_anndata", None)):
+                    state.sync_features_anndata()
+            resolved_dfs = getattr(state, "resolved_dfs", None)
+            if isinstance(resolved_dfs, dict) and s_col and s_col in coerced.columns:
+                for sname, sdf in list(resolved_dfs.items()):
+                    if isinstance(sdf, pd.DataFrame) and not sdf.empty:
+                        sub_new = coerced[coerced[s_col].astype(str) == str(sname)]
+                        if len(sub_new) == len(sdf):
+                            for col in new_cols:
+                                sdf[col] = sub_new[col].to_numpy()
+
+        if self._source_anndata is not None and hasattr(self._source_anndata, "obs"):
+            if len(self._source_anndata) == len(coerced):
+                for col in new_cols:
+                    self._source_anndata.obs[col] = coerced[col].to_numpy()
+
+        meta_map = niche_metadata
+        if meta_map is None and hasattr(self.neighborhoods_widget, "niche_metadata"):
+            meta_map = self.neighborhoods_widget.niche_metadata
+        cn_colors: dict[str, str] = {}
+        if isinstance(meta_map, dict):
+            for info in meta_map.values():
+                if isinstance(info, dict):
+                    cname = str(info.get("name", "")).strip()
+                    chex = str(info.get("color", "")).strip()
+                    if cname and chex:
+                        cn_colors[cname] = chex
+                        cn_colors[cname.lower()] = chex
+
+        if cn_colors:
+            if state is not None and isinstance(getattr(state, "celltype_colors", None), dict):
+                state.celltype_colors.update(cn_colors)
+            color_svc = getattr(ctx, "color_svc", None) if ctx is not None else None
+            if color_svc is not None and isinstance(getattr(color_svc, "celltype_colors", None), dict):
+                color_svc.celltype_colors.update(cn_colors)
+            ms_svc = getattr(ctx, "multi_sample_svc", None) if ctx is not None else None
+            if ms_svc is not None and isinstance(getattr(ms_svc, "CELLTYPE_COLORS", None), dict):
+                ms_svc.CELLTYPE_COLORS.update(cn_colors)
+
+        if ctx is not None and "Cellular_Neighborhood" in coerced.columns:
+            for widget in (
+                getattr(ctx, "control_widget", None),
+                getattr(ctx, "comparison_widget", None),
+            ):
+                combo = getattr(widget, "combo_ref", None) if widget is not None else None
+                if combo is not None and combo.findText("Cellular_Neighborhood") == -1:
+                    prev_idx = combo.currentIndex()
+                    prev_blk = combo.blockSignals(True)
+                    try:
+                        combo.addItem("Cellular_Neighborhood")
+                        if prev_idx >= 0:
+                            combo.setCurrentIndex(prev_idx)
+                    finally:
+                        combo.blockSignals(prev_blk)
+
+            expr_w = getattr(ctx, "expression_widget", None)
+            if expr_w is not None and hasattr(expr_w, "set_data"):
+                expr_df = None
+                if state is not None and isinstance(getattr(state, "master_df", None), pd.DataFrame):
+                    if not state.master_df.empty:
+                        expr_df = state.master_df
+                if expr_df is None:
+                    expr_df = (
+                        self._full_df
+                        if self._full_df is not None and not self._full_df.empty
+                        else coerced
+                    )
+                expr_w.set_data(df=expr_df)
+
         self._update_summary_header()
+
+    def _on_neighborhoods_completed(self, result: Any) -> None:
+        updated_df = getattr(result, "updated_df", None)
+        niche_meta = getattr(self.neighborhoods_widget, "niche_metadata", None)
+        self._on_neighborhoods_updated(updated_df, niche_meta)
 
     def set_data(
         self,
-        df: Optional[pd.DataFrame],
+        df: Optional[Any],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Propagate dataset, markers, phenotype column, scale, and context to all 4 sub-panels."""
+        """Propagate dataset or AnnData, markers, phenotype column, scale, and context to all 4 sub-panels."""
         if ctx is not None:
             self._ctx = ctx
         if df is None and self._ctx is not None and getattr(self._ctx, "state", None) is not None:
@@ -416,10 +538,19 @@ class IrisAnalyzerPanelWidget(QWidget):
             df = (
                 state.current_mapped_df
                 if getattr(state, "current_mapped_df", None) is not None
-                else getattr(state, "master_df", None)
+                else (
+                    getattr(state, "master_df", None)
+                    if getattr(state, "master_df", None) is not None
+                    else getattr(state, "master_adata", None)
+                )
             )
 
-        self._full_df = df
+        self._source_anndata = (
+            df
+            if (df is not None and not isinstance(df, pd.DataFrame) and hasattr(df, "obs") and hasattr(df, "X"))
+            else None
+        )
+        self._full_df = _coerce_df_input(df)
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
@@ -454,6 +585,91 @@ class IrisAnalyzerPanelWidget(QWidget):
             log_change=bool(is_scoped and self._full_df is not None and not self._full_df.empty),
             markers_updated=(markers is not None),
         )
+
+    def open_batch_export_dialog(self) -> SpatialBatchExportDialog:
+        """Open or focus the spatial batch export dialog configured for active cohort scope."""
+        data_for_export: Any = (
+            self._scoped_df
+            if (self._scoped_df is not None and not self._scoped_df.empty)
+            else self._full_df
+        )
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        is_all_scope = self.sample_scope_bar.get_scope_mode() == SCOPE_ALL
+        if is_all_scope and self._scoped_df is not None:
+            master_adata = getattr(state, "master_adata", None) if state is not None else None
+            if (
+                self._source_anndata is not None
+                and len(self._source_anndata) == len(self._scoped_df)
+            ):
+                data_for_export = self._source_anndata
+            elif master_adata is not None and len(master_adata) == len(self._scoped_df):
+                data_for_export = master_adata
+
+        raw_rois = (
+            self.density_widget.current_rois()
+            if hasattr(self.density_widget, "current_rois")
+            else None
+        )
+        rois: Optional[List[Any]] = raw_rois
+        if raw_rois and hasattr(self.density_widget, "_filter_rois_for_scope"):
+            scoped_rois = self.density_widget._filter_rois_for_scope(raw_rois)
+            rois = scoped_rois if scoped_rois else None
+        elif raw_rois is not None and len(raw_rois) == 0:
+            rois = None
+        if rois and not self.scale_calibrated:
+            from iris_analyzer.density import ROISpec
+
+            rois = [
+                ROISpec(
+                    name=r.name,
+                    sample=r.sample,
+                    inclusion_polygons=r.inclusion_polygons,
+                    exclusion_polygons=r.exclusion_polygons,
+                    microns_per_pixel=1.0,
+                )
+                for r in rois
+            ]
+        canvas_ctx = resolve_spatial_canvas_context(
+            self._ctx,
+            "density",
+            df=self._scoped_df if self._scoped_df is not None else self._full_df,
+            scoped_samples=self.sample_scope_bar.resolve_samples(),
+            default_scale=self.scale_factor,
+            default_calibrated=self.scale_calibrated,
+        )
+        inter_txt = ""
+        if hasattr(self.interactions_widget, "combo_interaction_method"):
+            inter_txt = self.interactions_widget.combo_interaction_method.currentText()
+        inter_method = "classical" if "Classical" in inter_txt else "cozi"
+
+        cn_txt = ""
+        if hasattr(self.neighborhoods_widget, "combo_method"):
+            cn_txt = self.neighborhoods_widget.combo_method.currentText().strip().lower()
+        if "spatial" in cn_txt:
+            cn_method = "spatial_lda"
+        elif "cozi" in cn_txt:
+            cn_method = "cozi"
+        else:
+            cn_method = "moving_window"
+
+        if self.batch_export_dialog is not None:
+            self.batch_export_dialog.close()
+        self.batch_export_dialog = SpatialBatchExportDialog(
+            data_for_export,
+            ctx=self._ctx,
+            cell_type_col=self.celltype_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+            rois=rois,
+            image_shapes=canvas_ctx.image_shapes_by_sample or None,
+            interaction_method=inter_method,
+            cn_method=cn_method,
+            parent=self.window(),
+        )
+        self.batch_export_dialog.show()
+        self.batch_export_dialog.raise_()
+        self.batch_export_dialog.activateWindow()
+        return self.batch_export_dialog
 
     def open_popup_window(self) -> Any:
         """Open the Figure Studio pop-up dialog for the active analytics sub-panel."""
@@ -502,6 +718,11 @@ class IrisAnalyzerPanelWidget(QWidget):
 
     def closeEvent(self, event: Any) -> None:
         """Ensure any open Figure Studio popups and child figures close cleanly."""
+        if self.batch_export_dialog is not None:
+            try:
+                self.batch_export_dialog.close()
+            except Exception:
+                pass
         for child in self._child_widgets():
             popup = getattr(child, "popup_dialog", None)
             if popup is not None:
@@ -514,6 +735,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             except Exception:
                 pass
         super().closeEvent(event)
+        return None
 
 
 __all__ = ["IrisAnalyzerPanelWidget"]

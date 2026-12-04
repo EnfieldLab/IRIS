@@ -9,7 +9,7 @@ import copy
 import gc
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.colors as mcolors
 import napari
@@ -53,7 +53,10 @@ from iris_viewer.core import (
     get_layer_sample_name,
     get_layer_type,
 )
-from iris_viewer.core.layers import bind_napari_layer_property_sync
+from iris_viewer.core.layers import (
+    bind_napari_layer_property_sync,
+    layer_prop_differs,
+)
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     QC_CLASS_COLORS,
@@ -74,6 +77,7 @@ from iris_viewer.engine.curation import FINAL_CURATED_MASK_NAME
 from iris_viewer.engine.disagreement import compute_model_disagreement
 from iris_viewer.engine.feature_extraction import extract_cell_features
 from iris_viewer.engine.pipeline import (
+    _DILATION_RULES,
     PipelineService,
     SegmentationSequence,
     _clamp_roi_bbox,
@@ -516,6 +520,11 @@ class ViewerController:
             self, "_on_scale_calibration_changed"
         ):
             cw.scaleCalibrationChanged.connect(self._on_scale_calibration_changed)
+        if hasattr(cw, "coordinateUnitsChanged"):
+            cw.coordinateUnitsChanged.connect(self._on_coordinate_units_changed)
+        comp = getattr(self, "comparison_widget", None)
+        if comp is not None and hasattr(comp, "coordinateUnitsChanged"):
+            comp.coordinateUnitsChanged.connect(self._on_coordinate_units_changed)
         cw.viewLockToggled.connect(self._toggle_view_lock)
         cw.loadAnnotationDataTriggered.connect(self.annotation_svc.load_annotation_file)
         cw.loadAnnotationDataTriggered.connect(lambda _p: self._sync_downstream_panels())
@@ -537,6 +546,110 @@ class ViewerController:
             self, "_on_compute_device_changed"
         ):
             cw.computeDeviceChanged.connect(self._on_compute_device_changed)
+
+        lw = getattr(self, "legend_widget", None)
+        if lw is not None and hasattr(lw, "celltypeColorChanged"):
+            lw.celltypeColorChanged.connect(self._on_legend_celltype_color_changed)
+
+        ap = getattr(self, "analyzer_panel", None)
+        nw = getattr(ap, "neighborhoods_widget", None) if ap is not None else None
+        if nw is not None and hasattr(nw, "analysisCompleted"):
+            nw.analysisCompleted.connect(self._on_neighborhoods_updated)
+
+    def _on_legend_celltype_color_changed(self, cell_type: str, hex_color: str) -> None:
+        """Sync ``Legend -> Phenotypes`` swatch edits to state and linked canvas layers."""
+        ct = str(cell_type or "").strip()
+        if not ct:
+            return
+        ct_low = ct.lower()
+        if hasattr(self, "state") and hasattr(self.state, "celltype_colors"):
+            self.state.celltype_colors[ct] = hex_color
+            self.state.celltype_colors[ct_low] = hex_color
+        if hasattr(self, "color_svc") and self.color_svc is not None:
+            self.color_svc.celltype_colors[ct] = hex_color
+            self.color_svc.celltype_colors[ct_low] = hex_color
+            if hasattr(self.color_svc, "refresh_phenotype_linked_layers"):
+                self.color_svc.refresh_phenotype_linked_layers()
+        if hasattr(self, "multi_sample_svc") and self.multi_sample_svc is not None:
+            self.multi_sample_svc.CELLTYPE_COLORS[ct] = hex_color
+            self.multi_sample_svc.CELLTYPE_COLORS[ct_low] = hex_color
+        self._refresh_canvas_legend()
+
+    @staticmethod
+    def _merge_columns_into_state_df(
+        target_df: Optional[pd.DataFrame],
+        updated_df: pd.DataFrame,
+        cols: Sequence[str],
+    ) -> Optional[pd.DataFrame]:
+        """Merge *cols* from *updated_df* into *target_df* preserving row alignment."""
+        if (
+            target_df is None
+            or not isinstance(target_df, pd.DataFrame)
+            or target_df.empty
+            or not cols
+        ):
+            return target_df
+        out = target_df.copy()
+        if len(out) == len(updated_df) and out.index.equals(updated_df.index):
+            for col in cols:
+                out[col] = updated_df[col].to_numpy()
+            return out
+        if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
+            for col in cols:
+                if col not in out.columns:
+                    out[col] = pd.NA
+                out.loc[updated_df.index, col] = updated_df[col].to_numpy()
+            return out
+        if "Image" in out.columns and "Image" in updated_df.columns:
+            for sname in updated_df["Image"].astype(str).unique():
+                sub_new = updated_df[updated_df["Image"].astype(str) == str(sname)]
+                mask = out["Image"].astype(str) == str(sname)
+                if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
+                    for col in cols:
+                        if col not in out.columns:
+                            out[col] = pd.NA
+                        out.loc[mask, col] = sub_new[col].to_numpy()
+        return out
+
+    def _on_neighborhoods_updated(self, result: Any) -> None:
+        """Persist CN / Spatial-LDA columns into state DataFrames and AnnData."""
+        updated_df = getattr(result, "updated_df", None)
+        if not isinstance(updated_df, pd.DataFrame) or updated_df.empty:
+            return
+        new_cols = [
+            c
+            for c in updated_df.columns
+            if c in ("Cellular_Neighborhood", "Cellular_Neighborhood_ID")
+            or c.startswith("SpatialLDA_")
+            or (c.startswith("Topic_") and c.endswith("_Prob"))
+        ]
+        if not new_cols:
+            return
+
+        if getattr(self.state, "master_df", None) is not None:
+            self.state.master_df = self._merge_columns_into_state_df(
+                self.state.master_df, updated_df, new_cols
+            )
+            if hasattr(self.state, "sync_master_anndata"):
+                self.state.sync_master_anndata()
+        if getattr(self.state, "features_df", None) is not None:
+            self.state.features_df = self._merge_columns_into_state_df(
+                self.state.features_df, updated_df, new_cols
+            )
+            if hasattr(self.state, "sync_features_anndata"):
+                self.state.sync_features_anndata()
+
+        if (
+            getattr(self.state, "master_df", None) is not None
+            and "Cellular_Neighborhood" in self.state.master_df.columns
+        ):
+            for widget in (
+                getattr(self, "control_widget", None),
+                getattr(self, "comparison_widget", None),
+            ):
+                combo = getattr(widget, "combo_ref", None) if widget is not None else None
+                if combo is not None and combo.findText("Cellular_Neighborhood") == -1:
+                    combo.addItem("Cellular_Neighborhood")
 
     def _on_compute_device_changed(self, device: str) -> None:
         """Persist compute device selection into state and environment."""
@@ -585,11 +698,18 @@ class ViewerController:
                     break
 
         markers = list(self.state.markers) if hasattr(self, "state") else []
-        scale_val = (
-            float(self.control_widget.spin_scale.value())
-            if hasattr(self, "control_widget") and hasattr(self.control_widget, "spin_scale")
-            else 1.0
-        )
+        if callable(getattr(self, "_get_scale_val", None)):
+            scale_val = float(self._get_scale_val())
+        elif hasattr(self, "control_widget") and hasattr(
+            self.control_widget, "spin_scale"
+        ):
+            raw_sv = float(self.control_widget.spin_scale.value())
+            scale_val = raw_sv if (np.isfinite(raw_sv) and raw_sv > 0.0) else 1.0
+        else:
+            raw_sv = float(
+                getattr(getattr(self, "state", None), "scale_factor", 1.0) or 1.0
+            )
+            scale_val = raw_sv if (np.isfinite(raw_sv) and raw_sv > 0.0) else 1.0
 
         if (
             hasattr(self, "phenotyper_panel")
@@ -654,6 +774,32 @@ class ViewerController:
                     w.combo_quick_type.blockSignals(False)
 
         self._sync_downstream_panels(df=active_df, col=resolved_col)
+        if hasattr(self.state, "sync_master_anndata") and getattr(
+            self.state, "master_adata", None
+        ) is not None:
+            self.state.sync_master_anndata()
+
+    def _on_coordinate_units_changed(self, units: str) -> None:
+        """Keep state and both coordinate-unit dropdowns synchronized."""
+        if getattr(self, "_syncing_coord_units", False):
+            return
+        self._syncing_coord_units = True
+        try:
+            state = getattr(self, "state", None)
+            if state is not None and hasattr(state, "set_coordinate_units"):
+                norm = state.set_coordinate_units(units)
+            else:
+                norm = str(units or "auto").strip().lower() or "auto"
+                if state is not None:
+                    state.coordinate_units = norm
+            for w in (
+                getattr(self, "control_widget", None),
+                getattr(self, "comparison_widget", None),
+            ):
+                if w is not None and hasattr(w, "set_coordinate_units"):
+                    w.set_coordinate_units(norm, emit=False)
+        finally:
+            self._syncing_coord_units = False
 
     def _on_scale_factor_changed(self, scale_val: float) -> None:
         cw = getattr(self, "control_widget", None)
@@ -674,7 +820,11 @@ class ViewerController:
         self._on_scale_calibration_changed(float(scale_val), calibrated)
 
     def _on_scale_calibration_changed(self, scale_val: float, calibrated: bool) -> None:
-        key = (float(scale_val), bool(calibrated))
+        is_cal = bool(calibrated)
+        eff_val = float(scale_val) if is_cal else 1.0
+        if not np.isfinite(eff_val) or eff_val <= 0.0:
+            eff_val = 1.0
+        key = (eff_val, is_cal)
         if getattr(self, "_last_propagated_scale_cal", None) == key:
             return
         if hasattr(self, "image_svc") and hasattr(self.image_svc, "update_scale"):
@@ -684,13 +834,16 @@ class ViewerController:
 
     def _propagate_scale_calibration(self, scale_val: float, calibrated: bool) -> None:
         """Broadcast active scale factor and calibration mode to state, panels, and boundaries."""
-        try:
-            s_val = float(scale_val)
-        except (TypeError, ValueError):
-            s_val = 1.0
-        if not np.isfinite(s_val) or s_val <= 0.0:
-            s_val = 1.0
         is_cal = bool(calibrated)
+        if not is_cal:
+            s_val = 1.0
+        else:
+            try:
+                s_val = float(scale_val)
+            except (TypeError, ValueError):
+                s_val = 1.0
+            if not np.isfinite(s_val) or s_val <= 0.0:
+                s_val = 1.0
         self._last_propagated_scale_cal = (s_val, is_cal)
 
         state = getattr(self, "state", None)
@@ -893,6 +1046,12 @@ class ViewerController:
         if lw is not None:
             if hasattr(lw, "layerSelected") and hasattr(self, "_select_layer"):
                 lw.layerSelected.connect(self._select_layer)
+            if hasattr(lw, "layerControlsRequested") and hasattr(
+                self, "_open_layer_controls_for_legend_payload"
+            ):
+                lw.layerControlsRequested.connect(
+                    self._open_layer_controls_for_legend_payload
+                )
             if hasattr(lw, "sampleZoomRequested") and hasattr(self, "_on_zoom_to_sample"):
                 lw.sampleZoomRequested.connect(self._on_zoom_to_sample)
             if hasattr(lw, "channelGroupsChanged") and hasattr(
@@ -1111,9 +1270,11 @@ class ViewerController:
                 state.celltype_colors[lbase.lower()] = hex_c
             csvc = getattr(self, "color_svc", None)
             if csvc is not None and hasattr(csvc, "celltype_colors"):
+                csvc.celltype_colors[lbase] = hex_c
                 csvc.celltype_colors[lbase.lower()] = hex_c
             msvc = getattr(self, "multi_sample_svc", None)
             if msvc is not None and hasattr(msvc, "CELLTYPE_COLORS"):
+                msvc.CELLTYPE_COLORS[lbase] = hex_c
                 msvc.CELLTYPE_COLORS[lbase.lower()] = hex_c
 
             viewer = getattr(self, "viewer", None)
@@ -1129,18 +1290,43 @@ class ViewerController:
                     sib._iris_prop_syncing = True
                     try:
                         if hasattr(sib, "face_color") and not hasattr(sib, "shape_type"):
-                            if hasattr(sib, "current_face_color"):
-                                sib.current_face_color = hex_c
-                            sdata = getattr(sib, "data", None)
-                            if sdata is None or len(sdata) > 0:
-                                sib.face_color = hex_c
                             smeta = getattr(sib, "metadata", None)
+                            sdata = getattr(sib, "data", None)
+                            if isinstance(smeta, dict) and (
+                                "phenotype_alpha" in smeta or "cell_phenotypes" in smeta
+                            ):
+                                try:
+                                    p_alpha = float(smeta.get("phenotype_alpha", 0.5))
+                                except (TypeError, ValueError):
+                                    p_alpha = 0.5
+                                rgb = mcolors.to_rgb(hex_c)
+                                rgba = [float(rgb[0]), float(rgb[1]), float(rgb[2]), p_alpha]
+                                if hasattr(sib, "current_face_color"):
+                                    sib.current_face_color = rgba
+                                if sdata is None or len(sdata) > 0:
+                                    n_pts = len(sdata) if sdata is not None else 0
+                                    sib.face_color = (
+                                        np.tile(
+                                            np.array(rgba, dtype=np.float32),
+                                            (n_pts, 1),
+                                        )
+                                        if n_pts > 0
+                                        else rgba
+                                    )
+                            else:
+                                if hasattr(sib, "current_face_color"):
+                                    sib.current_face_color = hex_c
+                                if sdata is None or len(sdata) > 0:
+                                    sib.face_color = hex_c
                             if isinstance(smeta, dict):
                                 smeta["legend_color"] = hex_c
                     except Exception:
                         pass
                     finally:
                         sib._iris_prop_syncing = prev_sync
+
+            if csvc is not None and hasattr(csvc, "refresh_phenotype_linked_layers"):
+                csvc.refresh_phenotype_linked_layers()
 
     def _on_napari_layer_style_changed(self, layer: Any, prop_name: str) -> None:
         """Handle two-way style updates triggered from native Napari layer controls."""
@@ -1256,6 +1442,85 @@ class ViewerController:
                         pass
                     finally:
                         sib._iris_prop_syncing = prev_sync
+                return
+
+            if prop_name in (
+                "opacity",
+                "contour",
+                "blending",
+                "colormap",
+                "color",
+                "contrast_limits",
+            ):
+                state = getattr(self, "state", None)
+                is_analyzer_overlay = isinstance(meta, dict) and bool(
+                    meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+                )
+                skip_persist_types = {
+                    "bounds",
+                    "tissue_boundary",
+                    "artifact_annotations",
+                    "roi_preview",
+                    "review_bbox",
+                    "disagreement_isolation",
+                    "outer_mask_contour",
+                }
+                if (
+                    state is not None
+                    and isinstance(getattr(state, "persistent_settings", None), dict)
+                    and lbase
+                    and ltype not in skip_persist_types
+                    and hasattr(layer, prop_name)
+                ):
+                    state.persistent_settings.setdefault(lbase, {})[prop_name] = getattr(
+                        layer, prop_name
+                    )
+
+                viewer = getattr(self, "viewer", None)
+                if viewer is not None and lbase:
+                    val = getattr(layer, prop_name, None)
+                    for sib in getattr(viewer, "layers", []):
+                        if sib is layer or not hasattr(sib, prop_name):
+                            continue
+                        if (
+                            get_layer_base_name(sib) != lbase
+                            and getattr(sib, "name", "") != lbase
+                        ):
+                            continue
+                        if type(sib).__name__ != type(layer).__name__:
+                            continue
+                        if not layer_prop_differs(sib, prop_name, val):
+                            continue
+                        prev_sync = getattr(sib, "_iris_prop_syncing", False)
+                        sib._iris_prop_syncing = True
+                        sib._iris_ms_syncing = True
+                        try:
+                            setattr(sib, prop_name, val)
+                        except Exception:
+                            pass
+                        finally:
+                            sib._iris_ms_syncing = False
+                            sib._iris_prop_syncing = prev_sync
+
+                if (
+                    prop_name == "colormap"
+                    and not is_analyzer_overlay
+                    and lbase
+                    and not (
+                        isinstance(meta, dict)
+                        and isinstance(meta.get("niche_colors"), dict)
+                    )
+                ):
+                    cmap = getattr(layer, "colormap", None)
+                    cols = getattr(cmap, "colors", None)
+                    if cols is not None and len(cols) > 0:
+                        try:
+                            hex_c = mcolors.to_hex(cols[-1][:3], keep_alpha=False)
+                            self._sync_legend_swatch_for_layer(layer, hex_c)
+                        except Exception:
+                            pass
+
+                self._refresh_canvas_legend()
         finally:
             self._syncing_napari_style = False
 
@@ -1705,30 +1970,177 @@ class ViewerController:
         elif not enabled and cb in self.viewer.mouse_drag_callbacks:
             self.viewer.mouse_drag_callbacks.remove(cb)
 
+    def _resolve_legend_row_targets(self, layer_name: str) -> Tuple[List[Any], Optional[int]]:
+        """Resolve bound viewer layers and optional ``cn_id`` from ``legend_widget`` rows."""
+        lw = getattr(self, "legend_widget", None)
+        viewer = getattr(self, "viewer", None)
+        if lw is None or viewer is None or not hasattr(viewer, "layers"):
+            return [], None
+
+        rows_pool: List[Any] = []
+        for attr in (
+            "cn_rows",
+            "seg_rows",
+            "ref_ct_rows",
+            "disagreement_rows",
+            "disagreement_method_rows",
+            "channel_rows",
+        ):
+            rows_pool.extend(getattr(lw, attr, ()) or ())
+        for grp in (getattr(lw, "_channel_group_widgets", None) or {}).values():
+            rows_pool.extend(getattr(grp, "rows", ()) or ())
+        if getattr(lw, "_ungrouped_section", None) is not None:
+            rows_pool.extend(getattr(lw._ungrouped_section, "rows", ()) or ())
+        for sg in (getattr(lw, "sample_group_widgets", None) or {}).values():
+            rows_pool.extend((getattr(sg, "child_rows", None) or {}).values())
+
+        for row in rows_pool:
+            if getattr(row, "name", None) != layer_name:
+                continue
+            cn_id = getattr(row, "_cn_id", None)
+            resolve_fn = getattr(lw, "_resolve_row_target_layers", None)
+            if callable(resolve_fn):
+                resolved = [l for l in resolve_fn(row) if l in viewer.layers]
+            else:
+                resolved = []
+                for lyr in [
+                    getattr(row, "_bound_layer", None),
+                    *(getattr(row, "_bound_layers", ()) or ()),
+                ]:
+                    if lyr is not None and lyr in viewer.layers and lyr not in resolved:
+                        resolved.append(lyr)
+            if resolved:
+                return resolved, cn_id
+        return [], None
+
+    def _activate_selection_for_layers(
+        self,
+        layers: Sequence[Any],
+        active_layer: Optional[Any] = None,
+        layer_name: str = "",
+    ) -> Optional[Any]:
+        """Select *layers* in Napari's layer selection and configure ROI edit tools."""
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or not hasattr(viewer, "layers"):
+            return None
+        live = [lyr for lyr in layers if lyr is not None and lyr in viewer.layers]
+        if not live:
+            return None
+
+        sel = getattr(viewer.layers, "selection", None)
+        if sel is not None:
+            try:
+                if hasattr(sel, "clear"):
+                    sel.clear()
+                if hasattr(sel, "add"):
+                    for lyr in live:
+                        sel.add(lyr)
+            except Exception:
+                pass
+
+        chosen = (
+            active_layer
+            if (active_layer is not None and active_layer in live)
+            else live[0]
+        )
+        if sel is not None:
+            try:
+                sel.active = chosen
+            except Exception:
+                pass
+
+        if layer_name in (
+            "Segmentation Preview ROI",
+            "Curation Selection ROI",
+            "Density Inclusion ROIs",
+            "Density Exclusion Holes",
+        ):
+            try:
+                chosen.visible = True
+                if hasattr(chosen, "mode"):
+                    chosen.mode = "select"
+            except Exception:
+                pass
+        return chosen
+
     def _select_layer(self, layer_name: str) -> None:
-        """Set active layer selection in napari's layer list by name."""
-        self.viewer.layers.selection.clear()
+        """Set active layer selection in napari's layer list by name or legend row."""
+        matched: List[Any] = []
         for layer in self.viewer.layers:
             base = get_layer_base_name(layer)
             if base == layer_name or getattr(layer, "name", "") == layer_name:
-                self.viewer.layers.selection.add(layer)
+                matched.append(layer)
+                break
+
+        if not matched:
+            matched, _ = self._resolve_legend_row_targets(layer_name)
+
+        if matched:
+            self._activate_selection_for_layers(
+                matched, active_layer=matched[0], layer_name=layer_name
+            )
+        else:
+            self.viewer.layers.selection.clear()
+
+    def _open_layer_controls_for_legend_payload(self, payload: Any) -> None:
+        """Select double-clicked legend target(s), focus active label, and show Napari controls."""
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or not hasattr(viewer, "layers"):
+            return
+
+        if isinstance(payload, dict):
+            row = payload.get("row")
+            layer_name = str(payload.get("name") or getattr(row, "name", "") or "")
+            primary_layer = payload.get("layer")
+            target_layers = list(payload.get("layers") or [])
+            cn_id = payload.get("cn_id")
+            if cn_id is None and row is not None:
+                cn_id = getattr(row, "_cn_id", None)
+        else:
+            layer_name = str(payload or "")
+            primary_layer = None
+            target_layers = []
+            cn_id = None
+
+        live_targets = [
+            lyr for lyr in target_layers if lyr is not None and lyr in viewer.layers
+        ]
+        if primary_layer is not None and primary_layer in viewer.layers:
+            if primary_layer not in live_targets:
+                live_targets.insert(0, primary_layer)
+
+        if not live_targets and layer_name:
+            for lyr in viewer.layers:
+                if (
+                    get_layer_base_name(lyr) == layer_name
+                    or getattr(lyr, "name", "") == layer_name
+                ):
+                    live_targets.append(lyr)
+        if not live_targets and layer_name:
+            row_targets, row_cn_id = self._resolve_legend_row_targets(layer_name)
+            live_targets = row_targets
+            if cn_id is None:
+                cn_id = row_cn_id
+
+        active_layer = self._activate_selection_for_layers(
+            live_targets, active_layer=primary_layer, layer_name=layer_name
+        )
+        if cn_id is not None and active_layer is not None:
+            if hasattr(active_layer, "selected_label"):
                 try:
-                    self.viewer.layers.selection.active = layer
+                    active_layer.selected_label = int(cn_id) + 1
                 except Exception:
                     pass
-                if layer_name in (
-                    "Segmentation Preview ROI",
-                    "Curation Selection ROI",
-                    "Density Inclusion ROIs",
-                    "Density Exclusion Holes",
-                ):
-                    try:
-                        layer.visible = True
-                        if hasattr(layer, "mode"):
-                            layer.mode = "select"
-                    except Exception:
-                        pass
-                break
+
+        qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+        dock = getattr(qt_viewer, "dockLayerControls", None)
+        if dock is not None:
+            try:
+                dock.setVisible(True)
+                dock.show()
+                dock.raise_()
+            except Exception:
+                pass
 
     def _toggle_view_lock(self, is_locked: bool) -> None:
         """Lock or unlock canvas pan and zoom interactions."""
@@ -1744,12 +2156,15 @@ class ViewerController:
     # ROI Preview Controls
 
     def _get_scale_val(self) -> float:
+        state = getattr(self, "state", None)
+        if state is not None and not bool(getattr(state, "scale_calibrated", False)):
+            return 1.0
         scale_val = (
             float(self.control_widget.spin_scale.value())
             if hasattr(self, "control_widget") and hasattr(self.control_widget, "spin_scale")
-            else 1.0
+            else float(getattr(state, "scale_factor", 1.0) or 1.0)
         )
-        return scale_val if scale_val > 0 else 1.0
+        return scale_val if (np.isfinite(scale_val) and scale_val > 0.0) else 1.0
 
     def _get_bounds_layer_for_sample(self, sample_name: str) -> Any:
         for lyr in self.viewer.layers:
@@ -2053,6 +2468,35 @@ class ViewerController:
         ViewerController._bring_layer_to_top(self, lyr)
         return lyr
 
+    def _ensure_segmentation_backends_ready(
+        self,
+        sequences: Sequence[SegmentationSequence],
+    ) -> bool:
+        """Warn and abort before launching workers when model steps lack backends."""
+        backends = getattr(getattr(self, "pipeline_service", None), "backends", None)
+        if backends:
+            return True
+        requires_backend = any(
+            getattr(step, "rule", "") not in _DILATION_RULES
+            for seq in sequences
+            for step in getattr(seq, "steps", ())
+        )
+        if not requires_backend:
+            return True
+        sp = getattr(self, "segmentation_panel", None)
+        pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+        if pb is not None and hasattr(pb, "btn_preview_roi"):
+            pb.btn_preview_roi.setEnabled(True)
+        QMessageBox.warning(
+            self.control_widget,
+            "No Segmentation Backends Installed",
+            "No segmentation backends are installed.\n\n"
+            "Install the segmentation suite and download default weights:\n"
+            '  pip install -e ".[segmentation]"\n'
+            "  iris setup-segmentation --download-weights",
+        )
+        return False
+
     def _run_roi_preview(self, group_name: str, steps: list) -> None:
         img, sample_name, (ty_px, tx_px) = self._get_active_sample_and_offset_for_roi()
         if img is None:
@@ -2061,6 +2505,13 @@ class ViewerController:
                 "No Image",
                 "Load an image before running ROI segmentation preview.",
             )
+            return
+
+        resolved_seq = self._resolve_pipeline_sequences({group_name: steps}).get(
+            group_name,
+            SegmentationSequence(steps=steps),
+        )
+        if not self._ensure_segmentation_backends_ready([resolved_seq]):
             return
 
         scale_val = self._get_scale_val()
@@ -2104,7 +2555,7 @@ class ViewerController:
         )
         self.pipeline_service.execute_roi_preview(
             group_name=group_name,
-            sequence=SegmentationSequence(steps=steps),
+            sequence=resolved_seq,
             image=img,
             roi_bbox=bbox,
             on_complete=self._on_roi_preview_complete,
@@ -2765,6 +3216,8 @@ class ViewerController:
         )
         self._save_masks_to_disk = save_to_disk
         resolved_sequences = self._resolve_pipeline_sequences(groups)
+        if not self._ensure_segmentation_backends_ready(list(resolved_sequences.values())):
+            return
 
         for group_name, seq in resolved_sequences.items():
             self.state.segmentation_results.pop(group_name, None)
@@ -4310,6 +4763,10 @@ class ViewerController:
 
     def _on_features_extracted(self, df) -> None:
         self.state.features_df = df
+        if hasattr(self.state, "features_adata"):
+            self.state.features_adata = None
+        if hasattr(self.state, "sync_features_anndata"):
+            self.state.sync_features_anndata()
         self.feature_panel.set_extracting_state(False)
         self.feature_panel.populate_preview(df)
         self._sync_downstream_panels(df=df)
@@ -4369,6 +4826,32 @@ class ViewerController:
                     self.control_widget, "Export Error", f"Failed to save mask: {e}"
                 )
 
+    @staticmethod
+    def _write_h5ad_export(
+        out_path: Path,
+        df_export: pd.DataFrame,
+        base_adata: Any = None,
+    ) -> None:
+        """Write *df_export* (preserving *base_adata* matrices/uns) to ``.h5ad``."""
+        try:
+            from iris_common.anndata_io import (
+                dataframe_to_anndata,
+                sync_dataframe_to_anndata,
+                write_spatial_anndata,
+            )
+
+            ad_out = (
+                sync_dataframe_to_anndata(base_adata, df_export)
+                if base_adata is not None
+                else dataframe_to_anndata(df_export)
+            )
+            write_spatial_anndata(ad_out, out_path)
+        except ImportError:
+            from iris_viewer.io.data_adapter import IrisDataAdapter
+
+            ad_out = IrisDataAdapter(df_export).to_anndata()
+            ad_out.write_h5ad(str(out_path))
+
     def _export_features(self, fmt: str = "") -> None:
         if self.state.features_df is None or self.state.features_df.empty:
             QMessageBox.warning(self.control_widget, "No Features", "Extract features first.")
@@ -4379,9 +4862,9 @@ class ViewerController:
 
         filters = (
             "CSV (*.csv);;Excel Workbook (*.xlsx);;Apache Parquet (*.parquet);;"
-            "Tab-Separated Values (*.tsv);;JSON (*.json);;All Files (*)"
+            "Tab-Separated Values (*.tsv);;JSON (*.json);;AnnData (*.h5ad);;All Files (*)"
         )
-        filepath, _selected_filter = QFileDialog.getSaveFileName(
+        filepath, selected_filter = QFileDialog.getSaveFileName(
             self.control_widget,
             "Export Features",
             default_name,
@@ -4389,12 +4872,26 @@ class ViewerController:
         )
         if filepath:
             try:
-                export_features_csv(Path(filepath), self.state.features_df, sample)
-                iris_log("IRIS-Viewer", "Export", f"Saved features to {Path(filepath).name}.")
+                out_path = Path(filepath)
+                if not out_path.suffix and "h5ad" in str(selected_filter or "").lower():
+                    out_path = out_path.with_suffix(".h5ad")
+                if out_path.suffix.lower() == ".h5ad":
+                    adata = (
+                        self.state.sync_features_anndata()
+                        if hasattr(self.state, "sync_features_anndata")
+                        else getattr(self.state, "features_adata", None)
+                    )
+                    df_export = self.state.features_df.copy()
+                    if "Image" not in df_export.columns and sample:
+                        df_export.insert(0, "Image", sample)
+                    self._write_h5ad_export(out_path, df_export, base_adata=adata)
+                else:
+                    export_features_csv(out_path, self.state.features_df, sample)
+                iris_log("IRIS-Viewer", "Export", f"Saved features to {out_path.name}.")
                 QMessageBox.information(
                     self.control_widget,
                     "Export Complete",
-                    f"Features saved:\n{Path(filepath).name}",
+                    f"Features saved:\n{out_path.name}",
                 )
             except Exception as e:
                 QMessageBox.critical(
@@ -4457,41 +4954,51 @@ class ViewerController:
         default_name = f"updated_phenotypes{ext}"
         filters = (
             "CSV (*.csv);;Excel Workbook (*.xlsx);;Apache Parquet (*.parquet);;"
-            "Tab-Separated Values (*.tsv);;JSON (*.json);;All Files (*)"
+            "Tab-Separated Values (*.tsv);;JSON (*.json);;AnnData (*.h5ad);;All Files (*)"
         )
-        filepath, _selected_filter = QFileDialog.getSaveFileName(
+        filepath, selected_filter = QFileDialog.getSaveFileName(
             self.control_widget,
             "Export Updated Phenotypes",
             default_name,
             filters,
         )
         if filepath:
-            ref_col = self.control_widget.combo_ref.currentText()
+            ref_col = self.control_widget.combo_ref.currentText().strip()
             df_export = self.state.master_df.copy()
-            updated_col_name = f"{ref_col}_updated"
+            updated_col_name = f"{ref_col}_updated" if ref_col else "phenotype_updated"
 
             if "Verified_CellType" in df_export.columns:
                 df_export[updated_col_name] = df_export["Verified_CellType"]
                 df_export.drop(columns=["Verified_CellType"], inplace=True)
-            else:
+            elif ref_col and ref_col in df_export.columns:
                 df_export[updated_col_name] = df_export[ref_col]
 
             try:
-                lower = filepath.lower()
-                if lower.endswith(".xlsx"):
-                    df_export.to_excel(filepath, index=False)
+                out_path = Path(filepath)
+                if not out_path.suffix and "h5ad" in str(selected_filter or "").lower():
+                    out_path = out_path.with_suffix(".h5ad")
+                lower = str(out_path).lower()
+                if lower.endswith(".h5ad"):
+                    adata = (
+                        self.state.sync_master_anndata()
+                        if hasattr(self.state, "sync_master_anndata")
+                        else getattr(self.state, "master_adata", None)
+                    )
+                    self._write_h5ad_export(out_path, df_export, base_adata=adata)
+                elif lower.endswith(".xlsx"):
+                    df_export.to_excel(str(out_path), index=False)
                 elif lower.endswith(".parquet"):
-                    df_export.to_parquet(filepath, index=False)
+                    df_export.to_parquet(str(out_path), index=False)
                 elif lower.endswith(".tsv") or lower.endswith(".txt"):
-                    df_export.to_csv(filepath, sep="\t", index=False)
+                    df_export.to_csv(str(out_path), sep="\t", index=False)
                 elif lower.endswith(".json"):
-                    df_export.to_json(filepath, orient="records", indent=2)
+                    df_export.to_json(str(out_path), orient="records", indent=2)
                 else:
-                    df_export.to_csv(filepath, index=False)
+                    df_export.to_csv(str(out_path), index=False)
                 QMessageBox.information(
                     self.control_widget,
                     "Export Complete",
-                    f"Updated phenotypes saved:\n{Path(filepath).name}",
+                    f"Updated phenotypes saved:\n{out_path.name}",
                 )
             except Exception as e:
                 QMessageBox.critical(
@@ -4696,6 +5203,12 @@ class ViewerController:
             self, "_resolve_active_phenotype_col"
         ):
             self.state.selected_phenotype_col = self._resolve_active_phenotype_col()
+
+        cw = getattr(self, "control_widget", None)
+        if cw is not None and hasattr(cw, "get_coordinate_units") and hasattr(
+            self.state, "set_coordinate_units"
+        ):
+            self.state.set_coordinate_units(cw.get_coordinate_units())
 
         if lw is not None and hasattr(self.state, "centroid_point_size"):
             if hasattr(lw, "get_centroid_size_px") and callable(lw.get_centroid_size_px):
@@ -4971,13 +5484,26 @@ class ViewerController:
                 if restored_classes and hasattr(ap, "set_region_classes"):
                     ap.set_region_classes(self.state.region_classes, emit=False)
 
-            restored_scale = float(getattr(restored, "scale_factor", 1.0) or 1.0)
             restored_cal = bool(getattr(restored, "scale_calibrated", False))
+            restored_scale = (
+                float(getattr(restored, "scale_factor", 1.0) or 1.0)
+                if restored_cal
+                else 1.0
+            )
             if hasattr(self.state, "set_scale_calibration"):
                 self.state.set_scale_calibration(restored_scale, restored_cal)
             else:
                 self.state.scale_factor = restored_scale
                 self.state.scale_calibrated = restored_cal
+
+            restored_units = str(
+                getattr(restored, "coordinate_units", "auto") or "auto"
+            )
+            if hasattr(self.state, "set_coordinate_units"):
+                restored_units = self.state.set_coordinate_units(restored_units)
+            for w in (cw, comp):
+                if w is not None and hasattr(w, "set_coordinate_units"):
+                    w.set_coordinate_units(restored_units, emit=False)
 
             if cw is not None and hasattr(cw, "set_scale_calibration"):
                 cw.set_scale_calibration(

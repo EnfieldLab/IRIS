@@ -16,6 +16,31 @@ import pandas as pd
 from iris_viewer.engine.artifact_qc import coerce_region_classes, default_region_classes
 
 
+def normalize_coordinate_units(units: Optional[str]) -> str:
+    """Normalize a coordinate-unit specifier to 'auto', 'px', or 'um'."""
+    if units is None:
+        return "auto"
+    norm = str(units).strip().lower()
+    if norm in ("auto", "auto (px / µm)", "auto (px / um)", ""):
+        return "auto"
+    if norm in ("px", "pixel", "pixels", "pixels (px)"):
+        return "px"
+    if norm in (
+        "um",
+        "µm",
+        "μm",
+        "micron",
+        "microns",
+        "micrometer",
+        "micrometers",
+        "micrometres",
+        "micrometers (µm)",
+        "micrometers (um)",
+    ):
+        return "um"
+    return "auto"
+
+
 class ViewerAppState:
     """Complete runtime state for IRIS-Viewer."""
 
@@ -44,6 +69,7 @@ class ViewerAppState:
 
         # Feature Extraction
         self.features_df: Optional[pd.DataFrame] = None
+        self.features_adata: Any = None
 
         # Active Mask References
         self.current_mask: Optional[np.ndarray] = None     # active nuclear mask
@@ -67,6 +93,7 @@ class ViewerAppState:
 
         # Annotation Master File
         self.master_df: Optional[pd.DataFrame] = None
+        self.master_adata: Any = None
 
         # Batch Processing
         self.batch_queue: List[str] = []
@@ -104,6 +131,7 @@ class ViewerAppState:
         # Spatial Scale Calibration
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self.coordinate_units: str = "auto"
 
         # Independent Outer Segmentation Contour
         self.outer_contour_enabled: bool = False
@@ -112,16 +140,25 @@ class ViewerAppState:
 
     # Spatial Scale Calibration
 
+    def set_coordinate_units(self, units: Optional[str]) -> str:
+        """Update preferred input coordinate units ('auto', 'px', or 'um')."""
+        self.coordinate_units = normalize_coordinate_units(units)
+        return self.coordinate_units
+
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Update physical pixel calibration factor (um/px) and unit mode."""
-        try:
-            val = float(scale_factor)
-        except (TypeError, ValueError):
+        is_cal = bool(calibrated)
+        if not is_cal:
             val = 1.0
-        if not np.isfinite(val) or val <= 0.0:
-            val = 1.0
+        else:
+            try:
+                val = float(scale_factor)
+            except (TypeError, ValueError):
+                val = 1.0
+            if not np.isfinite(val) or val <= 0.0:
+                val = 1.0
         self.scale_factor = val
-        self.scale_calibrated = bool(calibrated)
+        self.scale_calibrated = is_cal
 
     def length_unit(self) -> str:
         """Return active linear spatial unit ('µm' if calibrated, else 'px')."""
@@ -180,6 +217,7 @@ class ViewerAppState:
         self.disagreement_heatmap = None
         self.preview_roi_bbox = None
         self.features_df = None
+        self.features_adata = None
         self.current_mask = None
         self.cytoplasm_mask = None
         self.multi_sample_images.clear()
@@ -194,6 +232,59 @@ class ViewerAppState:
     def reset_all(self) -> None:
         """Full state reset — clears everything including directory and markers."""
         self.__init__()
+
+    # AnnData Synchronization
+
+    def _sync_df_to_anndata(
+        self, current_adata: Any, df: Optional[pd.DataFrame]
+    ) -> Any:
+        """Synchronize *df* into *current_adata* via lazy ``iris_common.anndata_io``."""
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+            return current_adata
+        try:
+            from iris_common.anndata_io import (
+                dataframe_to_anndata,
+                sync_dataframe_to_anndata,
+            )
+        except ImportError:
+            return current_adata
+
+        markers = list(self.markers) if getattr(self, "markers", None) else None
+        try:
+            if current_adata is None:
+                adata = dataframe_to_anndata(df, markers=markers)
+            else:
+                adata = sync_dataframe_to_anndata(current_adata, df, markers=markers)
+        except Exception:
+            try:
+                adata = dataframe_to_anndata(df, markers=markers)
+            except Exception:
+                return current_adata
+
+        if adata is not None and isinstance(getattr(adata, "uns", None), dict):
+            iris_uns = adata.uns.setdefault("iris", {})
+            if isinstance(iris_uns, dict):
+                iris_uns["scale_factor"] = (
+                    float(self.scale_factor) if self.scale_calibrated else 1.0
+                )
+                iris_uns["scale_calibrated"] = bool(self.scale_calibrated)
+        return adata
+
+    def sync_master_anndata(self, df: Optional[pd.DataFrame] = None) -> Any:
+        """Synchronize ``master_df`` (or *df*) into ``self.master_adata``."""
+        target_df = df if df is not None else self.master_df
+        if target_df is None:
+            return self.master_adata
+        self.master_adata = self._sync_df_to_anndata(self.master_adata, target_df)
+        return self.master_adata
+
+    def sync_features_anndata(self, df: Optional[pd.DataFrame] = None) -> Any:
+        """Synchronize ``features_df`` (or *df*) into ``self.features_adata``."""
+        target_df = df if df is not None else self.features_df
+        if target_df is None:
+            return self.features_adata
+        self.features_adata = self._sync_df_to_anndata(self.features_adata, target_df)
+        return self.features_adata
 
     # Session Persistence
 
@@ -234,8 +325,13 @@ class ViewerAppState:
                 c.to_dict() for c in coerce_region_classes(self.region_classes)
             ],
             "apply_artifact_exclusion": bool(self.apply_artifact_exclusion),
-            "scale_factor": float(self.scale_factor),
+            "scale_factor": (
+                float(self.scale_factor) if self.scale_calibrated else 1.0
+            ),
             "scale_calibrated": bool(self.scale_calibrated),
+            "coordinate_units": normalize_coordinate_units(
+                getattr(self, "coordinate_units", "auto")
+            ),
             "outer_contour_enabled": bool(self.outer_contour_enabled),
             "outer_contour_color": str(self.outer_contour_color or "#111111"),
             "outer_contour_width": max(1, min(5, int(self.outer_contour_width))),
@@ -306,6 +402,7 @@ class ViewerAppState:
             data.get("scale_factor", 1.0),
             bool(data.get("scale_calibrated", False)),
         )
+        state.set_coordinate_units(data.get("coordinate_units", "auto"))
         state.outer_contour_enabled = bool(data.get("outer_contour_enabled", False))
         raw_oc_color = data.get("outer_contour_color")
         state.outer_contour_color = (

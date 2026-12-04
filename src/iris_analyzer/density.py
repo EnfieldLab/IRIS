@@ -18,14 +18,21 @@ import numpy as np
 import pandas as pd
 import tifffile
 from scipy.ndimage import binary_fill_holes
+from scipy.ndimage import label as _ndimage_label
 from scipy.spatial import ConvexHull, QhullError
-from shapely import MultiPoint, concave_hull, contains_xy, intersects_xy
+from shapely import MultiPoint, concave_hull, intersects_xy
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 from skimage import filters, measure, morphology, transform
 from skimage.draw import polygon as _draw_polygon
 
+from iris_analyzer.graph import (
+    _coerce_analyzer_df,
+    _is_anndata_obj,
+    _sanitize_df_for_h5ad_safe,
+    _sanitize_uns_value,
+)
 from iris_common.engine.statistics import (
     adjust_p_values,
     format_significance,
@@ -38,6 +45,7 @@ from iris_common.schema import (
     COL_Y,
     ensure_canonical_dataframe,
     find_sample_column,
+    normalize_sample_id,
 )
 
 _UNIT_SPECS: Dict[str, Tuple[str, float]] = {
@@ -152,6 +160,24 @@ class DensityResult:
     unit_label: str
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def write_to_anndata(self, adata: Any) -> Any:
+        """Write density summaries, replicates, ROI areas, and stats into ``adata.uns``."""
+        if not _is_anndata_obj(adata):
+            raise TypeError(f"Expected anndata.AnnData, got {type(adata).__name__}.")
+        adata.uns["iris_density"] = {
+            "summary": _sanitize_df_for_h5ad_safe(self.summary_df),
+            "replicates": _sanitize_df_for_h5ad_safe(self.replicates_df),
+            "roi_areas": _sanitize_df_for_h5ad_safe(self.roi_areas_df),
+            "stats": _sanitize_df_for_h5ad_safe(self.stats_df),
+            "cell_types": [str(ct) for ct in self.cell_types],
+            "unit_label": str(self.unit_label),
+            "metadata": _sanitize_uns_value(self.metadata),
+        }
+        local_dens = self.metadata.get("local_density")
+        if local_dens is not None and len(local_dens) == int(adata.n_obs):
+            adata.obs["Local_Cell_Density"] = np.asarray(local_dens, dtype=np.float64)
+        return adata
+
 
 def _to_valid_polygon(vertices: np.ndarray) -> Optional[BaseGeometry]:
     """Convert ``(K, 2)`` vertices into a non-empty valid Shapely geometry."""
@@ -222,7 +248,7 @@ def build_shapely_region(
 
 
 def compute_polygon_area_and_filter(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
     exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
     scale_factor: float = 1.0,
@@ -232,7 +258,7 @@ def compute_polygon_area_and_filter(
     """Filter cells inside ``(Y, X)`` inclusion polygons (boundary-inclusive) minus holes.
 
     Args:
-        df: Single-cell DataFrame with ``Pos_Y`` and ``Pos_X`` coordinates.
+        df: Single-cell DataFrame or AnnData with ``Pos_Y`` and ``Pos_X`` coordinates.
         inclusion_polygons: Inclusion polygons in ``(Y, X)`` px.
         exclusion_polygons: Optional exclusion polygons in ``(Y, X)`` px.
         scale_factor: Micrometers per pixel (``um/px``).
@@ -244,17 +270,17 @@ def compute_polygon_area_and_filter(
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be a positive finite number, got {scale_factor!r}.")
 
-    geom, incl_union, excl_union, pixel_area = _build_shapely_region_parts(
+    geom, _, _, pixel_area = _build_shapely_region_parts(
         inclusion_polygons, exclusion_polygons
     )
     area_um2 = float(pixel_area) * (scale ** 2)
     area_mm2 = area_um2 / 1_000_000.0
 
-    if df is None or df.empty:
-        empty = df.iloc[0:0].copy() if df is not None else pd.DataFrame()
-        return empty, area_um2, area_mm2
+    work_input = _coerce_analyzer_df(df)
+    if work_input.empty:
+        return work_input.iloc[0:0].copy(), area_um2, area_mm2
 
-    work = ensure_canonical_dataframe(df, require_coordinates=True)
+    work = ensure_canonical_dataframe(work_input, require_coordinates=True)
     if sample_name is not None:
         s_col = (
             sample_col
@@ -262,9 +288,15 @@ def compute_polygon_area_and_filter(
             else (find_sample_column(work) or COL_SAMPLE)
         )
         if s_col in work.columns:
-            work = work[work[s_col].astype(str) == str(sample_name)]
+            sample_series = work[s_col].astype(str)
+            sample_mask = sample_series == str(sample_name)
+            if not sample_mask.any():
+                norm_target = normalize_sample_id(sample_name)
+                if norm_target:
+                    sample_mask = sample_series.map(normalize_sample_id) == norm_target
+            work = work[sample_mask]
 
-    if work.empty or geom.is_empty or pixel_area <= 0.0 or incl_union is None:
+    if work.empty or geom.is_empty or pixel_area <= 0.0:
         return work.iloc[0:0].copy(), area_um2, area_mm2
 
     y_vals = pd.to_numeric(work[COL_Y], errors="coerce").to_numpy(dtype=float)
@@ -275,10 +307,10 @@ def compute_polygon_area_and_filter(
     if finite_mask.any():
         yv = y_vals[finite_mask]
         xv = x_vals[finite_mask]
-        in_mask = intersects_xy(incl_union, yv, xv)
-        if excl_union is not None and not excl_union.is_empty:
-            in_mask = in_mask & (~contains_xy(excl_union, yv, xv))
-        inside[finite_mask] = in_mask
+        # Geometry vertices are built in (Y, X) order; intersects_xy on the
+        # boolean-differenced geom honors exterior/interior boundaries and
+        # excludes shared outer exclusion edges.
+        inside[finite_mask] = intersects_xy(geom, yv, xv)
 
     return work.loc[inside].copy(), area_um2, area_mm2
 
@@ -295,11 +327,12 @@ def _convex_hull_vertices(unique_pts: np.ndarray) -> np.ndarray:
 
 
 def _extract_unique_hull_points(
-    points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
+    points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]], Any],
 ) -> np.ndarray:
     """Extract unique finite ``(N, 2)`` points in ``(Y, X)`` pixel coordinates."""
-    if isinstance(points_or_df, pd.DataFrame):
-        canon = ensure_canonical_dataframe(points_or_df, require_coordinates=True)
+    if isinstance(points_or_df, pd.DataFrame) or _is_anndata_obj(points_or_df):
+        coerced = _coerce_analyzer_df(points_or_df, require_coordinates=True)
+        canon = ensure_canonical_dataframe(coerced, require_coordinates=True)
         pts = canon[[COL_Y, COL_X]].to_numpy(dtype=float)
     else:
         pts = np.asarray(points_or_df, dtype=float)
@@ -481,6 +514,200 @@ def _coerce_2d_binary_mask(mask: np.ndarray) -> np.ndarray:
     return arr > 0
 
 
+def _coerce_cell_coords_yx(
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]],
+) -> Optional[np.ndarray]:
+    """Coerce cell coordinates into a finite ``(N, 2)`` array in ``(Y, X)`` px."""
+    if cell_coords_yx is None:
+        return None
+    if isinstance(cell_coords_yx, pd.DataFrame) or _is_anndata_obj(cell_coords_yx):
+        coerced = _coerce_analyzer_df(cell_coords_yx, require_coordinates=True)
+        if coerced.empty:
+            return np.empty((0, 2), dtype=np.float64)
+        canon = ensure_canonical_dataframe(coerced, require_coordinates=True)
+        pts = canon[[COL_Y, COL_X]].to_numpy(dtype=np.float64)
+    else:
+        pts = np.asarray(cell_coords_yx, dtype=np.float64)
+        if pts.size == 0:
+            return np.empty((0, 2), dtype=np.float64)
+        if pts.ndim == 1 and pts.size >= 2:
+            pts = pts[:2][None, :]
+        elif pts.ndim != 2 or pts.shape[1] < 2:
+            raise ValueError(
+                f"Expected (N, 2) cell_coords_yx array, got shape {pts.shape}."
+            )
+        pts = pts[:, :2]
+    finite = np.all(np.isfinite(pts), axis=1)
+    return pts[finite]
+
+
+def _build_occupied_cell_mask(
+    shape_hw_w: Tuple[int, int],
+    *,
+    sy: float = 1.0,
+    sx: float = 1.0,
+    cell_mask: Optional[np.ndarray] = None,
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
+    cell_protection_radius_px: float = 8.0,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Build boolean cell-occupied protection mask and scaled ``(Y, X)`` coordinates."""
+    h_w, w_w = int(shape_hw_w[0]), int(shape_hw_w[1])
+    if h_w <= 0 or w_w <= 0:
+        return None, None
+
+    coords_arr = _coerce_cell_coords_yx(cell_coords_yx)
+    has_mask = cell_mask is not None
+    has_coords = coords_arr is not None and len(coords_arr) > 0
+    if not has_mask and not (coords_arr is not None):
+        return None, None
+
+    occupied = np.zeros((h_w, w_w), dtype=bool)
+
+    if has_mask and cell_mask is not None:
+        cm_bin = _coerce_2d_binary_mask(cell_mask)
+        if cm_bin.size > 0 and np.any(cm_bin):
+            if cm_bin.shape != (h_w, w_w):
+                cm_bin = (
+                    transform.resize(
+                        cm_bin.astype(np.float32),
+                        (h_w, w_w),
+                        order=1,
+                        preserve_range=True,
+                        anti_aliasing=False,
+                    )
+                    > 0.0
+                )
+            occupied |= morphology.binary_dilation(cm_bin)
+
+    coords_w: Optional[np.ndarray] = None
+    if coords_arr is not None:
+        coords_w = np.column_stack(
+            [coords_arr[:, 0] / float(sy), coords_arr[:, 1] / float(sx)]
+        ).astype(np.float64, copy=False)
+        if has_coords:
+            dim_scale = max(1.0, 0.5 * (float(sy) + float(sx)))
+            rad_w = max(1, int(round(max(0.0, float(cell_protection_radius_px)) / dim_scale)))
+            yy, xx = np.ogrid[-rad_w : rad_w + 1, -rad_w : rad_w + 1]
+            disk_mask = (yy * yy + xx * xx) <= (rad_w * rad_w)
+            dy_off, dx_off = np.nonzero(disk_mask)
+            dy_off = dy_off - rad_w
+            dx_off = dx_off - rad_w
+
+            cy_all = np.rint(coords_w[:, 0]).astype(np.int64)
+            cx_all = np.rint(coords_w[:, 1]).astype(np.int64)
+            in_range = (
+                (cy_all >= -rad_w)
+                & (cy_all < h_w + rad_w)
+                & (cx_all >= -rad_w)
+                & (cx_all < w_w + rad_w)
+            )
+            cy_valid = cy_all[in_range]
+            cx_valid = cx_all[in_range]
+
+            chunk_size = 4096
+            for start in range(0, len(cy_valid), chunk_size):
+                cy_c = cy_valid[start : start + chunk_size][:, None] + dy_off[None, :]
+                cx_c = cx_valid[start : start + chunk_size][:, None] + dx_off[None, :]
+                inside = (cy_c >= 0) & (cy_c < h_w) & (cx_c >= 0) & (cx_c < w_w)
+                if np.any(inside):
+                    occupied[cy_c[inside], cx_c[inside]] = True
+
+    return occupied, coords_w
+
+
+def _apply_acellular_hole_filter(
+    fg_mask: np.ndarray,
+    *,
+    sy: float = 1.0,
+    sx: float = 1.0,
+    eff_min_hole: int = 0,
+    subtract_holes: bool = True,
+    cell_mask: Optional[np.ndarray] = None,
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
+    cell_protection_radius_px: float = 8.0,
+    exclude_cell_holes: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Ensure exclusion holes are strictly acellular by rejecting/filling cellular holes."""
+    if not subtract_holes:
+        filled_mask = binary_fill_holes(fg_mask)
+        return filled_mask, filled_mask, None
+
+    if eff_min_hole > 0:
+        fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=eff_min_hole)
+    filled_mask = binary_fill_holes(fg_mask)
+    holes_mask = filled_mask & (~fg_mask)
+
+    if not exclude_cell_holes or (cell_mask is None and cell_coords_yx is None):
+        return fg_mask, filled_mask, holes_mask
+
+    occupied, coords_w = _build_occupied_cell_mask(
+        fg_mask.shape,
+        sy=sy,
+        sx=sx,
+        cell_mask=cell_mask,
+        cell_coords_yx=cell_coords_yx,
+        cell_protection_radius_px=cell_protection_radius_px,
+    )
+
+    if np.any(holes_mask):
+        labeled_holes, n_holes = _ndimage_label(holes_mask)
+        bad_hids: set[int] = set()
+        if n_holes > 0:
+            if occupied is not None and np.any(occupied):
+                occ_hits = labeled_holes[occupied]
+                bad_hids.update(int(v) for v in np.unique(occ_hits) if int(v) > 0)
+
+            if coords_w is not None and len(coords_w) > 0:
+                h_w, w_w = fg_mask.shape
+                cy_rnd = np.rint(coords_w[:, 0]).astype(np.int64)
+                cx_rnd = np.rint(coords_w[:, 1]).astype(np.int64)
+                in_b = (cy_rnd >= 0) & (cy_rnd < h_w) & (cx_rnd >= 0) & (cx_rnd < w_w)
+                if np.any(in_b):
+                    pt_hits = labeled_holes[cy_rnd[in_b], cx_rnd[in_b]]
+                    bad_hids.update(int(v) for v in np.unique(pt_hits) if int(v) > 0)
+
+                cy_flr = np.floor(coords_w[:, 0]).astype(np.int64)
+                cx_flr = np.floor(coords_w[:, 1]).astype(np.int64)
+                in_f = (cy_flr >= 0) & (cy_flr < h_w) & (cx_flr >= 0) & (cx_flr < w_w)
+                if np.any(in_f):
+                    pt_hits_f = labeled_holes[cy_flr[in_f], cx_flr[in_f]]
+                    bad_hids.update(int(v) for v in np.unique(pt_hits_f) if int(v) > 0)
+
+                if len(bad_hids) < n_holes:
+                    for prop in measure.regionprops(labeled_holes):
+                        hid = int(prop.label)
+                        if hid in bad_hids:
+                            continue
+                        r0, c0, r1, c1 = prop.bbox
+                        in_box = (
+                            (coords_w[:, 0] >= float(r0) - 0.5)
+                            & (coords_w[:, 0] <= float(r1) + 0.5)
+                            & (coords_w[:, 1] >= float(c0) - 0.5)
+                            & (coords_w[:, 1] <= float(c1) + 0.5)
+                        )
+                        if not np.any(in_box):
+                            continue
+                        sub_filled = binary_fill_holes(labeled_holes[r0:r1, c0:c1] == hid)
+                        sub_pts = coords_w[in_box]
+                        ry = np.clip(np.rint(sub_pts[:, 0]).astype(np.int64) - r0, 0, r1 - r0 - 1)
+                        rx = np.clip(np.rint(sub_pts[:, 1]).astype(np.int64) - c0, 0, c1 - c0 - 1)
+                        if np.any(sub_filled[ry, rx]):
+                            bad_hids.add(hid)
+
+        if bad_hids:
+            reject_mask = np.isin(labeled_holes, list(bad_hids))
+            fg_mask = fg_mask | reject_mask
+
+    if occupied is not None:
+        fg_mask = fg_mask | (occupied & filled_mask)
+
+    if eff_min_hole > 0:
+        fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=eff_min_hole)
+    filled_mask = binary_fill_holes(fg_mask)
+    holes_mask = filled_mask & (~fg_mask)
+    return fg_mask, filled_mask, holes_mask
+
+
 def generate_mask_roi_polygons(
     mask: np.ndarray,
     *,
@@ -488,8 +715,12 @@ def generate_mask_roi_polygons(
     min_hole_area_px: int = 10,
     simplify_tolerance: float = 1.5,
     subtract_holes: bool = True,
+    cell_mask: Optional[np.ndarray] = None,
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
+    cell_protection_radius_px: float = 8.0,
+    exclude_cell_holes: bool = True,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-    """Extract inclusion and exclusion hole polygons from a 2D binary/label tissue mask."""
+    """Extract inclusion and strictly acellular exclusion hole polygons from a 2D mask."""
     fg_mask = _coerce_2d_binary_mask(mask)
     if fg_mask.size == 0 or not np.any(fg_mask):
         return [], []
@@ -499,14 +730,17 @@ def generate_mask_roi_polygons(
     if not np.any(fg_mask):
         return [], []
 
-    if subtract_holes:
-        if min_hole_area_px > 0:
-            fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=int(min_hole_area_px))
-        filled_mask = binary_fill_holes(fg_mask)
-        holes_mask = filled_mask & (~fg_mask)
-    else:
-        filled_mask = binary_fill_holes(fg_mask)
-        holes_mask = None
+    fg_mask, filled_mask, holes_mask = _apply_acellular_hole_filter(
+        fg_mask,
+        sy=1.0,
+        sx=1.0,
+        eff_min_hole=int(min_hole_area_px) if int(min_hole_area_px) > 0 else 0,
+        subtract_holes=subtract_holes,
+        cell_mask=cell_mask,
+        cell_coords_yx=cell_coords_yx,
+        cell_protection_radius_px=cell_protection_radius_px,
+        exclude_cell_holes=exclude_cell_holes,
+    )
 
     min_incl_area = max(1.0, float(min_area_px) * 0.25) if min_area_px > 0 else 1.0
     inclusion_polys = _extract_contours_from_binary(
@@ -540,6 +774,10 @@ def generate_intensity_tissue_mask_and_polygons(
     simplify_tolerance: float = 1.5,
     max_working_dim: Optional[int] = 1024,
     subtract_holes: bool = True,
+    cell_mask: Optional[np.ndarray] = None,
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
+    cell_protection_radius_px: float = 8.0,
+    exclude_cell_holes: bool = True,
 ) -> Tuple[np.ndarray, List[np.ndarray], List[np.ndarray]]:
     """Extract multi-channel tissue mask and editable inclusion/exclusion polygons.
 
@@ -627,15 +865,17 @@ def generate_intensity_tissue_mask_and_polygons(
     if not np.any(fg_mask):
         return np.zeros((h, w), dtype=np.uint8), [], []
 
-    if subtract_holes:
-        if eff_min_hole > 0:
-            fg_mask = morphology.remove_small_holes(fg_mask, area_threshold=eff_min_hole)
-        filled_mask = binary_fill_holes(fg_mask)
-        holes_mask: Optional[np.ndarray] = filled_mask & (~fg_mask)
-    else:
-        filled_mask = binary_fill_holes(fg_mask)
-        fg_mask = filled_mask
-        holes_mask = None
+    fg_mask, filled_mask, holes_mask = _apply_acellular_hole_filter(
+        fg_mask,
+        sy=sy,
+        sx=sx,
+        eff_min_hole=eff_min_hole,
+        subtract_holes=subtract_holes,
+        cell_mask=cell_mask,
+        cell_coords_yx=cell_coords_yx,
+        cell_protection_radius_px=cell_protection_radius_px,
+        exclude_cell_holes=exclude_cell_holes,
+    )
 
     tol_w = float(simplify_tolerance) / dim_scale if float(simplify_tolerance) > 0.0 else 0.0
     min_incl_area_w = max(1.0, float(eff_min_area) * 0.25) if eff_min_area > 0 else 1.0
@@ -697,6 +937,10 @@ def generate_intensity_tissue_polygons(
     threshold_scale: float = 1.0,
     simplify_tolerance: float = 1.5,
     max_working_dim: Optional[int] = 1024,
+    cell_mask: Optional[np.ndarray] = None,
+    cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
+    cell_protection_radius_px: float = 8.0,
+    exclude_cell_holes: bool = True,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Extract outer tissue polygons and interior holes from ``(H, W)`` or ``(C, H, W)`` intensity.
 
@@ -716,6 +960,10 @@ def generate_intensity_tissue_polygons(
         simplify_tolerance=simplify_tolerance,
         max_working_dim=max_working_dim,
         subtract_holes=subtract_holes,
+        cell_mask=cell_mask,
+        cell_coords_yx=cell_coords_yx,
+        cell_protection_radius_px=cell_protection_radius_px,
+        exclude_cell_holes=exclude_cell_holes,
     )
     return inclusion_polys, exclusion_polys
 
@@ -1015,29 +1263,122 @@ def _resolve_density_unit(unit: str) -> Tuple[str, float]:
     return _UNIT_SPECS[key]
 
 
-def _density_from_area(count: int, area_um2: float, unit_key: str) -> float:
-    """Convert raw count and area (``um2``, or ``px2`` when uncalibrated) to density (NaN if non-finite)."""
-    if not np.isfinite(area_um2):
+def _density_from_area(count: Union[int, float], area_um2: float, unit_key: str) -> float:
+    """Convert raw count and area (``um2``, or ``px2`` when uncalibrated) to density (NaN if <= 0 or non-finite)."""
+    if not np.isfinite(area_um2) or area_um2 <= 0.0:
         return float(np.nan)
-    if area_um2 <= 0.0:
-        return 0.0
     label, factor = _resolve_density_unit(unit_key)
     if label in ("cells/mm²", "cells/10^6 px²"):
-        return float(count) / (area_um2 / 1_000_000.0)
+        return float(count) / (float(area_um2) / 1_000_000.0)
     if label in ("cells/10^4 µm²", "cells/10^4 px²"):
-        return float(count) / (area_um2 / 10_000.0)
+        return float(count) / (float(area_um2) / 10_000.0)
     if label in ("cells/µm²", "cells/px²"):
-        return float(count) / area_um2
-    return (float(count) / (area_um2 / 1_000_000.0)) * factor
+        return float(count) / float(area_um2)
+    return (float(count) / (float(area_um2) / 1_000_000.0)) * factor
+
+
+def _aggregate_sample_density_rows(
+    df_sub: pd.DataFrame,
+    unit_key: Optional[str] = None,
+) -> pd.DataFrame:
+    """Aggregate multi-ROI replicates to area-conserving sample densities ``sum(Count) / sum(Area)``."""
+    if df_sub.empty:
+        return pd.DataFrame(columns=[COL_SAMPLE, "Group", "Density", "Count", "Area_um2"])
+
+    group_keys = [c for c in ("Group", COL_SAMPLE) if c in df_sub.columns]
+    if COL_SAMPLE not in group_keys:
+        return df_sub.copy()
+
+    rows: List[Dict[str, Any]] = []
+    for keys, grp_df in df_sub.groupby(group_keys, observed=True, sort=False):
+        if len(group_keys) == 2:
+            grp_val, sample_val = keys
+        else:
+            sample_val = keys[0] if isinstance(keys, tuple) else keys
+            grp_val = grp_df["Group"].iloc[0] if "Group" in grp_df.columns else "All"
+
+        areas = pd.to_numeric(grp_df["Area_um2"], errors="coerce").to_numpy(dtype=float)
+        counts = pd.to_numeric(grp_df["Count"], errors="coerce").to_numpy(dtype=float)
+        densities = pd.to_numeric(grp_df["Density"], errors="coerce").to_numpy(dtype=float)
+        valid = np.isfinite(areas) & (areas > 0.0) & np.isfinite(counts) & np.isfinite(densities)
+        if not np.any(valid):
+            continue
+
+        total_area = float(np.sum(areas[valid]))
+        total_count = float(np.sum(counts[valid]))
+        resolved_unit = unit_key
+        if (
+            resolved_unit is None
+            and "Unit" in grp_df.columns
+            and grp_df["Unit"].notna().any()
+        ):
+            cand = str(grp_df["Unit"].dropna().iloc[0]).strip().lower()
+            if cand in _UNIT_SPECS:
+                resolved_unit = cand
+
+        if resolved_unit is not None:
+            agg_density = _density_from_area(total_count, total_area, resolved_unit)
+        else:
+            agg_density = float(np.sum(areas[valid] * densities[valid]) / total_area)
+
+        if not np.isfinite(agg_density):
+            continue
+        rows.append(
+            {
+                COL_SAMPLE: sample_val,
+                "Group": grp_val,
+                "Count": total_count,
+                "Area_um2": total_area,
+                "Density": agg_density,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _build_normalized_sample_lookup(
+    mapping: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Build exact and unambiguous ``normalize_sample_id`` fallback lookup maps."""
+    if mapping is None:
+        return None, {}
+    exact: Dict[str, Any] = {str(k): v for k, v in mapping.items()}
+    buckets: Dict[str, List[Any]] = {}
+    for k, v in exact.items():
+        nid = normalize_sample_id(k)
+        if nid:
+            buckets.setdefault(nid, []).append(v)
+    norm_unique: Dict[str, Any] = {
+        nid: vals[0] for nid, vals in buckets.items() if len(vals) == 1
+    }
+    return exact, norm_unique
+
+
+def _resolve_sample_lookup_value(
+    sample_name: str,
+    exact: Optional[Dict[str, Any]],
+    norm_unique: Dict[str, Any],
+    default: Any = None,
+) -> Tuple[bool, Any]:
+    """Resolve ``sample_name`` by exact key first, then unambiguous normalized sample ID."""
+    if exact is None:
+        return False, default
+    key = str(sample_name)
+    if key in exact:
+        return True, exact[key]
+    nid = normalize_sample_id(key)
+    if nid and nid in norm_unique:
+        return True, norm_unique[nid]
+    return False, default
 
 
 def _resolve_sample_and_type_columns(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     cell_type_col: str,
     sample_col: Optional[str],
 ) -> Tuple[pd.DataFrame, str, str]:
-    """Canonicalize DataFrame and resolve sample and phenotype column names."""
-    work = ensure_canonical_dataframe(df, default_sample="Sample_1")
+    """Canonicalize DataFrame or AnnData and resolve sample and phenotype column names."""
+    coerced = _coerce_analyzer_df(df)
+    work = ensure_canonical_dataframe(coerced, default_sample="Sample_1")
     s_col = sample_col if (sample_col is not None and sample_col in work.columns) else None
     if s_col is None:
         s_col = find_sample_column(work) or COL_SAMPLE
@@ -1086,8 +1427,17 @@ def _compute_group_stats_table(
         sub = valid_rep[valid_rep["cell_type"] == cat]
         if sub["Group"].nunique() < 2:
             continue
+        sub_input = sub
+        if (
+            value_col == "Density"
+            and "Area_um2" in sub.columns
+            and "Count" in sub.columns
+        ):
+            sub_input = _aggregate_sample_density_rows(sub)
+            if sub_input.empty or sub_input["Group"].nunique() < 2:
+                continue
         res_list = run_group_comparison(
-            sub,
+            sub_input,
             value_col=value_col,
             group_col="Group",
             sample_col=COL_SAMPLE,
@@ -1132,7 +1482,7 @@ def _auto_sample_area_px(sub_df: pd.DataFrame) -> Tuple[float, str]:
 
 
 def compute_cell_density(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     cell_type_col: str = "cell_type",
     sample_col: Optional[str] = None,
     scale_factor: float = 1.0,
@@ -1154,11 +1504,11 @@ def compute_cell_density(
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be positive and finite, got {scale_factor!r}.")
 
-    norm_group_map: Optional[Dict[str, str]] = (
-        {str(k): str(v) for k, v in group_map.items()} if group_map is not None else None
-    )
+    norm_group_map, group_norm_unique = _build_normalized_sample_lookup(group_map)
+    exact_shapes_map, shapes_norm_unique = _build_normalized_sample_lookup(image_shapes)
 
-    if df is None or df.empty:
+    work_input = _coerce_analyzer_df(df)
+    if work_input.empty:
         return DensityResult(
             summary_df=pd.DataFrame(),
             replicates_df=pd.DataFrame(),
@@ -1176,14 +1526,17 @@ def compute_cell_density(
             },
         )
 
-    work, s_col, ct_col = _resolve_sample_and_type_columns(df, cell_type_col, sample_col)
+    work, s_col, ct_col = _resolve_sample_and_type_columns(work_input, cell_type_col, sample_col)
     cell_types = sorted(work[ct_col].unique().tolist())
     samples = list(dict.fromkeys(work[s_col].tolist()))
 
     def _resolve_group(sample_name: str) -> str:
         if norm_group_map is None:
             return "All"
-        return norm_group_map.get(sample_name, "Unassigned")
+        _, grp_val = _resolve_sample_lookup_value(
+            sample_name, norm_group_map, group_norm_unique, default="Unassigned"
+        )
+        return str(grp_val)
 
     roi_units: List[Tuple[str, str, pd.DataFrame, float, float, float, float, str]] = []
     if rois:
@@ -1223,8 +1576,11 @@ def compute_cell_density(
     else:
         for sample_name in samples:
             sub = work[work[s_col] == sample_name]
-            if image_shapes is not None and sample_name in image_shapes:
-                h, w = image_shapes[sample_name][:2]
+            found_shape, shape_val = _resolve_sample_lookup_value(
+                sample_name, exact_shapes_map, shapes_norm_unique
+            )
+            if found_shape and shape_val is not None:
+                h, w = shape_val[:2]
                 pixel_area = float(h) * float(w)
                 area_source = "image_shape"
             else:
@@ -1315,8 +1671,10 @@ def compute_cell_density(
                 ]
                 if finite_rep.empty:
                     continue
-                sample_means = finite_rep.groupby(COL_SAMPLE, observed=True)["Density"].mean()
-                vals = sample_means.to_numpy(dtype=float)
+                sample_agg = _aggregate_sample_density_rows(finite_rep, unit_key=unit)
+                if sample_agg.empty:
+                    continue
+                vals = sample_agg["Density"].to_numpy(dtype=float)
                 vals = vals[np.isfinite(vals)]
                 n_samples = int(len(vals))
                 if n_samples == 0:

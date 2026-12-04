@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
@@ -179,6 +180,11 @@ def _is_labels_seg_layer(layer: Any) -> bool:
     """Return True when *layer* behaves as a segmentation Labels layer."""
     if layer is None:
         return False
+    meta = getattr(layer, "metadata", None)
+    if isinstance(meta, dict) and (
+        meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+    ):
+        return False
     l_type = get_layer_type(layer)
     if l_type in (
         "bounds",
@@ -189,6 +195,9 @@ def _is_labels_seg_layer(layer: Any) -> bool:
         "disagreement",
         "disagreement_method_overlay",
         "disagreement_isolation",
+        "niche",
+        "niches",
+        "spatial_overlay",
     ):
         return False
     return (
@@ -377,6 +386,8 @@ class ViewerLegendRow(QWidget):
         self.hex_color = "#FFFFFF"
         self._is_qc_method_row = False
         self._bound_layer = None
+        self._bound_layers: List[Any] = []
+        self._cn_id: Optional[int] = None
         self._vis_callback = None
         self._layer_type = "image"
         self._shapes_click_wired = False
@@ -824,6 +835,7 @@ class ViewerLegendWidget(QWidget):
     """
 
     layerSelected = Signal(str)
+    layerControlsRequested = Signal(object)
     channelColorChanged = Signal(str, str)
     celltypeColorChanged = Signal(str, str)
     channelGroupsChanged = Signal(dict)
@@ -1382,25 +1394,88 @@ class ViewerLegendWidget(QWidget):
         old_layer = getattr(row, "_bound_layer", None)
         old_cb = getattr(row, "_vis_callback", None)
         self._disconnect_layer_callback(old_layer, old_cb)
+        for extra_lyr, extra_cb in getattr(row, "_extra_vis_bindings", ()) or ():
+            self._disconnect_layer_callback(extra_lyr, extra_cb)
         row._bound_layer = None
         row._vis_callback = None
+        row._extra_vis_bindings = []
 
-    def _bind_layer_visibility(self, row: ViewerLegendRow, layer: Any) -> None:
-        if getattr(row, "_bound_layer", None) is layer and getattr(row, "_vis_callback", None):
+    def _bind_layer_visibility(
+        self,
+        row: ViewerLegendRow,
+        layer: Any,
+        layers: Optional[Sequence[Any]] = None,
+    ) -> None:
+        if getattr(row, "_cn_id", None) is not None:
+            self._unbind_layer_visibility(row)
+            row._bound_layer = layer
+            return
+        extra_list = [lyr for lyr in (layers or ()) if lyr is not None]
+        if (
+            not extra_list
+            and getattr(row, "_bound_layer", None) is layer
+            and getattr(row, "_vis_callback", None)
+        ):
             return
         self._unbind_layer_visibility(row)
         row._bound_layer = layer
-        if layer is not None and hasattr(layer, "events") and hasattr(layer.events, "visible"):
-            def on_layer_vis_change(_event=None, target_lyr=layer, target_row=row) -> None:
-                if getattr(target_row, "_bound_layer", None) is not target_lyr:
-                    return
-                if hasattr(target_lyr, "visible"):
-                    vis = bool(target_lyr.visible)
-                    if target_row.checkbox.isChecked() != vis:
-                        target_row.set_checked_silent(vis)
+        all_layers: List[Any] = []
+        seen_ids: set[int] = set()
+        for cand in [layer, *extra_list]:
+            if cand is not None and id(cand) not in seen_ids:
+                seen_ids.add(id(cand))
+                all_layers.append(cand)
+        if not all_layers:
+            return
 
-            layer.events.visible.connect(on_layer_vis_change)
-            row._vis_callback = on_layer_vis_change
+        if len(all_layers) == 1:
+            target = all_layers[0]
+            if hasattr(target, "events") and hasattr(target.events, "visible"):
+                def on_layer_vis_change(
+                    _event=None, target_lyr=target, target_row=row
+                ) -> None:
+                    if getattr(target_row, "_bound_layer", None) is not target_lyr:
+                        return
+                    if getattr(target_row, "_syncing_multi_vis", False):
+                        return
+                    if hasattr(target_lyr, "visible"):
+                        vis = bool(target_lyr.visible)
+                        if target_row.checkbox.isChecked() != vis:
+                            target_row.set_checked_silent(vis)
+
+                target.events.visible.connect(on_layer_vis_change)
+                row._vis_callback = on_layer_vis_change
+            return
+
+        extra_bindings: List[Tuple[Any, Any]] = []
+        for idx, target in enumerate(all_layers):
+            if not (hasattr(target, "events") and hasattr(target.events, "visible")):
+                continue
+
+            def on_multi_vis_change(
+                _event=None,
+                target_row=row,
+                bound_seq=tuple(all_layers),
+            ) -> None:
+                if getattr(target_row, "_syncing_multi_vis", False):
+                    return
+                vis_vals = [
+                    bool(lyr.visible)
+                    for lyr in bound_seq
+                    if hasattr(lyr, "visible")
+                ]
+                if not vis_vals:
+                    return
+                vis = any(vis_vals)
+                if target_row.checkbox.isChecked() != vis:
+                    target_row.set_checked_silent(vis)
+
+            target.events.visible.connect(on_multi_vis_change)
+            if idx == 0 and target is layer:
+                row._vis_callback = on_multi_vis_change
+            else:
+                extra_bindings.append((target, on_multi_vis_change))
+        row._extra_vis_bindings = extra_bindings
 
     def _activate_bound_shapes_layer(self, row: ViewerLegendRow) -> None:
         """Select and activate the bound Shapes layer so the user can edit polygons directly."""
@@ -1755,13 +1830,16 @@ class ViewerLegendWidget(QWidget):
         )
         row._layer_type = "image"
         row._bound_layer = entry["layer"]
+        row._bound_layers = list(entry.get("layers") or [])
         row._channel_group_name = group_name
         row.setContextMenuPolicy(Qt.CustomContextMenu)
         row.customContextMenuRequested.connect(
             lambda pos, r=row: self._show_channel_context_menu(r, pos)
         )
         row.layerClicked.connect(self.layerSelected.emit)
-        row.layerDoubleClicked.connect(self.layerSelected.emit)
+        row.layerDoubleClicked.connect(
+            lambda _n, r=row: self._emit_row_layer_controls(r)
+        )
         row.visibilityChanged.connect(
             lambda m, is_vis: self._set_channel_visibility(m, is_vis)
         )
@@ -2056,8 +2134,10 @@ class ViewerLegendWidget(QWidget):
                 ctx.state.celltype_colors[name] = hex_c
                 ctx.state.celltype_colors[name.lower()] = hex_c
             if hasattr(ctx, "color_svc"):
+                ctx.color_svc.celltype_colors[name] = hex_c
                 ctx.color_svc.celltype_colors[name.lower()] = hex_c
             if hasattr(ctx, "multi_sample_svc"):
+                ctx.multi_sample_svc.CELLTYPE_COLORS[name] = hex_c
                 ctx.multi_sample_svc.CELLTYPE_COLORS[name.lower()] = hex_c
 
     def add_channel_row(self, layer: Any, name: str, initial_color: str) -> None:
@@ -2080,6 +2160,7 @@ class ViewerLegendWidget(QWidget):
                 entry["visible"] = bool(layer.visible)
             for row in self._channel_row_mirrors.get(name, []):
                 row._bound_layer = entry["layer"]
+                row._bound_layers = list(entry.get("layers") or [])
                 if initial_color:
                     row.update_swatch_display(initial_color)
                 row.set_checked_silent(bool(entry["visible"]))
@@ -2479,13 +2560,30 @@ class ViewerLegendWidget(QWidget):
         try:
             if cur_type == "points" or _is_points_layer(target_layer):
                 try:
+                    color_val: Any = hex_c
+                    alpha: Optional[float] = None
+                    if isinstance(meta, dict) and (
+                        "phenotype_alpha" in meta or "cell_phenotypes" in meta
+                    ):
+                        try:
+                            alpha = float(meta.get("phenotype_alpha", 0.5))
+                        except (TypeError, ValueError):
+                            alpha = 0.5
+                        rgb = mcolors.to_rgb(hex_c)
+                        color_val = [float(rgb[0]), float(rgb[1]), float(rgb[2]), alpha]
                     if hasattr(target_layer, "current_face_color"):
-                        target_layer.current_face_color = hex_c
+                        target_layer.current_face_color = color_val
                     data = getattr(target_layer, "data", None)
                     if (data is None or len(data) > 0) and hasattr(
                         target_layer, "face_color"
                     ):
-                        target_layer.face_color = hex_c
+                        if alpha is not None and data is not None and len(data) > 0:
+                            target_layer.face_color = np.tile(
+                                np.array(color_val, dtype=np.float32),
+                                (len(data), 1),
+                            )
+                        else:
+                            target_layer.face_color = color_val
                     if isinstance(meta, dict):
                         meta["legend_color"] = hex_c
                 except Exception:
@@ -2623,13 +2721,38 @@ class ViewerLegendWidget(QWidget):
                     meta["legend_color"] = hex_c
             elif _is_labels_seg_layer(target_layer) and hasattr(target_layer, "refresh"):
                 target_layer.refresh()
-            elif hasattr(target_layer, "colormap") and (
-                cur_type == "image" or not _is_labels_seg_layer(target_layer)
+            elif (
+                hasattr(target_layer, "colormap")
+                and not hasattr(target_layer, "selected_label")
+                and type(target_layer).__name__ != "Labels"
+                and cur_type != "labels"
+                and (cur_type == "image" or not _is_labels_seg_layer(target_layer))
             ):
-                colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
-                target_layer.colormap = Colormap(
-                    colors, name=f"custom_{target_layer.name}"
+                is_scalar_continuous = isinstance(meta, dict) and (
+                    meta.get("scalar_mask") is True
+                    or bool(meta.get("iris_neighborhood_overlay"))
                 )
+                if is_scalar_continuous:
+                    rgb = np.asarray(mcolors.to_rgb(hex_c), dtype=np.float32)
+                    colors = np.zeros((256, 4), dtype=np.float32)
+                    ramps = np.linspace(0.15, 1.0, 255, dtype=np.float32)[:, None]
+                    colors[1:, :3] = np.clip(ramps * rgb[None, :], 0.0, 1.0)
+                    colors[1:, 3] = 1.0
+                    interp = (
+                        "zero"
+                        if (isinstance(meta, dict) and meta.get("scalar_mask") is True)
+                        else "linear"
+                    )
+                    target_layer.colormap = Colormap(
+                        colors,
+                        name=f"custom_{target_layer.name}",
+                        interpolation=interp,
+                    )
+                else:
+                    colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_c)) + [1]])
+                    target_layer.colormap = Colormap(
+                        colors, name=f"custom_{target_layer.name}"
+                    )
                 if isinstance(meta, dict):
                     meta["legend_color"] = hex_c
         finally:
@@ -2680,7 +2803,10 @@ class ViewerLegendWidget(QWidget):
         )
         row._layer_type = effective_type
         row._bound_layer = layer
-        row.layerDoubleClicked.connect(self.layerSelected.emit)
+        row._bound_layers = list(self._global_seg_layers.get(global_name, ()))
+        row.layerDoubleClicked.connect(
+            lambda _n, r=row: self._emit_row_layer_controls(r)
+        )
         if effective_type == "shapes":
             self._wire_shapes_click(row)
 
@@ -2757,6 +2883,10 @@ class ViewerLegendWidget(QWidget):
             )
             child_row._layer_type = layer_type
             child_row._bound_layer = layer
+            child_row._bound_layers = list(sg.child_layers.get(display_name, ()))
+            child_row.layerDoubleClicked.connect(
+                lambda _n, r=child_row: self._emit_row_layer_controls(r)
+            )
             child_row.visibilityChanged.connect(
                 lambda _n, is_vis, sn=clean_sample, dn=display_name: self._on_sample_child_toggled(
                     sn, dn, is_vis
@@ -2830,6 +2960,101 @@ class ViewerLegendWidget(QWidget):
 
     # Generic Group Rows (Disagreement & QC, Phenotypes, Neighborhoods)
 
+    def _merge_bound_layers(
+        self,
+        existing_layers: Sequence[Any],
+        layer: Any,
+        layers: Optional[Sequence[Any]],
+    ) -> List[Any]:
+        """Merge active bound layers while pruning removed viewer layers."""
+        viewer = getattr(self, "viewer", None)
+        active_ids: Optional[set[int]] = None
+        if viewer is not None and hasattr(viewer, "layers"):
+            active_ids = {id(lyr) for lyr in viewer.layers}
+
+        merged: List[Any] = []
+        seen_ids: set[int] = set()
+        for prev in existing_layers or ():
+            if prev is None or id(prev) in seen_ids:
+                continue
+            if active_ids is not None and id(prev) not in active_ids:
+                continue
+            seen_ids.add(id(prev))
+            merged.append(prev)
+        for cand in [layer, *(layers or ())]:
+            if cand is None or id(cand) in seen_ids:
+                continue
+            seen_ids.add(id(cand))
+            merged.append(cand)
+        return merged
+
+    def _resolve_row_target_layers(self, row: ViewerLegendRow) -> List[Any]:
+        """Resolve all live Napari layers bound to a legend *row*."""
+        viewer = getattr(self, "viewer", None) or getattr(self, "_viewer", None)
+        active_ids: Optional[set[int]] = None
+        if viewer is not None and hasattr(viewer, "layers"):
+            active_ids = {id(lyr) for lyr in viewer.layers}
+
+        candidates: List[Any] = []
+        primary = getattr(row, "_bound_layer", None)
+        if primary is not None:
+            candidates.append(primary)
+        candidates.extend(getattr(row, "_bound_layers", ()) or ())
+
+        row_name = getattr(row, "name", "")
+        if row_name and row_name in self._channel_registry and (
+            row in self.channel_rows
+            or row in self._channel_row_mirrors.get(row_name, ())
+            or getattr(row, "_channel_group_name", None) is not None
+        ):
+            candidates.extend(self._channel_registry[row_name].get("layers", ()))
+        if row in self.seg_rows:
+            candidates.extend(self._global_seg_layers.get(row_name, ()))
+        for sg in self.sample_group_widgets.values():
+            if sg.child_rows.get(row_name) is row:
+                candidates.extend(sg.child_layers.get(row_name, ()))
+
+        resolved: List[Any] = []
+        seen: set[int] = set()
+        for lyr in candidates:
+            if lyr is None or id(lyr) in seen:
+                continue
+            if active_ids is not None and id(lyr) not in active_ids:
+                continue
+            seen.add(id(lyr))
+            resolved.append(lyr)
+
+        if not resolved and viewer is not None and hasattr(viewer, "layers") and row_name:
+            for lyr in viewer.layers:
+                if id(lyr) in seen:
+                    continue
+                if (
+                    get_layer_base_name(lyr) == row_name
+                    or getattr(lyr, "name", "") == row_name
+                ):
+                    seen.add(id(lyr))
+                    resolved.append(lyr)
+        return resolved
+
+    def _emit_row_layer_controls(self, row: ViewerLegendRow) -> None:
+        """Emit both ``layerSelected`` and structured ``layerControlsRequested``."""
+        target_layers = self._resolve_row_target_layers(row)
+        primary_layer = getattr(row, "_bound_layer", None)
+        if primary_layer is not None and primary_layer not in target_layers:
+            primary_layer = target_layers[0] if target_layers else primary_layer
+        elif primary_layer is None and target_layers:
+            primary_layer = target_layers[0]
+        self.layerSelected.emit(row.name)
+        self.layerControlsRequested.emit(
+            {
+                "row": row,
+                "name": row.name,
+                "layer": primary_layer,
+                "layers": target_layers,
+                "cn_id": getattr(row, "_cn_id", None),
+            }
+        )
+
     def _add_layer_row(
         self,
         layer: Any,
@@ -2839,59 +3064,224 @@ class ViewerLegendWidget(QWidget):
         target_layout: QVBoxLayout,
         target_list: list,
         layer_type: str = "image",
+        layers: Optional[Sequence[Any]] = None,
+        cn_id: Optional[int] = None,
     ) -> None:
-        """Create and wire an interactive legend row for a napari layer."""
+        """Create and wire an interactive legend row for one or more napari layers."""
         target_group.show()
+
+        if cn_id is None and target_list is self.cn_rows:
+            cn_match = re.match(r"^CN\s+(\d+)\b", str(name).strip())
+            if cn_match:
+                ref_meta = getattr(layer, "metadata", None)
+                if isinstance(ref_meta, dict) and (
+                    isinstance(ref_meta.get("niche_colors"), dict)
+                    or ref_meta.get("overlay_mode")
+                    == "Discrete CNs (Moving Window / Leiden)"
+                ):
+                    cn_id = int(cn_match.group(1))
 
         for existing in target_list:
             if existing.name == name:
                 existing._layer_type = layer_type
+                merged_layers = self._merge_bound_layers(
+                    getattr(existing, "_bound_layers", ()),
+                    layer,
+                    layers,
+                )
+                existing._bound_layers = merged_layers
+                existing._explicit_layers = bool(
+                    getattr(existing, "_explicit_layers", False) or (layers is not None)
+                )
+                primary_layer = (
+                    layer
+                    if layer is not None
+                    else (merged_layers[0] if merged_layers else None)
+                )
+                existing._bound_layer = primary_layer
+                if cn_id is not None:
+                    existing._cn_id = int(cn_id)
                 if initial_color:
                     existing.update_swatch_display(initial_color)
-                if layer is not None and hasattr(layer, "visible"):
-                    existing.set_checked_silent(bool(layer.visible))
-                self._bind_layer_visibility(existing, layer)
+                vis_vals = [
+                    bool(lyr.visible)
+                    for lyr in merged_layers
+                    if hasattr(lyr, "visible")
+                ]
+                if vis_vals and getattr(existing, "_cn_id", None) is None:
+                    existing.set_checked_silent(any(vis_vals))
+                elif (
+                    primary_layer is not None
+                    and hasattr(primary_layer, "visible")
+                    and getattr(existing, "_cn_id", None) is None
+                ):
+                    existing.set_checked_silent(bool(primary_layer.visible))
+                self._bind_layer_visibility(
+                    existing, primary_layer, layers=merged_layers or None
+                )
                 if layer_type == "shapes":
                     self._wire_shapes_click(existing)
                 return
 
+        bound_layers = self._merge_bound_layers((), layer, layers)
+        primary_layer = (
+            layer if layer is not None else (bound_layers[0] if bound_layers else None)
+        )
+        vis_vals = [
+            bool(lyr.visible) for lyr in bound_layers if hasattr(lyr, "visible")
+        ]
         initial_vis = (
-            bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
+            any(vis_vals)
+            if vis_vals
+            else (
+                bool(primary_layer.visible)
+                if (primary_layer is not None and hasattr(primary_layer, "visible"))
+                else True
+            )
         )
         row = ViewerLegendRow(name, initial_color, initial_visible=initial_vis)
         row._layer_type = layer_type
-        row.layerDoubleClicked.connect(self.layerSelected.emit)
+        row._cn_id = int(cn_id) if cn_id is not None else None
+        row._bound_layer = primary_layer
+        row._bound_layers = bound_layers
+        row._explicit_layers = layers is not None
+        row.layerDoubleClicked.connect(
+            lambda _n, r=row: self._emit_row_layer_controls(r)
+        )
         if layer_type == "shapes":
             self._wire_shapes_click(row)
 
         def on_ui_vis_change(n: str, is_vis: bool) -> None:
-            if not self.viewer:
+            if getattr(row, "_cn_id", None) is not None:
                 return
-            for lyr in self.viewer.layers:
-                if get_layer_base_name(lyr) == n:
-                    lyr.visible = is_vis
-            self._refresh_canvas_legend_if_present()
+            vis = bool(is_vis)
+            cur_bound = list(getattr(row, "_bound_layers", ()) or ())
+            use_explicit = bool(getattr(row, "_explicit_layers", False))
+            toggled_ids: set[int] = set()
+            row._syncing_multi_vis = True
+            try:
+                for lyr in cur_bound:
+                    if lyr is None or not hasattr(lyr, "visible"):
+                        continue
+                    meta = getattr(lyr, "metadata", None)
+                    is_shared_discrete_cn = (
+                        isinstance(meta, dict)
+                        and (
+                            isinstance(meta.get("niche_colors"), dict)
+                            or meta.get("overlay_mode")
+                            == "Discrete CNs (Moving Window / Leiden)"
+                        )
+                        and get_layer_base_name(lyr) != n
+                        and getattr(lyr, "name", "") != n
+                    )
+                    if is_shared_discrete_cn:
+                        continue
+                    if (
+                        use_explicit
+                        or get_layer_base_name(lyr) == n
+                        or getattr(lyr, "name", "") == n
+                    ):
+                        lyr.visible = vis
+                        toggled_ids.add(id(lyr))
+                if self.viewer:
+                    for lyr in self.viewer.layers:
+                        if id(lyr) in toggled_ids:
+                            continue
+                        meta = getattr(lyr, "metadata", None)
+                        is_shared_discrete_cn = (
+                            isinstance(meta, dict)
+                            and (
+                                isinstance(meta.get("niche_colors"), dict)
+                                or meta.get("overlay_mode")
+                                == "Discrete CNs (Moving Window / Leiden)"
+                            )
+                            and get_layer_base_name(lyr) != n
+                            and getattr(lyr, "name", "") != n
+                        )
+                        if is_shared_discrete_cn:
+                            continue
+                        if (
+                            get_layer_base_name(lyr) == n
+                            or getattr(lyr, "name", "") == n
+                        ):
+                            lyr.visible = vis
+                self._refresh_canvas_legend_if_present()
+            finally:
+                row._syncing_multi_vis = False
 
         def on_ui_col_change(n: str, hex_c: str) -> None:
+            if getattr(row, "_cn_id", None) is not None:
+                return
             cur_type = getattr(row, "_layer_type", layer_type)
+            cur_bound = list(getattr(row, "_bound_layers", ()) or ())
+            use_explicit = bool(getattr(row, "_explicit_layers", False))
+            seen_targets: set[int] = set()
+
+            def _apply_to_target(target_layer: Any) -> None:
+                eff_type = (
+                    "points"
+                    if _is_points_layer(target_layer)
+                    else (
+                        "shapes"
+                        if hasattr(target_layer, "shape_type")
+                        else cur_type
+                    )
+                )
+                if target_list is self.ref_ct_rows and eff_type == "points":
+                    self._apply_seg_layer_color(target_layer, hex_c, "points")
+                elif target_list is self.ref_ct_rows and hasattr(
+                    target_layer, "colormap"
+                ):
+                    self._apply_seg_layer_color(target_layer, hex_c, "image")
+                else:
+                    self._apply_seg_layer_color(target_layer, hex_c, eff_type)
+
+            for target_layer in cur_bound:
+                if target_layer is None:
+                    continue
+                meta = getattr(target_layer, "metadata", None)
+                is_shared_discrete_cn = (
+                    isinstance(meta, dict)
+                    and (
+                        isinstance(meta.get("niche_colors"), dict)
+                        or meta.get("overlay_mode")
+                        == "Discrete CNs (Moving Window / Leiden)"
+                    )
+                    and get_layer_base_name(target_layer) != n
+                    and getattr(target_layer, "name", "") != n
+                )
+                if is_shared_discrete_cn:
+                    continue
+                if (
+                    use_explicit
+                    or get_layer_base_name(target_layer) == n
+                    or getattr(target_layer, "name", "") == n
+                ):
+                    seen_targets.add(id(target_layer))
+                    _apply_to_target(target_layer)
+
             if self.viewer:
                 for target_layer in self.viewer.layers:
-                    if get_layer_base_name(target_layer) == n:
-                        eff_type = (
-                            "points"
-                            if _is_points_layer(target_layer)
-                            else (
-                                "shapes"
-                                if hasattr(target_layer, "shape_type")
-                                else cur_type
-                            )
+                    if id(target_layer) in seen_targets:
+                        continue
+                    meta = getattr(target_layer, "metadata", None)
+                    is_shared_discrete_cn = (
+                        isinstance(meta, dict)
+                        and (
+                            isinstance(meta.get("niche_colors"), dict)
+                            or meta.get("overlay_mode")
+                            == "Discrete CNs (Moving Window / Leiden)"
                         )
-                        if target_list is self.ref_ct_rows and eff_type == "points":
-                            self._apply_seg_layer_color(target_layer, hex_c, "points")
-                        elif target_list is self.ref_ct_rows and hasattr(target_layer, "colormap"):
-                            self._apply_seg_layer_color(target_layer, hex_c, "image")
-                        else:
-                            self._apply_seg_layer_color(target_layer, hex_c, eff_type)
+                        and get_layer_base_name(target_layer) != n
+                        and getattr(target_layer, "name", "") != n
+                    )
+                    if is_shared_discrete_cn:
+                        continue
+                    if (
+                        get_layer_base_name(target_layer) == n
+                        or getattr(target_layer, "name", "") == n
+                    ):
+                        _apply_to_target(target_layer)
             persist_type = "phenotype" if target_list is self.ref_ct_rows else cur_type
             self._persist_color_to_ctx(n, hex_c, persist_type)
             if target_list is self.ref_ct_rows:
@@ -2900,7 +3290,7 @@ class ViewerLegendWidget(QWidget):
 
         row.visibilityChanged.connect(on_ui_vis_change)
         row.colorChanged.connect(on_ui_col_change)
-        self._bind_layer_visibility(row, layer)
+        self._bind_layer_visibility(row, primary_layer, layers=bound_layers or None)
         target_layout.addWidget(row)
         target_list.append(row)
 
@@ -2962,6 +3352,10 @@ class ViewerLegendWidget(QWidget):
                 is_clickable=True,
             )
             row._is_qc_method_row = True
+            row._bound_layer = layer
+            row.layerDoubleClicked.connect(
+                lambda _n, r=row: self._emit_row_layer_controls(r)
+            )
 
             if on_color_changed is not None:
                 row.colorChanged.connect(on_color_changed)
@@ -2976,9 +3370,15 @@ class ViewerLegendWidget(QWidget):
             self.disagreement_method_rows.append(row)
 
     def add_cn_row(
-        self, layer: Any, name: str, initial_color: str, layer_type: str = "image"
+        self,
+        layer: Any,
+        name: str,
+        initial_color: str,
+        layer_type: str = "image",
+        layers: Optional[Sequence[Any]] = None,
+        cn_id: Optional[int] = None,
     ) -> None:
-        """Add a cellular neighborhood cluster entry to the neighborhood section."""
+        """Add a cellular neighborhood cluster or Spatial-LDA entry to Neighborhoods."""
         self._add_layer_row(
             layer,
             name,
@@ -2987,6 +3387,8 @@ class ViewerLegendWidget(QWidget):
             self.cn_layout,
             self.cn_rows,
             layer_type=layer_type,
+            layers=layers,
+            cn_id=cn_id,
         )
 
     def add_ref_ct_row(self, layer: Any, name: str, initial_color: str) -> None:

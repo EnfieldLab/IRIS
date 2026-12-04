@@ -13,6 +13,7 @@ from typing import List, Optional
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
@@ -44,6 +45,7 @@ class MultiSampleComparisonWidget(QWidget):
 
     addSamplesTriggered  = Signal(list)
     clearCanvasTriggered = Signal()
+    coordinateUnitsChanged = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -121,6 +123,25 @@ class MultiSampleComparisonWidget(QWidget):
         )
         row_gap.addWidget(self.spin_gap)
         layout.addLayout(row_gap)
+
+        row_units = QHBoxLayout()
+        row_units.setSpacing(8)
+        self.lbl_coord_units = QLabel("Coord units:")
+        row_units.addWidget(self.lbl_coord_units)
+        self.combo_coord_units = QComboBox()
+        self.combo_coord_units.addItem("Auto (px / µm)", "auto")
+        self.combo_coord_units.addItem("Pixels (px)", "px")
+        self.combo_coord_units.addItem("Micrometers (µm)", "um")
+        self.combo_coord_units.setToolTip(
+            "Coordinate units expected when overlaying annotations onto TMA samples."
+        )
+        self.combo_coord_units.currentIndexChanged.connect(
+            lambda _idx: self.coordinateUnitsChanged.emit(
+                str(self.combo_coord_units.currentData() or "auto")
+            )
+        )
+        row_units.addWidget(self.combo_coord_units, 1)
+        layout.addLayout(row_units)
 
         info = QLabel(
             "TMA cores named with _r{row}c{col}_ (e.g. Core_r2c3_image.tiff)\n"
@@ -250,3 +271,27 @@ class MultiSampleComparisonWidget(QWidget):
             for i in range(self.list_samples.count())
             if self.list_samples.item(i).checkState() == Qt.Checked
         ]
+
+    def get_coordinate_units(self) -> str:
+        """Return configured coordinate unit selector ('auto', 'px', or 'um')."""
+        return str(self.combo_coord_units.currentData() or "auto")
+
+    def set_coordinate_units(
+        self, units: Optional[str], *, emit: bool = False
+    ) -> str:
+        """Synchronize the coordinate unit dropdown to 'auto', 'px', or 'um'."""
+        from iris_viewer.core.state import normalize_coordinate_units
+
+        norm = normalize_coordinate_units(units)
+        idx = self.combo_coord_units.findData(norm)
+        if idx < 0:
+            idx = 0
+            norm = "auto"
+        self.combo_coord_units.blockSignals(True)
+        try:
+            self.combo_coord_units.setCurrentIndex(idx)
+        finally:
+            self.combo_coord_units.blockSignals(False)
+        if emit:
+            self.coordinateUnitsChanged.emit(norm)
+        return norm

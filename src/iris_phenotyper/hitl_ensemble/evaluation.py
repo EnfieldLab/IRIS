@@ -235,6 +235,24 @@ def evaluate_against_manual_gating(
     return summary, per_class_df
 
 
+_TIER_SUMMARY_COLUMNS = [
+    "tier",
+    "n_cells",
+    "n_gated_eval",
+    "pct_high",
+    "exact_concordance",
+    "lineage_concordance",
+    "broad_lineage_concordance",
+    "lineage_balanced_accuracy",
+    "n_high",
+    "n_human_verified",
+    "high_exact_concordance",
+    "high_lineage_concordance",
+    "high_broad_concordance",
+    "high_lineage_ba",
+]
+
+
 def evaluate_certainty_tiers(
     df_pred: pd.DataFrame,
     df_raw_hc: pd.DataFrame,
@@ -249,24 +267,7 @@ def evaluate_certainty_tiers(
 ) -> pd.DataFrame:
     """Stratify predictions across 5 biological certainty tiers and evaluate concordance."""
     if len(df_pred) == 0 or prior is None or len(prior.index) == 0:
-        return pd.DataFrame(
-            columns=[
-                "tier",
-                "n_cells",
-                "n_gated_eval",
-                "pct_high",
-                "exact_concordance",
-                "lineage_concordance",
-                "broad_lineage_concordance",
-                "lineage_balanced_accuracy",
-                "n_high",
-                "n_human_verified",
-                "high_exact_concordance",
-                "high_lineage_concordance",
-                "high_broad_concordance",
-                "high_lineage_ba",
-            ]
-        )
+        return pd.DataFrame(columns=_TIER_SUMMARY_COLUMNS)
 
     if "cell_id" in df_pred.columns and "cell_id" in df_raw_hc.columns:
         raw_aligned = (
@@ -288,7 +289,11 @@ def evaluate_certainty_tiers(
     else:
         sim_aligned = sim_df.reset_index(drop=True)
 
-    prior_classes = list(prior.index)
+    prior_str_lookup = {str(c): c for c in prior.index}
+    prior_classes = [str(c) for c in prior.index if str(c) in sim_aligned.columns]
+    if not prior_classes:
+        return pd.DataFrame(columns=_TIER_SUMMARY_COLUMNS)
+
     sim_mat = sim_aligned[prior_classes].to_numpy(dtype=float)
     if sim_mat.shape[1] >= 2:
         part = np.partition(sim_mat, -2, axis=1)
@@ -311,7 +316,7 @@ def evaluate_certainty_tiers(
         rows = np.where(best_types == ct)[0]
         if len(rows) == 0:
             continue
-        sig = prior.loc[ct]
+        sig = prior.loc[prior_str_lookup[ct]]
         pos_m = [m for m in sig[sig == 1].index.tolist() if m in markers and m in tau_z]
         neg_m = [m for m in sig[sig == 0].index.tolist() if m in markers and m in excl_z]
         pos_ok = (

@@ -31,6 +31,7 @@ from iris_analyzer.density import build_shapely_region
 from iris_analyzer.graph import build_spatial_graph
 from iris_analyzer.interactions import run_pairwise_interactions
 from iris_analyzer.widgets.density_widget import (
+    DENSITY_GEOMETRY_CHOICES,
     GEOMETRY_AUTO,
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
@@ -798,10 +799,19 @@ def test_explicit_geometry_modes_voronoi_radius_and_shannon_diversity_e2e(
         iw = panel.interactions_widget
         nw = panel.neighborhoods_widget
 
-        # Explicit 3-choice dropdowns, zero "Auto..." entries
+        # Explicit 2-choice Density dropdown and 3-choice Proportions/Neighborhoods dropdowns, zero "Auto..." entries
+        assert len(DENSITY_GEOMETRY_CHOICES) == 2
+        assert list(DENSITY_GEOMETRY_CHOICES) == [GEOMETRY_MASK, GEOMETRY_VORONOI]
         assert len(RENDER_GEOMETRY_CHOICES) == 3
         assert len(SHELL_GEOMETRY_CHOICES) == 3
-        for combo in (dw.combo_render_geometry, pw.combo_render_geometry, nw.combo_render_geometry):
+        dw_items = [
+            dw.combo_render_geometry.itemText(i)
+            for i in range(dw.combo_render_geometry.count())
+        ]
+        assert dw_items == list(DENSITY_GEOMETRY_CHOICES)
+        assert GEOMETRY_CENTROID not in dw_items
+        assert all("Auto" not in txt for txt in dw_items)
+        for combo in (pw.combo_render_geometry, nw.combo_render_geometry):
             items = [combo.itemText(i) for i in range(combo.count())]
             assert items == list(RENDER_GEOMETRY_CHOICES)
             assert all("Auto" not in txt for txt in items)

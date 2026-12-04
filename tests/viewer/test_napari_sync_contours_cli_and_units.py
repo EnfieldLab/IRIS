@@ -23,6 +23,7 @@ from skimage.segmentation import find_boundaries
 
 from iris_analyzer.widgets.analyzer_panel import IrisAnalyzerPanelWidget
 from iris_analyzer.widgets.density_widget import (
+    DENSITY_GEOMETRY_CHOICES,
     GEOMETRY_AUTO,
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
@@ -59,6 +60,9 @@ from iris_viewer.main import (
     _normalize_cli_argv,
     apply_cli_launch_options,
     build_cli_parser,
+    build_setup_segmentation_parser,
+    collect_runtime_info,
+    main,
 )
 from iris_viewer.widgets.phenotyping.patch_gallery_widget import (
     SpatialPatchGalleryWidget,
@@ -582,14 +586,14 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         # 1. With Nuclear Mask loaded: default geometry auto-selects Mask overlays on all 4 tabs
         panel.switch_tab(0)
         dw = panel.density_widget
-        assert [
-            dw.combo_render_geometry.itemText(i)
-            for i in range(dw.combo_render_geometry.count())
-        ] == list(RENDER_GEOMETRY_CHOICES)
-        assert GEOMETRY_AUTO not in [
+        dw_geom_items = [
             dw.combo_render_geometry.itemText(i)
             for i in range(dw.combo_render_geometry.count())
         ]
+        assert dw_geom_items == list(DENSITY_GEOMETRY_CHOICES)
+        assert list(DENSITY_GEOMETRY_CHOICES) == [GEOMETRY_MASK, GEOMETRY_VORONOI]
+        assert GEOMETRY_CENTROID not in dw_geom_items
+        assert GEOMETRY_AUTO not in dw_geom_items
         assert dw.combo_render_geometry.currentText() == GEOMETRY_MASK
         dw.compute_density()
         dens_mask_layers = dw.show_overlay_on_canvas()
@@ -600,6 +604,10 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
 
         panel.switch_tab(1)
         pw = panel.proportion_widget
+        assert [
+            pw.combo_render_geometry.itemText(i)
+            for i in range(pw.combo_render_geometry.count())
+        ] == list(RENDER_GEOMETRY_CHOICES)
         assert pw.combo_render_geometry.currentText() == GEOMETRY_MASK
         pw.compute_proportions()
         prop_mask_layers = pw.show_overlay_on_canvas()
@@ -827,12 +835,13 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         assert all(lyr.__class__.__name__ == "Shapes" for lyr in cn_vor_layers)
         assert all(lyr.metadata.get("iris_neighborhood_voronoi") is True for lyr in cn_vor_layers)
 
-        # 3. Explicitly select Centroid Points across all 4 Analyzer tabs -> Points layers render
+        # 3. Legacy Centroid on Density maps to Voronoi (Shapes); Proportions/Interactions/Neighborhoods render Points
         panel.switch_tab(0)
         dw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
-        dens_pts = dw.show_overlay_on_canvas()
-        assert len(dens_pts) == 2
-        assert all(lyr.__class__.__name__ == "Points" for lyr in dens_pts)
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
+        dens_vor = dw.show_overlay_on_canvas()
+        assert len(dens_vor) == 2
+        assert all(lyr.__class__.__name__ == "Shapes" for lyr in dens_vor)
 
         panel.switch_tab(1)
         pw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
@@ -855,8 +864,8 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         nw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
         cn_pts = nw.render_canvas_overlay()
         qapp.processEvents()
-        assert len(cn_pts) == 1
-        assert cn_pts[0].__class__.__name__ == "Points"
+        assert len(cn_pts) == 2
+        assert all(lyr.__class__.__name__ == "Points" for lyr in cn_pts)
     finally:
         _close_controller(qapp, ctrl)
 
@@ -1309,3 +1318,180 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         if gallery is not None:
             gallery.close()
         _close_controller(qapp, ctrl)
+
+
+def test_cli_info_segmentation_suite_and_tf_keras_headless(
+    repo_root: Path, capsys
+) -> None:
+    """Verify iris info reports Segmentation Suite and tensorflow/keras headlessly."""
+    info = collect_runtime_info()
+    assert "tensorflow" in info["packages"]
+    assert "keras" in info["packages"]
+    assert set(info["segmentation_backends"].keys()) == {
+        "cellpose",
+        "instanseg",
+        "stardist",
+    }
+
+    rc = main(["info"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "- tensorflow:" in captured.out
+    assert "- keras:" in captured.out
+    assert "Segmentation Suite (Cellpose / InstanSeg / StarDist):" in captured.out
+    assert "- Cellpose:" in captured.out
+    assert "- InstanSeg:" in captured.out
+    assert "- StarDist:" in captured.out
+
+    probe_code = (
+        "import sys; "
+        "sys.modules['napari'] = None; "
+        "sys.modules['qtpy'] = None; "
+        "sys.modules['PyQt5'] = None; "
+        "from iris_viewer.main import main; "
+        "assert main(['info']) == 0; "
+        "assert sys.modules['napari'] is None; "
+        "assert sys.modules['qtpy'] is None; "
+        "assert sys.modules['PyQt5'] is None; "
+        "print('HEADLESS_INFO_SUITE_OK')"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "HEADLESS_INFO_SUITE_OK" in proc.stdout
+    assert "- tensorflow:" in proc.stdout
+    assert "- keras:" in proc.stdout
+    assert "Segmentation Suite (Cellpose / InstanSeg / StarDist):" in proc.stdout
+    assert "- Cellpose:" in proc.stdout
+    assert "- InstanSeg:" in proc.stdout
+    assert "- StarDist:" in proc.stdout
+
+
+def test_cli_setup_segmentation_check_only_and_invalid_models_headless(
+    repo_root: Path, monkeypatch, capsys
+) -> None:
+    """Verify iris setup-segmentation parser, mocked execution, and headless subprocess CLI."""
+    parser = build_setup_segmentation_parser()
+    parsed = parser.parse_args(
+        ["--check-only", "--models", "cellpose,instanseg,stardist", "--device", "cpu"]
+    )
+    assert parsed.check_only is True
+    assert parsed.models == "cellpose,instanseg,stardist"
+    assert parsed.device == "cpu"
+
+    recorded_calls: List[Dict[str, Any]] = []
+
+    def _fake_setup_models(**kwargs: Any) -> Dict[str, Dict[str, Any]]:
+        recorded_calls.append(dict(kwargs))
+        return {
+            "cellpose": {
+                "name": "Cellpose",
+                "available": True,
+                "version": "4.0.0",
+                "default_model": "cpsam_v2",
+                "weights_cached": True,
+                "weights_path": "/tmp/cpsam_v2",
+                "notes": [],
+            },
+            "instanseg": {
+                "name": "InstanSeg",
+                "available": True,
+                "version": "0.1.0",
+                "default_model": "fluorescence_nuclei_and_cells",
+                "weights_cached": False,
+                "weights_path": None,
+                "notes": [],
+            },
+            "stardist": {
+                "name": "StarDist",
+                "available": False,
+                "version": None,
+                "default_model": "2D_versatile_fluo",
+                "weights_cached": False,
+                "weights_path": None,
+                "install_hint": 'pip install "stardist>=0.9.1"',
+                "notes": ["Missing package(s): stardist"],
+            },
+        }
+
+    monkeypatch.setattr(
+        "iris_viewer.engine.segmentation.setup_segmentation_models",
+        _fake_setup_models,
+    )
+
+    rc_check = main(
+        [
+            "setup-segmentation",
+            "--check-only",
+            "--download-weights",
+            "--models",
+            "cellpose,instanseg,stardist",
+        ]
+    )
+    assert rc_check == 0
+    assert recorded_calls[-1] == {
+        "models": ["cellpose", "instanseg", "stardist"],
+        "download_weights": False,
+        "verify_inference": False,
+        "device": "auto",
+    }
+    check_io = capsys.readouterr()
+    assert "IRIS Segmentation Setup (device=auto):" in check_io.out
+    assert "- Cellpose: installed (4.0.0)" in check_io.out
+    assert "- StarDist: not installed" in check_io.out
+
+    rc_strict = main(
+        [
+            "setup-segmentation",
+            "--check-only",
+            "--strict",
+            "--models",
+            "cellpose,instanseg,stardist",
+        ]
+    )
+    assert rc_strict == 1
+    capsys.readouterr()
+
+    rc_bad = main(["setup-segmentation", "--models", "unknown"])
+    assert rc_bad == 1
+    bad_io = capsys.readouterr()
+    assert "Unsupported segmentation model" in bad_io.err
+
+    probe_code = (
+        "import sys; "
+        "sys.modules['napari'] = None; "
+        "sys.modules['qtpy'] = None; "
+        "sys.modules['PyQt5'] = None; "
+        "from iris_viewer.main import main; "
+        "assert main(['setup-segmentation', '--check-only', '--models', 'cellpose,instanseg,stardist']) == 0; "
+        "assert main(['setup-segmentation', '--models', 'unknown']) == 1; "
+        "assert sys.modules['napari'] is None; "
+        "assert sys.modules['qtpy'] is None; "
+        "assert sys.modules['PyQt5'] is None; "
+        "print('HEADLESS_SETUP_SEG_OK')"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "HEADLESS_SETUP_SEG_OK" in proc.stdout
+    assert "IRIS Segmentation Setup" in proc.stdout
+    assert "Cellpose:" in proc.stdout
+    assert "InstanSeg:" in proc.stdout
+    assert "StarDist:" in proc.stdout
+    assert "Unsupported segmentation model" in proc.stderr

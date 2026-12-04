@@ -15,16 +15,19 @@ authors = [
 dependencies = [
     # Core & UI
     "napari[all]>=0.4.18",
-    "numpy",
-    "scipy",
-    "pandas",
-    "scikit-image",
-    "scikit-learn",
-    "matplotlib",
-    "tifffile",
-    "qtpy",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pandas>=2.0",
+    "scikit-image>=0.21",
+    "scikit-learn>=1.3",
+    "matplotlib>=3.7",
+    "tifffile>=2023.7",
+    "imagecodecs",
+    "zarr>=2.14",
+    "qtpy>=2.3",
     "dask[array]",
-    "openpyxl",
+    "openpyxl>=3.1",
+    "pyarrow>=12.0",
     "pyyaml",
     "Pillow",
     "joblib",
@@ -32,7 +35,7 @@ dependencies = [
     "networkx",
 
     # Phenotyping & single-cell analysis
-    "anndata>=0.9",
+    "anndata>=0.10",
     "scanpy>=1.9",
     "umap-learn>=0.5",
     "python-igraph",
@@ -41,9 +44,19 @@ dependencies = [
 
 [project.optional-dependencies]
 # Segmentation Extras
-cellpose    = ["cellpose>=3.0"]
-stardist    = ["stardist", "csbdeep", "tensorflow; sys_platform != 'win32' or platform_machine != 'ARM64'"]
-instanseg   = ["instanseg-torch", "torch>=2.0"]
+cellpose     = ["cellpose>=3.1", "torch>=2.0"]
+stardist     = ["stardist>=0.9.1", "csbdeep>=0.8.1", "keras>=3.0", "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'"]
+instanseg    = ["instanseg-torch>=0.1.0", "torch>=2.0", "torchvision"]
+segmentation = [
+    "cellpose>=3.1",
+    "instanseg-torch>=0.1.0",
+    "stardist>=0.9.1",
+    "csbdeep>=0.8.1",
+    "keras>=3.0",
+    "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "torch>=2.0",
+    "torchvision",
+]
 # cellSAM is not published cleanly on PyPI; install from git when needed:
 #   pip install git+https://github.com/vanvalenlab/cellSAM.git
 cellsam     = ["torch>=2.0"]
@@ -59,11 +72,12 @@ spatial     = ["squidpy>=1.3"]
 
 # Master & Dev Extras
 all = [
-    "cellpose>=3.0",
-    "stardist",
-    "csbdeep",
-    "tensorflow; sys_platform != 'win32' or platform_machine != 'ARM64'",
-    "instanseg-torch",
+    "cellpose>=3.1",
+    "instanseg-torch>=0.1.0",
+    "stardist>=0.9.1",
+    "csbdeep>=0.8.1",
+    "keras>=3.0",
+    "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "xgboost>=2.0",
     "catboost>=1.2",
     "lightgbm>=4.0",
@@ -81,6 +95,11 @@ dev = [
     "ruff>=0.4",
     "coverage[toml]>=7.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/EnfieldLab/IRIS"
+Repository = "https://github.com/EnfieldLab/IRIS"
+Issues = "https://github.com/EnfieldLab/IRIS/issues"
 
 [project.scripts]
 iris = "iris_viewer.main:main"
@@ -111,7 +130,7 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "W", "I"]
-ignore = ["E741", "E722", "E402", "E701"]
+ignore = ["E741", "E402", "E701"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["iris_common", "iris_viewer", "iris_phenotyper", "iris_analyzer"]

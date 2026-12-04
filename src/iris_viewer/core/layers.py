@@ -108,11 +108,151 @@ def _has_nonempty_data(layer: Any) -> bool:
         return False
 
 
+def layer_prop_differs(layer: Any, prop_name: str, target_val: Any) -> bool:
+    """Return True when assigning *target_val* onto ``layer.<prop_name>`` changes it."""
+    if not hasattr(layer, prop_name):
+        return False
+    try:
+        cur = getattr(layer, prop_name)
+    except Exception:
+        return True
+    if cur is target_val:
+        return False
+    try:
+        if prop_name == "opacity":
+            return abs(float(cur) - float(target_val)) > 1e-6
+        if prop_name == "contour":
+            return int(cur) != int(target_val)
+        if prop_name in ("visible", "blending"):
+            return cur != target_val
+        if prop_name == "contrast_limits":
+            return tuple(float(x) for x in cur) != tuple(float(x) for x in target_val)
+        if prop_name == "colormap":
+            if getattr(cur, "name", None) != getattr(target_val, "name", None):
+                return True
+            cur_cols = getattr(cur, "colors", None)
+            tgt_cols = getattr(target_val, "colors", None)
+            if cur_cols is not None and tgt_cols is not None:
+                return not np.array_equal(cur_cols, tgt_cols)
+            return bool(cur != target_val)
+        return bool(cur != target_val)
+    except Exception:
+        return True
+
+
 def _notify_style_changed(layer: Any, prop_name: str) -> None:
-    """Invoke the bound style-change callback if present."""
+    """Invoke all bound style-change callbacks on *layer*."""
+    callbacks = getattr(layer, "_iris_prop_sync_callbacks", None)
+    if isinstance(callbacks, list) and callbacks:
+        for cb in tuple(callbacks):
+            if callable(cb):
+                cb(layer, prop_name)
+        return
     cb = getattr(layer, "_iris_prop_sync_callback", None)
     if callable(cb):
         cb(layer, prop_name)
+
+
+def _is_multicategory_face_color_layer(layer: Any) -> bool:
+    """Return True when per-cell face_color encodes multi-category or scalar values."""
+    meta = getattr(layer, "metadata", None)
+    if not isinstance(meta, dict):
+        return False
+    if (
+        "cell_cn_ids" in meta
+        or bool(meta.get("iris_neighborhood_points"))
+        or meta.get("metric") == "nearest_neighbor_distance"
+        or meta.get("layer_type") == "centroids"
+        or meta.get("scalar_values") is not None
+    ):
+        return True
+    if meta.get("iris_neighborhood_overlay"):
+        overlay_mode = str(meta.get("overlay_mode", ""))
+        if "Discrete CNs" not in overlay_mode:
+            return True
+        fc = getattr(layer, "face_color", None)
+        if fc is not None:
+            try:
+                arr = np.asarray(fc, dtype=float)
+                if (
+                    arr.ndim == 2
+                    and arr.shape[0] > 1
+                    and not np.allclose(arr, arr[0], atol=1e-4)
+                ):
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _is_scalar_zero_transparent_image(layer: Any) -> bool:
+    """Return True when Image *layer* uses index 0 as transparent background."""
+    meta = getattr(layer, "metadata", None)
+    if not isinstance(meta, dict):
+        return False
+    return meta.get("scalar_mask") is True or bool(
+        meta.get("iris_neighborhood_overlay")
+    )
+
+
+def _ensure_transparent_scalar_colormap(layer: Any) -> None:
+    """Preserve transparent ``[0, 0, 0, 0]`` background at bin 0 for scalar images."""
+    cmap = getattr(layer, "colormap", None)
+    colors = getattr(cmap, "colors", None)
+    if cmap is None or colors is None:
+        return
+    try:
+        arr = np.asarray(colors, dtype=np.float32)
+    except (TypeError, ValueError):
+        return
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] != 4:
+        return
+    if arr.shape[0] >= 64 and arr[0, 3] <= 1e-6:
+        return
+
+    n_stops = arr.shape[0]
+    if n_stops < 64:
+        if n_stops == 2 and np.allclose(arr[0, :3], 0.0, atol=1e-6):
+            rgb = arr[1, :3].astype(np.float32)
+            expanded = np.zeros((256, 4), dtype=np.float32)
+            ramps = np.linspace(0.15, 1.0, 255, dtype=np.float32)[:, None]
+            expanded[1:, :3] = np.clip(ramps * rgb[None, :], 0.0, 1.0)
+            expanded[1:, 3] = 1.0
+        elif hasattr(cmap, "map"):
+            t = np.linspace(0.0, 1.0, 256)
+            expanded = np.asarray(cmap.map(t), dtype=np.float32)
+        else:
+            idx = np.linspace(0, n_stops - 1, 256)
+            lo = np.floor(idx).astype(int)
+            hi = np.clip(lo + 1, 0, n_stops - 1)
+            frac = (idx - lo)[:, None]
+            expanded = ((1.0 - frac) * arr[lo] + frac * arr[hi]).astype(np.float32)
+    else:
+        expanded = arr.copy()
+
+    if expanded.shape[0] >= 2:
+        expanded[0] = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        expanded[1:, 3] = np.where(expanded[1:, 3] <= 0.0, 1.0, expanded[1:, 3])
+
+    interp = "zero" if getattr(getattr(layer, "metadata", None) or {}, "get", lambda *_: None)("scalar_mask") else getattr(cmap, "interpolation", "linear")
+    cmap_cls = type(cmap)
+    try:
+        layer.colormap = cmap_cls(
+            expanded,
+            name=str(getattr(cmap, "name", "iris_scalar")),
+            interpolation=interp,
+        )
+    except Exception:
+        try:
+            from napari.utils.colormaps import Colormap
+
+            layer.colormap = Colormap(
+                expanded,
+                name=str(getattr(cmap, "name", "iris_scalar")),
+                interpolation=interp,
+            )
+        except Exception:
+            pass
 
 
 def _bind_points_property_sync(layer: Any, events: Any) -> None:
@@ -136,7 +276,11 @@ def _bind_points_property_sync(layer: Any, events: Any) -> None:
     def _on_current_face_color(_event: Any = None) -> None:
         if getattr(layer, "_iris_prop_syncing", False):
             return
-        if _has_selected_items(layer) or not _has_nonempty_data(layer):
+        if (
+            _has_selected_items(layer)
+            or not _has_nonempty_data(layer)
+            or _is_multicategory_face_color_layer(layer)
+        ):
             return
         cur_fc = getattr(layer, "current_face_color", None)
         if cur_fc is None:
@@ -254,7 +398,11 @@ def _bind_shapes_property_sync(layer: Any, events: Any) -> None:
     def _on_current_face_color(_event: Any = None) -> None:
         if getattr(layer, "_iris_prop_syncing", False):
             return
-        if _has_selected_items(layer) or not _has_nonempty_data(layer):
+        if (
+            _has_selected_items(layer)
+            or not _has_nonempty_data(layer)
+            or _is_multicategory_face_color_layer(layer)
+        ):
             return
         cur_fc = getattr(layer, "current_face_color", None)
         if cur_fc is None:
@@ -290,10 +438,67 @@ def _bind_shapes_property_sync(layer: Any, events: Any) -> None:
             ev.connect(handler)
 
 
+def _bind_labels_property_sync(layer: Any, events: Any) -> None:
+    """Connect native Napari Labels controls to style-change callbacks."""
+
+    def _make_handler(prop_name: str) -> Callable[[Any], None]:
+        def _handler(_event: Any = None) -> None:
+            if getattr(layer, "_iris_prop_syncing", False):
+                return
+            layer._iris_prop_syncing = True
+            try:
+                _notify_style_changed(layer, prop_name)
+            finally:
+                layer._iris_prop_syncing = False
+
+        return _handler
+
+    for ev_name in ("opacity", "contour", "blending", "colormap", "color"):
+        ev = getattr(events, ev_name, None)
+        if ev is not None and hasattr(ev, "connect"):
+            ev.connect(_make_handler(ev_name))
+
+
+def _bind_image_property_sync(layer: Any, events: Any) -> None:
+    """Connect native Napari Image controls and preserve index-0 transparency."""
+
+    def _on_colormap(_event: Any = None) -> None:
+        if getattr(layer, "_iris_prop_syncing", False):
+            return
+        layer._iris_prop_syncing = True
+        try:
+            if _is_scalar_zero_transparent_image(layer):
+                _ensure_transparent_scalar_colormap(layer)
+            _notify_style_changed(layer, "colormap")
+        finally:
+            layer._iris_prop_syncing = False
+
+    def _make_handler(prop_name: str) -> Callable[[Any], None]:
+        def _handler(_event: Any = None) -> None:
+            if getattr(layer, "_iris_prop_syncing", False):
+                return
+            layer._iris_prop_syncing = True
+            try:
+                _notify_style_changed(layer, prop_name)
+            finally:
+                layer._iris_prop_syncing = False
+
+        return _handler
+
+    cmap_ev = getattr(events, "colormap", None)
+    if cmap_ev is not None and hasattr(cmap_ev, "connect"):
+        cmap_ev.connect(_on_colormap)
+
+    for ev_name in ("opacity", "blending", "contrast_limits"):
+        ev = getattr(events, ev_name, None)
+        if ev is not None and hasattr(ev, "connect"):
+            ev.connect(_make_handler(ev_name))
+
+
 def bind_napari_layer_property_sync(
     layer: Any, *, on_style_changed: Optional[Callable[[Any, str], None]] = None
 ) -> None:
-    """Idempotently bind native Napari Points/Shapes property events to update all items.
+    """Idempotently bind native Napari layer property events for two-way sync.
 
     - Guards against recursive updates via ``layer._iris_prop_syncing``
     - Skips interactive ``artifact_annotations`` Shapes layers
@@ -303,6 +508,12 @@ def bind_napari_layer_property_sync(
         return
     if on_style_changed is not None:
         layer._iris_prop_sync_callback = on_style_changed
+        callbacks = getattr(layer, "_iris_prop_sync_callbacks", None)
+        if not isinstance(callbacks, list):
+            callbacks = []
+            layer._iris_prop_sync_callbacks = callbacks
+        if on_style_changed not in callbacks:
+            callbacks.append(on_style_changed)
     if getattr(layer, "_iris_prop_sync_bound", False):
         return
     events = getattr(layer, "events", None)
@@ -316,4 +527,14 @@ def bind_napari_layer_property_sync(
         if get_layer_type(layer) == "artifact_annotations":
             return
         _bind_shapes_property_sync(layer, events)
+        layer._iris_prop_sync_bound = True
+    elif hasattr(layer, "contour") and (
+        hasattr(layer, "selected_label")
+        or type(layer).__name__ == "Labels"
+        or get_layer_type(layer) == "segmentation"
+    ):
+        _bind_labels_property_sync(layer, events)
+        layer._iris_prop_sync_bound = True
+    elif hasattr(layer, "contrast_limits") and hasattr(layer, "colormap"):
+        _bind_image_property_sync(layer, events)
         layer._iris_prop_sync_bound = True

@@ -229,7 +229,17 @@ class CurationService:
                 m_df = self.ctx.state.master_df
                 s_df = get_sample_sub_df(m_df, sample_name)
                 if s_df.empty and len(sample_names) == 1:
-                    s_df = m_df.copy()
+                    is_single_df = True
+                    if "Image" in m_df.columns:
+                        non_empty = {
+                            str(v).strip()
+                            for v in m_df["Image"].dropna().tolist()
+                            if str(v).strip()
+                            and str(v).strip().lower() not in {"nan", "none", "<na>"}
+                        }
+                        is_single_df = len(non_empty) <= 1
+                    if is_single_df:
+                        s_df = m_df.copy()
             if s_df is not None and not s_df.empty and not {"Pos_X", "Pos_Y"}.issubset(s_df.columns):
                 try:
                     s_df = s_df.copy()

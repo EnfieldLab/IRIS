@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.colors as mcolors
@@ -44,6 +45,7 @@ from iris_analyzer.neighborhoods import (
     SpatialLDAResult,
     compute_cn_replicates_df,
     compute_inter_cn_coordination,
+    run_cozi_neighborhood_cn,
     run_moving_window_cn,
     run_spatial_lda,
 )
@@ -53,6 +55,7 @@ from iris_analyzer.widgets.density_widget import (
     GEOMETRY_VORONOI,
     RENDER_GEOMETRY_CHOICES,
     _apply_auto_xtick_thinning,
+    _coerce_df_input,
     _GeometryComboBox,
     _layer_scale_and_translate,
     _refresh_outer_contours_if_present,
@@ -100,14 +103,24 @@ from iris_common.widgets.theme import (
 )
 
 try:
+    from napari.utils.colormaps import Colormap as _NapariColormap
     from napari.utils.colormaps import DirectLabelColormap
 except ImportError:
     DirectLabelColormap = None
+    _NapariColormap = None
 
 NeighborhoodResult = Union[MovingWindowCNResult, SpatialLDAResult]
 
 METHOD_MOVING_WINDOW = "Moving Window"
 METHOD_SPATIAL_LDA = "Spatial-LDA"
+METHOD_COZI_NEP = "COZI Neighbor Preference"
+
+COORD_METHOD_COZI = "COZI Conditional Z-Score (Bi-Directional)"
+COORD_METHOD_CLASSICAL = "Classical Contact Z-Score"
+COORD_METHOD_CHOICES: Tuple[str, ...] = (
+    COORD_METHOD_COZI,
+    COORD_METHOD_CLASSICAL,
+)
 
 _METHOD_ALIASES: Dict[str, str] = {
     METHOD_MOVING_WINDOW: METHOD_MOVING_WINDOW,
@@ -120,6 +133,13 @@ _METHOD_ALIASES: Dict[str, str] = {
     "spatial-lda": METHOD_SPATIAL_LDA,
     "spatial-lda (calico)": METHOD_SPATIAL_LDA,
     "spatial_lda": METHOD_SPATIAL_LDA,
+    METHOD_COZI_NEP: METHOD_COZI_NEP,
+    "cozi": METHOD_COZI_NEP,
+    "cozi neighbor preference": METHOD_COZI_NEP,
+    "cozi_neighbor_preference": METHOD_COZI_NEP,
+    "cozi neighborhood": METHOD_COZI_NEP,
+    "cozi_neighborhood": METHOD_COZI_NEP,
+    "cozi_nep": METHOD_COZI_NEP,
 }
 
 _CLUSTER_ALIASES: Dict[str, str] = {
@@ -363,6 +383,15 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
         tab3_hdr = QWidget()
         h3 = QHBoxLayout(tab3_hdr)
         h3.setContentsMargins(0, 0, 0, 0)
+        h3.addWidget(QLabel("Matrix:"))
+        self.combo_coord_view = QComboBox()
+        self.combo_coord_view.addItems([
+            "COZI Z-Score (with CCR)",
+            "Z-Score Heatmap",
+            "Conditional Cell Ratio (CCR)",
+        ])
+        self.combo_coord_view.currentIndexChanged.connect(lambda _: self._render_tab_index(3))
+        h3.addWidget(self.combo_coord_view)
         self.chk_coord_values = QCheckBox("Show Matrix Values")
         self.chk_coord_values.setChecked(True)
         self.chk_coord_values.toggled.connect(lambda _: self._render_tab_index(3))
@@ -455,18 +484,25 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
                 summary_df[f"{ct}__Weight"] = comp[:, j]
 
         replicates_df = _extract_replicates_with_custom_names(result, self.niche_metadata)
+        raw_meta = getattr(result, "metadata", None) or {}
         meta: Dict[str, Any] = {
             k: v
-            for k, v in result.metadata.items()
+            for k, v in raw_meta.items()
             if not isinstance(v, (pd.DataFrame, np.ndarray))
         }
+        cohort_stats = raw_meta.get("cohort_stats_df")
+        stats_df = (
+            cohort_stats
+            if isinstance(cohort_stats, pd.DataFrame) and not cohort_stats.empty
+            else None
+        )
 
         cur_tab = self.tabs.currentIndex()
         cats, defaults = self._categories_for_tab(cur_tab)
         self.set_export_payload(
             summary_df=summary_df,
             replicates_df=replicates_df,
-            stats_df=None,
+            stats_df=stats_df,
             metadata=meta,
             categories=cats,
         )
@@ -711,19 +747,61 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
     def _render_coordination_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
         ax = fig.add_subplot(111)
 
+        meta_dict = getattr(self.result, "metadata", {}) or {}
+        coord_method = str(meta_dict.get("coordination_method", "cozi")).strip().lower()
         if isinstance(self.result, SpatialLDAResult):
-            coord_df = self.result.metadata.get("inter_cn_coordination")
+            coord_df = meta_dict.get("inter_cn_coordination")
+            ccr_df = meta_dict.get("inter_cn_ccr")
         else:
             coord_df = self.result.inter_cn_coordination
+            ccr_df = getattr(self.result, "inter_cn_ccr", None)
+            if ccr_df is None or (isinstance(ccr_df, pd.DataFrame) and ccr_df.empty):
+                ccr_df = meta_dict.get("inter_cn_ccr")
 
-        if coord_df is None or coord_df.empty:
-            coord_df = compute_inter_cn_coordination(
+        if coord_df is None or coord_df.empty or ccr_df is None or ccr_df.empty:
+            s_col_meta = meta_dict.get("sample_col")
+            if not s_col_meta or s_col_meta not in self.result.updated_df.columns:
+                s_col_meta = find_sample_column(self.result.updated_df)
+            mpp_meta = float(meta_dict.get("microns_per_pixel", 1.0) or 1.0)
+            max_edge_raw = meta_dict.get("max_edge_um")
+            max_edge_meta = float(max_edge_raw) if max_edge_raw is not None else None
+            cn_names_meta = meta_dict.get("cn_names") or (
+                [
+                    self.niche_metadata[k].get("name", f"CN {k}")
+                    for k in sorted(self.niche_metadata.keys())
+                ]
+                if self.niche_metadata
+                else None
+            )
+            res_pair = compute_inter_cn_coordination(
                 self.result.updated_df,
                 cn_col="Cellular_Neighborhood_ID",
+                sample_col=s_col_meta,
+                microns_per_pixel=mpp_meta,
                 n_permutations=100,
+                cn_names=cn_names_meta,
+                max_edge_um=max_edge_meta,
+                method=coord_method,
+                return_ccr=True,
             )
+            if isinstance(res_pair, tuple):
+                calc_coord, calc_ccr = res_pair
+                if coord_df is None or coord_df.empty:
+                    coord_df = calc_coord
+                if ccr_df is None or ccr_df.empty:
+                    ccr_df = calc_ccr
+            elif coord_df is None or coord_df.empty:
+                coord_df = res_pair
 
-        if coord_df is None or coord_df.empty:
+        view_mode = (
+            self.combo_coord_view.currentText()
+            if hasattr(self, "combo_coord_view")
+            else "COZI Z-Score (with CCR)"
+        )
+        want_ccr_only = view_mode == "Conditional Cell Ratio (CCR)"
+        active_df = ccr_df if want_ccr_only else coord_df
+
+        if active_df is None or active_df.empty:
             ax.text(
                 0.5,
                 0.5,
@@ -735,18 +813,61 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        vals = coord_df.to_numpy(dtype=np.float64)
+        vals = active_df.to_numpy(dtype=np.float64)
         k_count = vals.shape[0]
         names = [
-            self.niche_metadata.get(i, {}).get("name", str(coord_df.index[i]))
+            self.niche_metadata.get(i, {}).get("name", str(active_df.index[i]))
             for i in range(k_count)
         ]
+        cmap_override = getattr(cfg, "cmap_name", "Auto")
+
+        if want_ccr_only:
+            finite = vals[np.isfinite(vals)]
+            vmax_ccr = float(np.max(finite)) if finite.size else 1.0
+            vmax_ccr = max(vmax_ccr, 1e-6)
+            cmap_name = (
+                cmap_override
+                if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+                else "YlOrRd"
+            )
+            cmap_obj = plt.get_cmap(cmap_name)
+            norm = mcolors.Normalize(vmin=0.0, vmax=max(1.0, vmax_ccr))
+            im = ax.imshow(vals, cmap=cmap_obj, norm=norm, aspect="equal")
+            _apply_auto_xtick_thinning(ax, names, cfg, max_ticks=25, target_ticks=20)
+            ax.set_yticks(np.arange(k_count))
+            ax.set_yticklabels(names)
+            if self.chk_coord_values.isChecked():
+                for r_i in range(k_count):
+                    for c_j in range(k_count):
+                        cv = float(vals[r_i, c_j])
+                        if not np.isfinite(cv):
+                            continue
+                        txt_c = _contrast_text_color(cv, cmap_obj, norm)
+                        ax.text(
+                            c_j,
+                            r_i,
+                            f"{cv:.2f}",
+                            ha="center",
+                            va="center",
+                            color=txt_c,
+                            fontsize=max(6.0, float(cfg.tick_size) - 2.0),
+                        )
+            if not cfg.title:
+                ax.set_title("Inter-CN Conditional Cell Ratio (CCR)")
+            if not cfg.xlabel:
+                ax.set_xlabel("Target Neighborhood")
+            if not cfg.ylabel:
+                ax.set_ylabel("Reference Neighborhood")
+            cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
+            _style_colorbar(cbar, cfg, label="Conditional Cell Ratio (CCR)")
+            return [ax]
+
         finite = vals[np.isfinite(vals)]
         vmax = float(np.max(np.abs(finite))) if finite.size else 2.0
         vmax = max(vmax, 1.0)
-        cmap_override = getattr(cfg, "cmap_name", "Auto")
         cmap_name = (
-            cmap_override if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+            cmap_override
+            if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
             else "RdBu_r"
         )
         cmap_obj = plt.get_cmap(cmap_name)
@@ -757,6 +878,15 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
         ax.set_yticks(np.arange(k_count))
         ax.set_yticklabels(names)
 
+        show_ccr_sub = (
+            view_mode == "COZI Z-Score (with CCR)"
+            and ccr_df is not None
+            and not ccr_df.empty
+            and ccr_df.shape == active_df.shape
+            and k_count <= 12
+        )
+        ccr_vals = ccr_df.to_numpy(dtype=np.float64) if show_ccr_sub else None
+
         if self.chk_coord_values.isChecked():
             for r_i in range(k_count):
                 for c_j in range(k_count):
@@ -764,25 +894,36 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
                     if not np.isfinite(zv):
                         continue
                     txt_c = _contrast_text_color(zv, cmap_obj, norm)
+                    label_txt = f"{zv:+.1f}"
+                    if ccr_vals is not None and np.isfinite(ccr_vals[r_i, c_j]):
+                        label_txt = f"{zv:+.1f}\n({float(ccr_vals[r_i, c_j]):.2f})"
                     ax.text(
                         c_j,
                         r_i,
-                        f"{zv:+.1f}",
+                        label_txt,
                         ha="center",
                         va="center",
                         color=txt_c,
-                        fontsize=max(6.0, float(cfg.tick_size) - 2.0),
+                        fontsize=max(5.5, float(cfg.tick_size) - 2.5 if ccr_vals is not None else float(cfg.tick_size) - 2.0),
                     )
 
         if not cfg.title:
-            ax.set_title("Inter-CN Spatial Coordination (Delaunay Contact Z-Score)")
+            ax.set_title(
+                "Inter-CN COZI Coordination (Bi-Directional Z-Score)"
+                if coord_method == "cozi"
+                else "Inter-CN Spatial Coordination (Contact Z-Score)"
+            )
         if not cfg.xlabel:
-            ax.set_xlabel("Neighboring Neighborhood")
+            ax.set_xlabel("Target Neighborhood" if coord_method == "cozi" else "Neighboring Neighborhood")
         if not cfg.ylabel:
             ax.set_ylabel("Reference Neighborhood")
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
-        _style_colorbar(cbar, cfg, label="Contact Z-Score")
+        _style_colorbar(
+            cbar,
+            cfg,
+            label="COZI Z-Score" if coord_method == "cozi" else "Contact Z-Score",
+        )
         return [ax]
 
     def _render_abundance_tab(self, fig: Figure, cfg: PlotStyleConfig) -> List[Any]:
@@ -915,6 +1056,7 @@ class CellularNeighborhoodsWidget(QWidget):
 
     analysisCompleted = Signal(object)
     nicheMetadataChanged = Signal(dict)
+    neighborhoodsUpdated = Signal(object, dict)
 
     def __init__(self, parent: Optional[QWidget] = None, ctx: Any = None) -> None:
         super().__init__(parent)
@@ -931,6 +1073,7 @@ class CellularNeighborhoodsWidget(QWidget):
         self.popup_dialog: Optional[CellularNeighborhoodStudioDialog] = None
         self._table_updating: bool = False
         self._syncing_legend: bool = False
+        self._syncing_cn_props: bool = False
         self._scope_mode: str = SCOPE_ALL
         self._scoped_samples: List[str] = []
         self._all_scope_samples: List[str] = []
@@ -965,7 +1108,11 @@ class CellularNeighborhoodsWidget(QWidget):
         method_row.setSpacing(8)
         method_row.addWidget(QLabel("Algorithm:"))
         self.combo_method = QComboBox()
-        self.combo_method.addItems([METHOD_MOVING_WINDOW, METHOD_SPATIAL_LDA])
+        self.combo_method.addItems([
+            METHOD_MOVING_WINDOW,
+            METHOD_SPATIAL_LDA,
+            METHOD_COZI_NEP,
+        ])
         self.combo_method.currentIndexChanged.connect(self._on_method_changed)
         method_row.addWidget(self.combo_method, 1)
         cfg_layout.addLayout(method_row)
@@ -1072,7 +1219,62 @@ class CellularNeighborhoodsWidget(QWidget):
         lda_form.addRow("EM Iterations:", self.spin_lda_iters)
 
         self.param_stack.addWidget(lda_page)
+
+        cozi_page = QWidget()
+        cozi_page.setObjectName("irisCardBody")
+        cozi_form = QFormLayout(cozi_page)
+        cozi_form.setContentsMargins(2, 2, 2, 2)
+        cozi_form.setSpacing(6)
+
+        self.combo_cozi_window = QComboBox()
+        self.combo_cozi_window.addItems(["KNN", "Radius (px)", "Delaunay"])
+        self.combo_cozi_window.currentTextChanged.connect(self._sync_parameter_visibility)
+        cozi_form.addRow("Graph Mode:", self.combo_cozi_window)
+
+        self.lbl_cozi_k = QLabel("Neighbors (k):")
+        self.spin_cozi_k = QSpinBox()
+        self.spin_cozi_k.setRange(1, 250)
+        self.spin_cozi_k.setValue(15)
+        cozi_form.addRow(self.lbl_cozi_k, self.spin_cozi_k)
+
+        self.lbl_cozi_radius = QLabel("Radius (px):")
+        self.spin_cozi_radius = QDoubleSpinBox()
+        self.spin_cozi_radius.setRange(0.1, 20000.0)
+        self.spin_cozi_radius.setValue(50.0)
+        self.spin_cozi_radius.setDecimals(1)
+        self.spin_cozi_radius.setSuffix(" px")
+        cozi_form.addRow(self.lbl_cozi_radius, self.spin_cozi_radius)
+
+        self.combo_cozi_cluster = QComboBox()
+        self.combo_cozi_cluster.addItems(["K-Means", "Leiden"])
+        self.combo_cozi_cluster.currentTextChanged.connect(self._sync_parameter_visibility)
+        cozi_form.addRow("Clustering:", self.combo_cozi_cluster)
+
+        self.lbl_cozi_niches = QLabel("Target CNs:")
+        self.spin_cozi_niches = QSpinBox()
+        self.spin_cozi_niches.setRange(2, 50)
+        self.spin_cozi_niches.setValue(10)
+        cozi_form.addRow(self.lbl_cozi_niches, self.spin_cozi_niches)
+
+        self.lbl_cozi_res = QLabel("Resolution:")
+        self.spin_cozi_resolution = QDoubleSpinBox()
+        self.spin_cozi_resolution.setRange(0.05, 10.0)
+        self.spin_cozi_resolution.setSingleStep(0.05)
+        self.spin_cozi_resolution.setValue(1.00)
+        self.spin_cozi_resolution.setDecimals(2)
+        cozi_form.addRow(self.lbl_cozi_res, self.spin_cozi_resolution)
+
+        self.param_stack.addWidget(cozi_page)
         cfg_layout.addWidget(self.param_stack)
+
+        coord_row = QHBoxLayout()
+        coord_row.setSpacing(8)
+        coord_row.addWidget(QLabel("Coordination:"))
+        self.combo_coord_method = QComboBox()
+        self.combo_coord_method.addItems(list(COORD_METHOD_CHOICES))
+        self.combo_coord_method.currentIndexChanged.connect(self._on_coord_method_changed)
+        coord_row.addWidget(self.combo_coord_method, 1)
+        cfg_layout.addLayout(coord_row)
 
         self.btn_extract = QPushButton("Extract Cellular Neighborhoods")
         self.btn_extract.setStyleSheet(BUTTON_CTA)
@@ -1223,6 +1425,20 @@ class CellularNeighborhoodsWidget(QWidget):
         self.lbl_lda_k.setVisible(is_lda_knn)
         self.spin_lda_k.setVisible(is_lda_knn)
 
+        if hasattr(self, "combo_cozi_window"):
+            cozi_win = self.combo_cozi_window.currentText()
+            is_cozi_knn = cozi_win == "KNN"
+            is_cozi_rad = "Radius" in cozi_win
+            self.lbl_cozi_k.setVisible(is_cozi_knn)
+            self.spin_cozi_k.setVisible(is_cozi_knn)
+            self.lbl_cozi_radius.setVisible(is_cozi_rad)
+            self.spin_cozi_radius.setVisible(is_cozi_rad)
+            is_cozi_leiden = self.combo_cozi_cluster.currentText() == "Leiden"
+            self.lbl_cozi_niches.setVisible(not is_cozi_leiden)
+            self.spin_cozi_niches.setVisible(not is_cozi_leiden)
+            self.lbl_cozi_res.setVisible(is_cozi_leiden)
+            self.spin_cozi_resolution.setVisible(is_cozi_leiden)
+
         is_prob_mode = self.combo_overlay_mode.currentText() == OVERLAY_TOPIC_PROB
         self.lbl_overlay_topic.setVisible(is_prob_mode)
         self.combo_overlay_topic.setVisible(is_prob_mode)
@@ -1305,6 +1521,8 @@ class CellularNeighborhoodsWidget(QWidget):
         decimals = 2 if is_cal else 1
 
         spins_to_rescale = [self.spin_mw_radius, self.spin_lda_radius]
+        if hasattr(self, "spin_cozi_radius"):
+            spins_to_rescale.append(self.spin_cozi_radius)
         if hasattr(self, "spin_voronoi_radius"):
             spins_to_rescale.append(self.spin_voronoi_radius)
         for spin in spins_to_rescale:
@@ -1323,6 +1541,8 @@ class CellularNeighborhoodsWidget(QWidget):
 
         self.lbl_mw_radius.setText(f"Radius ({unit}):")
         self.lbl_lda_radius.setText(f"Radius ({unit}):")
+        if hasattr(self, "lbl_cozi_radius"):
+            self.lbl_cozi_radius.setText(f"Radius ({unit}):")
         if hasattr(self, "lbl_voronoi_radius"):
             self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
 
@@ -1342,23 +1562,32 @@ class CellularNeighborhoodsWidget(QWidget):
         finally:
             self.combo_lda_window.blockSignals(False)
 
+        if hasattr(self, "combo_cozi_window"):
+            cozi_idx = self.combo_cozi_window.currentIndex()
+            self.combo_cozi_window.blockSignals(True)
+            try:
+                self.combo_cozi_window.setItemText(1, f"Radius ({unit})")
+                self.combo_cozi_window.setCurrentIndex(cozi_idx)
+            finally:
+                self.combo_cozi_window.blockSignals(False)
+
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
     def set_data(
         self,
-        df: Optional[pd.DataFrame],
+        df: Optional[Any],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Bind active single-cell DataFrame, markers, scale factor, and viewer context."""
-        self.df = df
+        """Bind active single-cell DataFrame or AnnData, markers, scale factor, and viewer context."""
+        self.df = _coerce_df_input(df)
         if markers is not None:
             self.markers = list(markers)
-        self.celltype_col = _resolve_celltype_col_safe(df, celltype_col)
+        self.celltype_col = _resolve_celltype_col_safe(self.df, celltype_col)
         if ctx is not None:
             self.ctx = ctx
 
@@ -1404,6 +1633,61 @@ class CellularNeighborhoodsWidget(QWidget):
     def _refresh_phenotype_colors(self) -> None:
         self.phenotype_colors = resolve_ctx_celltype_colors(self.ctx)
 
+    def _current_coord_method(self) -> str:
+        text = (
+            self.combo_coord_method.currentText()
+            if hasattr(self, "combo_coord_method")
+            else COORD_METHOD_COZI
+        )
+        return "classical" if "Classical" in text else "cozi"
+
+    def _on_coord_method_changed(self, _idx: int = 0) -> None:
+        if self.last_result is None or self.last_result.updated_df is None or self.last_result.updated_df.empty:
+            return
+        if "Cellular_Neighborhood_ID" not in self.last_result.updated_df.columns:
+            return
+        coord_method = self._current_coord_method()
+        cn_names = [
+            self.niche_metadata[k].get("name", f"CN {k}")
+            for k in sorted(self.niche_metadata.keys())
+        ] or None
+        raw_meta = getattr(self.last_result, "metadata", None) or {}
+        max_edge_raw = raw_meta.get("max_edge_um")
+        max_edge_um = float(max_edge_raw) if max_edge_raw is not None else None
+        try:
+            res_pair = compute_inter_cn_coordination(
+                self.last_result.updated_df,
+                cn_col="Cellular_Neighborhood_ID",
+                sample_col=find_sample_column(self.last_result.updated_df),
+                microns_per_pixel=self._effective_scale(),
+                n_permutations=100,
+                cn_names=cn_names,
+                max_edge_um=max_edge_um,
+                method=coord_method,
+                return_ccr=True,
+            )
+        except Exception:
+            return
+        if isinstance(res_pair, tuple):
+            coord_df, ccr_df = res_pair
+        else:
+            coord_df, ccr_df = res_pair, pd.DataFrame()
+        if hasattr(self.last_result, "inter_cn_coordination"):
+            self.last_result.inter_cn_coordination = coord_df
+        if hasattr(self.last_result, "inter_cn_ccr"):
+            self.last_result.inter_cn_ccr = ccr_df
+        if isinstance(getattr(self.last_result, "metadata", None), dict):
+            self.last_result.metadata["coordination_method"] = coord_method
+            self.last_result.metadata["inter_cn_coordination"] = coord_df
+            self.last_result.metadata["inter_cn_ccr"] = ccr_df
+        if self.popup_dialog is not None and self.popup_dialog.isVisible():
+            self.popup_dialog.update_result(
+                self.last_result,
+                niche_metadata=self.niche_metadata,
+                phenotype_colors=self.phenotype_colors,
+                ctx=self.ctx,
+            )
+
     def _build_extraction_callable(self, method: Optional[str] = None):
         """Capture UI parameters and return a zero-arg callable executing analysis."""
         df_snap = self.df.copy()
@@ -1412,6 +1696,7 @@ class CellularNeighborhoodsWidget(QWidget):
         canonical_method = _normalize_method_name(
             method if method is not None else self.combo_method.currentText()
         )
+        coord_method = self._current_coord_method()
 
         if canonical_method == METHOD_SPATIAL_LDA:
             n_topics = int(self.spin_lda_topics.value())
@@ -1422,7 +1707,7 @@ class CellularNeighborhoodsWidget(QWidget):
             n_iters = int(self.spin_lda_iters.value())
 
             def _run() -> NeighborhoodResult:
-                return run_spatial_lda(
+                res = run_spatial_lda(
                     df_snap,
                     cell_type_col=ct_col,
                     n_topics=n_topics,
@@ -1433,8 +1718,59 @@ class CellularNeighborhoodsWidget(QWidget):
                     microns_per_pixel=scale,
                     n_iters=n_iters,
                 )
+                if isinstance(getattr(res, "metadata", None), dict):
+                    res.metadata["coordination_method"] = coord_method
+                return res
 
             return _run
+
+        if canonical_method == METHOD_COZI_NEP:
+            win_text = (
+                self.combo_cozi_window.currentText()
+                if hasattr(self, "combo_cozi_window")
+                else "KNN"
+            )
+            if win_text.startswith("Delaunay"):
+                cozi_win_mode = "delaunay"
+            elif "Radius" in win_text:
+                cozi_win_mode = "radius"
+            else:
+                cozi_win_mode = "knn"
+            cozi_k = int(self.spin_cozi_k.value()) if hasattr(self, "spin_cozi_k") else 15
+            cozi_rad = (
+                float(self.spin_cozi_radius.value())
+                if hasattr(self, "spin_cozi_radius")
+                else 50.0
+            )
+            cozi_cluster = _normalize_cluster_method(
+                self.combo_cozi_cluster.currentText()
+                if hasattr(self, "combo_cozi_cluster")
+                else "K-Means"
+            )
+            cozi_niches = (
+                int(self.spin_cozi_niches.value()) if hasattr(self, "spin_cozi_niches") else 10
+            )
+            cozi_res = (
+                float(self.spin_cozi_resolution.value())
+                if hasattr(self, "spin_cozi_resolution")
+                else 1.0
+            )
+
+            def _run_cozi() -> NeighborhoodResult:
+                return run_cozi_neighborhood_cn(
+                    df_snap,
+                    cell_type_col=ct_col,
+                    window_mode=cozi_win_mode,
+                    k_neighbors=cozi_k,
+                    radius_um=cozi_rad,
+                    n_niches=cozi_niches,
+                    clustering_method=cozi_cluster,
+                    leiden_resolution=cozi_res,
+                    coordination_method=coord_method,
+                    microns_per_pixel=scale,
+                )
+
+            return _run_cozi
 
         mw_mode = "radius" if "Radius" in self.combo_mw_mode.currentText() else "knn"
         k_val = int(self.spin_mw_k.value())
@@ -1458,6 +1794,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 resolution=resolution,
                 microns_per_pixel=scale,
                 compute_coordination=do_coord,
+                coordination_method=coord_method,
                 compute_spatial_contexts=False,
             )
 
@@ -1494,6 +1831,33 @@ class CellularNeighborhoodsWidget(QWidget):
                 "IRIS-Analyzer",
                 "Neighborhoods",
                 f"Running Spatial-LDA (topics={int(self.spin_lda_topics.value())}, "
+                f"{win_desc}, {n_samples} sample(s), {len(self.df):,} cells)...",
+                flush=True,
+            )
+        elif canonical_method == METHOD_COZI_NEP:
+            win_text = (
+                self.combo_cozi_window.currentText()
+                if hasattr(self, "combo_cozi_window")
+                else "KNN"
+            )
+            win_desc = (
+                "Delaunay"
+                if win_text.startswith("Delaunay")
+                else (
+                    f"r={float(self.spin_cozi_radius.value()):.1f}{unit_log}"
+                    if "Radius" in win_text
+                    else f"k={int(self.spin_cozi_k.value())}"
+                )
+            )
+            cluster_method = _normalize_cluster_method(
+                self.combo_cozi_cluster.currentText()
+                if hasattr(self, "combo_cozi_cluster")
+                else "K-Means"
+            )
+            iris_log(
+                "IRIS-Analyzer",
+                "Neighborhoods",
+                f"Running COZI Neighbor Preference ({cluster_method}, "
                 f"{win_desc}, {n_samples} sample(s), {len(self.df):,} cells)...",
                 flush=True,
             )
@@ -1592,14 +1956,19 @@ class CellularNeighborhoodsWidget(QWidget):
             )
         else:
             n_cns = result.centers.shape[0]
+            algo_lbl = (
+                "COZI Neighbor Preference"
+                if str((getattr(result, "metadata", {}) or {}).get("method", "")).startswith("COZI")
+                else "Moving Window"
+            )
             self.lbl_status.setText(
-                f"Moving Window complete: {n_cns} CNs across "
+                f"{algo_lbl} complete: {n_cns} CNs across "
                 f"{len(result.updated_df)} cells."
             )
             iris_log(
                 "IRIS-Analyzer",
                 "Neighborhoods",
-                f"Moving Window complete: {n_cns} cluster(s), {n_samples} sample(s), "
+                f"{algo_lbl} complete: {n_cns} cluster(s), {n_samples} sample(s), "
                 f"{len(result.updated_df):,} cells.",
                 flush=True,
             )
@@ -1612,6 +1981,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 ctx=self.ctx,
             )
 
+        self.neighborhoodsUpdated.emit(result.updated_df, dict(self.niche_metadata))
         self.analysisCompleted.emit(result)
 
     def _on_extraction_error(self, exc: Exception) -> None:
@@ -1776,9 +2146,13 @@ class CellularNeighborhoodsWidget(QWidget):
     def _after_metadata_edited(self) -> None:
         self.nicheMetadataChanged.emit(dict(self.niche_metadata))
         if self.last_result is not None:
+            self._propagate_results_to_ctx(self.last_result)
             self._populate_topic_selector(self.last_result)
             self._render_compact_preview(self.last_result)
             self.render_canvas_overlay()
+            self.neighborhoodsUpdated.emit(
+                self.last_result.updated_df, dict(self.niche_metadata)
+            )
             if self.popup_dialog is not None and self.popup_dialog.isVisible():
                 self.popup_dialog.update_result(
                     self.last_result,
@@ -1939,50 +2313,102 @@ class CellularNeighborhoodsWidget(QWidget):
                 and meta.get("iris_neighborhood_overlay")
                 and meta.get("overlay_mode") == OVERLAY_DISCRETE
             ):
-                meta["niche_colors"] = dict(niche_colors)
-                if meta.get("iris_neighborhood_voronoi") and "cell_cn_ids" in meta:
-                    try:
-                        lyr.face_color = self._build_discrete_voronoi_rgba(meta["cell_cn_ids"])
-                    except Exception:
-                        pass
-                elif meta.get("iris_neighborhood_points") and "cell_cn_ids" in meta:
-                    try:
-                        lyr.face_color = self._build_discrete_voronoi_rgba(
-                            meta["cell_cn_ids"], visible_alpha=0.92
-                        )
-                    except Exception:
-                        pass
-                elif (
-                    hasattr(lyr, "colormap")
-                    and DirectLabelColormap is not None
-                    and not hasattr(lyr, "contrast_limits")
-                ):
-                    lyr.colormap = new_cmap
-                elif hasattr(lyr, "color"):
-                    lyr.color = new_cmap
+                prev_sync = getattr(lyr, "_iris_prop_syncing", False)
+                lyr._iris_prop_syncing = True
+                try:
+                    meta["niche_colors"] = dict(niche_colors)
+                    if niche_colors:
+                        meta["legend_color"] = next(iter(niche_colors.values()))
+                    else:
+                        meta.pop("legend_color", None)
+                    if meta.get("iris_neighborhood_voronoi") and "cell_cn_ids" in meta:
+                        try:
+                            lyr.face_color = self._build_discrete_voronoi_rgba(meta["cell_cn_ids"])
+                        except Exception:
+                            pass
+                    elif meta.get("iris_neighborhood_points") and "cell_cn_ids" in meta:
+                        try:
+                            lyr.face_color = self._build_discrete_voronoi_rgba(
+                                meta["cell_cn_ids"], visible_alpha=0.92
+                            )
+                        except Exception:
+                            pass
+                    elif (
+                        hasattr(lyr, "colormap")
+                        and DirectLabelColormap is not None
+                        and not hasattr(lyr, "contrast_limits")
+                    ):
+                        lyr.colormap = new_cmap
+                    elif hasattr(lyr, "color"):
+                        lyr.color = new_cmap
+                finally:
+                    lyr._iris_prop_syncing = prev_sync
         self._refresh_canvas_legend_if_present()
+
+    @staticmethod
+    def _resolve_row_layer_type(layer: Any) -> str:
+        """Infer legend row layer_type dynamically from a Napari overlay layer."""
+        if layer is None:
+            return "labels"
+        tname = type(layer).__name__.lower()
+        if "shapes" in tname or hasattr(layer, "shape_type"):
+            return "shapes"
+        if "points" in tname or (
+            hasattr(layer, "size")
+            and hasattr(layer, "face_color")
+            and not hasattr(layer, "shape_type")
+        ):
+            return "points"
+        if "labels" in tname or hasattr(layer, "contour") or hasattr(layer, "selected_label"):
+            return "labels"
+        return "image"
 
     def _register_cn_legend_rows(self, created_layers: Sequence[Any]) -> None:
         legend_w = getattr(self.ctx, "legend_widget", None) if self.ctx is not None else None
         if legend_w is None or not hasattr(legend_w, "add_cn_row"):
             return
         ref_lyr = created_layers[0] if created_layers else None
+        row_layer_type = self._resolve_row_layer_type(ref_lyr)
+        layers_list = list(created_layers)
+        try:
+            sig_params = inspect.signature(legend_w.add_cn_row).parameters
+            supports_cn_id = "cn_id" in sig_params
+            supports_layers = "layers" in sig_params
+        except Exception:
+            supports_cn_id = True
+            supports_layers = True
+
         self._syncing_legend = True
         try:
             for cid in sorted(self.niche_metadata.keys()):
                 cinfo = self.niche_metadata[cid]
                 cname = cinfo.get("name", f"CN {cid}")
                 hex_c = cinfo.get("color", CN_PALETTE[int(cid) % len(CN_PALETTE)])
-                legend_w.add_cn_row(ref_lyr, cname, hex_c, layer_type="labels")
+                kwargs: Dict[str, Any] = {"layer_type": row_layer_type}
+                if supports_layers:
+                    kwargs["layers"] = layers_list
+                if supports_cn_id:
+                    kwargs["cn_id"] = int(cid)
+                try:
+                    legend_w.add_cn_row(ref_lyr, cname, hex_c, **kwargs)
+                except TypeError:
+                    fallback_kw: Dict[str, Any] = {"layer_type": row_layer_type}
+                    if supports_layers:
+                        fallback_kw["layers"] = layers_list
+                    legend_w.add_cn_row(ref_lyr, cname, hex_c, **fallback_kw)
                 for row in getattr(legend_w, "cn_rows", []):
-                    if row.name == cname:
+                    if getattr(row, "_cn_id", None) == int(cid) or getattr(row, "name", "") == cname:
+                        try:
+                            row._cn_id = int(cid)
+                        except Exception:
+                            pass
                         row.set_checked_silent(cid not in self._hidden_cn_ids)
                         if not getattr(row, "_iris_cn_wired", False):
                             row.colorChanged.connect(
-                                lambda _n, new_hex, c=cid: self._on_legend_cn_color(c, new_hex)
+                                lambda _n, new_hex, c=int(cid): self._on_legend_cn_color(c, new_hex)
                             )
                             row.visibilityChanged.connect(
-                                lambda _n, vis, c=cid: self._on_legend_cn_vis(c, vis)
+                                lambda _n, vis, c=int(cid): self._on_legend_cn_vis(c, vis)
                             )
                             row._iris_cn_wired = True
             if hasattr(legend_w, "cn_group"):
@@ -2004,6 +2430,347 @@ class CellularNeighborhoodsWidget(QWidget):
             self._hidden_cn_ids.add(int(cid))
         self._refresh_discrete_label_colormaps()
 
+    @staticmethod
+    def _extract_label_rgba_from_layer(
+        layer: Any,
+        cid: int,
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Read updated RGBA color for CN *cid* (label pixel value ``cid + 1``)."""
+        label_val = int(cid) + 1
+        raw_val: Any = None
+        cmap = getattr(layer, "colormap", None)
+        if cmap is not None:
+            color_dict = getattr(cmap, "color_dict", None)
+            if isinstance(color_dict, dict) and label_val in color_dict:
+                raw_val = color_dict[label_val]
+            elif callable(getattr(cmap, "map", None)):
+                try:
+                    mapped = cmap.map(label_val)
+                    arr = np.asarray(mapped, dtype=np.float64)
+                    if arr.ndim == 2 and arr.shape[1] >= 4:
+                        raw_val = arr[0]
+                    elif arr.ndim == 1 and arr.size >= 4:
+                        raw_val = arr
+                except Exception:
+                    raw_val = None
+        if raw_val is None:
+            c_attr = getattr(layer, "color", None)
+            if isinstance(c_attr, dict) and label_val in c_attr:
+                raw_val = c_attr[label_val]
+            elif callable(getattr(c_attr, "map", None)):
+                try:
+                    mapped = c_attr.map(label_val)
+                    arr = np.asarray(mapped, dtype=np.float64)
+                    if arr.ndim == 2 and arr.shape[1] >= 4:
+                        raw_val = arr[0]
+                    elif arr.ndim == 1 and arr.size >= 4:
+                        raw_val = arr
+                except Exception:
+                    raw_val = None
+        if raw_val is None:
+            return None
+        try:
+            rgba = mcolors.to_rgba(raw_val)
+            return (float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3]))
+        except Exception:
+            return None
+
+    def _update_table_swatch_silent(self, cid: int, hex_color: str) -> None:
+        """Update the CN metadata table color button without rebuilding canvas layers."""
+        target_row = cid if 0 <= cid < self.table_meta.rowCount() else -1
+        for r_idx in range(self.table_meta.rowCount()):
+            id_item = self.table_meta.item(r_idx, 0)
+            if id_item is not None and id_item.text().strip() == str(cid):
+                target_row = r_idx
+                break
+        if target_row < 0:
+            return
+        btn = self.table_meta.cellWidget(target_row, 2)
+        if isinstance(btn, QPushButton):
+            btn.setStyleSheet(
+                f"background-color: {hex_color}; border: 1px solid {COLOR_MUTED}; border-radius: 3px;"
+            )
+
+    def _on_cn_labels_colormap_changed(self, source_layer: Any) -> None:
+        """Sync Napari CN Labels colormap/color edits back to metadata, legend, and siblings."""
+        if (
+            self._syncing_cn_props
+            or self._syncing_legend
+            or getattr(source_layer, "_iris_prop_syncing", False)
+        ):
+            return
+        meta_src = getattr(source_layer, "metadata", None)
+        if not (
+            isinstance(meta_src, dict)
+            and meta_src.get("iris_neighborhood_overlay")
+            and meta_src.get("overlay_mode") == OVERLAY_DISCRETE
+        ):
+            return
+
+        self._syncing_cn_props = True
+        self._syncing_legend = True
+        try:
+            legend_w = getattr(self.ctx, "legend_widget", None) if self.ctx is not None else None
+            updated_any = False
+            for cid in sorted(self.niche_metadata.keys()):
+                rgba = self._extract_label_rgba_from_layer(source_layer, cid)
+                if rgba is None or float(rgba[3]) <= 0.01:
+                    continue
+                new_hex = mcolors.to_hex(rgba[:3])
+                self.niche_metadata[cid]["color"] = new_hex
+                self._update_table_swatch_silent(cid, new_hex)
+                cname = str(self.niche_metadata[cid].get("name", f"CN {cid}"))
+                if legend_w is not None:
+                    for row in getattr(legend_w, "cn_rows", []):
+                        if (
+                            getattr(row, "_cn_id", None) == int(cid)
+                            or getattr(row, "name", "") == cname
+                        ):
+                            if callable(getattr(row, "update_swatch_display", None)):
+                                row.update_swatch_display(new_hex)
+                            elif hasattr(row, "swatch"):
+                                row.hex_color = new_hex
+                                row.swatch.setStyleSheet(
+                                    f"background-color: {new_hex}; "
+                                    "border: 1px solid #C8D0DC; border-radius: 3px;"
+                                )
+                updated_any = True
+
+            niche_colors = self._build_visible_niche_colors()
+            meta_src["niche_colors"] = dict(niche_colors)
+            if niche_colors:
+                meta_src["legend_color"] = next(iter(niche_colors.values()))
+            else:
+                meta_src.pop("legend_color", None)
+
+            viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+            if viewer is not None:
+                all_cids = sorted(self.niche_metadata.keys())
+                src_cmap = getattr(source_layer, "colormap", None)
+                src_color = getattr(source_layer, "color", None)
+                for lyr in getattr(viewer, "layers", []):
+                    if lyr is source_layer:
+                        continue
+                    l_meta = getattr(lyr, "metadata", None)
+                    if not (
+                        isinstance(l_meta, dict)
+                        and l_meta.get("iris_neighborhood_overlay")
+                        and l_meta.get("overlay_mode") == OVERLAY_DISCRETE
+                    ):
+                        continue
+                    prev_sync = getattr(lyr, "_iris_prop_syncing", False)
+                    lyr._iris_prop_syncing = True
+                    try:
+                        l_meta["niche_colors"] = dict(niche_colors)
+                        if niche_colors:
+                            l_meta["legend_color"] = next(iter(niche_colors.values()))
+                        else:
+                            l_meta.pop("legend_color", None)
+                        if l_meta.get("iris_neighborhood_voronoi") and "cell_cn_ids" in l_meta:
+                            lyr.face_color = self._build_discrete_voronoi_rgba(
+                                l_meta["cell_cn_ids"]
+                            )
+                        elif l_meta.get("iris_neighborhood_points") and "cell_cn_ids" in l_meta:
+                            lyr.face_color = self._build_discrete_voronoi_rgba(
+                                l_meta["cell_cn_ids"], visible_alpha=0.92
+                            )
+                        elif hasattr(lyr, "contour") or hasattr(lyr, "selected_label"):
+                            if src_cmap is not None and hasattr(lyr, "colormap"):
+                                lyr.colormap = src_cmap
+                            elif src_color is not None and hasattr(lyr, "color"):
+                                lyr.color = src_color
+                            elif hasattr(lyr, "colormap") and DirectLabelColormap is not None:
+                                lyr.colormap = self._build_discrete_label_colormap(all_cids)
+                    except Exception:
+                        pass
+                    finally:
+                        lyr._iris_prop_syncing = prev_sync
+
+            if updated_any:
+                self.nicheMetadataChanged.emit(dict(self.niche_metadata))
+            self._refresh_canvas_legend_if_present()
+        finally:
+            self._syncing_cn_props = False
+            self._syncing_legend = False
+
+    def _on_cn_layer_prop_changed(self, source_layer: Any, prop_name: str) -> None:
+        """Sync opacity, contour, blending, colormap, and contrast limits across sibling CN layers."""
+        if self._syncing_cn_props or getattr(source_layer, "_iris_prop_syncing", False):
+            return
+        meta_src = getattr(source_layer, "metadata", None)
+        if not (isinstance(meta_src, dict) and meta_src.get("iris_neighborhood_overlay")):
+            return
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is None:
+            return
+
+        self._syncing_cn_props = True
+        try:
+            src_mode = meta_src.get("overlay_mode")
+            src_base = meta_src.get("base_name")
+            is_discrete_src = src_mode == OVERLAY_DISCRETE
+            src_row_type = self._resolve_row_layer_type(source_layer)
+
+            if prop_name == "colormap" and not is_discrete_src and hasattr(source_layer, "contrast_limits"):
+                cmap = getattr(source_layer, "colormap", None)
+                if cmap is not None:
+                    raw_colors = getattr(cmap, "colors", None)
+                    if raw_colors is not None and _NapariColormap is not None:
+                        arr = np.asarray(raw_colors, dtype=np.float32)
+                        if (
+                            meta_src.get("scalar_mask")
+                            and arr.ndim == 2
+                            and len(arr) >= 2
+                            and arr.shape[1] == 4
+                            and float(arr[0, 3]) > 0.01
+                        ):
+                            fixed = arr.copy()
+                            fixed[0] = [0.0, 0.0, 0.0, 0.0]
+                            cmap = _NapariColormap(
+                                fixed, name=str(getattr(cmap, "name", "custom"))
+                            )
+                            prev_s = getattr(source_layer, "_iris_prop_syncing", False)
+                            source_layer._iris_prop_syncing = True
+                            try:
+                                source_layer.colormap = cmap
+                            finally:
+                                source_layer._iris_prop_syncing = prev_s
+                    new_hex: Optional[str] = None
+                    try:
+                        if raw_colors is not None and len(raw_colors) >= 2:
+                            idx_rep = min(len(raw_colors) - 1, max(1, int(0.8 * (len(raw_colors) - 1))))
+                            new_hex = mcolors.to_hex(raw_colors[idx_rep][:3])
+                        elif callable(getattr(cmap, "map", None)):
+                            new_hex = mcolors.to_hex(np.asarray(cmap.map([0.8]))[0][:3])
+                    except Exception:
+                        new_hex = None
+                    if new_hex:
+                        meta_src["legend_color"] = new_hex
+                        legend_w = (
+                            getattr(self.ctx, "legend_widget", None)
+                            if self.ctx is not None
+                            else None
+                        )
+                        if legend_w is not None and src_base:
+                            for row in getattr(legend_w, "cn_rows", []):
+                                if getattr(row, "name", "") == str(src_base):
+                                    if callable(getattr(row, "update_swatch_display", None)):
+                                        row.update_swatch_display(new_hex)
+                    if getattr(cmap, "name", None):
+                        cmap_n = str(getattr(cmap, "name"))
+                        meta_src["cmap_name"] = cmap_n
+                        meta_src["cmap"] = cmap_n
+
+            if prop_name == "contrast_limits" and hasattr(source_layer, "contrast_limits"):
+                try:
+                    cl = tuple(float(v) for v in source_layer.contrast_limits)
+                    if len(cl) == 2:
+                        meta_src["vmin"] = cl[0]
+                        meta_src["vmax"] = cl[1]
+                except Exception:
+                    pass
+
+            for lyr in getattr(viewer, "layers", []):
+                if lyr is source_layer:
+                    continue
+                l_meta = getattr(lyr, "metadata", None)
+                if not (
+                    isinstance(l_meta, dict)
+                    and l_meta.get("iris_neighborhood_overlay")
+                    and l_meta.get("overlay_mode") == src_mode
+                ):
+                    continue
+                if not is_discrete_src and src_base and l_meta.get("base_name") != src_base:
+                    continue
+                if prop_name in ("contour", "contrast_limits", "size", "symbol", "edge_width", "edge_color"):
+                    if self._resolve_row_layer_type(lyr) != src_row_type:
+                        continue
+                if not hasattr(lyr, prop_name):
+                    continue
+                if prop_name == "colormap" and hasattr(lyr, "contour") != hasattr(source_layer, "contour"):
+                    continue
+
+                prev_sync = getattr(lyr, "_iris_prop_syncing", False)
+                lyr._iris_prop_syncing = True
+                try:
+                    setattr(lyr, prop_name, getattr(source_layer, prop_name))
+                    if prop_name == "colormap":
+                        if "legend_color" in meta_src:
+                            l_meta["legend_color"] = meta_src["legend_color"]
+                        if "cmap_name" in meta_src:
+                            l_meta["cmap_name"] = meta_src["cmap_name"]
+                            l_meta["cmap"] = meta_src["cmap_name"]
+                    elif prop_name == "contrast_limits" and "vmin" in meta_src and "vmax" in meta_src:
+                        l_meta["vmin"] = meta_src["vmin"]
+                        l_meta["vmax"] = meta_src["vmax"]
+                except Exception:
+                    pass
+                finally:
+                    lyr._iris_prop_syncing = prev_sync
+
+            self._refresh_canvas_legend_if_present()
+        finally:
+            self._syncing_cn_props = False
+
+    def _bind_cn_layer_property_sync(self, lyr: Any) -> None:
+        """Bind two-way Napari Layer Controls event listeners on CN/LDA overlays."""
+        if lyr is None or getattr(lyr, "_iris_cn_prop_sync_bound", False):
+            return
+        events = getattr(lyr, "events", None)
+        if events is None:
+            return
+        lyr._iris_cn_prop_sync_bound = True
+
+        meta = getattr(lyr, "metadata", None)
+        is_discrete = isinstance(meta, dict) and meta.get("overlay_mode") == OVERLAY_DISCRETE
+        is_labels = (
+            "labels" in type(lyr).__name__.lower()
+            or hasattr(lyr, "contour")
+            or hasattr(lyr, "selected_label")
+        )
+        if is_labels and is_discrete:
+            for ev_name in ("colormap", "color"):
+                ev = getattr(events, ev_name, None)
+                if ev is not None and callable(getattr(ev, "connect", None)):
+                    try:
+                        ev.connect(
+                            lambda _ev=None, l_ref=lyr: self._on_cn_labels_colormap_changed(l_ref)
+                        )
+                    except Exception:
+                        pass
+        else:
+            ev = getattr(events, "colormap", None)
+            if ev is not None and callable(getattr(ev, "connect", None)):
+                try:
+                    ev.connect(
+                        lambda _ev=None, l_ref=lyr: self._on_cn_layer_prop_changed(
+                            l_ref, "colormap"
+                        )
+                    )
+                except Exception:
+                    pass
+
+        for prop_name in (
+            "opacity",
+            "blending",
+            "contour",
+            "contrast_limits",
+            "edge_width",
+            "edge_color",
+            "size",
+            "symbol",
+        ):
+            ev = getattr(events, prop_name, None)
+            if ev is not None and callable(getattr(ev, "connect", None)):
+                try:
+                    ev.connect(
+                        lambda _ev=None, l_ref=lyr, p=prop_name: self._on_cn_layer_prop_changed(
+                            l_ref, p
+                        )
+                    )
+                except Exception:
+                    pass
+
     def _register_overlay_layer(
         self,
         layer: Any,
@@ -2021,7 +2788,36 @@ class CellularNeighborhoodsWidget(QWidget):
                 smap[sample_name].append(layer)
         ms_svc = getattr(self.ctx, "multi_sample_svc", None)
         if ms_svc is not None and callable(getattr(ms_svc, "_register_layer", None)):
-            ms_svc._register_layer(layer, legend_name or getattr(layer, "name", ""))
+            key = legend_name or getattr(layer, "name", "")
+            desired_cmap = getattr(layer, "colormap", None)
+            desired_clims = getattr(layer, "contrast_limits", None)
+            prev_sync = getattr(layer, "_iris_prop_syncing", False)
+            layer._iris_prop_syncing = True
+            try:
+                if state is not None and isinstance(
+                    getattr(state, "persistent_settings", None), dict
+                ):
+                    pset = state.persistent_settings.get(key)
+                    if isinstance(pset, dict):
+                        if hasattr(layer, "contour") or hasattr(layer, "selected_label"):
+                            pset.pop("colormap", None)
+                            pset.pop("color", None)
+                        elif desired_cmap is not None:
+                            pset["colormap"] = desired_cmap
+                ms_svc._register_layer(layer, key)
+                if desired_cmap is not None and hasattr(layer, "colormap"):
+                    if getattr(layer, "colormap", None) is not desired_cmap:
+                        try:
+                            layer.colormap = desired_cmap
+                        except Exception:
+                            pass
+                if desired_clims is not None and hasattr(layer, "contrast_limits"):
+                    try:
+                        layer.contrast_limits = desired_clims
+                    except Exception:
+                        pass
+            finally:
+                layer._iris_prop_syncing = prev_sync
 
     def clear_canvas_overlays(self) -> int:
         """Clear Neighborhood mask, Voronoi, and point overlays from Napari."""
@@ -2066,7 +2862,7 @@ class CellularNeighborhoodsWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
-        eff_scale = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
+        eff_scale = float(canvas_ctx.scale_val)
 
         bounds_translations: Dict[str, Tuple[float, float]] = {}
         for lyr in viewer.layers:
@@ -2092,13 +2888,13 @@ class CellularNeighborhoodsWidget(QWidget):
 
         def _slice_sample_df(sname: str, total_candidates: int) -> pd.DataFrame:
             if sample_col is not None and sample_col in df.columns:
-                s_series = df[sample_col].astype(str)
+                s_series = df[sample_col].fillna("").astype(str)
                 if sname in set(s_series):
                     return df[s_series == sname]
                 norm_s = normalize_sample_key(sname)
-                sub = df[s_series.map(normalize_sample_key) == norm_s]
-                if not sub.empty or total_candidates > 1:
-                    return sub
+                if norm_s:
+                    return df[s_series.map(normalize_sample_key) == norm_s]
+                return df.iloc[0:0]
             if total_candidates == 1:
                 return df
             return df.iloc[0:0]
@@ -2177,7 +2973,7 @@ class CellularNeighborhoodsWidget(QWidget):
                         | {int(c) for c in np.unique(cn_ids[assign_mask]).tolist()}
                     )
                     label_cmap = self._build_discrete_label_colormap(all_cids)
-                    disc_meta = {
+                    disc_meta: Dict[str, Any] = {
                         "iris_neighborhood_overlay": True,
                         "overlay_mode": mode,
                         "sample_name": sname,
@@ -2185,8 +2981,9 @@ class CellularNeighborhoodsWidget(QWidget):
                         "layer_type": "niche",
                         "analyzer_tab": "neighborhoods",
                         "niche_colors": dict(niche_colors),
-                        "legend_color": next(iter(niche_colors.values()), "#E64B35"),
                     }
+                    if niche_colors:
+                        disc_meta["legend_color"] = next(iter(niche_colors.values()))
 
                     if hasattr(viewer, "add_labels"):
                         lbl_kwargs: Dict[str, Any] = {
@@ -2218,6 +3015,7 @@ class CellularNeighborhoodsWidget(QWidget):
                         lyr.translate = translation
                     created_layers.append(lyr)
                     self._register_overlay_layer(lyr, sname, "Cellular Neighborhoods")
+                    self._bind_cn_layer_property_sync(lyr)
                 else:
                     if mode == OVERLAY_TOPIC_PROB:
                         t_idx = max(0, self.combo_overlay_topic.currentIndex())
@@ -2228,6 +3026,7 @@ class CellularNeighborhoodsWidget(QWidget):
                             sub_df[col_name], errors="coerce"
                         ).fillna(0.0).to_numpy(dtype=np.float32)
                         cmap_name = "viridis"
+                        clean_title = f"Topic {t_idx} Probability [0-1]"
                         layer_label = f"Topic {t_idx} Probability [{sname}]"
                         leg_hex = self._continuous_legend_hex(mode, t_idx)
                     else:
@@ -2237,6 +3036,7 @@ class CellularNeighborhoodsWidget(QWidget):
                             sub_df["SpatialLDA_Entropy"], errors="coerce"
                         ).fillna(0.0).to_numpy(dtype=np.float32)
                         cmap_name = "magma"
+                        clean_title = "Transition Zone Entropy [0-1]"
                         layer_label = f"Transition Zone Entropy [{sname}]"
                         leg_hex = self._continuous_legend_hex(mode)
 
@@ -2256,6 +3056,7 @@ class CellularNeighborhoodsWidget(QWidget):
                             "iris_neighborhood_overlay": True,
                             "overlay_mode": mode,
                             "sample_name": sname,
+                            "base_name": clean_title,
                             "layer_type": "niche",
                             "analyzer_tab": "neighborhoods",
                             "legend_color": leg_hex,
@@ -2263,7 +3064,8 @@ class CellularNeighborhoodsWidget(QWidget):
                     )
                     if lyr is not None:
                         created_layers.append(lyr)
-                        self._register_overlay_layer(lyr, sname, layer_label)
+                        self._register_overlay_layer(lyr, sname, clean_title)
+                        self._bind_cn_layer_property_sync(lyr)
 
             if voronoi_samples:
                 if hasattr(viewer, "add_shapes"):
@@ -2280,17 +3082,40 @@ class CellularNeighborhoodsWidget(QWidget):
             if mode == OVERLAY_DISCRETE and created_layers:
                 self._register_cn_legend_rows(created_layers)
             elif created_layers and legend_w is not None and hasattr(legend_w, "add_cn_row"):
-                for lyr in created_layers:
-                    meta = getattr(lyr, "metadata", None)
-                    if not (isinstance(meta, dict) and meta.get("iris_neighborhood_voronoi")):
-                        leg_c = (
-                            str(meta.get("legend_color") or "#FFFFFF")
-                            if isinstance(meta, dict)
-                            else "#FFFFFF"
+                t_idx = (
+                    max(0, self.combo_overlay_topic.currentIndex())
+                    if mode == OVERLAY_TOPIC_PROB
+                    else 0
+                )
+                clean_title = (
+                    f"Topic {t_idx} Probability [0-1]"
+                    if mode == OVERLAY_TOPIC_PROB
+                    else "Transition Zone Entropy [0-1]"
+                )
+                first_meta = getattr(created_layers[0], "metadata", None)
+                leg_c = (
+                    str(first_meta.get("legend_color") or "")
+                    if isinstance(first_meta, dict)
+                    else ""
+                ) or self._continuous_legend_hex(mode, t_idx)
+                row_layer_type = self._resolve_row_layer_type(created_layers[0])
+                legend_w.add_cn_row(
+                    created_layers[0],
+                    clean_title,
+                    leg_c,
+                    layer_type=row_layer_type,
+                    layers=created_layers,
+                )
+                for row in getattr(legend_w, "cn_rows", []):
+                    if getattr(row, "name", "") == clean_title and not getattr(
+                        row, "_iris_cont_wired", False
+                    ):
+                        row.visibilityChanged.connect(
+                            lambda _n, _v: self._refresh_canvas_legend_if_present()
                         )
-                        legend_w.add_cn_row(
-                            lyr, getattr(lyr, "name", "CN"), leg_c, layer_type="image"
-                        )
+                        row._iris_cont_wired = True
+                if hasattr(legend_w, "cn_group"):
+                    legend_w.cn_group.show()
 
         if (
             geom_mode == GEOMETRY_CENTROID
@@ -2307,6 +3132,9 @@ class CellularNeighborhoodsWidget(QWidget):
                 _find_sample_translation,
                 niche_colors,
                 legend_w,
+                target_samples=target_samples,
+                canvas_ctx=canvas_ctx,
+                slice_sample_df=_slice_sample_df,
             )
             created_layers.extend(pts_layers)
 
@@ -2330,106 +3158,196 @@ class CellularNeighborhoodsWidget(QWidget):
         find_sample_translation: Any,
         niche_colors: Dict[str, str],
         legend_w: Any,
+        *,
+        target_samples: Optional[Sequence[str]] = None,
+        canvas_ctx: Optional[Any] = None,
+        slice_sample_df: Optional[Any] = None,
     ) -> List[Any]:
-        """Render Cellular Neighborhoods or Spatial-LDA overlay as Centroid Points."""
-        coords_yx = np.column_stack([
-            pd.to_numeric(df[COL_Y], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
-            pd.to_numeric(df[COL_X], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
-        ])
-        if bounds_translations:
-            if sample_col is not None and sample_col in df.columns:
-                s_vals = df[sample_col].astype(str)
-                for sname in s_vals.unique():
-                    tr = find_sample_translation(str(sname))
-                    if tr is not None and (abs(tr[0]) > 1e-9 or abs(tr[1]) > 1e-9):
-                        mask_s = (s_vals == str(sname)).to_numpy()
-                        coords_yx[mask_s, 0] += tr[0] / eff_scale
-                        coords_yx[mask_s, 1] += tr[1] / eff_scale
-            elif len(bounds_translations) == 1:
-                tr = next(iter(bounds_translations.values()))
-                coords_yx[:, 0] += tr[0] / eff_scale
-                coords_yx[:, 1] += tr[1] / eff_scale
-
-        created: List[Any] = []
-        if mode == OVERLAY_DISCRETE:
-            cn_ids = (
-                pd.to_numeric(df["Cellular_Neighborhood_ID"], errors="coerce")
-                .fillna(-1)
-                .to_numpy(dtype=np.int64)
-            )
-            rgba = self._build_discrete_voronoi_rgba(cn_ids, visible_alpha=0.92)
-            lyr = viewer.add_points(
-                coords_yx,
-                face_color=rgba,
-                size=8.0,
-                name="CN Overlay - Discrete",
-                scale=(eff_scale, eff_scale),
-            )
-            register_spatial_overlay_layer(
-                self.ctx,
-                lyr,
-                sample_name=None,
-                tab_key="neighborhoods",
-                base_name="CN Overlay - Discrete",
-                legend_color=next(iter(niche_colors.values()), "#E64B35"),
-                layer_type="points",
-                extra_metadata={
-                    "iris_neighborhood_overlay": True,
-                    "iris_neighborhood_points": True,
-                    "overlay_mode": mode,
-                    "cell_cn_ids": cn_ids.tolist(),
-                    "niche_colors": dict(niche_colors),
-                },
-            )
-            created.append(lyr)
-            self._register_cn_legend_rows(created)
-            return created
-
-        if mode == OVERLAY_TOPIC_PROB:
-            t_idx = max(0, self.combo_overlay_topic.currentIndex())
-            col_name = f"Topic_{t_idx}_Prob"
-            if col_name not in df.columns:
-                return []
-            vals = pd.to_numeric(df[col_name], errors="coerce").fillna(0.0).to_numpy(
-                dtype=np.float64
-            )
-            cmap = plt.colormaps.get_cmap("viridis")
-            layer_title = f"Topic {t_idx} Probability [0-1]"
-            leg_hex = self._continuous_legend_hex(mode, t_idx)
+        """Render per-sample CN or Spatial-LDA Centroid Points aligned to canvas transforms."""
+        has_sample_col = bool(sample_col is not None and sample_col in df.columns)
+        if target_samples is not None:
+            resolved_samples = list(target_samples)
+        elif canvas_ctx is not None and getattr(canvas_ctx, "active_samples", None):
+            resolved_samples = list(canvas_ctx.active_samples)
+        elif has_sample_col and sample_col is not None:
+            resolved_samples = list(dict.fromkeys(df[sample_col].astype(str).tolist()))
         else:
-            if "SpatialLDA_Entropy" not in df.columns:
-                return []
-            vals = pd.to_numeric(
-                df["SpatialLDA_Entropy"], errors="coerce"
-            ).fillna(0.0).to_numpy(dtype=np.float64)
-            cmap = plt.colormaps.get_cmap("magma")
-            layer_title = "Transition Zone Entropy [0-1]"
-            leg_hex = self._continuous_legend_hex(mode)
+            resolved_samples = [COL_SAMPLE]
 
-        rgba = cmap(np.clip(vals, 0.0, 1.0))
-        lyr = viewer.add_points(
-            coords_yx,
-            face_color=rgba,
-            size=8.0,
-            name=layer_title,
-            scale=(eff_scale, eff_scale),
-        )
-        register_spatial_overlay_layer(
-            self.ctx,
-            lyr,
-            sample_name=None,
-            tab_key="neighborhoods",
-            base_name=layer_title,
-            legend_color=leg_hex,
-            layer_type="points",
-            extra_metadata={
-                "iris_neighborhood_overlay": True,
-                "overlay_mode": mode,
-            },
-        )
-        created.append(lyr)
-        if legend_w is not None and hasattr(legend_w, "add_cn_row"):
-            legend_w.add_cn_row(lyr, layer_title, leg_hex, layer_type="points")
+        if not resolved_samples:
+            return []
+
+        def _default_slice(sname: str, total_candidates: int) -> pd.DataFrame:
+            if has_sample_col and sample_col is not None:
+                s_series = df[sample_col].fillna("").astype(str)
+                if sname in set(s_series):
+                    return df[s_series == sname]
+                norm_s = normalize_sample_key(sname)
+                if norm_s:
+                    return df[s_series.map(normalize_sample_key) == norm_s]
+                return df.iloc[0:0]
+            if total_candidates == 1:
+                return df
+            return df.iloc[0:0]
+
+        slicer = slice_sample_df if callable(slice_sample_df) else _default_slice
+
+        cont_col = ""
+        cont_cmap: Any = None
+        cont_cmap_name = "viridis"
+        cont_title = ""
+        cont_hex = "#21918C"
+        if mode != OVERLAY_DISCRETE:
+            if mode == OVERLAY_TOPIC_PROB:
+                t_idx = max(0, self.combo_overlay_topic.currentIndex())
+                cont_col = f"Topic_{t_idx}_Prob"
+                if cont_col not in df.columns:
+                    return []
+                cont_cmap_name = "viridis"
+                cont_cmap = plt.colormaps.get_cmap(cont_cmap_name)
+                cont_title = f"Topic {t_idx} Probability [0-1]"
+                cont_hex = self._continuous_legend_hex(mode, t_idx)
+            else:
+                cont_col = "SpatialLDA_Entropy"
+                if cont_col not in df.columns:
+                    return []
+                cont_cmap_name = "magma"
+                cont_cmap = plt.colormaps.get_cmap(cont_cmap_name)
+                cont_title = "Transition Zone Entropy [0-1]"
+                cont_hex = self._continuous_legend_hex(mode)
+
+        multi = len(resolved_samples) > 1
+        created: List[Any] = []
+        n_candidates = len(resolved_samples)
+        for sname in resolved_samples:
+            sub_df = slicer(sname, n_candidates)
+            if sub_df.empty:
+                continue
+            xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+            ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+            valid_xy = np.isfinite(xs) & np.isfinite(ys)
+            if not np.any(valid_xy):
+                continue
+            coords_yx = np.column_stack([ys[valid_xy], xs[valid_xy]])
+            sub_valid = sub_df.iloc[np.flatnonzero(valid_xy)]
+
+            reg_sample = (
+                sname
+                if (has_sample_col or (canvas_ctx is not None and n_candidates == 1))
+                else None
+            )
+            tr: Optional[Tuple[float, float]] = None
+            if callable(find_sample_translation):
+                tr = find_sample_translation(reg_sample or sname)
+            if tr is None and canvas_ctx is not None:
+                tr = canvas_ctx.translation_for(reg_sample or sname)
+            if tr is None:
+                tr = (0.0, 0.0)
+
+            if mode == OVERLAY_DISCRETE:
+                cn_ids = (
+                    pd.to_numeric(sub_valid["Cellular_Neighborhood_ID"], errors="coerce")
+                    .fillna(-1)
+                    .to_numpy(dtype=np.int64)
+                )
+                rgba = self._build_discrete_voronoi_rgba(cn_ids, visible_alpha=0.92)
+                base_name = "CN Centroids"
+                layer_name = f"CN Centroids - {sname}" if multi else "CN Overlay - Discrete"
+                lyr = viewer.add_points(
+                    coords_yx,
+                    face_color=rgba,
+                    size=8.0,
+                    name=layer_name,
+                    scale=(eff_scale, eff_scale),
+                    translate=tr,
+                )
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=reg_sample,
+                    tab_key="neighborhoods",
+                    base_name=base_name,
+                    legend_color=next(iter(niche_colors.values()), None),
+                    layer_type="points",
+                    extra_metadata={
+                        "iris_neighborhood_overlay": True,
+                        "iris_neighborhood_points": True,
+                        "layer_type": "centroids",
+                        "overlay_mode": mode,
+                        "cell_cn_ids": cn_ids.tolist(),
+                        "niche_colors": dict(niche_colors),
+                    },
+                )
+                self._register_overlay_layer(lyr, reg_sample, base_name)
+                self._bind_cn_layer_property_sync(lyr)
+                created.append(lyr)
+            else:
+                vals = (
+                    pd.to_numeric(sub_valid[cont_col], errors="coerce")
+                    .fillna(0.0)
+                    .to_numpy(dtype=np.float64)
+                )
+                clipped = np.clip(vals, 0.0, 1.0)
+                rgba = cont_cmap(clipped)
+                if mode == OVERLAY_TOPIC_PROB:
+                    t_idx = max(0, self.combo_overlay_topic.currentIndex())
+                    layer_name = f"Topic {t_idx} Centroids - {sname}" if multi else cont_title
+                else:
+                    layer_name = (
+                        f"Transition Entropy Centroids - {sname}" if multi else cont_title
+                    )
+                lyr = viewer.add_points(
+                    coords_yx,
+                    face_color=rgba,
+                    size=8.0,
+                    name=layer_name,
+                    scale=(eff_scale, eff_scale),
+                    translate=tr,
+                )
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=reg_sample,
+                    tab_key="neighborhoods",
+                    base_name=cont_title,
+                    legend_color=cont_hex,
+                    layer_type="points",
+                    extra_metadata={
+                        "iris_neighborhood_overlay": True,
+                        "iris_neighborhood_points": True,
+                        "layer_type": "centroids",
+                        "overlay_mode": mode,
+                        "scalar_values": clipped.tolist(),
+                        "vmin": 0.0,
+                        "vmax": 1.0,
+                        "cmap_name": cont_cmap_name,
+                    },
+                )
+                self._register_overlay_layer(lyr, reg_sample, cont_title)
+                self._bind_cn_layer_property_sync(lyr)
+                created.append(lyr)
+
+        if created:
+            if mode == OVERLAY_DISCRETE:
+                self._register_cn_legend_rows(created)
+            elif legend_w is not None and hasattr(legend_w, "add_cn_row"):
+                legend_w.add_cn_row(
+                    created[0],
+                    cont_title,
+                    cont_hex,
+                    layer_type="points",
+                    layers=created,
+                )
+                for row in getattr(legend_w, "cn_rows", []):
+                    if getattr(row, "name", "") == cont_title and not getattr(
+                        row, "_iris_cont_wired", False
+                    ):
+                        row.visibilityChanged.connect(
+                            lambda _n, _v: self._refresh_canvas_legend_if_present()
+                        )
+                        row._iris_cont_wired = True
+                if hasattr(legend_w, "cn_group"):
+                    legend_w.cn_group.show()
         return created
 
     def _render_voronoi_neighborhood_overlays(
@@ -2442,33 +3360,35 @@ class CellularNeighborhoodsWidget(QWidget):
         canvas_ctx: Any,
     ) -> List[Any]:
         """Compute clipped Voronoi cells and paint CN or Spatial-LDA colors onto Napari."""
-        if sample_col is not None and sample_col in df.columns:
+        has_sample_col = bool(sample_col is not None and sample_col in df.columns)
+        if has_sample_col and sample_col is not None:
             target_exact = set(voronoi_samples)
             target_norm = {
                 normalize_sample_key(s) for s in voronoi_samples if normalize_sample_key(s)
             }
-            s_series = df[sample_col].astype(str).str.strip()
+            s_series = df[sample_col].fillna("").astype(str).str.strip()
             mask = s_series.isin(target_exact) | s_series.map(normalize_sample_key).isin(target_norm)
-            vor_df = df.loc[mask].reset_index(drop=True) if mask.any() else df.reset_index(drop=True)
-        else:
+            vor_df = df.loc[mask].reset_index(drop=True)
+        elif len(voronoi_samples) <= 1:
             vor_df = df.reset_index(drop=True)
+        else:
+            vor_df = df.iloc[0:0]
 
         if vor_df.empty:
             return []
 
         s_col = sample_col if (sample_col is not None and sample_col in vor_df.columns) else COL_SAMPLE
+        eff_scale = float(canvas_ctx.scale_val)
         radius_px = self._get_voronoi_radius_px()
         vor_radius_arg = (
-            radius_px * float(canvas_ctx.scale_val)
-            if canvas_ctx.calibrated
-            else radius_px
+            radius_px * eff_scale if canvas_ctx.calibrated else radius_px
         )
         vor = compute_clipped_voronoi_cells(
             vor_df,
             sample_col=s_col,
             x_col=COL_X,
             y_col=COL_Y,
-            pixel_size_um=float(canvas_ctx.scale_val),
+            pixel_size_um=eff_scale,
             calibrated=bool(canvas_ctx.calibrated),
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
@@ -2487,7 +3407,12 @@ class CellularNeighborhoodsWidget(QWidget):
             if not valid_idx:
                 continue
             polys = [vor.polygons_yx[i] for i in valid_idx]
-            trans = canvas_ctx.translation_for(s_name)
+            reg_sample = (
+                s_name
+                if has_sample_col
+                else (voronoi_samples[0] if len(voronoi_samples) == 1 else None)
+            )
+            trans = canvas_ctx.translation_for(reg_sample or s_name)
 
             if mode == OVERLAY_DISCRETE:
                 cn_all = (
@@ -2507,16 +3432,16 @@ class CellularNeighborhoodsWidget(QWidget):
                     edge_width=0.5,
                     opacity=0.78,
                     name=layer_name,
-                    scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                    scale=(eff_scale, eff_scale),
                     translate=trans,
                 )
                 register_spatial_overlay_layer(
                     self.ctx,
                     lyr,
-                    sample_name=s_name,
+                    sample_name=reg_sample,
                     tab_key="neighborhoods",
                     base_name=base_name,
-                    legend_color=next(iter(niche_colors.values()), "#E64B35"),
+                    legend_color=next(iter(niche_colors.values()), None),
                     layer_type="shapes",
                     extra_metadata={
                         "iris_neighborhood_overlay": True,
@@ -2526,6 +3451,8 @@ class CellularNeighborhoodsWidget(QWidget):
                         "niche_colors": dict(niche_colors),
                     },
                 )
+                self._register_overlay_layer(lyr, reg_sample, base_name)
+                self._bind_cn_layer_property_sync(lyr)
                 created.append(lyr)
             else:
                 if mode == OVERLAY_TOPIC_PROB:
@@ -2534,7 +3461,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     if col_name not in vor_df.columns:
                         continue
                     cmap_name = "viridis"
-                    base_name = f"Topic {t_idx} Probability"
+                    base_name = f"Topic {t_idx} Probability [0-1]"
                     layer_name = f"Topic {t_idx} Voronoi - {s_name}" if multi else base_name
                     leg_hex = self._continuous_legend_hex(mode, t_idx)
                 else:
@@ -2542,7 +3469,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     if col_name not in vor_df.columns:
                         continue
                     cmap_name = "magma"
-                    base_name = "Transition Zone Entropy"
+                    base_name = "Transition Zone Entropy [0-1]"
                     layer_name = (
                         f"Transition Entropy Voronoi - {s_name}" if multi else base_name
                     )
@@ -2569,13 +3496,13 @@ class CellularNeighborhoodsWidget(QWidget):
                     edge_width=0.5,
                     opacity=0.78,
                     name=layer_name,
-                    scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                    scale=(eff_scale, eff_scale),
                     translate=trans,
                 )
                 register_spatial_overlay_layer(
                     self.ctx,
                     lyr,
-                    sample_name=s_name,
+                    sample_name=reg_sample,
                     tab_key="neighborhoods",
                     base_name=base_name,
                     legend_color=leg_hex,
@@ -2584,8 +3511,14 @@ class CellularNeighborhoodsWidget(QWidget):
                         "iris_neighborhood_overlay": True,
                         "iris_neighborhood_voronoi": True,
                         "overlay_mode": mode,
+                        "scalar_values": scores_valid.tolist(),
+                        "vmin": 0.0,
+                        "vmax": 1.0,
+                        "cmap_name": cmap_name,
                     },
                 )
+                self._register_overlay_layer(lyr, reg_sample, base_name)
+                self._bind_cn_layer_property_sync(lyr)
                 created.append(lyr)
 
         return created
@@ -2641,8 +3574,12 @@ class CellularNeighborhoodsWidget(QWidget):
 
 __all__ = [
     "CN_PALETTE",
+    "COORD_METHOD_CHOICES",
+    "COORD_METHOD_CLASSICAL",
+    "COORD_METHOD_COZI",
     "CellularNeighborhoodStudioDialog",
     "CellularNeighborhoodsWidget",
+    "METHOD_COZI_NEP",
     "METHOD_MOVING_WINDOW",
     "METHOD_SPATIAL_LDA",
     "OVERLAY_DISCRETE",

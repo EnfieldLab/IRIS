@@ -1,17 +1,142 @@
 """Abstract base class and mask reconciliation for cell segmentation backends.
 
-- Defines uniform backend contract implemented by Cellpose, StarDist, CellSAM, and InstanSeg
+- Configures cross-platform OpenMP, TensorFlow/Keras, and model cache env defaults
+- Resolves compute devices safely and defines the uniform backend contract
 - Reconciles 1-to-1 nuclear/cytoplasm IDs and watershed/distance expansion
 """
 from __future__ import annotations
 
+import os
+import sys
+
+if sys.platform in ("darwin", "win32"):
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
 import importlib.util
 import json
-import sys
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
+
+
+def configure_segmentation_env() -> Dict[str, str]:
+    """Configure OpenMP, TensorFlow/Keras, and model cache environment defaults.
+
+    - Respects ``IRIS_DATA_DIR``, Windows ``LOCALAPPDATA``, or ``~/.cache/iris``
+    - Preserves ``KERAS_HOME`` unless ``IRIS_DATA_DIR`` is explicitly set
+    """
+    if sys.platform in ("darwin", "win32"):
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+    iris_data_dir = os.environ.get("IRIS_DATA_DIR", "").strip()
+    if iris_data_dir:
+        user_cache_dir = Path(iris_data_dir).expanduser()
+        has_iris_data_dir = True
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        user_cache_dir = Path(os.environ["LOCALAPPDATA"]) / "iris"
+        has_iris_data_dir = False
+    else:
+        user_cache_dir = Path.home() / ".cache" / "iris"
+        has_iris_data_dir = False
+
+    pkg_bio_dir = Path(__file__).resolve().parents[2] / "data" / "bioimageio"
+    bio_dir = pkg_bio_dir if pkg_bio_dir.exists() else (user_cache_dir / "bioimageio")
+
+    resolved: Dict[str, str] = {}
+    for env_key, default_dir in (
+        ("CELLPOSE_LOCAL_MODELS_PATH", user_cache_dir / "cellpose"),
+        ("INSTANSEG_MODEL_PATH", user_cache_dir / "instanseg_models"),
+        ("INSTANSEG_BIOIMAGEIO_PATH", bio_dir),
+        ("TORCH_HOME", user_cache_dir / "torch"),
+        ("HF_HOME", user_cache_dir / "huggingface"),
+    ):
+        if env_key not in os.environ or not os.environ[env_key].strip():
+            try:
+                default_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            os.environ[env_key] = str(default_dir)
+        resolved[env_key] = os.environ[env_key]
+
+    if has_iris_data_dir and (
+        "KERAS_HOME" not in os.environ or not os.environ["KERAS_HOME"].strip()
+    ):
+        keras_dir = user_cache_dir / "keras"
+        try:
+            keras_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        os.environ["KERAS_HOME"] = str(keras_dir)
+    if os.environ.get("KERAS_HOME", "").strip():
+        resolved["KERAS_HOME"] = os.environ["KERAS_HOME"]
+
+    return resolved
+
+
+def resolve_segmentation_device(preferred: Optional[str] = None) -> str:
+    """Resolve preferred or ``IRIS_COMPUTE_DEVICE`` compute device safely.
+
+    - Supports ``'auto'``, ``'cuda'``, ``'mps'``, and ``'cpu'`` with CPU fallback
+    - Handles uninstalled, ``None``-masked, or minimal mocked ``torch`` modules
+    """
+    raw = (
+        str(
+            preferred
+            if preferred is not None
+            else os.environ.get("IRIS_COMPUTE_DEVICE", "auto") or "auto"
+        )
+        .strip()
+        .lower()
+    )
+    if "cpu" in raw:
+        norm = "cpu"
+    elif "cuda" in raw:
+        norm = "cuda"
+    elif "mps" in raw:
+        norm = "mps"
+    else:
+        norm = "auto"
+
+    if norm == "cpu":
+        return "cpu"
+
+    if "torch" in sys.modules and sys.modules["torch"] is None:
+        return "cpu"
+    try:
+        import torch
+    except Exception:
+        return "cpu"
+
+    if torch is None:
+        return "cpu"
+
+    cuda_mod = getattr(torch, "cuda", None)
+    cuda_fn = getattr(cuda_mod, "is_available", None) if cuda_mod is not None else None
+    try:
+        cuda_ok = bool(cuda_mod is not None and callable(cuda_fn) and cuda_fn())
+    except Exception:
+        cuda_ok = False
+
+    mps_mod = getattr(getattr(torch, "backends", None), "mps", None)
+    mps_fn = getattr(mps_mod, "is_available", None) if mps_mod is not None else None
+    try:
+        mps_ok = bool(mps_mod is not None and callable(mps_fn) and mps_fn())
+    except Exception:
+        mps_ok = False
+
+    if norm == "cuda":
+        return "cuda" if cuda_ok else "cpu"
+    if norm == "mps":
+        return "mps" if mps_ok else "cpu"
+    return "cuda" if cuda_ok else ("mps" if mps_ok else "cpu")
 
 
 def has_modules(*module_names: str) -> bool:
@@ -285,7 +410,12 @@ class SegmentationBackend(ABC):
         if mode_norm != "watershed" or membrane_image is None:
             return expanded
 
-        mem = np.asarray(membrane_image, dtype=np.float32)
+        mem = np.nan_to_num(
+            np.asarray(membrane_image, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
         if mem.shape != nuc.shape:
             return expanded
 
@@ -293,7 +423,11 @@ class SegmentationBackend(ABC):
         from skimage.segmentation import watershed
 
         smoothed = gaussian_filter(mem, sigma=1.0)
-        elevation = float(smoothed.max()) - smoothed
+        s_max = float(np.max(smoothed))
+        s_min = float(np.min(smoothed))
+        if (not np.isfinite(s_max)) or (not np.isfinite(s_min)) or s_max <= s_min:
+            return expanded
+        elevation = s_max - smoothed
         ws = watershed(elevation, markers=nuc, mask=(expanded > 0))
         out_dtype = nuc.dtype if np.issubdtype(nuc.dtype, np.integer) else np.uint32
         return ws.astype(out_dtype, copy=False)

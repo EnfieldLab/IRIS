@@ -317,7 +317,18 @@ def apply_pan_negative_auto_unassign(
         restore_mask = rev_s == "auto_unassigned"
         if restore_mask.any():
             out.loc[restore_mask, "review_status"] = "pending"
-            if "ensemble_label" in out.columns:
+            if "candidate_label" in out.columns:
+                cand_s = out.loc[restore_mask, "candidate_label"]
+                fallback_s = (
+                    out.loc[restore_mask, "ensemble_label"]
+                    if "ensemble_label" in out.columns
+                    else pd.Series("Unassigned", index=cand_s.index)
+                )
+                valid_cand = cand_s.notna() & (cand_s.astype(str).str.strip() != "")
+                out.loc[restore_mask, "final_phenotype"] = (
+                    cand_s.where(valid_cand, fallback_s).fillna("Unassigned").astype(str)
+                )
+            elif "ensemble_label" in out.columns:
                 out.loc[restore_mask, "final_phenotype"] = (
                     out.loc[restore_mask, "ensemble_label"].fillna("Unassigned").astype(str)
                 )
@@ -1654,6 +1665,83 @@ def build_hitl_micro_clusters(
 build_hitl_expression_clusters = build_hitl_micro_clusters
 
 
+def normalize_al_pair_counts(raw_pair_counts: Optional[Mapping[Any, Any]]) -> Dict[frozenset, float]:
+    """Normalize serialized AL confusion pair keys (``'A || B'``) back into ``frozenset`` keys."""
+    if not raw_pair_counts:
+        return {}
+    normalized: Dict[frozenset, float] = {}
+    for raw_key, raw_val in raw_pair_counts.items():
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(raw_key, frozenset):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, (set, tuple, list)):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, str):
+            parts = [p.strip() for p in raw_key.split("||") if p.strip()]
+            pair_key = frozenset(parts)
+        else:
+            continue
+        if len(pair_key) >= 1:
+            normalized[pair_key] = normalized.get(pair_key, 0.0) + val
+    return normalized
+
+
+def restore_al_support_from_adata(adata: Optional[Any]) -> Dict[str, Any]:
+    """Restore ``al_support`` dictionary with ``frozenset`` keys from an AnnData ``.h5ad`` cohort."""
+    raw_uns = getattr(adata, "uns", None)
+    al_raw = raw_uns.get("active_learning", {}) if isinstance(raw_uns, Mapping) else {}
+    if not isinstance(al_raw, Mapping):
+        al_raw = {}
+
+    pair_counts = normalize_al_pair_counts(al_raw.get("pair_counts"))
+    dim_counts_raw = al_raw.get("dim_class_counts") or {}
+    dim_class_counts: Dict[str, int] = {}
+    if isinstance(dim_counts_raw, Mapping):
+        for k, v in dim_counts_raw.items():
+            try:
+                dim_class_counts[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+
+    verified_human_map: Dict[int, str] = {}
+    verified_unassigned_ids: Set[int] = set()
+    obs_df = getattr(adata, "obs", None)
+    if isinstance(obs_df, pd.DataFrame) and "review_status" in obs_df.columns:
+        cids = (
+            obs_df["cell_id"].to_numpy()
+            if "cell_id" in obs_df.columns
+            else obs_df.index.to_numpy()
+        )
+        rev_s = obs_df["review_status"].fillna("").astype(str).str.strip().str.lower()
+        human_col = obs_df["human_label"] if "human_label" in obs_df.columns else None
+        for idx_pos, status_val in enumerate(rev_s):
+            if status_val != "reviewed":
+                continue
+            try:
+                cid = int(cids[idx_pos])
+            except (TypeError, ValueError):
+                continue
+            if human_col is not None:
+                h_raw = human_col.iloc[idx_pos]
+                if pd.notna(h_raw):
+                    hlabel = str(h_raw).strip()
+                    if hlabel == "Unassigned":
+                        verified_unassigned_ids.add(cid)
+                        verified_human_map.pop(cid, None)
+                    elif hlabel:
+                        verified_human_map[cid] = hlabel
+
+    return {
+        "pair_counts": pair_counts,
+        "dim_class_counts": dim_class_counts,
+        "verified_human_map": verified_human_map,
+        "verified_unassigned_ids": verified_unassigned_ids,
+    }
+
+
 def compute_al_graduation_support(
     reviewed_df: Optional[pd.DataFrame],
     full_eb_df: Optional[pd.DataFrame],
@@ -2580,6 +2668,8 @@ __all__ = [
     "format_cell_top2_badge",
     "initialize_review_table",
     "is_nuclear_counterstain_marker",
+    "normalize_al_pair_counts",
+    "restore_al_support_from_adata",
     "run_active_learning_round",
     "select_cluster_focus_markers",
     "split_active_learning_subtrain_cal",

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 import tifffile
+
+from iris_common.anndata_io import anndata_to_dataframe, is_anndata, write_spatial_anndata
 
 
 def export_segmentation_mask(
@@ -53,22 +55,54 @@ def export_segmentation_mask(
         tifffile.imwrite(str(filepath), output, compression="zlib")
 
 
+def export_anndata(
+    filepath: Path | str,
+    data: Any,
+    *,
+    sample_name: str = "",
+    **kwargs: Any,
+) -> Path:
+    """Export an ``AnnData`` or feature ``DataFrame`` to ``.h5ad``."""
+    out_path = Path(filepath)
+    if is_anndata(data):
+        if sample_name and "Image" not in data.obs.columns:
+            to_write = data.copy()
+            to_write.obs["Image"] = str(sample_name)
+        else:
+            to_write = data
+        return write_spatial_anndata(to_write, out_path, **kwargs)
+    if isinstance(data, pd.DataFrame):
+        out = data.copy()
+        if "Image" not in out.columns and sample_name:
+            out.insert(0, "Image", sample_name)
+        return write_spatial_anndata(out, out_path, **kwargs)
+    raise TypeError(f"Unsupported data type for AnnData export: {type(data).__name__}")
+
+
 def export_features_csv(
     filepath: Path,
-    df: pd.DataFrame,
+    df_or_adata: Any,
     sample_name: str = "",
 ) -> None:
     """
-    Export a feature DataFrame in multiple formats (CSV, Excel XLSX, Parquet, TSV, JSON).
+    Export a feature table or AnnData in multiple formats (CSV, Excel XLSX, Parquet, TSV, JSON, H5AD).
     Inserts an ``Image`` column with *sample_name* if not already present.
     """
     filepath = Path(filepath)
+    suffix = filepath.suffix.lower()
+    if suffix == ".h5ad":
+        export_anndata(filepath, df_or_adata, sample_name=sample_name)
+        return
+
     filepath.parent.mkdir(parents=True, exist_ok=True)
-    out = df.copy()
+    if is_anndata(df_or_adata):
+        out = anndata_to_dataframe(df_or_adata, include_markers=True)
+    else:
+        out = df_or_adata.copy()
+
     if "Image" not in out.columns and sample_name:
         out.insert(0, "Image", sample_name)
 
-    suffix = filepath.suffix.lower()
     if suffix == ".xlsx":
         try:
             out.to_excel(str(filepath), index=False)
@@ -157,11 +191,11 @@ def export_batch_summary(filepath: Path, batch_results: dict) -> None:
 
 def export_phenotyping_results(
     filepath: Path,
-    df: pd.DataFrame,
+    df_or_adata: Any,
     sample_name: str = "",
 ) -> None:
-    """Export phenotyping DataFrame (cell types, confidences, probabilities) to CSV/table."""
-    export_features_csv(filepath, df, sample_name)
+    """Export phenotyping DataFrame or AnnData (cell types, confidences, probabilities) to table or H5AD."""
+    export_features_csv(filepath, df_or_adata, sample_name)
 
 
 def export_neighborhood_composition_matrix(

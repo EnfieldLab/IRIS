@@ -189,6 +189,7 @@ class ImageControlWidget(QWidget):
     saveSessionTriggered = Signal()
     loadSessionTriggered = Signal()
     computeDeviceChanged = Signal(str)
+    coordinateUnitsChanged = Signal(str)
 
     def __init__(self, viewer=None, parent=None):
         super().__init__(parent)
@@ -329,6 +330,26 @@ class ImageControlWidget(QWidget):
         self.lbl_annotation.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_annotation.setWordWrap(True)
         layout.addWidget(self.lbl_annotation)
+
+        # Input coordinate units selector
+        row_units = QHBoxLayout()
+        row_units.setSpacing(8)
+        lbl_units = QLabel("Coord units:")
+        lbl_units.setFixedWidth(70)
+        row_units.addWidget(lbl_units)
+
+        self.combo_coord_units = QComboBox()
+        self.combo_coord_units.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.combo_coord_units.addItem("Auto (px / µm)", "auto")
+        self.combo_coord_units.addItem("Pixels (px)", "px")
+        self.combo_coord_units.addItem("Micrometers (µm)", "um")
+        self.combo_coord_units.setToolTip(
+            "Coordinate units expected for imported cell tables.\n"
+            "Auto detects µm headers (e.g. Centroid X µm) vs pixel coordinates."
+        )
+        self.combo_coord_units.currentIndexChanged.connect(self._on_coord_units_changed)
+        row_units.addWidget(self.combo_coord_units)
+        layout.addLayout(row_units)
 
         # Phenotype column selector
         row_col = QHBoxLayout()
@@ -1149,6 +1170,37 @@ class ImageControlWidget(QWidget):
         if not self._scale_calibrated:
             self.activate_um_calibration()
 
+    def _on_coord_units_changed(self, _index: int = 0) -> None:
+        unit_val = str(self.combo_coord_units.currentData() or "auto")
+        self.coordinateUnitsChanged.emit(unit_val)
+
+    def get_coordinate_units(self) -> str:
+        """Return active annotation coordinate unit preference ('auto', 'px', or 'um')."""
+        return str(self.combo_coord_units.currentData() or "auto")
+
+    def set_coordinate_units(
+        self, units: Optional[str], *, emit: bool = False
+    ) -> str:
+        """Programmatically set the coordinate unit selector ('auto', 'px', or 'um')."""
+        from iris_viewer.core.state import normalize_coordinate_units
+
+        norm = normalize_coordinate_units(units)
+        idx = self.combo_coord_units.findData(norm)
+        if idx < 0:
+            idx = 0
+            norm = "auto"
+        self.combo_coord_units.blockSignals(True)
+        try:
+            self.combo_coord_units.setCurrentIndex(idx)
+        finally:
+            self.combo_coord_units.blockSignals(False)
+        comp = getattr(self, "comparison_widget", None)
+        if comp is not None and hasattr(comp, "set_coordinate_units"):
+            comp.set_coordinate_units(norm, emit=False)
+        if emit:
+            self.coordinateUnitsChanged.emit(norm)
+        return norm
+
     def set_scale_calibration(
         self,
         scale_factor: float,
@@ -1157,16 +1209,20 @@ class ImageControlWidget(QWidget):
         emit: bool = False,
     ) -> None:
         """Programmatically set scale factor and calibration mode."""
-        try:
-            val = float(scale_factor)
-        except (TypeError, ValueError):
+        is_cal = bool(calibrated)
+        if not is_cal:
             val = 1.0
-        if not math.isfinite(val) or val <= 0.0:
-            val = 1.0
+        else:
+            try:
+                val = float(scale_factor)
+            except (TypeError, ValueError):
+                val = 1.0
+            if not math.isfinite(val) or val <= 0.0:
+                val = 1.0
 
         self._suppress_scale_editing_finished = True
         try:
-            self._scale_calibrated = bool(calibrated)
+            self._scale_calibrated = is_cal
             self.spin_scale.blockSignals(True)
             try:
                 self.spin_scale.setValue(val)

@@ -2107,12 +2107,8 @@ def train_stage2_models(
                 oof_metrics.setdefault(k, v)
             per_class_reports[mname] = cal_rep
 
-        unk_lin = oof_metrics.get("oof_unknown_lineage_concordance")
-        if unk_lin is not None and not np.isnan(unk_lin):
-            quality = float(unk_lin)
-        else:
-            seed_ba = oof_metrics.get("balanced_accuracy")
-            quality = float(seed_ba) if (seed_ba is not None and not np.isnan(seed_ba)) else cal_ba
+        seed_ba = oof_metrics.get("balanced_accuracy")
+        quality = float(seed_ba) if (seed_ba is not None and not np.isnan(seed_ba)) else cal_ba
         if np.isnan(quality) or quality <= 0.0:
             quality = 1.0
 
@@ -2289,10 +2285,18 @@ def load_model_bundle(
 
             unk_lin = bp.get("oof_unknown_lineage_concordance")
             saved_q = bp.get("model_quality")
-            if unk_lin is not None and not np.isnan(unk_lin):
-                quality = float(unk_lin)
-            elif saved_q is not None and not np.isnan(saved_q):
+            seed_ba = bp.get("balanced_accuracy")
+            cal_ba_saved = bp.get("cal_ba")
+            if saved_q is not None and not np.isnan(saved_q) and float(saved_q) > 0.0:
                 quality = float(saved_q)
+            elif seed_ba is not None and not np.isnan(seed_ba) and float(seed_ba) > 0.0:
+                quality = float(seed_ba)
+            elif (
+                cal_ba_saved is not None
+                and not np.isnan(cal_ba_saved)
+                and float(cal_ba_saved) > 0.0
+            ):
+                quality = float(cal_ba_saved)
             else:
                 quality = 1.0
             model_qualities[mname] = quality

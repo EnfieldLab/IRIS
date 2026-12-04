@@ -140,19 +140,20 @@ def _compute_centroids(mask: np.ndarray) -> Dict[int, Tuple[float, float]]:
     """Compute vectorized (cy, cx) centroids for all positive cell labels in *mask*."""
     if mask.size == 0:
         return {}
-    max_lbl = int(mask.max())
-    if max_lbl <= 0:
+    pos = mask > 0
+    if not np.any(pos):
         return {}
-    y_nz, x_nz = np.nonzero(mask > 0)
-    lbl_nz = mask[y_nz, x_nz]
-    counts = np.bincount(lbl_nz, minlength=max_lbl + 1)
-    sum_y = np.bincount(lbl_nz, weights=y_nz.astype(np.float64), minlength=max_lbl + 1)
-    sum_x = np.bincount(lbl_nz, weights=x_nz.astype(np.float64), minlength=max_lbl + 1)
+    y_nz, x_nz = np.nonzero(pos)
+    lbl_nz = np.asarray(mask[y_nz, x_nz], dtype=np.int64)
+    uniq_ids, inv = np.unique(lbl_nz, return_inverse=True)
+    counts = np.bincount(inv, minlength=len(uniq_ids))
+    sum_y = np.bincount(inv, weights=y_nz.astype(np.float64), minlength=len(uniq_ids))
+    sum_x = np.bincount(inv, weights=x_nz.astype(np.float64), minlength=len(uniq_ids))
 
     centroids: Dict[int, Tuple[float, float]] = {}
-    for cid in np.flatnonzero(counts[1:] > 0) + 1:
-        c = int(cid)
-        centroids[c] = (float(sum_y[c] / counts[c]), float(sum_x[c] / counts[c]))
+    for k, cid in enumerate(uniq_ids):
+        if counts[k] > 0:
+            centroids[int(cid)] = (float(sum_y[k] / counts[k]), float(sum_x[k] / counts[k]))
     return centroids
 
 
@@ -317,11 +318,17 @@ def _collect_item_roi_context(
             if m_cyto_raw is not None and np.asarray(m_cyto_raw).shape[:2] == (h, w)
             else None
         )
+        m_main_nz = m_main[m_main > 0]
+        if m_main_nz.size > 0:
+            u_ids, u_cnts = np.unique(m_main_nz, return_counts=True)
+            m_area_map = {int(cid): int(cnt) for cid, cnt in zip(u_ids.tolist(), u_cnts.tolist())}
+        else:
+            m_area_map = {}
         method_cache[m_name] = (
             m_main,
             m_cyto,
             _compute_centroids(m_main),
-            np.bincount(m_main.ravel()),
+            m_area_map,
         )
 
     for item in items:
@@ -362,14 +369,14 @@ def _collect_item_roi_context(
                 pos_vals = overlap_vals[overlap_vals > 0]
                 if pos_vals.size == 0:
                     continue
-                counts = np.bincount(pos_vals)
+                uniq_pos, pos_counts = np.unique(pos_vals, return_counts=True)
                 comp_ids: List[int] = []
-                for cid in np.flatnonzero(counts > 0):
+                for cid, ov_cnt in zip(uniq_pos.tolist(), pos_counts.tolist()):
                     cid_int = int(cid)
                     cy, cx = m_centroids.get(cid_int, (-1.0, -1.0))
-                    area = float(m_areas[cid_int]) if cid_int < m_areas.size else 0.0
+                    area = float(m_areas.get(cid_int, 0.0))
                     if _centroid_in_roi(cy, cx, item_mask) or (
-                        area > 0.0 and float(counts[cid_int]) >= 0.25 * area
+                        area > 0.0 and float(ov_cnt) >= 0.25 * area
                     ):
                         comp_ids.append(cid_int)
                 if comp_ids:
@@ -425,16 +432,28 @@ def _retain_non_replaced_cells(
 
     keep_cur_ids = sorted(cid for cid in cur_centroids if cid not in remove_cur_ids)
     max_cur_id = int(cur_nuc.max()) if cur_nuc.size > 0 else 0
+    if cur_cyto is not None and cur_cyto.size > 0:
+        max_cur_id = max(max_cur_id, int(cur_cyto.max()))
     if keep_cur_ids and max_cur_id > 0:
-        keep_lut = np.zeros(max_cur_id + 1, dtype=bool)
-        keep_lut[keep_cur_ids] = True
-        retained_nuc = np.where(keep_lut[cur_nuc], cur_nuc, 0).astype(np.uint32)
-        if cur_cyto is not None:
-            retained_cyto: Optional[np.ndarray] = np.where(
-                keep_lut[cur_cyto], cur_cyto, 0
-            ).astype(np.uint32)
+        if max_cur_id <= 1_000_000:
+            keep_lut = np.zeros(max_cur_id + 1, dtype=bool)
+            keep_lut[keep_cur_ids] = True
+            retained_nuc = np.where(keep_lut[cur_nuc], cur_nuc, 0).astype(np.uint32)
+            if cur_cyto is not None:
+                retained_cyto: Optional[np.ndarray] = np.where(
+                    keep_lut[cur_cyto], cur_cyto, 0
+                ).astype(np.uint32)
+            else:
+                retained_cyto = None
         else:
-            retained_cyto = None
+            keep_arr = np.asarray(keep_cur_ids, dtype=np.int64)
+            retained_nuc = np.where(np.isin(cur_nuc, keep_arr), cur_nuc, 0).astype(np.uint32)
+            if cur_cyto is not None:
+                retained_cyto = np.where(np.isin(cur_cyto, keep_arr), cur_cyto, 0).astype(
+                    np.uint32
+                )
+            else:
+                retained_cyto = None
     else:
         retained_nuc = np.zeros((h, w), dtype=np.uint32)
         retained_cyto = np.zeros((h, w), dtype=np.uint32) if cur_cyto is not None else None

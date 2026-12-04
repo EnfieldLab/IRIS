@@ -2,8 +2,9 @@
 
 - ``density``: polygonal ROI/hole geometry, concave hull estimation, tissue masking, and calibrated cell density
 - ``proportion``: total, parent-lineage, and ROI-compartment proportions, CLR transform, and Shannon/Simpson diversity
-- ``graph`` & ``interactions``: sample-isolated spatial graphs and SpMM pairwise permutation tests
-- ``neighborhoods``: Moving-Window cellular neighborhoods and Jacobi-CG/ADMM Spatial-LDA topic modeling
+- ``graph`` & ``interactions``: sample-isolated spatial graphs, SpMM classical/COZI interactions, NND, and co-occurrence
+- ``neighborhoods``: Moving-Window/COZI cellular neighborhoods and Jacobi-CG/ADMM Spatial-LDA topic modeling
+- ``batch_export``: headless spatial batch processing and report/figure export engine
 - ``widgets``: lazy-loaded Qt dock panels and Figure Studio dialogs
 """
 from __future__ import annotations
@@ -11,6 +12,12 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from .batch_export import (
+    EXPORT_MODES,
+    SpatialBatchExportConfig,
+    SpatialBatchExportResult,
+    run_spatial_batch_export,
+)
 from .density import (
     DensityResult,
     ROISpec,
@@ -38,13 +45,22 @@ from .graph import (
     normalize_graph_mode,
 )
 from .interactions import (
+    COHORT_STATS_COLUMNS,
+    PAIRWISE_COLUMNS,
     InteractionResult,
+    NearestNeighborDistanceResult,
+    compute_nearest_neighbor_distances,
+    compute_spatial_co_occurrence,
+    run_cozi_interactions,
     run_pairwise_interactions,
 )
 from .neighborhoods import (
     MovingWindowCNResult,
     SpatialLDAResult,
     compute_cn_cohort_stats,
+    compute_cn_replicates_df,
+    compute_inter_cn_coordination,
+    run_cozi_neighborhood_cn,
     run_moving_window_cn,
     run_spatial_lda,
 )
@@ -117,7 +133,7 @@ __all__ = [
     "compute_sample_diversity",
     "compute_local_shannon_diversity",
     "compute_cell_proportions",
-    # Spatial graphs, Voronoi tessellation & pairwise interactions
+    # Spatial graphs, Voronoi tessellation & pairwise/COZI interactions
     "SpatialGraphResult",
     "VoronoiTessellationResult",
     "ConcentricLayerResult",
@@ -127,14 +143,28 @@ __all__ = [
     "extract_graph_edge_segments_yx",
     "extract_pair_edges_yx",
     "normalize_graph_mode",
+    "PAIRWISE_COLUMNS",
+    "COHORT_STATS_COLUMNS",
     "InteractionResult",
+    "NearestNeighborDistanceResult",
     "run_pairwise_interactions",
+    "run_cozi_interactions",
+    "compute_nearest_neighbor_distances",
+    "compute_spatial_co_occurrence",
     # Cellular neighborhoods & Spatial-LDA
     "SpatialLDAResult",
     "MovingWindowCNResult",
     "run_spatial_lda",
     "run_moving_window_cn",
+    "run_cozi_neighborhood_cn",
+    "compute_cn_replicates_df",
     "compute_cn_cohort_stats",
+    "compute_inter_cn_coordination",
+    # Headless batch export
+    "EXPORT_MODES",
+    "SpatialBatchExportConfig",
+    "SpatialBatchExportResult",
+    "run_spatial_batch_export",
     # Lazy Qt widgets & studio dialogs
     "IrisAnalyzerPanelWidget",
     "CellDensityWidget",

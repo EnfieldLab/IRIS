@@ -27,7 +27,12 @@ from sklearn.ensemble import (
     HistGradientBoostingClassifier,
     RandomForestClassifier,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import (
+    GroupKFold,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+    cross_val_score,
+)
 
 from iris_common.logging import iris_log, log_warn
 
@@ -617,6 +622,8 @@ def _build_estimator(
     classifier_type: str,
     random_state: int,
     min_class_count: int,
+    *,
+    enable_oob: bool = True,
 ) -> Any:
     """Instantiate the requested scikit-learn pixel classifier."""
     if classifier_type == "Random Forest":
@@ -625,7 +632,7 @@ def _build_estimator(
             max_depth=14,
             min_samples_leaf=3,
             class_weight="balanced_subsample",
-            oob_score=True,
+            oob_score=enable_oob,
             n_jobs=-1,
             random_state=random_state,
         )
@@ -636,7 +643,7 @@ def _build_estimator(
             min_samples_leaf=3,
             class_weight="balanced_subsample",
             bootstrap=True,
-            oob_score=True,
+            oob_score=enable_oob,
             n_jobs=-1,
             random_state=random_state,
         )
@@ -661,19 +668,57 @@ def _score_fitted_classifier(
     X_train: np.ndarray,
     y_train: np.ndarray,
     random_state: int,
+    groups_train: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[float], str]:
-    """Compute OOB accuracy (RF/ET) or 3-fold stratified CV score (HGB)."""
+    """Compute polygon-grouped CV accuracy when possible, else OOB or stratified CV."""
+    uniq_classes, counts = np.unique(y_train, return_counts=True)
+    min_count = int(counts.min()) if counts.size > 0 else 0
+
+    if groups_train is not None and len(groups_train) == len(y_train) and uniq_classes.size >= 2:
+        min_polys_per_class = min(
+            int(np.unique(groups_train[y_train == cls]).size) for cls in uniq_classes
+        )
+        if min_polys_per_class >= 2:
+            n_splits = min(3, min_polys_per_class)
+            cv_splits: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None
+            try:
+                sgkf = StratifiedGroupKFold(
+                    n_splits=n_splits, shuffle=True, random_state=random_state
+                )
+                candidate = list(sgkf.split(X_train, y_train, groups_train))
+                if len(candidate) >= 2 and all(
+                    np.unique(y_train[tr]).size == uniq_classes.size for tr, _ in candidate
+                ):
+                    cv_splits = candidate
+            except Exception:
+                cv_splits = None
+
+            if cv_splits is None:
+                gkf = GroupKFold(n_splits=n_splits)
+                candidate = list(gkf.split(X_train, y_train, groups_train))
+                if len(candidate) >= 2 and all(
+                    np.unique(y_train[tr]).size == uniq_classes.size for tr, _ in candidate
+                ):
+                    cv_splits = candidate
+
+            if cv_splits is not None:
+                cv_est = _build_estimator(
+                    classifier_type, random_state, min_count, enable_oob=False
+                )
+                scores = cross_val_score(
+                    cv_est, X_train, y_train, cv=cv_splits, scoring="accuracy"
+                )
+                return float(np.mean(scores)), f"{len(cv_splits)}-Fold Grouped CV Accuracy"
+
     if classifier_type in ("Random Forest", "Extra Trees"):
         oob = getattr(estimator, "oob_score_", None)
         if oob is not None and np.isfinite(oob):
             return float(oob), "OOB Accuracy"
 
-    _, counts = np.unique(y_train, return_counts=True)
-    min_count = int(counts.min()) if counts.size > 0 else 0
     if min_count >= 2:
         n_splits = min(3, min_count)
         cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-        cv_est = _build_estimator(classifier_type, random_state, min_count)
+        cv_est = _build_estimator(classifier_type, random_state, min_count, enable_oob=False)
         scores = cross_val_score(cv_est, X_train, y_train, cv=cv, scoring="accuracy")
         return float(np.mean(scores)), f"{n_splits}-Fold CV Accuracy"
 
@@ -727,6 +772,8 @@ def train_artifact_classifier(
 
     X_parts: List[np.ndarray] = []
     y_parts: List[np.ndarray] = []
+    g_parts: List[np.ndarray] = []
+    poly_counter = 0
     resolved_channels: Optional[List[int]] = None
     feature_names: Optional[List[str]] = None
 
@@ -744,21 +791,28 @@ def train_artifact_classifier(
             )
 
         label_grid = np.zeros(ds_hw, dtype=np.uint8)
+        poly_grid = np.zeros(ds_hw, dtype=np.int32)
         for cls_name, poly in sample_anns:
+            poly_counter += 1
             _rasterize_polygon_onto_grid(
                 label_grid, poly, spec_by_name[cls_name].class_id, scale_div=float(ds)
+            )
+            _rasterize_polygon_onto_grid(
+                poly_grid, poly, poly_counter, scale_div=float(ds)
             )
 
         fg_mask = label_grid > 0
         if np.any(fg_mask):
             X_parts.append(feats_hwf[fg_mask])
             y_parts.append(label_grid[fg_mask])
+            g_parts.append(poly_grid[fg_mask])
 
     if not X_parts:
         raise ValueError("No labeled pixels were produced after rasterizing annotations.")
 
     X_all = np.concatenate(X_parts, axis=0)
     y_all = np.concatenate(y_parts, axis=0)
+    g_all = np.concatenate(g_parts, axis=0)
 
     uniq_ids, raw_counts = np.unique(y_all, return_counts=True)
     if len(uniq_ids) < 2:
@@ -785,6 +839,7 @@ def train_artifact_classifier(
     chosen = rng.permutation(chosen)
     X_train = np.ascontiguousarray(X_all[chosen], dtype=np.float32)
     y_train = np.ascontiguousarray(y_all[chosen], dtype=np.uint8)
+    groups_train = np.ascontiguousarray(g_all[chosen], dtype=np.int32)
 
     _, train_counts = np.unique(y_train, return_counts=True)
     min_train_count = int(train_counts.min()) if train_counts.size > 0 else 1
@@ -792,7 +847,12 @@ def train_artifact_classifier(
     estimator = _build_estimator(classifier_type, random_state, min_train_count)
     estimator.fit(X_train, y_train)
     val_score, val_metric = _score_fitted_classifier(
-        estimator, classifier_type, X_train, y_train, random_state
+        estimator,
+        classifier_type,
+        X_train,
+        y_train,
+        random_state,
+        groups_train=groups_train,
     )
 
     assert resolved_channels is not None and feature_names is not None

@@ -128,18 +128,19 @@ class PhenotypingEnsemble:
             for t in agg:
                 agg[t] /= total_weight
 
+            total_prob = sum(max(0.0, float(v)) for v in agg.values())
+            if total_prob > 0.0:
+                for t in agg:
+                    agg[t] = max(0.0, float(agg[t])) / total_prob
+
             winner = max(agg, key=agg.get)
-            winning_prob = agg[winner]
+            winning_prob = min(1.0, max(0.0, float(agg[winner])))
 
             if winning_prob < self.min_probability_threshold:
                 winner = self.UNRESOLVED_LABEL
 
-            # Confidence = fraction of methods agreeing with winner
-            agreeing = sum(1 for mc in method_calls.values() if mc == winner)
-            conf = agreeing / len(method_calls) if method_calls else 0.0
-
             final_types[cell_id] = winner
-            confidences[cell_id] = float(conf)
+            confidences[cell_id] = float(winning_prob)
             per_method[cell_id] = method_calls
 
         return final_types, confidences, per_method

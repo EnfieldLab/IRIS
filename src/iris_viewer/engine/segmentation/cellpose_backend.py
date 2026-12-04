@@ -17,13 +17,56 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend, has_modules
+from .base import (
+    SegmentationBackend,
+    configure_segmentation_env,
+    has_modules,
+    resolve_segmentation_device,
+)
 
 warnings.filterwarnings("ignore", message=".*Sparse invariant checks.*")
 warnings.filterwarnings("ignore", message=".*channels argument is deprecated.*")
 warnings.filterwarnings("ignore", message=".*model_type argument is not used.*")
 
 _LEGACY_V3_MODELS = ("cyto3", "cyto2", "cyto", "nuclei")
+_NON_DEVICE_ERRORS = (
+    ImportError,
+    ModuleNotFoundError,
+    NameError,
+    FileNotFoundError,
+    ValueError,
+    TypeError,
+)
+
+
+def _is_cpdino_model(name: str) -> bool:
+    """Return True when *name* refers to a Cellpose DINOv3 model."""
+    return str(name or "").strip().lower().startswith("cpdino")
+
+
+def _select_v4_model(model_names: Any) -> str:
+    """Select the default Cellpose v4 model, filtering cpdino unless dinov3 is installed."""
+    if model_names is None:
+        return "cpsam_v2"
+    candidates = [str(m) for m in model_names]
+    if not has_modules("dinov3"):
+        candidates = [m for m in candidates if not _is_cpdino_model(m)]
+    if "cpsam_v2" in candidates:
+        return "cpsam_v2"
+    if "cpsam" in candidates:
+        return "cpsam"
+    if candidates:
+        return candidates[0]
+    return "cpsam_v2"
+
+
+def _maybe_raise_cpdino_error(exc: Exception, model_type: str) -> None:
+    """Raise a clear RuntimeError if *exc* stems from missing dinov3 on a cpdino model."""
+    if _is_cpdino_model(model_type) and "dinov3" in str(exc).lower():
+        raise RuntimeError(
+            f"Cellpose model '{model_type}' requires the optional 'dinov3' package. "
+            f"Select 'cpsam_v2' or install dinov3 (see README Segmentation Setup)."
+        ) from exc
 
 
 def _default_cellpose_model_type() -> str:
@@ -33,14 +76,7 @@ def _default_cellpose_model_type() -> str:
 
         sig = inspect.signature(models.CellposeModel.eval)
         if "channel_axis" in sig.parameters:
-            model_names = getattr(models, "MODEL_NAMES", None)
-            if model_names is None or "cpsam_v2" in model_names:
-                return "cpsam_v2"
-            if "cpsam" in model_names:
-                return "cpsam"
-            if len(model_names) > 0:
-                return str(model_names[0])
-            return "cpsam_v2"
+            return _select_v4_model(getattr(models, "MODEL_NAMES", None))
         return "cyto3"
     except Exception:
         return "cpsam_v2"
@@ -48,17 +84,21 @@ def _default_cellpose_model_type() -> str:
 
 def _resolve_torch_device(torch_mod: Any, req_device: str) -> tuple[Any, bool, str]:
     """Resolve requested compute device to an available PyTorch device tuple."""
-    if req_device == "mps":
+    norm_req = str(req_device or "").strip().lower()
+    if not norm_req or norm_req == "auto":
+        norm_req = resolve_segmentation_device("auto")
+    device_fn = getattr(torch_mod, "device", lambda name: name)
+    if norm_req == "mps":
         mps_mod = getattr(getattr(torch_mod, "backends", None), "mps", None)
         if mps_mod is None or mps_mod.is_available():
-            return torch_mod.device("mps"), True, "mps"
-        return torch_mod.device("cpu"), False, "cpu"
-    if req_device == "cuda":
+            return device_fn("mps"), True, "mps"
+        return device_fn("cpu"), False, "cpu"
+    if norm_req == "cuda":
         cuda_mod = getattr(torch_mod, "cuda", None)
         if cuda_mod is None or cuda_mod.is_available():
-            return torch_mod.device("cuda"), True, "cuda"
-        return torch_mod.device("cpu"), False, "cpu"
-    return torch_mod.device("cpu"), False, "cpu"
+            return device_fn("cuda"), True, "cuda"
+        return device_fn("cpu"), False, "cpu"
+    return device_fn("cpu"), False, "cpu"
 
 
 class CellposeBackend(SegmentationBackend):
@@ -123,15 +163,31 @@ class CellposeBackend(SegmentationBackend):
                 gpu=use_gpu, device=torch_device, pretrained_model=expanded_mt
             )
 
-        local_dirs = []
+        if _is_cpdino_model(raw_mt) and not has_modules("dinov3"):
+            raise RuntimeError(
+                f"Cellpose model '{raw_mt}' requires the optional 'dinov3' package. "
+                f"Select 'cpsam_v2' or install dinov3 (see README Segmentation Setup)."
+            )
+
+        raw_dirs = []
         model_dir = getattr(models_mod, "MODEL_DIR", None)
         if model_dir is not None:
-            local_dirs.append(Path(model_dir))
+            raw_dirs.append(Path(os.path.expanduser(str(model_dir))))
         env_dir = os.environ.get("CELLPOSE_LOCAL_MODELS_PATH") or getattr(
             models_mod, "CELLPOSE_LOCAL_MODELS_PATH", None
         )
         if env_dir:
-            local_dirs.append(Path(os.path.expanduser(str(env_dir))))
+            raw_dirs.append(Path(os.path.expanduser(str(env_dir))))
+        raw_dirs.append(Path.home() / ".cellpose" / "models")
+        raw_dirs.append(Path.home() / ".cache" / "iris" / "cellpose")
+
+        local_dirs = []
+        seen_dirs = set()
+        for d in raw_dirs:
+            key = str(d)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                local_dirs.append(d)
 
         local_weight_path: Optional[Path] = None
         for d in local_dirs:
@@ -143,19 +199,20 @@ class CellposeBackend(SegmentationBackend):
         pretrained_arg = raw_mt
         model_names = getattr(models_mod, "MODEL_NAMES", None)
         if is_v4:
-            if model_names is not None and raw_mt in model_names:
-                pretrained_arg = raw_mt
-            elif local_weight_path is not None:
+            model_dir_has_mt = (
+                model_dir is not None
+                and (Path(os.path.expanduser(str(model_dir))) / raw_mt).exists()
+            )
+            if local_weight_path is not None and (
+                model_names is None
+                or raw_mt not in model_names
+                or (model_dir is not None and not model_dir_has_mt)
+            ):
                 pretrained_arg = str(local_weight_path)
+            elif model_names is not None and raw_mt in model_names:
+                pretrained_arg = raw_mt
             elif raw_mt in _LEGACY_V3_MODELS:
-                if model_names is None or "cpsam_v2" in model_names:
-                    fallback_mt = "cpsam_v2"
-                elif "cpsam" in model_names:
-                    fallback_mt = "cpsam"
-                elif len(model_names) > 0:
-                    fallback_mt = str(model_names[0])
-                else:
-                    fallback_mt = "cpsam_v2"
+                fallback_mt = _select_v4_model(model_names)
                 log_warn(
                     "IRIS-Viewer",
                     "Segmentation",
@@ -164,12 +221,7 @@ class CellposeBackend(SegmentationBackend):
                 )
                 pretrained_arg = fallback_mt
             elif model_names is not None and len(model_names) > 0:
-                if "cpsam_v2" in model_names:
-                    fallback_mt = "cpsam_v2"
-                elif "cpsam" in model_names:
-                    fallback_mt = "cpsam"
-                else:
-                    fallback_mt = str(model_names[0])
+                fallback_mt = _select_v4_model(model_names)
                 log_warn(
                     "IRIS-Viewer",
                     "Segmentation",
@@ -200,6 +252,8 @@ class CellposeBackend(SegmentationBackend):
         - Supports v4/v3 APIs, local/custom weights, and MPS-to-CPU fallback
         - Runs dual nuclear + whole-cell passes when a membrane channel is set
         """
+        configure_segmentation_env()
+
         import torch
         from cellpose import models
 
@@ -212,17 +266,7 @@ class CellposeBackend(SegmentationBackend):
         sig = inspect.signature(models.CellposeModel.eval)
         is_v4 = "channel_axis" in sig.parameters
         model_names = getattr(models, "MODEL_NAMES", None)
-        if is_v4:
-            if model_names is None or "cpsam_v2" in model_names:
-                default_mt = "cpsam_v2"
-            elif "cpsam" in model_names:
-                default_mt = "cpsam"
-            elif len(model_names) > 0:
-                default_mt = str(model_names[0])
-            else:
-                default_mt = "cpsam_v2"
-        else:
-            default_mt = "cyto3"
+        default_mt = _select_v4_model(model_names) if is_v4 else "cyto3"
 
         model_type = str(kwargs.get("model_type") or default_mt).strip()
         flow_threshold = float(kwargs.get("flow_threshold", 0.4))
@@ -281,7 +325,11 @@ class CellposeBackend(SegmentationBackend):
                 self._cached_model_cyto = self._build_model(
                     models, torch_device, use_gpu, model_type, is_v4
                 )
+            except _NON_DEVICE_ERRORS as exc:
+                _maybe_raise_cpdino_error(exc, model_type)
+                raise
             except Exception as exc:
+                _maybe_raise_cpdino_error(exc, model_type)
                 if actual_device == "mps":
                     log_warn(
                         "IRIS-Viewer",
@@ -362,7 +410,11 @@ class CellposeBackend(SegmentationBackend):
             call_kw = _filter_eval_kw(self._cached_model_cyto, eval_kw)
             try:
                 res = self._cached_model_cyto.eval(eval_img, **call_kw)
+            except _NON_DEVICE_ERRORS as exc:
+                _maybe_raise_cpdino_error(exc, model_type)
+                raise
             except Exception as exc:
+                _maybe_raise_cpdino_error(exc, model_type)
                 if actual_device == "mps":
                     log_warn(
                         "IRIS-Viewer",

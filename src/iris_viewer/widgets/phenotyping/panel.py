@@ -3111,6 +3111,74 @@ class PhenotyperPanelWidget(QWidget):
                 return (float(t[-2]), float(t[-1]))
         return (0.0, 0.0)
 
+    def _resolve_sample_canvas_scale(
+        self, sample_name: Optional[str]
+    ) -> Tuple[float, float]:
+        """Resolve effective ``(sy, sx)`` scale matching active canvas layers."""
+        def _extract_layer_scale(lyr: Any) -> Optional[Tuple[float, float]]:
+            sc = getattr(lyr, "scale", None)
+            if isinstance(sc, (tuple, list, np.ndarray)) and len(sc) >= 2:
+                try:
+                    sy_v = float(sc[-2])
+                    sx_v = float(sc[-1])
+                    if np.isfinite(sy_v) and sy_v > 0.0 and np.isfinite(sx_v) and sx_v > 0.0:
+                        return (sy_v, sx_v)
+                except (TypeError, ValueError):
+                    pass
+            return None
+
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is not None:
+            smap = getattr(state, "sample_layers_map", None) or {}
+            target = sample_name or getattr(state, "current_sample_name", None)
+            layers = (
+                self._lookup_dict_by_sample(smap, str(target))
+                if target is not None and smap
+                else None
+            )
+            if not layers and len(smap) == 1:
+                layers = next(iter(smap.values()))
+            if layers:
+                if target is not None:
+                    bounds_name = f"Bounds - {target}"
+                    for lyr in layers:
+                        if getattr(lyr, "name", None) == bounds_name:
+                            res = _extract_layer_scale(lyr)
+                            if res is not None:
+                                return res
+                for lyr in layers:
+                    if getattr(lyr, "name", None) != "HITL Selected Cell":
+                        res = _extract_layer_scale(lyr)
+                        if res is not None:
+                            return res
+
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        if viewer is not None:
+            for lyr in getattr(viewer, "layers", []) or ():
+                if getattr(lyr, "name", None) == "HITL Selected Cell":
+                    continue
+                res = _extract_layer_scale(lyr)
+                if res is not None:
+                    return res
+
+        if state is not None:
+            is_cal = bool(getattr(state, "scale_calibrated", False))
+            if is_cal:
+                try:
+                    sf = float(getattr(state, "scale_factor", 1.0) or 1.0)
+                    if np.isfinite(sf) and sf > 0.0:
+                        return (sf, sf)
+                except (TypeError, ValueError):
+                    pass
+            return (1.0, 1.0)
+
+        scale_val = (
+            float(self._scale_factor)
+            if self._scale_calibrated and self._scale_factor > 0
+            else 1.0
+        )
+        return (scale_val, scale_val)
+
     def jump_to_cell_on_canvas(
         self,
         sample_name: Optional[str],
@@ -3209,15 +3277,11 @@ class PhenotyperPanelWidget(QWidget):
                 return False
 
         dy, dx = self._resolve_sample_canvas_translate(sample_name)
-        scale = (
-            float(self._scale_factor)
-            if self._scale_calibrated and self._scale_factor > 0
-            else 1.0
-        )
+        sy, sx = self._resolve_sample_canvas_scale(sample_name)
 
         camera = getattr(viewer, "camera", None)
         if camera is not None:
-            camera.center = (y_val * scale + dy, x_val * scale + dx)
+            camera.center = (y_val * sy + dy, x_val * sx + dx)
             cur_zoom = float(getattr(camera, "zoom", 1.0))
             camera.zoom = max(cur_zoom if np.isfinite(cur_zoom) else 1.0, 4.0)
 
@@ -3228,7 +3292,7 @@ class PhenotyperPanelWidget(QWidget):
             try:
                 lyr = layers[layer_name]
                 lyr.data = coords
-                lyr.scale = (scale, scale)
+                lyr.scale = (sy, sx)
                 lyr.translate = (dy, dx)
                 lyr.visible = True
             except Exception:
@@ -3242,7 +3306,7 @@ class PhenotyperPanelWidget(QWidget):
                     face_color="transparent",
                     border_color="#00E5FF",
                     symbol="ring",
-                    scale=(scale, scale),
+                    scale=(sy, sx),
                     translate=(dy, dx),
                 )
             except TypeError:
@@ -3254,7 +3318,7 @@ class PhenotyperPanelWidget(QWidget):
                         face_color="transparent",
                         edge_color="#00E5FF",
                         symbol="ring",
-                        scale=(scale, scale),
+                        scale=(sy, sx),
                         translate=(dy, dx),
                     )
                 except TypeError:

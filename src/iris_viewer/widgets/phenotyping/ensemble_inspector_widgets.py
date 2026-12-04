@@ -1335,6 +1335,9 @@ class PriorMarkerMatrixWidget(QWidget):
             self._on_row_header_double_clicked
         )
         root.addWidget(self.table_prior, 1)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
 
     @staticmethod
     def _apply_state_to_item(item: QTableWidgetItem, state_key: str) -> QTableWidgetItem:

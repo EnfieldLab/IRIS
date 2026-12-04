@@ -24,6 +24,79 @@ from iris_common.logging import iris_log, log_error
 from iris_viewer.engine.segmentation import get_available_backends
 from iris_viewer.engine.segmentation.base import reconcile_nuclear_and_cytoplasm_masks
 
+try:
+    from iris_viewer.engine.segmentation.base import (
+        resolve_segmentation_device as _BASE_RESOLVE_DEVICE,
+    )
+except (ImportError, AttributeError):
+    _BASE_RESOLVE_DEVICE = None
+
+resolve_segmentation_device = _BASE_RESOLVE_DEVICE
+
+
+def resolve_device_safe(preferred: Optional[str] = None) -> str:
+    """Resolve compute device via ``resolve_segmentation_device`` with safe fallback."""
+    if (
+        resolve_segmentation_device is not _BASE_RESOLVE_DEVICE
+        and callable(resolve_segmentation_device)
+    ):
+        return str(resolve_segmentation_device(preferred))
+
+    try:
+        from iris_viewer.engine.segmentation import base as _seg_base
+
+        resolver = getattr(_seg_base, "resolve_segmentation_device", None)
+        if callable(resolver):
+            return str(resolver(preferred))
+    except (ImportError, AttributeError):
+        pass
+
+    raw = str(
+        preferred
+        if preferred is not None
+        else (os.environ.get("IRIS_COMPUTE_DEVICE", "auto") or "auto")
+    ).strip().lower()
+    if "cpu" in raw:
+        mode = "cpu"
+    elif "cuda" in raw:
+        mode = "cuda"
+    elif "mps" in raw:
+        mode = "mps"
+    else:
+        mode = "auto"
+    if mode == "cpu":
+        return "cpu"
+
+    cuda_ok = False
+    mps_ok = False
+    try:
+        import torch
+
+        cuda_mod = getattr(torch, "cuda", None)
+        cuda_ok = bool(
+            cuda_mod is not None
+            and callable(getattr(cuda_mod, "is_available", None))
+            and cuda_mod.is_available()
+        )
+        mps_mod = getattr(getattr(torch, "backends", None), "mps", None)
+        mps_ok = bool(
+            mps_mod is not None
+            and callable(getattr(mps_mod, "is_available", None))
+            and mps_mod.is_available()
+        )
+    except ImportError:
+        pass
+
+    if mode == "cuda":
+        return "cuda" if cuda_ok else "cpu"
+    if mode == "mps":
+        return "mps" if mps_ok else "cpu"
+    if cuda_ok:
+        return "cuda"
+    if mps_ok:
+        return "mps"
+    return "cpu"
+
 _DILATION_RULES = (
     "Cytoplasm (Dilate Remaining)",
     "Cytoplasm Expansion (Dilate / Watershed)",
@@ -106,7 +179,10 @@ def _extract_max_membrane_2d(
     valid_indices = [int(c) for c in mem_cs if 0 <= int(c) < int(image.shape[0])]
     if not valid_indices:
         return None
-    planes = [_extract_channel_2d(image, c, exclusion_mask=exclusion_mask) for c in valid_indices]
+    planes = [
+        np.nan_to_num(_extract_channel_2d(image, c, exclusion_mask=exclusion_mask), nan=0.0)
+        for c in valid_indices
+    ]
     if len(planes) == 1:
         return planes[0]
     return np.max(np.stack(planes, axis=0), axis=0)
@@ -264,6 +340,7 @@ def _dilate_remaining_cytoplasm(
     mode_norm = (mode or "distance").strip().lower()
     radius_px = max(0, int(radius))
 
+    new_cyto: Optional[np.ndarray] = None
     if (
         mode_norm == "watershed"
         and membrane_image is not None
@@ -272,16 +349,25 @@ def _dilate_remaining_cytoplasm(
         from scipy.ndimage import gaussian_filter
         from skimage.segmentation import expand_labels, watershed
 
-        support = expand_labels(unsegmented_nuc_mask, distance=radius_px) > 0
-        mem = np.asarray(membrane_image, dtype=np.float32)
+        mem = np.nan_to_num(
+            np.asarray(membrane_image, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
         smoothed = gaussian_filter(mem, sigma=1.0)
-        elevation = float(smoothed.max()) - smoothed
-        new_cyto = watershed(
-            elevation,
-            markers=unsegmented_nuc_mask,
-            mask=support,
-        ).astype(global_cyto.dtype, copy=False)
-    else:
+        s_max = float(np.max(smoothed))
+        s_min = float(np.min(smoothed))
+        if np.isfinite(s_max) and np.isfinite(s_min) and s_max > s_min:
+            support = expand_labels(unsegmented_nuc_mask, distance=radius_px) > 0
+            elevation = s_max - smoothed
+            new_cyto = watershed(
+                elevation,
+                markers=unsegmented_nuc_mask,
+                mask=support,
+            ).astype(global_cyto.dtype, copy=False)
+
+    if new_cyto is None:
         from scipy.ndimage import distance_transform_edt
 
         dists, (nearest_y, nearest_x) = distance_transform_edt(
@@ -325,10 +411,14 @@ def _assign_sequential_cytoplasm(
     step_cyto = reconciled.copy()
     if claimed_ids.size > 0:
         max_id = max(int(step_cyto.max()), int(claimed_ids.max()))
-        keep_lut = np.ones(max_id + 1, dtype=bool)
-        keep_lut[0] = False
-        keep_lut[claimed_ids] = False
-        step_cyto = np.where(keep_lut[step_cyto], step_cyto, np.uint32(0))
+        if max_id <= 1_000_000:
+            keep_lut = np.ones(max_id + 1, dtype=bool)
+            keep_lut[0] = False
+            keep_lut[claimed_ids] = False
+            step_cyto = np.where(keep_lut[step_cyto], step_cyto, np.uint32(0))
+        else:
+            keep_mask = (step_cyto > 0) & (~np.isin(step_cyto, claimed_ids))
+            step_cyto = np.where(keep_mask, step_cyto, np.uint32(0))
 
     # Protect already-assigned cytoplasm and any neighbor nuclei from overwrite.
     step_cyto[global_cyto > 0] = 0
@@ -657,18 +747,9 @@ class PipelineService:
         self._gpu_lock = threading.Lock()
 
     @staticmethod
-    def _get_device() -> str:
-        """Detect best available torch device ('cuda', 'mps', or 'cpu')."""
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                return "cuda"
-            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                return "mps"
-        except ImportError:
-            pass
-        return "cpu"
+    def _get_device(preferred: Optional[str] = None) -> str:
+        """Resolve compute device via ``resolve_segmentation_device`` with fallback."""
+        return resolve_device_safe(preferred)
 
     def get_available_methods(self) -> List[str]:
         return list(self.backends.keys())

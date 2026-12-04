@@ -6,6 +6,7 @@ cell-type discovery.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -112,6 +113,7 @@ class STELLARPhenotyper(PhenotyperMethodBase):
         novel_prefix: str = "Novel_",
         clustering_resolution: float = 1.0,
         standardize: bool = False,
+        scale_factor: float = 1.0,
         feature_columns: Optional[Sequence[str]] = None,
         x_col: Optional[str] = None,
         y_col: Optional[str] = None,
@@ -119,7 +121,11 @@ class STELLARPhenotyper(PhenotyperMethodBase):
         label_col: Optional[str] = None,
         id_col: str = COL_CELL_ID,
     ) -> None:
+        sf = float(scale_factor)
+        if not np.isfinite(sf) or sf <= 0.0:
+            raise ValueError(f"scale_factor must be a positive finite number, got {scale_factor!r}.")
         self.distance_thres = float(distance_thres)
+        self.scale_factor = sf
         self.epochs = int(epochs)
         self.seed_epochs = int(seed_epochs)
         self.lr = float(lr)
@@ -149,7 +155,7 @@ class STELLARPhenotyper(PhenotyperMethodBase):
         self._resolved_features: Optional[List[str]] = None
         self._feature_mean: Optional[np.ndarray] = None
         self._feature_std: Optional[np.ndarray] = None
-        self._cached_target_signature: Optional[Tuple[int, int, int]] = None
+        self._cached_target_signature: Optional[str] = None
         self._cached_prediction: Optional[PhenotypingPredictionResult] = None
         self.last_result_: Optional[STELLARResult] = None
 
@@ -184,7 +190,20 @@ class STELLARPhenotyper(PhenotyperMethodBase):
             "novel_prefix": "Novel_",
             "clustering_resolution": 1.0,
             "standardize": False,
+            "scale_factor": 1.0,
         }
+
+    @staticmethod
+    def _resolve_device_with_mps(device: str) -> str:
+        req = str(device).strip().lower()
+        if req != "auto":
+            return req
+        torch = _import_torch()
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
 
     def _build_config(self, overrides: Optional[Dict[str, Any]] = None) -> STELLARConfig:
         params: Dict[str, Any] = {
@@ -205,10 +224,19 @@ class STELLARPhenotyper(PhenotyperMethodBase):
             "novel_prefix": self.novel_prefix,
             "clustering_resolution": self.clustering_resolution,
         }
+        eff_scale = self.scale_factor
         if overrides:
+            if "scale_factor" in overrides and overrides["scale_factor"] is not None:
+                eff_scale = float(overrides["scale_factor"])
+                if not np.isfinite(eff_scale) or eff_scale <= 0.0:
+                    raise ValueError(
+                        f"scale_factor must be positive finite, got {overrides['scale_factor']!r}."
+                    )
             for k, v in overrides.items():
                 if k in params:
                     params[k] = v
+        params["distance_thres"] = float(params["distance_thres"]) / float(eff_scale)
+        params["device"] = self._resolve_device_with_mps(str(params["device"]))
         return STELLARConfig(**params)
 
     def _resolve_coord_cols(self, df: pd.DataFrame) -> Tuple[str, str]:
@@ -315,8 +343,17 @@ class STELLARPhenotyper(PhenotyperMethodBase):
         return feats
 
     @staticmethod
-    def _df_signature(df: pd.DataFrame) -> Tuple[int, int, int]:
-        return (id(df), len(df), len(df.columns))
+    def _df_signature(df: pd.DataFrame) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(f"{df.shape!r}|{list(df.columns)!r}|".encode("utf-8"))
+        try:
+            row_hashes = pd.util.hash_pandas_object(df, index=True).to_numpy(dtype=np.uint64)
+            hasher.update(row_hashes.tobytes())
+        except TypeError:
+            for col in df.columns:
+                vals = df[col].astype(str).tolist()
+                hasher.update(repr((str(col), vals)).encode("utf-8"))
+        return hasher.hexdigest()
 
     def _to_prediction_result(
         self,

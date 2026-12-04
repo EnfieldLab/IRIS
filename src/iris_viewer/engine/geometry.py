@@ -9,8 +9,23 @@ from typing import Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, QhullError
 from skimage.draw import polygon
+
+from iris_common.schema import X_COORD_ALIASES, Y_COORD_ALIASES
+
+
+def _resolve_coord_column(df: pd.DataFrame, aliases: Tuple[str, ...]) -> str | None:
+    """Resolve the first matching coordinate column from ordered schema aliases."""
+    for alias in aliases:
+        if alias in df.columns:
+            return alias
+    lower_map = {str(col).strip().lower(): str(col) for col in df.columns}
+    for alias in aliases:
+        matched = lower_map.get(alias.lower())
+        if matched is not None:
+            return matched
+    return None
 
 
 def ensure_spatial_coordinates(df: pd.DataFrame) -> Tuple[str, str]:
@@ -18,8 +33,8 @@ def ensure_spatial_coordinates(df: pd.DataFrame) -> Tuple[str, str]:
     if "Pos_X" in df.columns and "Pos_Y" in df.columns:
         return "Pos_X", "Pos_Y"
 
-    x_col = next((c for c in ['Pos_X', 'Centroid_X', 'x', 'X'] if c in df.columns), None)
-    y_col = next((c for c in ['Pos_Y', 'Centroid_Y', 'y', 'Y'] if c in df.columns), None)
+    x_col = _resolve_coord_column(df, X_COORD_ALIASES)
+    y_col = _resolve_coord_column(df, Y_COORD_ALIASES)
 
     if x_col is None or y_col is None:
         raise ValueError("DataFrame missing spatial coordinate columns ('Pos_X', 'Pos_Y').")
@@ -47,16 +62,22 @@ def compute_tissue_boundary_mask(
     if len(points) < 3:
         raise ValueError("Convex hull requires at least 3 non-NaN coordinate points.")
 
-    hull = ConvexHull(points)
+    try:
+        hull = ConvexHull(points)
+    except QhullError as exc:
+        raise ValueError(
+            f"Convex hull generation failed for collinear or degenerate points: {exc}"
+        ) from exc
     hull_vertices = points[hull.vertices]
 
-    if len(mask_shape) > 2: mask_shape = (mask_shape[-2], mask_shape[-1])
+    if len(mask_shape) > 2:
+        mask_shape = (mask_shape[-2], mask_shape[-1])
+    h, w = int(mask_shape[0]), int(mask_shape[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"mask_shape dimensions must be positive, got {mask_shape}.")
 
-    tissue_mask = np.zeros(mask_shape, dtype=np.uint8)
-    clamped_y = np.clip(hull_vertices[:, 0].astype(int), 0, mask_shape[0] - 1)
-    clamped_x = np.clip(hull_vertices[:, 1].astype(int), 0, mask_shape[1] - 1)
-
-    rr, cc = polygon(clamped_y, clamped_x, shape=mask_shape)
+    tissue_mask = np.zeros((h, w), dtype=np.uint8)
+    rr, cc = polygon(hull_vertices[:, 0], hull_vertices[:, 1], shape=(h, w))
     tissue_mask[rr, cc] = 1
 
     pixel_count = float(np.sum(tissue_mask))
@@ -151,16 +172,16 @@ def compute_viable_tissue_area(
         )
         return viable_area, viable_text, 0.0
 
-    clamped_y = np.clip(np.round(verts_yx[:, 0]).astype(int), 0, h - 1)
-    clamped_x = np.clip(np.round(verts_yx[:, 1]).astype(int), 0, w - 1)
-    rr, cc = polygon(clamped_y, clamped_x, shape=(h, w))
+    rr, cc = polygon(verts_yx[:, 0], verts_yx[:, 1], shape=(h, w))
     if rr.size == 0:
         viable_area, viable_text = _format_area_output(
             total_px, scale_factor, calibrated=calibrated
         )
         return viable_area, viable_text, 0.0
 
-    excluded_px = min(total_px, float(np.count_nonzero(excl[rr, cc])))
+    inclusion_mask = np.zeros((h, w), dtype=bool)
+    inclusion_mask[rr, cc] = True
+    excluded_px = min(total_px, float(np.count_nonzero(excl & inclusion_mask)))
     viable_px = max(0.0, total_px - excluded_px)
     viable_area, viable_text = _format_area_output(
         viable_px, scale_factor, calibrated=calibrated

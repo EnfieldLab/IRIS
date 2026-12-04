@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import threading
 import types
 from pathlib import Path
@@ -23,6 +24,7 @@ from iris_viewer.engine.pipeline import (
     SegmentationSequence,
     _has_positive_labels,
     execute_group_sync,
+    resolve_device_safe,
 )
 from iris_viewer.io.exporters import (
     export_batch_summary,
@@ -128,19 +130,54 @@ def _save_exclusion_mask_safe(
         return None
 
 
-def _detect_device() -> str:
-    """Return 'cuda', 'mps', or 'cpu' depending on available hardware."""
-    try:
-        import torch
+try:
+    from iris_viewer.engine.segmentation.base import (
+        resolve_segmentation_device as _BASE_RESOLVE_DEVICE,
+    )
+except (ImportError, AttributeError):
+    _BASE_RESOLVE_DEVICE = None
 
-        if torch.cuda.is_available():
-            return "cuda"
-        mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
-        if mps_backend is not None and mps_backend.is_available():
-            return "mps"
-    except ImportError:
-        pass
-    return "cpu"
+resolve_segmentation_device = _BASE_RESOLVE_DEVICE
+
+
+def _detect_device(preferred: Optional[str] = None) -> str:
+    """Resolve segmentation compute device via ``resolve_segmentation_device`` with fallback."""
+    if (
+        resolve_segmentation_device is not _BASE_RESOLVE_DEVICE
+        and callable(resolve_segmentation_device)
+    ):
+        return str(resolve_segmentation_device(preferred))
+    return resolve_device_safe(preferred)
+
+
+def _coerce_sequence(val: object) -> SegmentationSequence:
+    """Convert a sequence or step list into a ``SegmentationSequence`` preserving fallback config."""
+    if isinstance(val, SegmentationSequence):
+        return val
+    steps_list = list(val)  # type: ignore[arg-type]
+    params_list = [
+        st.params
+        for st in reversed(steps_list)
+        if isinstance(getattr(st, "params", None), dict)
+    ]
+
+    def _find_param(key: str, default: object = None) -> object:
+        for p in params_list:
+            if key in p:
+                return p[key]
+        return default
+
+    auto_comp = _find_param("auto_complete_cytoplasm")
+    fb_rad = _find_param("fallback_dilation_radius", 5)
+    fb_mode = _find_param("fallback_dilation_mode", "distance")
+    fb_mem = _find_param("fallback_membrane_channels")
+    return SegmentationSequence(
+        steps=steps_list,
+        auto_complete_cytoplasm=bool(auto_comp) if auto_comp is not None else None,
+        fallback_dilation_radius=int(fb_rad) if fb_rad is not None else 5,
+        fallback_dilation_mode=str(fb_mode) if fb_mode is not None else "distance",
+        fallback_membrane_channels=list(fb_mem) if fb_mem is not None else None,
+    )
 
 
 class BatchService:
@@ -205,12 +242,16 @@ class BatchService:
             else 1.0
         )
         markers: list = list(ctx.state.markers)
-        device: str = _detect_device()
+        preferred = (
+            getattr(ctx.state, "compute_device", None)
+            or os.environ.get("IRIS_COMPUTE_DEVICE", "auto")
+        )
+        device: str = _detect_device(preferred)
         backends: dict = dict(ctx.pipeline_service.backends)
 
         group_sequences: dict = {
-            name: SegmentationSequence(steps=list(steps))
-            for name, steps in groups.items()
+            name: _coerce_sequence(val)
+            for name, val in groups.items()
         }
 
         dp = getattr(ctx, "disagreement_panel", None)
@@ -266,7 +307,8 @@ class BatchService:
         prob_threshold = float(pred_cfg.get("prob_threshold", 0.55))
         min_area_px = int(pred_cfg.get("min_area_px", 250))
 
-        gpu_lock = self._gpu_lock
+        ps_lock = getattr(getattr(ctx, "pipeline_service", None), "_gpu_lock", None)
+        gpu_lock = ps_lock if ps_lock is not None else self._gpu_lock
 
         @thread_worker
         def _process_sample():
@@ -604,7 +646,15 @@ class BatchService:
         groups: dict = {}
         for i in range(tw.count()):
             name = tw.tabText(i)
-            steps = tw.widget(i).get_steps()
-            if steps:
-                groups[name] = steps
+            widget = tw.widget(i)
+            if widget is None:
+                continue
+            if hasattr(widget, "get_sequence") and callable(widget.get_sequence):
+                seq = widget.get_sequence()
+                if getattr(seq, "steps", None):
+                    groups[name] = seq
+            else:
+                steps = widget.get_steps()
+                if steps:
+                    groups[name] = steps
         return groups

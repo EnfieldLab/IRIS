@@ -49,6 +49,8 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[hitl,dev]" PyQt5
       - name: Verify CLI entrypoint
-        run: iris --version
+        run: |
+          iris --version
+          iris info
       - name: Run pytest suite
         run: pytest --ignore=tests/viewer/test_segmentation_backends_and_pipeline.py -q

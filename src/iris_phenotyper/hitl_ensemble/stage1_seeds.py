@@ -586,11 +586,17 @@ def fit_eb_core_aligner(
         core_q95_glob = Z_fit.quantile(0.95).to_dict()
         core_q20_glob = Z_fit.quantile(0.20).to_dict()
 
+    if not ck_pdl1_q20s and "CK" in markers and "PD-L1" in markers:
+        ck_pos_pdl1 = Z_fit["PD-L1"].to_numpy()[Z_fit["CK"].to_numpy() > tau_z["CK"]]
+        if len(ck_pos_pdl1) > 20:
+            ck_pdl1_q20s.append(float(np.quantile(ck_pos_pdl1, 0.20)))
+
     b0_ck_pdl1 = (
         float(np.median(ck_pdl1_q20s))
         if ck_pdl1_q20s
         else float(mu_ctrl_global.get("PD-L1", 0.0))
     )
+    b0_ck_pdl1 = max(0.0, float(b0_ck_pdl1))
     gain_markers, elev_markers = _resolve_eb_marker_sets(markers, prior=prior)
 
     return {
@@ -627,7 +633,7 @@ def apply_eb_core_aligner(
     mu_ctrl_global = aligner["mu_ctrl_global"]
     core_q95_glob = aligner["core_q95_glob"]
     core_q20_glob = aligner["core_q20_glob"]
-    b0_ck_pdl1 = float(aligner["b0_ck_pdl1"])
+    b0_ck_pdl1 = max(0.0, float(aligner["b0_ck_pdl1"]))
 
     default_gain, default_elev = _resolve_eb_marker_sets(markers)
     gain_markers = [m for m in aligner.get("gain_markers", default_gain) if m in markers]
@@ -736,18 +742,25 @@ def apply_eb_core_aligner(
             if len(ck_pos) >= 150:
                 q20_p = float(np.quantile(ck_pos, 0.20))
                 q90_p = float(np.quantile(ck_pos, 0.90))
-                if q20_p > 1.60 and q90_p < 3.55 and (q90_p - q20_p) < 1.35:
-                    pdl1_ck_b_raw = float(
-                        (len(ck_pos) / (len(ck_pos) + 150.0))
-                        * (
-                            np.sinh(min(q20_p, b0_ck_pdl1 + cfg.eb_max_bg_shift_z))
-                            - np.sinh(b0_ck_pdl1 + 0.25)
+                if (
+                    q20_p > 1.60
+                    and q90_p < 3.55
+                    and (q90_p - q20_p) < 1.35
+                    and q20_p > b0_ck_pdl1 + 0.25
+                ):
+                    eff_pdl1_z = min(q20_p, b0_ck_pdl1 + cfg.eb_max_bg_shift_z)
+                    if eff_pdl1_z > b0_ck_pdl1 + 0.25:
+                        pdl1_ck_b_raw = max(
+                            0.0,
+                            float(
+                                (len(ck_pos) / (len(ck_pos) + 150.0))
+                                * (np.sinh(eff_pdl1_z) - np.sinh(b0_ck_pdl1 + 0.25))
+                                * cofactor
+                            ),
                         )
-                        * cofactor
-                    )
-                    X_eb["PD-L1"] = np.clip(X_g["PD-L1"].to_numpy() - pdl1_ck_b_raw, 0.0, None)
-                    if "PD-L1" not in bg_shifted_markers:
-                        bg_shifted_markers.append("PD-L1(CK+)")
+                        X_eb["PD-L1"] = np.clip(X_g["PD-L1"].to_numpy() - pdl1_ck_b_raw, 0.0, None)
+                        if "PD-L1" not in bg_shifted_markers:
+                            bg_shifted_markers.append("PD-L1(CK+)")
 
         df_eb.iloc[pos_rows, marker_pos] = X_eb[markers].to_numpy()
         diag_rows.append(

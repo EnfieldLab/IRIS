@@ -421,6 +421,11 @@ class CanvasLegendOverlay(QWidget):
             if info["is_consolidatable"]:
                 grouped_masks.setdefault(info["effective_base"], []).append(layer)
 
+        has_visible_phenotypes = any(
+            bool(getattr(lyr, "visible", False))
+            and (layer_info_cache.get(id(lyr), {}).get("layer_type") == "phenotype")
+            for lyr in self.viewer.layers
+        )
         processed_groups = set()
 
         for layer in self.viewer.layers:
@@ -437,6 +442,16 @@ class CanvasLegendOverlay(QWidget):
             effective_base = info["effective_base"]
 
             if (
+                layer_type == "centroids"
+                or base_name == "Centroids"
+                or effective_base == "Centroids"
+            ) and (
+                has_visible_phenotypes
+                or (isinstance(meta, dict) and "cell_phenotypes" in meta)
+            ):
+                continue
+
+            if (
                 isinstance(meta, dict)
                 and meta.get("method_colors")
                 and layer_type == "disagreement_method_overlay"
@@ -446,8 +461,13 @@ class CanvasLegendOverlay(QWidget):
                 continue
 
             niche_colors = meta.get("niche_colors") if isinstance(meta, dict) else None
-            if isinstance(niche_colors, dict) and niche_colors:
-                for cn_name, cn_hex in niche_colors.items():
+            is_discrete_cn_overlay = (
+                isinstance(meta, dict)
+                and bool(meta.get("iris_neighborhood_overlay"))
+                and meta.get("overlay_mode") == "Discrete CNs (Moving Window / Leiden)"
+            )
+            if isinstance(niche_colors, dict) or is_discrete_cn_overlay:
+                for cn_name, cn_hex in (niche_colors or {}).items():
                     _append_legend_row(str(cn_name), str(cn_hex))
                 continue
 

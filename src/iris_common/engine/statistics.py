@@ -200,10 +200,37 @@ def _normalize_test_name(test: str) -> str:
     return mapping[key]
 
 
+def _array_scale(v1: np.ndarray, v2: Optional[np.ndarray] = None) -> float:
+    """Return the maximum absolute magnitude across one or two finite numeric arrays."""
+    s1 = float(np.max(np.abs(v1))) if v1.size > 0 else 0.0
+    s2 = float(np.max(np.abs(v2))) if (v2 is not None and v2.size > 0) else 0.0
+    return max(s1, s2, 0.0)
+
+
+def _is_effectively_constant(arr: np.ndarray, scale: float) -> bool:
+    """Return True when *arr* has <= 1 value or spread within ``1e-13 * scale``."""
+    if arr.size <= 1:
+        return True
+    ptp = float(np.ptp(arr))
+    if scale <= 0.0:
+        return ptp <= 0.0
+    return ptp <= 1e-13 * scale
+
+
+def _means_effectively_equal(m1: float, m2: float, scale: float) -> bool:
+    """Return True when *m1* and *m2* agree within ``1e-12 * scale``."""
+    if scale <= 0.0:
+        return m1 == m2
+    return abs(m1 - m2) <= 1e-12 * scale
+
+
 def _cohens_d(v1: np.ndarray, v2: np.ndarray, *, welch: bool = False) -> Optional[float]:
     if v1.size < 2 or v2.size < 2:
         return None
     m1, m2 = float(np.mean(v1)), float(np.mean(v2))
+    scale = _array_scale(v1, v2)
+    if _is_effectively_constant(v1, scale) and _is_effectively_constant(v2, scale):
+        return 0.0 if _means_effectively_equal(m1, m2, scale) else float(np.sign(m1 - m2) * np.inf)
     s1 = float(np.var(v1, ddof=1))
     s2 = float(np.var(v2, ddof=1))
     if welch:
@@ -212,8 +239,9 @@ def _cohens_d(v1: np.ndarray, v2: np.ndarray, *, welch: bool = False) -> Optiona
         n1, n2 = v1.size, v2.size
         pooled = ((n1 - 1) * s1 + (n2 - 1) * s2) / max(n1 + n2 - 2, 1)
         denom = float(np.sqrt(pooled))
-    if denom <= 0.0:
-        return 0.0 if np.isclose(m1, m2) else float(np.sign(m1 - m2) * np.inf)
+    denom_tol = 1e-13 * scale if scale > 0.0 else 0.0
+    if denom <= denom_tol:
+        return 0.0 if _means_effectively_equal(m1, m2, scale) else float(np.sign(m1 - m2) * np.inf)
     return (m1 - m2) / denom
 
 
@@ -252,60 +280,89 @@ def _run_pairwise_stat(
     group2: str,
     pair_test: str,
     pair_key: Optional[str],
-) -> Tuple[float, float, Optional[float], Optional[str], int, int, str]:
-    """Execute a single pairwise test returning (stat, p, eff, eff_name, n1, n2, notes)."""
+) -> Tuple[float, float, Optional[float], Optional[str], int, int, str, np.ndarray, np.ndarray]:
+    """Execute a single pairwise test returning ``(stat, p, eff, eff_name, n1, n2, notes, v1, v2)``."""
     if pair_test == "wilcoxon_paired":
         v1, v2 = _align_paired_vectors(g1_df, g2_df, value_col, group1, group2, pair_key)
         n1, n2 = int(v1.size), int(v2.size)
         if n1 == 0:
-            return np.nan, 1.0, None, None, 0, 0, "No matched pairs available"
+            return np.nan, np.nan, None, None, 0, 0, "No matched pairs available", v1, v2
         diffs = v1 - v2
-        nz = diffs[np.abs(diffs) > 1e-15]
+        scale = _array_scale(v1, v2)
+        tol = 1e-12 * scale if scale > 0.0 else 0.0
+        nz_mask = np.abs(diffs) > tol
+        nz = diffs[nz_mask]
         if nz.size == 0:
-            return 0.0, 1.0, 0.0, "matched_rank_biserial", n1, n2, "All paired differences are zero"
+            return (
+                0.0,
+                1.0,
+                0.0,
+                "matched_rank_biserial",
+                n1,
+                n2,
+                "All paired differences are zero",
+                v1,
+                v2,
+            )
+        clean_diffs = np.where(nz_mask, diffs, 0.0)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            res = stats.wilcoxon(v1, v2, alternative="two-sided", zero_method="wilcox")
+            res = stats.wilcoxon(clean_diffs, alternative="two-sided", zero_method="wilcox")
         ranks = stats.rankdata(np.abs(nz))
         w_plus = float(np.sum(ranks[nz > 0]))
         w_minus = float(np.sum(ranks[nz < 0]))
         total_rank_sum = float(nz.size * (nz.size + 1) / 2.0)
         eff = (w_plus - w_minus) / total_rank_sum if total_rank_sum > 0.0 else 0.0
-        return float(res.statistic), float(res.pvalue), eff, "matched_rank_biserial", n1, n2, ""
+        return float(res.statistic), float(res.pvalue), eff, "matched_rank_biserial", n1, n2, "", v1, v2
 
     v1 = g1_df[value_col].to_numpy(dtype=float)
     v2 = g2_df[value_col].to_numpy(dtype=float)
     n1, n2 = int(v1.size), int(v2.size)
 
     if n1 == 0 or n2 == 0:
-        return np.nan, 1.0, None, None, n1, n2, "Insufficient sample size"
+        return np.nan, np.nan, None, None, n1, n2, "Insufficient sample size", v1, v2
 
     if pair_test == "mann_whitney":
         res = stats.mannwhitneyu(v1, v2, alternative="two-sided")
         eff = (2.0 * float(res.statistic)) / (n1 * n2) - 1.0
-        return float(res.statistic), float(res.pvalue), eff, "rank_biserial", n1, n2, ""
+        return float(res.statistic), float(res.pvalue), eff, "rank_biserial", n1, n2, "", v1, v2
 
     if pair_test in ("welch_t", "student_t"):
         if n1 < 2 or n2 < 2:
-            return np.nan, 1.0, None, None, n1, n2, "t-test requires >= 2 observations per group"
-        equal_var = pair_test == "student_t"
-        if np.var(v1) == 0.0 and np.var(v2) == 0.0:
-            if np.isclose(np.mean(v1), np.mean(v2)):
-                return 0.0, 1.0, 0.0, "cohens_d", n1, n2, "Zero variance in both groups"
             return (
-                float(np.sign(np.mean(v1) - np.mean(v2)) * np.inf),
+                np.nan,
+                np.nan,
+                None,
+                None,
+                n1,
+                n2,
+                "t-test requires >= 2 observations per group",
+                v1,
+                v2,
+            )
+        equal_var = pair_test == "student_t"
+        scale = _array_scale(v1, v2)
+        if _is_effectively_constant(v1, scale) and _is_effectively_constant(v2, scale):
+            m1, m2 = float(np.mean(v1)), float(np.mean(v2))
+            if _means_effectively_equal(m1, m2, scale):
+                return 0.0, 1.0, 0.0, "cohens_d", n1, n2, "Zero variance in both groups", v1, v2
+            sgn = float(np.sign(m1 - m2))
+            return (
+                sgn * np.inf,
                 0.0,
-                float(np.sign(np.mean(v1) - np.mean(v2)) * np.inf),
+                sgn * np.inf,
                 "cohens_d",
                 n1,
                 n2,
                 "Zero variance in both groups with distinct means",
+                v1,
+                v2,
             )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             res = stats.ttest_ind(v1, v2, equal_var=equal_var)
         eff = _cohens_d(v1, v2, welch=not equal_var)
-        return float(res.statistic), float(res.pvalue), eff, "cohens_d", n1, n2, ""
+        return float(res.statistic), float(res.pvalue), eff, "cohens_d", n1, n2, "", v1, v2
 
     raise ValueError(f"Unsupported pairwise test: {pair_test!r}")
 
@@ -452,25 +509,55 @@ def run_group_comparison(
         except ValueError:
             omnibus_stat, omnibus_p = 0.0, 1.0
 
-    # Handle Tukey HSD post-hoc for one-way ANOVA when requested
+    # Handle Tukey-Kramer HSD post-hoc for one-way ANOVA when requested
     if norm_test == "anova_oneway" and norm_corr == "tukey":
         group_arrays = [group_frames[g][resolved_val_col].to_numpy(dtype=float) for g in groups]
         all_vals = np.concatenate(group_arrays) if group_arrays else np.empty(0, dtype=float)
-        tukey_res = None
+        all_scale = float(np.max(np.abs(all_vals))) if all_vals.size > 0 else 0.0
+        error_df = sum(int(arr.size) for arr in group_arrays) - len(group_arrays)
+        tukey_stat_mat: Optional[np.ndarray] = None
+        tukey_pval_mat: Optional[np.ndarray] = None
         fallback_note = ""
-        if len(group_arrays) < 2 or any(arr.size < 2 for arr in group_arrays):
-            fallback_note = "Tukey HSD requires >= 2 observations per group"
-        elif (
-            all_vals.size == 0
-            or float(np.var(all_vals)) <= 0.0
-            or float(np.ptp(all_vals)) <= 1e-15 * float(np.max(np.abs(all_vals)))
-        ):
+        if len(group_arrays) < 2 or any(arr.size < 1 for arr in group_arrays):
+            fallback_note = "Tukey-Kramer HSD requires >= 1 observation per group"
+        elif error_df < 1:
+            fallback_note = "Tukey-Kramer HSD requires error df >= 1"
+        elif all_vals.size == 0 or _is_effectively_constant(all_vals, all_scale):
             fallback_note = "Zero total variance across groups"
         else:
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    tukey_res = stats.tukey_hsd(*group_arrays)
+                    if all(arr.size >= 2 for arr in group_arrays):
+                        tukey_res = stats.tukey_hsd(*group_arrays)
+                        tukey_stat_mat = np.asarray(tukey_res.statistic, dtype=float)
+                        tukey_pval_mat = np.asarray(tukey_res.pvalue, dtype=float)
+                    else:
+                        k_groups = len(group_arrays)
+                        ss_within = sum(
+                            float(np.sum(np.square(arr - float(np.mean(arr)))))
+                            for arr in group_arrays
+                        )
+                        mse = ss_within / float(error_df)
+                        means = np.array([float(np.mean(arr)) for arr in group_arrays], dtype=float)
+                        ns = np.array([arr.size for arr in group_arrays], dtype=float)
+                        tukey_stat_mat = means[:, None] - means[None, :]
+                        mse_tol = 1e-26 * (all_scale * all_scale) if all_scale > 0.0 else 0.0
+                        if mse <= mse_tol:
+                            diff_tol = 1e-12 * all_scale if all_scale > 0.0 else 0.0
+                            tukey_pval_mat = np.where(
+                                np.abs(tukey_stat_mat) > diff_tol, 0.0, 1.0
+                            )
+                        else:
+                            se_mat = np.sqrt(0.5 * mse * (1.0 / ns[:, None] + 1.0 / ns[None, :]))
+                            q_mat = np.abs(tukey_stat_mat) / se_mat
+                            tukey_pval_mat = np.asarray(
+                                stats.distributions.studentized_range.sf(
+                                    q_mat, k_groups, error_df
+                                ),
+                                dtype=float,
+                            )
+                        np.fill_diagonal(tukey_pval_mat, 1.0)
             except Exception as exc:
                 fallback_note = f"Tukey HSD fallback: {exc}"
 
@@ -482,10 +569,15 @@ def run_group_comparison(
             v1 = df1[resolved_val_col].to_numpy(dtype=float)
             v2 = df2[resolved_val_col].to_numpy(dtype=float)
             note = fallback_note
-            if tukey_res is not None and g1 in group_idx and g2 in group_idx:
+            if (
+                tukey_stat_mat is not None
+                and tukey_pval_mat is not None
+                and g1 in group_idx
+                and g2 in group_idx
+            ):
                 i, j = group_idx[g1], group_idx[g2]
-                stat_val = float(tukey_res.statistic[i, j])
-                p_val = float(tukey_res.pvalue[i, j])
+                stat_val = float(tukey_stat_mat[i, j])
+                p_val = float(tukey_pval_mat[i, j])
                 if not np.isfinite(stat_val) or not np.isfinite(p_val):
                     stat_val = 0.0 if not np.isfinite(stat_val) else stat_val
                     p_val = 1.0 if not np.isfinite(p_val) else p_val
@@ -555,10 +647,8 @@ def run_group_comparison(
     for g1, g2 in pair_list:
         df1 = group_frames.get(g1, work_eval.iloc[0:0])
         df2 = group_frames.get(g2, work_eval.iloc[0:0])
-        v1 = df1[resolved_val_col].to_numpy(dtype=float)
-        v2 = df2[resolved_val_col].to_numpy(dtype=float)
 
-        stat_val, p_val, eff, eff_name, n1, n2, notes = _run_pairwise_stat(
+        stat_val, p_val, eff, eff_name, n1, n2, notes, v1_eval, v2_eval = _run_pairwise_stat(
             df1, df2, resolved_val_col, g1, g2, pair_test, pair_key
         )
         raw_p_values.append(p_val)
@@ -572,10 +662,10 @@ def run_group_comparison(
                 "n2": n2,
                 "effect_size": eff,
                 "effect_size_name": eff_name,
-                "mean1": float(np.mean(v1)) if v1.size else None,
-                "mean2": float(np.mean(v2)) if v2.size else None,
-                "median1": float(np.median(v1)) if v1.size else None,
-                "median2": float(np.median(v2)) if v2.size else None,
+                "mean1": float(np.mean(v1_eval)) if v1_eval.size else None,
+                "mean2": float(np.mean(v2_eval)) if v2_eval.size else None,
+                "median1": float(np.median(v1_eval)) if v1_eval.size else None,
+                "median2": float(np.median(v2_eval)) if v2_eval.size else None,
                 "notes": notes,
             }
         )

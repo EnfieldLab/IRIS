@@ -685,6 +685,9 @@ class HITLEnsembleStudioDialog(QDialog):
         self.stage4Progress.connect(self._on_stage4_progress_update)
 
         self._build_ui()
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
         self._sync_scale_calibration_from_context()
         self._bind_review_shortcuts()
         self.show_stage_tab(0)
@@ -967,6 +970,9 @@ class HITLEnsembleStudioDialog(QDialog):
             self.tabs.tabBar().setVisible(False)
         self.tabs.currentChanged.connect(self._sync_stepper_buttons)
         root.addWidget(self.tabs, 1)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
 
     def _build_tab1_prior_seeds(self) -> QWidget:
         tab = QWidget()
@@ -4298,10 +4304,24 @@ class HITLEnsembleStudioDialog(QDialog):
             return
 
         cfg = self._build_config()
+        s2_res = self.stage2_res
         prior_cur = self.prior_widget.get_prior()
         if prior_cur.empty:
             prior_cur = self.prior_df if self.prior_df is not None else pd.DataFrame()
-        s2_res = self.stage2_res
+        s2_prior = getattr(s2_res, "prior", None)
+        if s2_prior is not None and not s2_prior.empty:
+            if prior_cur.empty or (
+                self.stage1_res is not None
+                and list(prior_cur.index) != list(s2_prior.index)
+            ):
+                prior_cur = s2_prior.copy()
+        if (
+            self.stage1_res is not None
+            and getattr(self.stage1_res, "prior", None) is not None
+            and not self.stage1_res.prior.empty
+            and list(prior_cur.index) != list(self.stage1_res.prior.index)
+        ):
+            prior_cur = self.stage1_res.prior.copy()
         selected = [m for m in cfg.model_names if m in s2_res.models] or list(s2_res.models.keys())
 
         if self.stage1_res is not None:

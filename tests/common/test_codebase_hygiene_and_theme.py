@@ -13,6 +13,7 @@ from typing import List
 
 import pandas as pd
 import pytest
+import yaml
 from qtpy.QtCore import QtMsgType, qInstallMessageHandler
 from qtpy.QtWidgets import QGroupBox, QLabel, QPushButton
 
@@ -87,7 +88,7 @@ from iris_viewer.widgets.segmentation_studio_dialog import SegmentationStudioDia
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _DIVIDER_RE = re.compile(r"^\s*#\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
 _UNDERLINE_RE = re.compile(r"^\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
-_FORBIDDEN_HOME_PREFIX = "/" + "Users" + "/" + "wwu"
+_FORBIDDEN_HOME_RE = re.compile(r"/" + r"Users/[A-Za-z0-9_.-]+")
 _GUI_IMPORT_TOKENS = ("qtpy", "pyqt", "pyside", "napari")
 
 
@@ -129,7 +130,7 @@ def _iter_import_targets(node: ast.AST) -> List[str]:
 
 
 def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) -> None:
-    """Single consolidated scan across src/, tests/, scripts/, and README files."""
+    """Single consolidated scan across src/, tests/, scripts/, README, and metadata files."""
     py_files = (
         sorted((repo_root / "src").rglob("*.py"))
         + sorted((repo_root / "tests").rglob("*.py"))
@@ -138,8 +139,23 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
     md_files = [
         p
         for p in (
-            [repo_root / "README.md", repo_root / "scripts" / "README.md", repo_root / "src" / "iris_phenotyper" / "README.md"]
+            [
+                repo_root / "README.md",
+                repo_root / "scripts" / "README.md",
+                repo_root / "src" / "iris_phenotyper" / "README.md",
+            ]
             + sorted((repo_root / "src" / "iris_phenotyper").glob("*/README.md"))
+        )
+        if p.is_file()
+    ]
+    config_files = [
+        p
+        for p in (
+            repo_root / "CITATION.cff",
+            repo_root / "pyproject.toml",
+            repo_root / "requirements.txt",
+            repo_root / "environment.yml",
+            repo_root / ".github" / "workflows" / "ci.yml",
         )
         if p.is_file()
     ]
@@ -148,13 +164,14 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
     divider_hits: List[str] = []
     underline_hits: List[str] = []
     hardcoded_user_hits: List[str] = []
+    md_rule_hits: List[str] = []
 
     for py_path in py_files:
         rel = str(py_path.relative_to(repo_root))
         text = py_path.read_text(encoding="utf-8")
         if _EMOJI_RE.search(text):
             emoji_hits.append(rel)
-        if _FORBIDDEN_HOME_PREFIX in text:
+        if _FORBIDDEN_HOME_RE.search(text):
             hardcoded_user_hits.append(rel)
         for lineno, line in enumerate(text.splitlines(), start=1):
             if _DIVIDER_RE.match(line):
@@ -176,12 +193,32 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
         text = md_path.read_text(encoding="utf-8")
         if _EMOJI_RE.search(text):
             emoji_hits.append(rel)
-        if _FORBIDDEN_HOME_PREFIX in text:
+        if _FORBIDDEN_HOME_RE.search(text):
             hardcoded_user_hits.append(rel)
+        in_fence = False
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and _UNDERLINE_RE.match(line):
+                md_rule_hits.append(f"{rel}:{lineno}")
+
+    for cfg_path in config_files:
+        rel = str(cfg_path.relative_to(repo_root))
+        text = cfg_path.read_text(encoding="utf-8")
+        if _EMOJI_RE.search(text):
+            emoji_hits.append(rel)
+        if _FORBIDDEN_HOME_RE.search(text):
+            hardcoded_user_hits.append(rel)
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if _DIVIDER_RE.match(line) or _UNDERLINE_RE.match(line):
+                divider_hits.append(f"{rel}:{lineno}")
 
     assert emoji_hits == [], f"Unexpected emoji characters in: {emoji_hits}"
     assert divider_hits == [], f"Unexpected comment dividers in: {divider_hits}"
     assert underline_hits == [], f"Unexpected docstring underlines in: {underline_hits}"
+    assert md_rule_hits == [], f"Unexpected markdown horizontal rules in: {md_rule_hits}"
     assert hardcoded_user_hits == [], f"Hardcoded user path in: {hardcoded_user_hits}"
 
 
@@ -317,6 +354,41 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("iris_common.io")
 
+    # Citation CFF metadata & pyproject.toml publication URLs
+    cff_path = repo_root / "CITATION.cff"
+    assert cff_path.is_file(), "Missing root CITATION.cff"
+    cff_data = yaml.safe_load(cff_path.read_text(encoding="utf-8"))
+    assert isinstance(cff_data, dict)
+    assert cff_data.get("cff-version") == "1.2.0"
+    assert cff_data.get("type") == "software"
+    assert cff_data.get("title") == "IRIS: Interactive Refinement and Insights for Spatial Omics"
+    assert str(cff_data.get("version")) == "1.0.0"
+    assert cff_data.get("license") == "MIT"
+    assert cff_data.get("repository-code") == "https://github.com/EnfieldLab/IRIS"
+    expected_authors = [
+        "Willie Wu",
+        "Wyatt W. Anderson",
+        "Fumiya Inaba",
+        "Paul Gallagher",
+        "Kouther Noureddine",
+        "Evelyn Fitzsimons",
+        "Richard Xiang",
+        "Julia R. Naso",
+        "Spencer D. Martin",
+        "Anna McGuire",
+        "Martial Guillaud",
+        "Calum MacAulay",
+        "Katey S. S. Enfield",
+    ]
+    parsed_authors = [
+        f"{entry['given-names']} {entry['family-names']}"
+        for entry in cff_data.get("authors", [])
+    ]
+    assert parsed_authors == expected_authors
+    assert "[project.urls]" in pyproject_text
+    assert 'Repository = "https://github.com/EnfieldLab/IRIS"' in pyproject_text
+    assert "E722" not in pyproject_text
+
 
 def test_canonical_3_module_terminal_logging(qapp, capsys, monkeypatch, repo_root: Path) -> None:
     """Verify strict 3-module logging API, live emissions, and AST zero stray print()."""
@@ -381,24 +453,24 @@ def test_canonical_3_module_terminal_logging(qapp, capsys, monkeypatch, repo_roo
     for ln in live_lines:
         assert pattern.match(ln), f"Unexpected terminal prefix: {ln!r}"
 
-    scan_paths = (
-        list((repo_root / "src" / "iris_viewer").rglob("*.py"))
-        + list((repo_root / "src" / "iris_analyzer").rglob("*.py"))
-        + [
-            p
-            for p in (repo_root / "src" / "iris_common").rglob("*.py")
-            if p.name != "logging.py"
-        ]
-        + [
-            repo_root / "src" / "iris_phenotyper" / m / "pipeline.py"
-            for m in ("astir", "maps", "stellar", "cellsighter", "nimbus")
-        ]
-    )
-    for fpath in scan_paths:
+    allowed_print_rel = {
+        "src/iris_common/logging.py",
+        *{
+            str(p.relative_to(repo_root)).replace("\\", "/")
+            for p in (repo_root / "src" / "iris_phenotyper").glob("*/reproduce_paper.py")
+        },
+    }
+    stray_prints: List[str] = []
+    for fpath in sorted((repo_root / "src").rglob("*.py")):
+        rel = str(fpath.relative_to(repo_root)).replace("\\", "/")
+        if rel in allowed_print_rel:
+            continue
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                assert node.func.id != "print", f"Stray print() in {fpath}:{node.lineno}"
+                if node.func.id == "print":
+                    stray_prints.append(f"{rel}:{node.lineno}")
+    assert stray_prints == [], f"Stray print() calls in src/: {stray_prints}"
 
 
 def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: Path) -> None:
@@ -472,12 +544,14 @@ def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: 
         nw = CellularNeighborhoodsWidget()
         widgets_to_close.append(nw)
         method_items = [nw.combo_method.itemText(i) for i in range(nw.combo_method.count())]
-        assert method_items == ["Moving Window", "Spatial-LDA"]
+        assert method_items == ["Moving Window", "Spatial-LDA", "COZI Neighbor Preference"]
         for item in method_items:
             assert "Nolan Lab" not in item
             assert "Calico" not in item
         nw.set_method("Spatial-LDA (Calico)")
         assert nw.combo_method.currentText() == "Spatial-LDA"
+        nw.set_method("COZI")
+        assert nw.combo_method.currentText() == "COZI Neighbor Preference"
         nw.set_method("Moving Window (Nolan Lab)")
         assert nw.combo_method.currentText() == "Moving Window"
 

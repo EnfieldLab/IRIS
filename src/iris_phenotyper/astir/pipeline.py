@@ -138,6 +138,8 @@ def resolve_device(device: Optional[str] = None) -> str:
         return str(device)
     if torch.cuda.is_available():
         return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
     return "cpu"
 
 
@@ -731,7 +733,7 @@ class ASTIRCellTypeModel:
         self._hidden_size = int(hidden_size)
 
         torch.manual_seed(self._random_seed)
-        np.random.seed(self._random_seed)
+        self._rng = np.random.default_rng(self._random_seed)
 
         self._is_converged = False
         self._losses: List[float] = []
@@ -924,7 +926,7 @@ class ASTIRCellStateModel:
         self._dtype = _resolve_dtype(dtype, device)
 
         torch.manual_seed(self._random_seed)
-        np.random.seed(self._random_seed)
+        self._rng = np.random.default_rng(self._random_seed)
 
         self._optimizer: Optional[Any] = None
         self._is_converged = False
@@ -1017,8 +1019,10 @@ class ASTIRCellStateModel:
         self._recog.train()
         for _ in range(int(max_epochs)):
             last_loss_val = 0.0
+            perm = torch.randperm(n_cells, device=self._device)
+            x_epoch = x_all[perm]
             for start in range(0, n_cells, bs):
-                x_batch = x_all[start : start + bs]
+                x_batch = x_epoch[start : start + bs]
                 if self._batch_norm and x_batch.shape[0] < 2:
                     continue
                 self._optimizer.zero_grad()
@@ -1448,8 +1452,8 @@ class ASTIRPipeline:
         if self._type_dset is None:
             raise RuntimeError("No cell_types markers were provided.")
 
-        np.random.seed(self.random_seed)
-        seeds = np.random.randint(1, 100_000_000, size=max(1, int(n_init)))
+        rng = np.random.default_rng(self.random_seed)
+        seeds = rng.integers(1, 100_000_000, size=max(1, int(n_init)))
         init_epochs = min(int(max_epochs), max(1, int(n_init_epochs)))
 
         candidates: List[ASTIRCellTypeModel] = []
@@ -1472,7 +1476,7 @@ class ASTIRPipeline:
 
         best_idx = int(np.argmin(final_losses))
         best_model = candidates[best_idx]
-        remaining_epochs = max(1, int(max_epochs))
+        remaining_epochs = max(1, int(max_epochs) - init_epochs)
         best_model.fit(
             max_epochs=remaining_epochs,
             learning_rate=learning_rate,
@@ -1552,8 +1556,9 @@ class ASTIRPipeline:
             mean_losses.append(float(np.mean(losses[-delta_loss_batch:])))
 
         best_model = candidates[int(np.argmin(mean_losses))]
+        remaining_state_epochs = max(1, int(max_epochs) - init_epochs)
         best_model.fit(
-            max_epochs=max_epochs,
+            max_epochs=remaining_state_epochs,
             learning_rate=learning_rate,
             batch_size=batch_size,
             delta_loss=delta_loss,

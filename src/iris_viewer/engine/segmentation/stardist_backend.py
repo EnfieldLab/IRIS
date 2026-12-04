@@ -2,17 +2,101 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 import inspect
 import os
+import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
 
-from iris_common.logging import iris_log
+from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend, has_modules
+from .base import SegmentationBackend, configure_segmentation_env, has_modules
+
+
+def _has_stardist_cext() -> bool:
+    """Check whether the compiled ``stardist2d`` C-extension is present without heavy imports."""
+    if "stardist.lib.stardist2d" in sys.modules:
+        return sys.modules["stardist.lib.stardist2d"] is not None
+    if "stardist" in sys.modules:
+        mod = sys.modules["stardist"]
+        if mod is None:
+            return False
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is None:
+            return True
+        return any((Path(mod_file).parent / "lib").glob("stardist2d*"))
+    try:
+        spec = importlib.util.find_spec("stardist")
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+    if spec is None:
+        return False
+    if not spec.submodule_search_locations:
+        return True
+    return any(any((Path(loc) / "lib").glob("stardist2d*")) for loc in spec.submodule_search_locations)
+
+
+def _prepare_tensorflow_and_keras_env() -> None:
+    """Configure TensorFlow/Keras env guards and GPU memory growth before StarDist import."""
+    configure_segmentation_env()
+    os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+    keras_backend = os.environ.get("KERAS_BACKEND", "").strip().lower()
+    if keras_backend in ("torch", "jax"):
+        log_warn(
+            "IRIS-Viewer",
+            "Segmentation",
+            f"Overriding KERAS_BACKEND='{keras_backend}' to 'tensorflow' for StarDist.",
+        )
+        os.environ["KERAS_BACKEND"] = "tensorflow"
+
+    if os.environ.get("TF_USE_LEGACY_KERAS", "").strip() == "1" and not has_modules("tf_keras"):
+        log_warn(
+            "IRIS-Viewer",
+            "Segmentation",
+            "TF_USE_LEGACY_KERAS=1 requested without 'tf_keras' installed; "
+            "switching TF_USE_LEGACY_KERAS to '0'.",
+        )
+        os.environ["TF_USE_LEGACY_KERAS"] = "0"
+
+    try:
+        if not ("tensorflow" in sys.modules and sys.modules["tensorflow"] is None):
+            import tensorflow as tf
+
+            tf_config = getattr(tf, "config", None)
+            list_gpus = getattr(tf_config, "list_physical_devices", None)
+            exp_mod = getattr(tf_config, "experimental", None)
+            set_growth = getattr(exp_mod, "set_memory_growth", None)
+            if callable(list_gpus) and callable(set_growth):
+                for gpu in list_gpus("GPU") or ():
+                    set_growth(gpu, True)
+    except Exception:
+        pass
+
+
+def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> Any:
+    """Load a pretrained StarDist2D model with Windows symlink-privilege fallback."""
+    try:
+        return stardist_cls.from_pretrained(model_name_raw)
+    except OSError:
+        keras_home = Path(
+            os.path.expanduser(
+                os.environ.get("KERAS_HOME", "").strip() or str(Path.home() / ".keras")
+            )
+        )
+        base_dir = keras_home / "models" / "StarDist2D" / model_name_raw
+        extracted = base_dir / f"{model_name_raw}_extracted"
+        target = base_dir / model_name_raw
+        if extracted.is_dir() and (extracted / "config.json").is_file():
+            shutil.copytree(extracted, target, dirs_exist_ok=True)
+            return stardist_cls(None, name=target.name, basedir=str(target.parent))
+        raise
 
 
 class StardistBackend(SegmentationBackend):
@@ -30,8 +114,8 @@ class StardistBackend(SegmentationBackend):
         self._cached_model_name = None
 
     def is_available(self) -> bool:
-        """Return True when ``stardist`` and ``tensorflow`` are importable."""
-        return has_modules("stardist", "tensorflow")
+        """Return True when ``stardist``, ``csbdeep``, ``tensorflow``, and C-ext are available."""
+        return has_modules("stardist", "csbdeep", "tensorflow") and _has_stardist_cext()
 
     def get_default_params(self) -> Dict[str, Any]:
         """Return default StarDist parameters for UI and pipeline steps."""
@@ -70,6 +154,7 @@ class StardistBackend(SegmentationBackend):
         - Extracts and normalizes ``nuclear_channel`` for ``StarDist2D.predict_instances``
         - Expands nuclei via distance transform or watershed when ``expand_radius > 0``
         """
+        _prepare_tensorflow_and_keras_env()
         from stardist.models import StarDist2D
 
         model_name_raw = str(kwargs.get("model_name") or "2D_versatile_fluo").strip()
@@ -113,7 +198,7 @@ class StardistBackend(SegmentationBackend):
                     basedir=str(local_path.parent),
                 )
             else:
-                self._cached_model = StarDist2D.from_pretrained(model_name_raw)
+                self._cached_model = _load_stardist_pretrained_safe(StarDist2D, model_name_raw)
             self._cached_model_name = cache_key
 
         nuc_raw = np.asarray(image[nuclear_channel] if image.ndim == 3 else image)

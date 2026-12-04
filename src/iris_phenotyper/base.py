@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Optional
+from typing import Any, ClassVar, Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+
+from iris_common.anndata_io import anndata_to_dataframe, is_anndata
 
 
 @dataclass
@@ -119,6 +121,106 @@ class PhenotypingPredictionResult:
             result[int(cid)] = {label: float(conf)}
         return result
 
+    def _alignment_positions(self, adata: Any) -> np.ndarray:
+        """Compute row positions into ``self.labels`` aligned to ``adata.obs``."""
+        n_obs = int(adata.n_obs)
+        n_pred = len(self.labels)
+        if n_obs == 0:
+            return np.empty(0, dtype=np.int64)
+
+        obs = adata.obs
+        id_col = next(
+            (c for c in ("ObjectNumber", "object_number", "cell_id", "Cell_ID") if c in obs.columns),
+            None,
+        )
+        if id_col is not None and n_pred > 0:
+            adata_ids = pd.to_numeric(obs[id_col], errors="coerce")
+            pred_ids = pd.to_numeric(pd.Series(self.labels.index), errors="coerce")
+            if adata_ids.notna().all() and pred_ids.notna().all():
+                a_arr = adata_ids.to_numpy(dtype=np.int64)
+                p_arr = pred_ids.to_numpy(dtype=np.int64)
+                if n_pred == n_obs and np.array_equal(a_arr, p_arr):
+                    return np.arange(n_obs, dtype=np.int64)
+                if pd.Index(p_arr).is_unique:
+                    pos_by_id = {int(oid): idx for idx, oid in enumerate(p_arr)}
+                    if any(int(oid) in pos_by_id for oid in a_arr):
+                        return np.array([pos_by_id.get(int(oid), -1) for oid in a_arr], dtype=np.int64)
+
+        if n_pred == n_obs:
+            return np.arange(n_obs, dtype=np.int64)
+
+        raise ValueError(
+            f"Cannot align {n_pred} predictions to AnnData with {n_obs} observations "
+            "without matching ObjectNumber IDs."
+        )
+
+    def write_to_anndata(
+        self,
+        adata: Any,
+        *,
+        col_prefix: Optional[str] = None,
+    ) -> Any:
+        """Write predictions, confidences, novelty flags, probabilities, and positivity to AnnData."""
+        if not (is_anndata(adata) or (hasattr(adata, "obs") and hasattr(adata, "obsm") and hasattr(adata, "n_obs"))):
+            raise TypeError(f"Expected AnnData, got {type(adata).__name__}")
+
+        n_obs = int(adata.n_obs)
+        positions = self._alignment_positions(adata)
+        valid_mask = positions >= 0
+
+        labels_arr = self.labels.astype(str).to_numpy()
+        aligned_labels = np.full(n_obs, "Unassigned", dtype=object)
+        if valid_mask.any():
+            aligned_labels[valid_mask] = labels_arr[positions[valid_mask]]
+
+        conf_arr = pd.to_numeric(self.confidence, errors="coerce").to_numpy(dtype=np.float64)
+        aligned_conf = np.full(n_obs, np.nan, dtype=np.float64)
+        if valid_mask.any():
+            aligned_conf[valid_mask] = conf_arr[positions[valid_mask]]
+
+        method = str(self.method_name or "Phenotyper").strip()
+        prefix = str(col_prefix).strip() if col_prefix is not None else method
+
+        if prefix:
+            adata.obs[prefix] = pd.Series(aligned_labels, index=adata.obs.index, dtype=object)
+            adata.obs[f"{prefix}_confidence"] = aligned_conf
+            if col_prefix is None or "cell_type" not in adata.obs.columns:
+                adata.obs["cell_type"] = pd.Series(
+                    aligned_labels, index=adata.obs.index, dtype=object
+                )
+        else:
+            adata.obs["cell_type"] = pd.Series(aligned_labels, index=adata.obs.index, dtype=object)
+            adata.obs["confidence"] = aligned_conf
+
+        if self.is_novel is not None:
+            novel_arr = self.is_novel.fillna(False).to_numpy(dtype=bool)
+            aligned_novel = np.zeros(n_obs, dtype=bool)
+            if valid_mask.any():
+                aligned_novel[valid_mask] = novel_arr[positions[valid_mask]]
+            adata.obs["is_novel"] = aligned_novel
+            if prefix:
+                adata.obs[f"{prefix}_is_novel"] = aligned_novel
+
+        if self.probabilities is not None:
+            probs_arr = self.probabilities.to_numpy(dtype=np.float32)
+            aligned_probs = np.zeros((n_obs, probs_arr.shape[1]), dtype=np.float32)
+            if valid_mask.any():
+                aligned_probs[valid_mask] = probs_arr[positions[valid_mask]]
+            adata.obsm[f"probs_{method}"] = aligned_probs
+            adata.uns[f"probs_{method}_classes"] = [str(c) for c in self.probabilities.columns]
+
+        if self.marker_positivity is not None:
+            pos_arr = self.marker_positivity.to_numpy(dtype=np.float32)
+            aligned_pos = np.zeros((n_obs, pos_arr.shape[1]), dtype=np.float32)
+            if valid_mask.any():
+                aligned_pos[valid_mask] = pos_arr[positions[valid_mask]]
+            adata.obsm[f"positivity_{method}"] = aligned_pos
+            adata.uns[f"positivity_{method}_markers"] = [
+                str(c) for c in self.marker_positivity.columns
+            ]
+
+        return adata
+
 
 class PhenotyperMethodBase(ABC):
     """Abstract base class for all IRIS single-cell phenotyping methods."""
@@ -150,13 +252,47 @@ class PhenotyperMethodBase(ABC):
         """Run inference and return a ``PhenotypingPredictionResult``."""
 
     @staticmethod
-    def extract_object_ids(df: pd.DataFrame, id_col: str = "ObjectNumber") -> pd.Index:
-        """Extract canonical 1-indexed integer ObjectNumber index from a cell table."""
-        if id_col in df.columns:
-            ids = pd.to_numeric(df[id_col], errors="coerce").fillna(0).astype(int)
+    def coerce_tabular_input(
+        data: Any,
+        markers: Optional[Sequence[str]] = None,
+        *,
+        layer: Optional[str] = None,
+        max_dense_markers: Optional[int] = None,
+    ) -> pd.DataFrame:
+        """Normalize a ``pd.DataFrame``, ``AnnData``, or matrix tuple into a ``pd.DataFrame``."""
+        if isinstance(data, pd.DataFrame):
+            return data.copy()
+        if is_anndata(data) or (hasattr(data, "obs") and hasattr(data, "var_names") and hasattr(data, "X")):
+            return anndata_to_dataframe(
+                data,
+                include_markers=True,
+                markers=markers,
+                max_dense_markers=max_dense_markers,
+                layer=layer,
+            )
+        if isinstance(data, tuple) and len(data) == 3:
+            x_mat, feature_names, cell_names = data
+            df_out = pd.DataFrame(
+                np.asarray(x_mat),
+                columns=[str(f) for f in feature_names],
+            )
+            num_ids = pd.to_numeric(pd.Series(list(cell_names)), errors="coerce")
+            if len(df_out) > 0 and num_ids.notna().all():
+                df_out.insert(0, "ObjectNumber", num_ids.to_numpy(dtype=np.int64))
+            else:
+                df_out.insert(0, "ObjectNumber", np.arange(1, len(df_out) + 1, dtype=np.int64))
+            return df_out
+        raise TypeError(f"Unsupported tabular input type: {type(data).__name__}")
+
+    @staticmethod
+    def extract_object_ids(df: Any, id_col: str = "ObjectNumber") -> pd.Index:
+        """Extract canonical 1-indexed integer ObjectNumber index from a cell table or AnnData."""
+        table = df.obs if (is_anndata(df) or (hasattr(df, "obs") and hasattr(df, "n_obs"))) else df
+        if id_col in table.columns:
+            ids = pd.to_numeric(table[id_col], errors="coerce").fillna(0).astype(int)
             return pd.Index(ids, name="ObjectNumber")
         for alias in ("object_number", "Cell_ID", "cell_id", "id"):
-            if alias in df.columns:
-                ids = pd.to_numeric(df[alias], errors="coerce").fillna(0).astype(int)
+            if alias in table.columns:
+                ids = pd.to_numeric(table[alias], errors="coerce").fillna(0).astype(int)
                 return pd.Index(ids, name="ObjectNumber")
-        return pd.Index(np.arange(1, len(df) + 1, dtype=int), name="ObjectNumber")
+        return pd.Index(np.arange(1, len(table) + 1, dtype=int), name="ObjectNumber")

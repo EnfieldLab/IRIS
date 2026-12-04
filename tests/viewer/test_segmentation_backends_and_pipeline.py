@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -19,9 +20,11 @@ import numpy as np
 import pytest
 import tifffile
 from qtpy.QtCore import QEventLoop, QTimer
+from qtpy.QtWidgets import QMessageBox, QWidget
 from scipy.ndimage import gaussian_filter
 
 from iris_viewer.app.controller import ViewerController
+from iris_viewer.app.services.batch_service import _detect_device
 from iris_viewer.app.services.review_service import ReviewService
 from iris_viewer.core.context import AppContext
 from iris_viewer.core.layers import get_layer_base_name, get_layer_sample_name
@@ -32,22 +35,39 @@ from iris_viewer.engine.pipeline import (
     PipelineService,
     SegmentationSequence,
     SegmentationStep,
+    _dilate_remaining_cytoplasm,
     _prepare_sequential_cytoplasm_inputs,
     crop_roi_and_segment_sync,
     execute_group_sync,
     iter_execute_sequence,
 )
+from iris_viewer.engine.segmentation import (
+    _find_instanseg_cached_weights,
+    diagnose_segmentation_backends,
+    setup_segmentation_models,
+)
 from iris_viewer.engine.segmentation.base import (
     SegmentationBackend,
+    configure_segmentation_env,
     reconcile_nuclear_and_cytoplasm_masks,
+    resolve_segmentation_device,
 )
-from iris_viewer.engine.segmentation.cellpose_backend import CellposeBackend
+from iris_viewer.engine.segmentation.cellpose_backend import (
+    CellposeBackend,
+    _select_v4_model,
+)
 from iris_viewer.engine.segmentation.cellsam_backend import CellSAMBackend
 from iris_viewer.engine.segmentation.instanseg_backend import (
+    _QUANTILE_LOCK,
     InstanSegBackend,
     _resolve_instanseg_model_and_target,
 )
-from iris_viewer.engine.segmentation.stardist_backend import StardistBackend
+from iris_viewer.engine.segmentation.stardist_backend import (
+    StardistBackend,
+    _has_stardist_cext,
+    _load_stardist_pretrained_safe,
+    _prepare_tensorflow_and_keras_env,
+)
 from iris_viewer.io.exporters import export_disagreement_map, export_segmentation_mask
 from iris_viewer.io.loaders import load_multichannel_tiff
 from iris_viewer.widgets.image_control import ImageControlWidget
@@ -348,7 +368,7 @@ class TestSegmentationBaseAndBackends:
         # Pixel at (20, 28) is inside cell 2's bright domain so watershed assigns it to label 2
         assert ws_mask[20, 28] == 2
 
-    def test_backend_default_params_and_mocked_wiring(self):
+    def test_backend_default_params_and_mocked_wiring(self, monkeypatch):
         cp = CellposeBackend()
         cp_defaults = cp.get_default_params()
         for key in (
@@ -437,14 +457,10 @@ class TestSegmentationBaseAndBackends:
         fake_torch.device = lambda name: name
 
         img = np.random.randint(0, 255, (2, 32, 32), dtype=np.uint8)
-        with patch.dict(
-            sys.modules,
-            {
-                "torch": fake_torch,
-                "cellpose": fake_cp_pkg,
-                "cellpose.models": fake_models_mod,
-            },
-        ):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "torch", fake_torch)
+            mp.setitem(sys.modules, "cellpose", fake_cp_pkg)
+            mp.setitem(sys.modules, "cellpose.models", fake_models_mod)
             res_cp = cp.segment(
                 img,
                 nuclear_channel=0,
@@ -476,10 +492,9 @@ class TestSegmentationBaseAndBackends:
         fake_sd_pkg = types.ModuleType("stardist")
         fake_sd_pkg.models = fake_sd_models
 
-        with patch.dict(
-            sys.modules,
-            {"stardist": fake_sd_pkg, "stardist.models": fake_sd_models},
-        ):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "stardist", fake_sd_pkg)
+            mp.setitem(sys.modules, "stardist.models", fake_sd_models)
             res_sd = sd.segment(
                 img,
                 nuclear_channel=0,
@@ -514,10 +529,9 @@ class TestSegmentationBaseAndBackends:
             unsqueeze=lambda dim: arr[np.newaxis, ...]
         )
 
-        with patch.dict(
-            sys.modules,
-            {"torch": fake_torch_is, "instanseg": fake_is_pkg},
-        ):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "torch", fake_torch_is)
+            mp.setitem(sys.modules, "instanseg", fake_is_pkg)
             res_is = ins.segment(
                 img,
                 nuclear_channel=0,
@@ -544,7 +558,8 @@ class TestSegmentationBaseAndBackends:
         mock_cellsam_mod.segment_cellular_image = MagicMock(
             return_value=(fake_cp_masks, None, None)
         )
-        with patch.dict(sys.modules, {"cellSAM": mock_cellsam_mod}):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "cellSAM", mock_cellsam_mod)
             res_cs = cs.segment(
                 img,
                 nuclear_channel=0,
@@ -2652,6 +2667,7 @@ def test_round5_stepwidget_serializes_native_params_and_extra_kwargs(qapp, tmp_p
 
         # StarDist with use_model_default_thresholds=True -> None
         sd_custom_dir = str(tmp_path / "custom_stardist")
+        sw.combo_type.setCurrentText("Nuclear (Base)")
         sw.combo_method.setCurrentText("StarDist")
         sw.combo_sd_model.setEditText(sd_custom_dir)
         sw.chk_sd_model_defaults.setChecked(True)
@@ -2668,6 +2684,7 @@ def test_round5_stepwidget_serializes_native_params_and_extra_kwargs(qapp, tmp_p
         assert sd_step.params["n_tiles_grid"] == 4
 
         # InstanSeg
+        sw.combo_type.setCurrentText("Cytoplasm (Sequential)")
         sw.combo_method.setCurrentText("InstanSeg")
         sw.combo_is_target.setCurrentText("all_outputs")
         sw.chk_is_normalise.setChecked(False)
@@ -3211,11 +3228,16 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
         assert sw.btn_toggle_advanced.isChecked() is True
         assert sw.advanced_container.isVisible() is True
 
-        # Cytoplasm (Sequential) keeps btn_toggle_advanced visible and advanced_container synced
+        # Cytoplasm (Sequential) filters StarDist out and keeps advanced controls synced
+        sw.combo_method.setCurrentText("StarDist")
+        qapp.processEvents()
         sw.combo_type.setCurrentText("Cytoplasm (Sequential)")
         qapp.processEvents()
         assert sw.btn_toggle_advanced.isHidden() is False
         assert sw.advanced_container.isVisible() is True
+        seq_methods = [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())]
+        assert "StarDist" not in seq_methods
+        assert seq_methods == ["Cellpose", "InstanSeg", "CellSAM"]
 
         for method in ("Cellpose", "InstanSeg", "CellSAM"):
             sw.combo_method.setCurrentText(method)
@@ -3223,17 +3245,14 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
             assert sw.lbl_mem.isVisible() is True
             assert sw.combo_mem.isVisible() is True
 
-        # StarDist hides membrane channels even in Cytoplasm (Sequential)
-        sw.combo_method.setCurrentText("StarDist")
-        qapp.processEvents()
-        assert sw.lbl_mem.isVisible() is False
-        assert sw.combo_mem.isVisible() is False
-
-        # Independent (Whole-Cell / Dual) shows Mem for dual backends & maps rule -> 'Independent'
+        # Independent (Whole-Cell / Dual) restores StarDist, keeps Mem hidden for StarDist & maps rule -> 'Independent'
         sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
         qapp.processEvents()
         assert sw.btn_toggle_advanced.isHidden() is False
         assert sw.advanced_container.isVisible() is True
+        ind_methods = [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())]
+        assert "StarDist" in ind_methods
+        assert ind_methods == ["Cellpose", "StarDist", "InstanSeg", "CellSAM"]
         for method in ("Cellpose", "InstanSeg", "CellSAM"):
             sw.combo_method.setCurrentText(method)
             qapp.processEvents()
@@ -3280,9 +3299,12 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
         assert dil_cfg.rule == "Cytoplasm (Dilate Remaining)"
         assert dil_cfg.params["dilation_mode"] == "watershed"
 
-        # Returning to Nuclear (Base) restores model/advanced controls and collapses cleanly
+        # Returning to Nuclear (Base) restores StarDist and model/advanced controls
         sw.combo_type.setCurrentText("Nuclear (Base)")
         qapp.processEvents()
+        nuc_methods = [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())]
+        assert "StarDist" in nuc_methods
+        assert nuc_methods == ["Cellpose", "StarDist", "InstanSeg", "CellSAM"]
         assert sw.combo_method.isVisible() is True
         assert sw.lbl_algorithm.isVisible() is True
         assert sw.stack.isVisible() is True
@@ -4064,3 +4086,736 @@ def test_round22_segmentation_backend_guards_and_models(monkeypatch):
     assert out_blank["nuclear"].shape == (32, 32)
     assert out_blank["nuclear"].dtype == np.uint32
     assert int(np.max(out_blank["nuclear"])) == 0
+
+
+def test_round29_headless_openmp_subprocess_and_cache_env(
+    repo_root: Path, tmp_path: Path, monkeypatch
+):
+    """Verify subprocess scipy.ndimage + segmentation + torch import and writable cache env."""
+    stripped_keys = (
+        "KMP_DUPLICATE_LIB_OK",
+        "OMP_NUM_THREADS",
+        "IRIS_DATA_DIR",
+        "KERAS_HOME",
+        "CELLPOSE_LOCAL_MODELS_PATH",
+        "INSTANSEG_MODEL_PATH",
+        "INSTANSEG_BIOIMAGEIO_PATH",
+        "TORCH_HOME",
+        "HF_HOME",
+    )
+
+    home_default = tmp_path / "home_default"
+    home_default.mkdir(parents=True, exist_ok=True)
+    env_default = os.environ.copy()
+    for key in stripped_keys:
+        env_default.pop(key, None)
+    env_default["HOME"] = str(home_default)
+    if "LOCALAPPDATA" in env_default:
+        local_app = tmp_path / "local_appdata"
+        local_app.mkdir(parents=True, exist_ok=True)
+        env_default["LOCALAPPDATA"] = str(local_app)
+    env_default["PYTHONPATH"] = (
+        str(repo_root / "src") + os.pathsep + env_default.get("PYTHONPATH", "")
+    )
+
+    probe_default = "\n".join(
+        [
+            "import os, sys, scipy.ndimage, iris_viewer.engine.segmentation as seg, torch",
+            "assert 'torch' in sys.modules and scipy.ndimage is not None",
+            "if sys.platform in ('darwin', 'win32'):",
+            "    assert os.environ.get('KMP_DUPLICATE_LIB_OK') == 'TRUE'",
+            "    assert os.environ.get('OMP_NUM_THREADS') == '1'",
+            "cfg = seg.configure_segmentation_env()",
+            "assert 'KERAS_HOME' not in os.environ",
+            "assert 'KERAS_HOME' not in cfg",
+            (
+                "for k in ('CELLPOSE_LOCAL_MODELS_PATH', 'INSTANSEG_MODEL_PATH', "
+                "'INSTANSEG_BIOIMAGEIO_PATH', 'TORCH_HOME', 'HF_HOME'):"
+            ),
+            "    val = os.environ.get(k, '')",
+            "    assert val and os.path.isdir(val) and os.access(val, os.W_OK), (k, val)",
+            "print('SUBPROC_DEFAULT_ENV_OK')",
+        ]
+    )
+    proc_default = subprocess.run(
+        [sys.executable, "-c", probe_default],
+        cwd=str(repo_root),
+        env=env_default,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_default.returncode == 0, (
+        f"STDOUT:\n{proc_default.stdout}\nSTDERR:\n{proc_default.stderr}"
+    )
+    assert "SUBPROC_DEFAULT_ENV_OK" in proc_default.stdout
+
+    iris_data_dir = tmp_path / "iris_data"
+    env_data_dir = dict(env_default)
+    env_data_dir["IRIS_DATA_DIR"] = str(iris_data_dir)
+    probe_data_dir = (
+        "import os, scipy.ndimage, iris_viewer.engine.segmentation as seg, torch; "
+        "cfg = seg.configure_segmentation_env(); "
+        f"expected_keras = {str(iris_data_dir / 'keras')!r}; "
+        "assert os.environ.get('KERAS_HOME') == expected_keras; "
+        "assert cfg.get('KERAS_HOME') == expected_keras; "
+        "assert os.path.isdir(expected_keras) and os.access(expected_keras, os.W_OK); "
+        "print('SUBPROC_IRIS_DATA_DIR_OK')"
+    )
+    proc_data_dir = subprocess.run(
+        [sys.executable, "-c", probe_data_dir],
+        cwd=str(repo_root),
+        env=env_data_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_data_dir.returncode == 0, (
+        f"STDOUT:\n{proc_data_dir.stdout}\nSTDERR:\n{proc_data_dir.stderr}"
+    )
+    assert "SUBPROC_IRIS_DATA_DIR_OK" in proc_data_dir.stdout
+
+    custom_keras = tmp_path / "explicit_keras"
+    monkeypatch.setenv("IRIS_DATA_DIR", str(tmp_path / "iris_data_2"))
+    monkeypatch.setenv("KERAS_HOME", str(custom_keras))
+    for k in (
+        "CELLPOSE_LOCAL_MODELS_PATH",
+        "INSTANSEG_MODEL_PATH",
+        "INSTANSEG_BIOIMAGEIO_PATH",
+        "TORCH_HOME",
+        "HF_HOME",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    resolved = configure_segmentation_env()
+    assert os.environ["KERAS_HOME"] == str(custom_keras)
+    assert resolved["KERAS_HOME"] == str(custom_keras)
+
+
+def test_round29_cellpose_cpdino_guard_and_mps_fallback(monkeypatch):
+    """Verify cpdino raises clear RuntimeError without CPU retry when dinov3 is absent."""
+    init_devices: List[str] = []
+    eval_devices: List[str] = []
+    mode = {"behavior": "ok"}
+
+    class _FakeCellposeModel:
+        def __init__(self, gpu=False, device=None, pretrained_model=None, model_type=None):
+            dev_str = str(device)
+            init_devices.append(dev_str)
+            self._dev_str = dev_str
+            if mode["behavior"] == "mps_init_fail" and dev_str == "mps":
+                raise RuntimeError("MPS device initialization failed")
+
+        def eval(self, img, channel_axis=None, **_kw):
+            eval_devices.append(self._dev_str)
+            if mode["behavior"] == "mps_eval_fail" and self._dev_str == "mps":
+                raise RuntimeError("MPS kernel unsupported")
+            if mode["behavior"] == "dinov3_eval_fail":
+                raise ModuleNotFoundError("No module named 'dinov3'")
+            mask = np.zeros(img.shape[-2:], dtype=np.uint32)
+            mask[4:12, 4:12] = 1
+            return mask, None, None
+
+    fake_cp_models = types.ModuleType("cellpose.models")
+    fake_cp_models.CellposeModel = _FakeCellposeModel
+    fake_cp_models.MODEL_NAMES = ["cpsam_v2", "cpsam", "cpdino", "cpdino-vitb"]
+    fake_cp_models.MODEL_DIR = None
+    fake_cp = types.ModuleType("cellpose")
+    fake_cp.models = fake_cp_models
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.device = lambda name: name
+    fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+    fake_torch.mps = SimpleNamespace(empty_cache=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "cellpose", fake_cp)
+    monkeypatch.setitem(sys.modules, "cellpose.models", fake_cp_models)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dinov3", None)
+
+    assert _select_v4_model(["cpdino", "cpsam_v2", "cpsam"]) == "cpsam_v2"
+
+    img = np.ones((2, 24, 24), dtype=np.float32)
+    backend = CellposeBackend()
+    with pytest.raises(RuntimeError, match="dinov3"):
+        backend.segment(img, 0, None, model_type="cpdino", device="mps")
+    assert init_devices == []
+
+    monkeypatch.setitem(sys.modules, "dinov3", types.ModuleType("dinov3"))
+    mode["behavior"] = "dinov3_eval_fail"
+    backend_eval_guard = CellposeBackend()
+    with pytest.raises(RuntimeError, match="dinov3"):
+        backend_eval_guard.segment(img, 0, None, model_type="cpdino-vitb", device="mps")
+    assert init_devices == ["mps"]
+
+    init_devices.clear()
+    eval_devices.clear()
+    mode["behavior"] = "mps_init_fail"
+    backend_init_fb = CellposeBackend()
+    res_init = backend_init_fb.segment(img, 0, None, model_type="cpsam_v2", device="mps")
+    assert init_devices == ["mps", "cpu"]
+    assert eval_devices == ["cpu"]
+    assert backend_init_fb._cached_device == "cpu"
+    assert res_init["nuclear"].dtype == np.uint32
+    assert int(res_init["nuclear"].max()) == 1
+
+    init_devices.clear()
+    eval_devices.clear()
+    mode["behavior"] = "mps_eval_fail"
+    backend_eval_fb = CellposeBackend()
+    res_eval = backend_eval_fb.segment(img, 0, None, model_type="cpsam_v2", device="mps")
+    assert init_devices == ["mps", "cpu"]
+    assert eval_devices == ["mps", "cpu"]
+    assert backend_eval_fb._cached_device == "cpu"
+    assert res_eval["nuclear"].dtype == np.uint32
+    assert int(res_eval["nuclear"].max()) == 1
+
+
+def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
+    qapp, monkeypatch, tmp_path
+):
+    """Verify _QUANTILE_LOCK + torch.quantile restore, BioImage.IO/local .pt, and StepWidget."""
+    bio_root = tmp_path / "bioimageio"
+    ver_dir = bio_root / "fluorescence_nuclei_and_cells" / "0.1.0"
+    ver_dir.mkdir(parents=True)
+    bio_ckpt = ver_dir / "instanseg.pt"
+    bio_ckpt.write_bytes(b"bioimageio_jit")
+
+    other_ver_dir = bio_root / "brightfield_nuclei" / "0.2.1"
+    other_ver_dir.mkdir(parents=True)
+    (other_ver_dir / "instanseg.pt").write_bytes(b"bf_jit")
+
+    monkeypatch.setenv("INSTANSEG_BIOIMAGEIO_PATH", str(bio_root))
+    assert _resolve_instanseg_model_and_target(
+        "fluorescence_nuclei_and_cells", skip_nuclear=False
+    ) == ("fluorescence_nuclei_and_cells", "all_outputs")
+    assert _resolve_instanseg_model_and_target(
+        "fluorescence_nuclei_and_cells", skip_nuclear=True
+    ) == ("fluorescence_nuclei_and_cells", "cells")
+    assert _resolve_instanseg_model_and_target("brightfield_nuclei", skip_nuclear=True) == (
+        "brightfield_nuclei",
+        "cells",
+    )
+    assert _find_instanseg_cached_weights("fluorescence_nuclei_and_cells") == str(bio_ckpt)
+
+    local_pt = tmp_path / "custom_instanseg.pt"
+    local_pt.write_bytes(b"local_pt")
+    local_dir = tmp_path / "instanseg_dir_model"
+    local_dir.mkdir()
+    local_dir_pt = local_dir / "instanseg.pt"
+    local_dir_pt.write_bytes(b"dir_pt")
+    assert _resolve_instanseg_model_and_target(str(local_pt), skip_nuclear=False) == (
+        str(local_pt),
+        "all_outputs",
+    )
+    assert _resolve_instanseg_model_and_target(str(local_dir), skip_nuclear=True) == (
+        str(local_dir),
+        "cells",
+    )
+
+    jit_calls: List[tuple[str, Any]] = []
+    instanseg_inits: List[Any] = []
+    lock_states_in_eval: List[bool] = []
+    quantile_replaced_in_eval: List[bool] = []
+    raise_in_eval = {"flag": False}
+    sentinel_jit = object()
+
+    def _orig_quantile(inp, q, **_kw):
+        return inp
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def unsqueeze(self, dim: int):
+            return _FakeTensor(np.expand_dims(self._arr, axis=dim))
+
+        def cpu(self):
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"
+    fake_torch.float64 = "float64"
+    fake_torch.Tensor = _FakeTensor
+    fake_torch.from_numpy = lambda arr: _FakeTensor(np.asarray(arr))
+    fake_torch.quantile = _orig_quantile
+    fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+    fake_torch.jit = SimpleNamespace(
+        load=lambda path, map_location="cpu": (
+            jit_calls.append((path, map_location)) or sentinel_jit
+        )
+    )
+
+    class _FakeInstanSeg:
+        def __init__(self, model_arg, device="cpu", verbosity=0):
+            instanseg_inits.append((model_arg, device, verbosity))
+
+        def eval_medium_image(self, inp, **_kw):
+            other_thread_acquired: List[bool] = []
+
+            def _probe() -> None:
+                got = _QUANTILE_LOCK.acquire(blocking=False)
+                other_thread_acquired.append(got)
+                if got:
+                    _QUANTILE_LOCK.release()
+
+            probe_t = threading.Thread(target=_probe)
+            probe_t.start()
+            probe_t.join(timeout=5.0)
+            lock_states_in_eval.append(not other_thread_acquired[0])
+            quantile_replaced_in_eval.append(fake_torch.quantile is not _orig_quantile)
+            if raise_in_eval["flag"]:
+                raise ValueError("synthetic eval failure")
+            h, w = inp.numpy().shape[-2:]
+            out = np.zeros((1, 2, h, w), dtype=np.int32)
+            out[0, 0, 5:15, 5:15] = 1
+            out[0, 1, 3:18, 3:18] = 1
+            return (_FakeTensor(out),)
+
+    fake_is = types.ModuleType("instanseg")
+    fake_is.InstanSeg = _FakeInstanSeg
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "instanseg", fake_is)
+
+    img = np.ones((2, 32, 32), dtype=np.uint16) * 50
+    be_pt = InstanSegBackend()
+    res = be_pt.segment(img, 0, 1, device="cpu", model_name=str(local_pt))
+    assert jit_calls == [(str(local_pt), "cpu")]
+    assert instanseg_inits == [(sentinel_jit, "cpu", 0)]
+    assert lock_states_in_eval == [True]
+    assert quantile_replaced_in_eval == [True]
+    assert fake_torch.quantile is _orig_quantile
+    assert set(np.unique(res["nuclear"]).tolist()) == {0, 1}
+    assert set(np.unique(res["cytoplasm"]).tolist()) == {0, 1}
+
+    got_lock = _QUANTILE_LOCK.acquire(blocking=False)
+    assert got_lock is True
+    _QUANTILE_LOCK.release()
+
+    raise_in_eval["flag"] = True
+    be_dir = InstanSegBackend()
+    with pytest.raises(ValueError, match="synthetic eval failure"):
+        be_dir.segment(img, 0, 1, device="cpu", model_name=str(local_dir))
+    assert jit_calls[-1] == (str(local_dir_pt), "cpu")
+    assert fake_torch.quantile is _orig_quantile
+
+    sw = StepWidget(["InstanSeg", "Cellpose"], ["DAPI", "PanCK"])
+    try:
+        sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
+        sw.combo_method.setCurrentText("InstanSeg")
+        qapp.processEvents()
+
+        assert sw.spin_is_pixel_size.value() == pytest.approx(0.0)
+        assert sw.get_step_config(["DAPI", "PanCK"]).params["pixel_size"] is None
+
+        sw.set_scale_calibration(0.65, True)
+        assert sw.spin_is_pixel_size.value() == pytest.approx(0.65)
+        assert sw.get_step_config(["DAPI", "PanCK"]).params["pixel_size"] == pytest.approx(0.65)
+
+        sw.spin_is_pixel_size.setValue(0.0)
+        assert sw.get_step_config(["DAPI", "PanCK"]).params["pixel_size"] == pytest.approx(0.65)
+
+        sw.spin_is_pixel_size.setValue(0.325)
+        assert sw.get_step_config(["DAPI", "PanCK"]).params["pixel_size"] == pytest.approx(0.325)
+
+        sw.spin_is_pixel_size.setValue(0.0)
+        sw.set_scale_calibration(0.65, False)
+        assert sw.get_step_config(["DAPI", "PanCK"]).params["pixel_size"] is None
+    finally:
+        sw.close()
+        qapp.processEvents()
+
+
+def test_round29_stardist_availability_env_guards_and_symlink_fallback(
+    monkeypatch, tmp_path
+):
+    """Verify StarDist availability checks, TF/Keras env guards, and WinError 1314 recovery."""
+    sd_pkg_dir = tmp_path / "fake_stardist_pkg"
+    sd_pkg_dir.mkdir()
+    (sd_pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    fake_sd_no_cext = types.ModuleType("stardist")
+    fake_sd_no_cext.__file__ = str(sd_pkg_dir / "__init__.py")
+    fake_csbdeep = types.ModuleType("csbdeep")
+    growth_calls: List[tuple[Any, bool]] = []
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.config = SimpleNamespace(
+        list_physical_devices=lambda dev: ["GPU:0"] if dev == "GPU" else [],
+        experimental=SimpleNamespace(
+            set_memory_growth=lambda gpu, val: growth_calls.append((gpu, val))
+        ),
+    )
+
+    monkeypatch.setitem(sys.modules, "stardist", fake_sd_no_cext)
+    monkeypatch.setitem(sys.modules, "csbdeep", fake_csbdeep)
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+    monkeypatch.delitem(sys.modules, "stardist.lib.stardist2d", raising=False)
+    assert _has_stardist_cext() is False
+    assert StardistBackend().is_available() is False
+
+    monkeypatch.setitem(
+        sys.modules, "stardist.lib.stardist2d", types.ModuleType("stardist.lib.stardist2d")
+    )
+    assert _has_stardist_cext() is True
+    assert StardistBackend().is_available() is True
+
+    monkeypatch.setitem(sys.modules, "csbdeep", None)
+    assert StardistBackend().is_available() is False
+
+    monkeypatch.setitem(sys.modules, "csbdeep", fake_csbdeep)
+    monkeypatch.setitem(sys.modules, "stardist.lib.stardist2d", None)
+    assert StardistBackend().is_available() is False
+
+    monkeypatch.setenv("KERAS_BACKEND", "torch")
+    monkeypatch.setenv("TF_USE_LEGACY_KERAS", "1")
+    monkeypatch.setitem(sys.modules, "tf_keras", None)
+    _prepare_tensorflow_and_keras_env()
+    assert os.environ["KERAS_BACKEND"] == "tensorflow"
+    assert os.environ["TF_USE_LEGACY_KERAS"] == "0"
+    assert growth_calls == [("GPU:0", True)]
+
+    monkeypatch.setenv("TF_USE_LEGACY_KERAS", "1")
+    monkeypatch.setitem(sys.modules, "tf_keras", types.ModuleType("tf_keras"))
+    _prepare_tensorflow_and_keras_env()
+    assert os.environ["TF_USE_LEGACY_KERAS"] == "1"
+
+    keras_home = tmp_path / "keras_home"
+    monkeypatch.setenv("KERAS_HOME", str(keras_home))
+    base_dir = keras_home / "models" / "StarDist2D" / "2D_versatile_fluo"
+    extracted = base_dir / "2D_versatile_fluo_extracted"
+    extracted.mkdir(parents=True)
+    (extracted / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+    (extracted / "weights_best.h5").write_bytes(b"sd_weights")
+
+    class _FakeStarDist2D:
+        def __init__(self, config, name=None, basedir=None):
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, _name):
+            raise OSError("WinError 1314: A required privilege is not held by the client")
+
+    recovered = _load_stardist_pretrained_safe(_FakeStarDist2D, "2D_versatile_fluo")
+    target_dir = base_dir / "2D_versatile_fluo"
+    assert (target_dir / "config.json").is_file()
+    assert (target_dir / "weights_best.h5").read_bytes() == b"sd_weights"
+    assert recovered.init_args == (None, "2D_versatile_fluo", str(base_dir))
+
+    with pytest.raises(OSError, match="WinError 1314"):
+        _load_stardist_pretrained_safe(_FakeStarDist2D, "2D_missing_model")
+
+
+def test_round29_watershed_nan_inf_and_all_zero_sanitization():
+    """Verify NaN/Inf/all-zero membrane sanitization in backend and pipeline watershed."""
+    backend = _DummyBackend()
+    nuc = np.zeros((48, 48), dtype=np.uint32)
+    nuc[10:16, 10:16] = 1
+    nuc[30:36, 30:36] = 2
+
+    mem_zeros = np.zeros((48, 48), dtype=np.float32)
+    mem_const = np.full((48, 48), 5.0, dtype=np.float32)
+    mem_all_nan = np.full((48, 48), np.nan, dtype=np.float32)
+    mem_mixed_nonfinite = np.full((48, 48), np.nan, dtype=np.float32)
+    mem_mixed_nonfinite[6:22, 6:22] = 120.0
+    mem_mixed_nonfinite[24:42, 24:42] = 180.0
+    mem_mixed_nonfinite[0:4, 0:4] = np.inf
+    mem_mixed_nonfinite[44:48, 44:48] = -np.inf
+
+    for mem in (mem_zeros, mem_const, mem_all_nan, mem_mixed_nonfinite):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            cyto_be = backend._expand_nuclear_to_cytoplasm(
+                nuc, expand_radius=6, mode="watershed", membrane_image=mem
+            )
+            new_cyto, global_cyto = _dilate_remaining_cytoplasm(
+                nuc,
+                None,
+                radius=6,
+                mode="watershed",
+                membrane_image=mem,
+            )
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warns == []
+
+        assert cyto_be.dtype == np.uint32
+        assert cyto_be.shape == nuc.shape
+        assert set(np.unique(cyto_be).tolist()) == {0, 1, 2}
+        assert np.count_nonzero(cyto_be > 0) > np.count_nonzero(nuc > 0)
+
+        assert new_cyto is not None
+        assert global_cyto.dtype == np.uint32
+        assert global_cyto.shape == nuc.shape
+        assert set(np.unique(global_cyto).tolist()) == {0, 1, 2}
+        assert np.all(global_cyto[nuc == 1] == 1)
+        assert np.all(global_cyto[nuc == 2] == 2)
+        assert np.count_nonzero(global_cyto > 0) > np.count_nonzero(nuc > 0)
+
+
+def test_round29_device_resolution_empty_methods_and_controller_guard(qapp, monkeypatch):
+    """Verify compute device resolution, empty methods clearing, and controller empty-backend guard."""
+    dev_flags = {"cuda": True, "mps": True}
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: dev_flags["cuda"])
+    fake_torch.backends = SimpleNamespace(
+        mps=SimpleNamespace(is_available=lambda: dev_flags["mps"])
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    for env_val, expected in (
+        ("cpu", "cpu"),
+        ("mps", "mps"),
+        ("cuda", "cuda"),
+        ("auto", "cuda"),
+    ):
+        monkeypatch.setenv("IRIS_COMPUTE_DEVICE", env_val)
+        assert resolve_segmentation_device() == expected
+        assert PipelineService._get_device() == expected
+        assert _detect_device() == expected
+
+    dev_flags["cuda"] = False
+    for env_val, expected in (
+        ("cpu", "cpu"),
+        ("mps", "mps"),
+        ("cuda", "cpu"),
+        ("auto", "mps"),
+    ):
+        monkeypatch.setenv("IRIS_COMPUTE_DEVICE", env_val)
+        assert resolve_segmentation_device() == expected
+        assert PipelineService._get_device() == expected
+        assert _detect_device() == expected
+
+    dev_flags["mps"] = False
+    for env_val in ("cpu", "mps", "cuda", "auto"):
+        monkeypatch.setenv("IRIS_COMPUTE_DEVICE", env_val)
+        assert resolve_segmentation_device() == "cpu"
+        assert PipelineService._get_device() == "cpu"
+        assert _detect_device() == "cpu"
+
+    assert resolve_segmentation_device("cpu") == "cpu"
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setenv("IRIS_COMPUTE_DEVICE", "auto")
+    assert resolve_segmentation_device() == "cpu"
+    assert PipelineService._get_device() == "cpu"
+    assert _detect_device() == "cpu"
+
+    sw = StepWidget(["Cellpose", "StarDist", "InstanSeg"], ["DAPI", "PanCK"])
+    pb = PipelineBuilderWidget()
+    try:
+        assert sw.combo_method.count() == 3
+        sw.update_available_methods([])
+        qapp.processEvents()
+        assert sw.available_methods == []
+        assert sw.combo_method.count() == 0
+        assert sw.combo_method.currentText() == ""
+        assert sw.stack.currentWidget() is sw.page_empty
+        assert sw.adv_stack.currentWidget() is sw.adv_page_empty
+        assert "iris setup-segmentation" in sw.combo_method.toolTip()
+
+        assert pb.tab_widget.widget(0).step_widgets[0].combo_method.count() > 0
+        pb.update_available_methods([])
+        qapp.processEvents()
+        for i in range(pb.tab_widget.count()):
+            grp = pb.tab_widget.widget(i)
+            for step_w in grp.step_widgets:
+                assert step_w.available_methods == []
+                assert step_w.combo_method.count() == 0
+                assert step_w.stack.currentWidget() is step_w.page_empty
+                assert step_w.adv_stack.currentWidget() is step_w.adv_page_empty
+
+        pb.update_available_methods(["Cellpose"])
+        qapp.processEvents()
+        restored_sw = pb.tab_widget.widget(0).step_widgets[0]
+        assert [
+            restored_sw.combo_method.itemText(i)
+            for i in range(restored_sw.combo_method.count())
+        ] == ["Cellpose"]
+    finally:
+        sw.close()
+        pb.close()
+        qapp.processEvents()
+
+    seg_panel = SegmentationPanelWidget()
+    ctrl_widget = QWidget()
+    warnings_shown: List[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        staticmethod(lambda _parent, title, msg: warnings_shown.append((title, msg))),
+    )
+
+    class _EmptyBackendCtrlHarness(ViewerController):
+        def __init__(self) -> None:
+            pass
+
+    ctrl = _EmptyBackendCtrlHarness()
+    ctrl.state = ViewerAppState()
+    ctrl.state.raw_image = np.zeros((2, 32, 32), dtype=np.uint16)
+    ctrl.state.current_sample_name = "S1"
+    ctrl.control_widget = ctrl_widget
+    ctrl.segmentation_panel = seg_panel
+    ctrl.pipeline_service = SimpleNamespace(
+        backends={},
+        execute_pipeline_groups=MagicMock(),
+        execute_roi_preview=MagicMock(),
+    )
+    ctrl._get_active_sample_and_offset_for_roi = lambda: (
+        ctrl.state.raw_image,
+        "S1",
+        (0, 0),
+    )
+
+    try:
+        model_seq = SegmentationSequence(
+            steps=[SegmentationStep("Cellpose", {"nuclear_channel": 0}, rule="Nuclear (Base)")]
+        )
+        dilate_seq = SegmentationSequence(
+            steps=[
+                SegmentationStep(
+                    "Dilation", {"dilation_radius": 3}, rule="Cytoplasm (Dilate Remaining)"
+                )
+            ]
+        )
+
+        assert ctrl._ensure_segmentation_backends_ready([dilate_seq]) is True
+        assert warnings_shown == []
+
+        seg_panel.pipeline_builder.btn_preview_roi.setEnabled(False)
+        assert ctrl._ensure_segmentation_backends_ready([model_seq]) is False
+        assert seg_panel.pipeline_builder.btn_preview_roi.isEnabled() is True
+        assert len(warnings_shown) == 1
+        assert ".[segmentation]" in warnings_shown[0][1]
+        assert "iris setup-segmentation --download-weights" in warnings_shown[0][1]
+
+        ctrl._run_segmentation_pipeline({"Pipeline 1": model_seq.steps})
+        assert len(warnings_shown) == 2
+        ctrl.pipeline_service.execute_pipeline_groups.assert_not_called()
+
+        seg_panel.pipeline_builder.btn_preview_roi.setEnabled(False)
+        ctrl._run_roi_preview("Pipeline 1", model_seq.steps)
+        assert len(warnings_shown) == 3
+        assert seg_panel.pipeline_builder.btn_preview_roi.isEnabled() is True
+        ctrl.pipeline_service.execute_roi_preview.assert_not_called()
+    finally:
+        seg_panel.close()
+        ctrl_widget.close()
+        qapp.processEvents()
+
+
+def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration():
+    """Verify diagnostics/setup APIs and live 3-model worker thread on odd (2, 127, 131) image."""
+    diag = diagnose_segmentation_backends()
+    assert set(diag.keys()) == {"cellpose", "instanseg", "stardist"}
+    assert "cellsam" not in diag
+    for key in ("cellpose", "instanseg", "stardist"):
+        entry = diag[key]
+        for field in (
+            "name",
+            "available",
+            "version",
+            "default_model",
+            "weights_cached",
+            "weights_path",
+            "install_hint",
+            "notes",
+        ):
+            assert field in entry
+
+    diag_with_cs = diagnose_segmentation_backends(include_cellsam=True)
+    assert set(diag_with_cs.keys()) == {"cellpose", "instanseg", "stardist", "cellsam"}
+
+    with pytest.raises(ValueError, match="Unsupported segmentation model"):
+        setup_segmentation_models(models=["unknown"])
+    with pytest.raises(ValueError, match="Unsupported segmentation model"):
+        setup_segmentation_models(models="cellpose,unknown")
+
+    setup_res = setup_segmentation_models(
+        models=["cellpose", "instanseg", "stardist"],
+        download_weights=False,
+        verify_inference=False,
+    )
+    assert set(setup_res.keys()) == {"cellpose", "instanseg", "stardist"}
+
+    sd = StardistBackend()
+    ins = InstanSegBackend()
+    cp = CellposeBackend()
+    if not (sd.is_available() and ins.is_available() and cp.is_available()):
+        pytest.skip("Cellpose, InstanSeg, and StarDist are all required for live integration test")
+
+    h, w = 127, 131
+    yy, xx = np.ogrid[:h, :w]
+    rng = np.random.default_rng(29)
+    synth_img = rng.integers(10, 30, size=(2, h, w), dtype=np.uint16)
+    for cy, cx in ((32, 32), (32, 98), (94, 32), (94, 98)):
+        d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+        nuc_sig = (1800.0 * np.exp(-d2 / (2.0 * 4.5**2))).astype(np.uint16)
+        synth_img[0] = np.maximum(synth_img[0], nuc_sig)
+        ring = np.exp(-((np.sqrt(d2) - 9.0) ** 2) / (2.0 * 2.2**2))
+        mem_sig = (1600.0 * ring).astype(np.uint16)
+        synth_img[1] = np.maximum(synth_img[1], mem_sig)
+
+    backends = {"StarDist": sd, "InstanSeg": ins, "Cellpose": cp}
+    sequence = SegmentationSequence(
+        steps=[
+            SegmentationStep(
+                "StarDist",
+                {"nuclear_channel": 0, **sd.get_default_params()},
+                rule="Nuclear (Base)",
+            ),
+            SegmentationStep(
+                "InstanSeg",
+                {"nuclear_channel": 0, "membrane_channels": [1], **ins.get_default_params()},
+                rule="Cytoplasm (Sequential)",
+            ),
+            SegmentationStep(
+                "Cellpose",
+                {"nuclear_channel": 0, "membrane_channels": [1], **cp.get_default_params()},
+                rule="Cytoplasm (Sequential)",
+            ),
+        ],
+        auto_complete_cytoplasm=False,
+    )
+
+    device = resolve_segmentation_device("auto")
+    events_holder: List[tuple] = []
+    errors_holder: List[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            events_holder.extend(
+                iter_execute_sequence("ThreeModelOdd", sequence, synth_img, backends, device)
+            )
+        except BaseException as exc:
+            errors_holder.append(exc)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=180.0)
+    assert not thread.is_alive(), "3-model worker thread timed out"
+    assert errors_holder == []
+
+    step_errors = [ev for ev in events_holder if ev[0] == "error"]
+    assert step_errors == []
+    step_names = [ev[3] for ev in events_holder if ev[0] == "step"]
+    assert step_names == ["StarDist", "InstanSeg", "Cellpose"]
+
+    group_done = [ev[2] for ev in events_holder if ev[0] == "group_done"]
+    assert len(group_done) == 1
+    out_nuc = group_done[0]["nuclear"]
+    out_cyto = group_done[0]["cytoplasm"]
+
+    assert isinstance(out_nuc, np.ndarray) and out_nuc.dtype == np.uint32
+    assert isinstance(out_cyto, np.ndarray) and out_cyto.dtype == np.uint32
+    assert out_nuc.shape == (127, 131)
+    assert out_cyto.shape == (127, 131)
+
+    nuc_ids = set(np.unique(out_nuc).tolist()) - {0}
+    cyto_ids = set(np.unique(out_cyto).tolist()) - {0}
+    assert len(nuc_ids) > 0
+    assert len(cyto_ids) > 0
+    assert cyto_ids <= nuc_ids
+    for cid in cyto_ids:
+        assert np.all(out_cyto[out_nuc == cid] == cid)

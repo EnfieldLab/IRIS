@@ -48,6 +48,7 @@ from iris_analyzer.widgets.density_widget import (
     GEOMETRY_VORONOI,
     RENDER_GEOMETRY_CHOICES,
     _apply_auto_xtick_thinning,
+    _coerce_df_input,
     _GeometryComboBox,
     _refresh_outer_contours_if_present,
     build_styled_plot_config,
@@ -72,7 +73,6 @@ from iris_common.schema import (
     COL_SAMPLE,
     COL_X,
     COL_Y,
-    ensure_canonical_dataframe,
     find_sample_column,
 )
 from iris_common.widgets.publication_studio import (
@@ -124,8 +124,13 @@ def _draw_box_with_replicates(
     seed: int = 21,
 ) -> None:
     """Draw boxplots with overlaid biological replicate scatter points."""
-    clean_items = [(lbl, vals[np.isfinite(vals)]) for lbl, vals in grouped_values]
-    if not clean_items or all(len(v) == 0 for _, v in clean_items):
+    clean_items: List[Tuple[str, np.ndarray]] = []
+    for lbl, vals in grouped_values:
+        arr = np.asarray(vals, dtype=float)
+        finite_vals = arr[np.isfinite(arr)]
+        if finite_vals.size > 0:
+            clean_items.append((lbl, finite_vals))
+    if not clean_items:
         ax.text(0.5, 0.5, "No finite data available.", ha="center", va="center")
         ax.set_xticks([])
         ax.set_yticks([])
@@ -136,7 +141,7 @@ def _draw_box_with_replicates(
     rng = np.random.default_rng(seed)
 
     positions = list(range(len(clean_items)))
-    arrays = [vals if len(vals) > 0 else np.array([0.0]) for _, vals in clean_items]
+    arrays = [vals for _, vals in clean_items]
     bp = ax.boxplot(
         arrays,
         positions=positions,
@@ -391,10 +396,15 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
 
         self._refresh_table_view()
 
+        stats_df = (
+            result.stats_df
+            if (result.stats_df is not None and not result.stats_df.empty)
+            else None
+        )
         self.set_export_payload(
             summary_df=result.summary_df,
             replicates_df=result.replicates_df,
-            stats_df=None,
+            stats_df=stats_df,
             metadata=result.metadata,
             extra_sheets={
                 "Diversity_Metrics": result.diversity_df,
@@ -669,17 +679,16 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         for m_idx, (ax_obj, col_name, ylabel_str, title_str) in enumerate(specs):
             raw_vals = pd.to_numeric(div[col_name], errors="coerce").to_numpy(dtype=float)
             finite_mask = np.isfinite(raw_vals)
-            plot_vals = np.where(finite_mask, raw_vals, 0.0)
-            ax_obj.bar(
-                x,
-                plot_vals,
-                width=0.72,
-                color=bar_cols[m_idx],
-                edgecolor=edge_col,
-                linewidth=lw,
-                alpha=0.86,
-            )
             if np.any(finite_mask):
+                ax_obj.bar(
+                    x[finite_mask],
+                    raw_vals[finite_mask],
+                    width=0.72,
+                    color=bar_cols[m_idx],
+                    edgecolor=edge_col,
+                    linewidth=lw,
+                    alpha=0.86,
+                )
                 mean_v = float(np.mean(raw_vals[finite_mask]))
                 ax_obj.axhline(
                     mean_v,
@@ -693,6 +702,15 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
                 ax_obj.legend(loc="upper right", frameon=True)
             else:
                 y_max = 1.0
+                ax_obj.text(
+                    0.5,
+                    0.5,
+                    "No finite diversity data.",
+                    transform=ax_obj.transAxes,
+                    ha="center",
+                    va="center",
+                )
+            ax_obj.set_xlim(-0.6, max(n_samples - 0.4, 0.4))
             _apply_auto_xtick_thinning(ax_obj, samples, cfg, max_ticks=25, target_ticks=20)
             ax_obj.set_ylabel(ylabel_str)
             ax_obj.set_title(title_str)
@@ -981,14 +999,14 @@ class CellProportionWidget(QWidget):
 
     def set_data(
         self,
-        df: Optional[pd.DataFrame],
+        df: Optional[Any],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Bind single-cell table, physical calibration scale, and viewer context."""
+        """Bind single-cell table or AnnData, physical calibration scale, and viewer context."""
         if ctx is not None:
             self.ctx = ctx
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
@@ -996,9 +1014,13 @@ class CellProportionWidget(QWidget):
             df = (
                 state.current_mapped_df
                 if getattr(state, "current_mapped_df", None) is not None
-                else getattr(state, "master_df", None)
+                else (
+                    getattr(state, "master_df", None)
+                    if getattr(state, "master_df", None) is not None
+                    else getattr(state, "master_adata", None)
+                )
             )
-        self.df = ensure_canonical_dataframe(df) if df is not None and not df.empty else df
+        self.df = _coerce_df_input(df)
         self.markers = list(markers or [])
         self.celltype_col = celltype_col or "cell_type"
 
@@ -1173,7 +1195,7 @@ class CellProportionWidget(QWidget):
             denominator_mode=mode,
             parent_subset=parent_subset,
             rois=effective_rois,
-            scale_factor=self.scale_factor,
+            scale_factor=self._effective_scale(),
             group_map=None,
         )
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
@@ -1288,11 +1310,11 @@ class CellProportionWidget(QWidget):
             }
             s_series = work_df[s_col].astype(str).str.strip()
             mask = s_series.isin(exact) | s_series.map(normalize_sample_key).isin(norm)
-            if mask.any():
-                work_df = work_df.loc[mask].reset_index(drop=True)
+            work_df = work_df.loc[mask].reset_index(drop=True)
         if work_df.empty:
             return []
 
+        eff_scale = float(canvas_ctx.scale_val)
         ct_col = self.celltype_col if self.celltype_col in work_df.columns else "cell_type"
         radius_px = self._get_voronoi_radius_px()
         shannon = compute_local_shannon_diversity(
@@ -1327,7 +1349,7 @@ class CellProportionWidget(QWidget):
         vor = None
         if geom == GEOMETRY_VORONOI:
             vor_radius_arg = (
-                radius_px * float(canvas_ctx.scale_val)
+                radius_px * eff_scale
                 if canvas_ctx.calibrated
                 else radius_px
             )
@@ -1336,7 +1358,7 @@ class CellProportionWidget(QWidget):
                 sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
                 x_col=COL_X,
                 y_col=COL_Y,
-                pixel_size_um=float(canvas_ctx.scale_val),
+                pixel_size_um=eff_scale,
                 calibrated=bool(canvas_ctx.calibrated),
                 max_cell_radius_um=vor_radius_arg,
                 clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
@@ -1377,7 +1399,7 @@ class CellProportionWidget(QWidget):
                             vmin=vmin,
                             vmax=vmax,
                             opacity=0.80,
-                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            scale=(eff_scale, eff_scale),
                             translate=trans,
                         )
                         if lyr is not None:
@@ -1424,7 +1446,7 @@ class CellProportionWidget(QWidget):
                         edge_width=0.5,
                         opacity=0.78,
                         name=layer_name,
-                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        scale=(eff_scale, eff_scale),
                         translate=trans,
                     )
                     register_spatial_overlay_layer(
@@ -1439,6 +1461,7 @@ class CellProportionWidget(QWidget):
                             "metric": "shannon_nats",
                             "geometry": GEOMETRY_VORONOI,
                             "max_radius_px": float(radius_px),
+                            "scalar_values": poly_vals,
                         },
                     )
                     created.append(lyr)
@@ -1453,8 +1476,9 @@ class CellProportionWidget(QWidget):
                 pt_ok = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(sub_vals)
                 if np.any(pt_ok):
                     pts_yx = np.column_stack([ys[pt_ok], xs[pt_ok]])
+                    pt_vals = sub_vals[pt_ok]
                     rgba = map_values_to_rgba(
-                        sub_vals[pt_ok],
+                        pt_vals,
                         cmap_name="viridis",
                         vmin=vmin,
                         vmax=vmax,
@@ -1466,7 +1490,7 @@ class CellProportionWidget(QWidget):
                         size=8.0,
                         opacity=0.88,
                         name=layer_name,
-                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        scale=(eff_scale, eff_scale),
                         translate=trans,
                     )
                     register_spatial_overlay_layer(
@@ -1481,6 +1505,7 @@ class CellProportionWidget(QWidget):
                             "metric": "shannon_nats",
                             "geometry": GEOMETRY_CENTROID,
                             "max_radius_px": float(radius_px),
+                            "scalar_values": pt_vals.tolist(),
                         },
                     )
                     created.append(lyr)

@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
+import numpy as np
 import pandas as pd
 from qtpy.QtWidgets import QMessageBox
 
@@ -41,6 +42,9 @@ _PRIORITY_PHENOTYPE_COLS = (
     "Nimbus",
     "Manual_Gate",
     "Cellular_Neighborhood",
+    "leiden",
+    "louvain",
+    "cluster",
 )
 
 _EXCLUDED_PHENOTYPE_EXACT = (
@@ -77,7 +81,17 @@ def _is_phenotype_candidate_column(
     cl = str(col).strip().lower()
     if cl in _EXCLUDED_PHENOTYPE_EXACT or cl in marker_set_lower or cl.startswith("unnamed"):
         return False
-    if cl in {"cellular_neighborhood", "manual_gate", "verified_celltype", "cell_type", "group"}:
+    if cl in {
+        "cellular_neighborhood",
+        "manual_gate",
+        "verified_celltype",
+        "cell_type",
+        "group",
+        "leiden",
+        "louvain",
+        "cluster",
+        "clusters",
+    }:
         return True
     if any(tok in cl for tok in _EXCLUDED_PHENOTYPE_TOKENS):
         return False
@@ -85,7 +99,13 @@ def _is_phenotype_candidate_column(
     if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
         return False
     if pd.api.types.is_integer_dtype(series):
-        return cl in _CELLTYPE_ALIASES or "celltype" in cl or "cluster" in cl or "niche" in cl
+        return (
+            cl in _CELLTYPE_ALIASES
+            or cl in {"leiden", "louvain", "cluster", "clusters"}
+            or "celltype" in cl
+            or "cluster" in cl
+            or "niche" in cl
+        )
     return True
 
 
@@ -127,8 +147,34 @@ class AnnotationService:
     def load_annotation_file(self, file_path: str, show_dialog: bool = True) -> None:
         """Parse *file_path* via ``IrisDataAdapter`` and populate downstream panels."""
         ctx = self.ctx
+        cw = getattr(ctx, "control_widget", None)
+        comp = getattr(ctx, "comparison_widget", None)
+        if cw is not None and hasattr(cw, "get_coordinate_units"):
+            coord_units = cw.get_coordinate_units()
+        elif comp is not None and hasattr(comp, "get_coordinate_units"):
+            coord_units = comp.get_coordinate_units()
+        else:
+            coord_units = str(getattr(ctx.state, "coordinate_units", "auto") or "auto")
+        if hasattr(ctx.state, "set_coordinate_units"):
+            coord_units = ctx.state.set_coordinate_units(coord_units)
+
+        is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+        cal_mpp: Optional[float] = None
+        if is_cal:
+            raw_mpp = (
+                float(cw.spin_scale.value())
+                if cw is not None and hasattr(cw, "spin_scale")
+                else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+            )
+            if np.isfinite(raw_mpp) and raw_mpp > 0.0:
+                cal_mpp = raw_mpp
+
         try:
-            adapter = IrisDataAdapter.from_file(file_path)
+            adapter = IrisDataAdapter.from_file(
+                file_path,
+                coordinate_units=coord_units,
+                microns_per_pixel=cal_mpp,
+            )
         except Exception as exc:
             if show_dialog:
                 QMessageBox.critical(
@@ -144,6 +190,17 @@ class AnnotationService:
                 )
             return
 
+        if (
+            getattr(adapter, "effective_coordinate_unit", "px") == "um"
+            and not getattr(adapter, "coordinates_converted_from_um", False)
+        ):
+            log_warn(
+                "IRIS-Viewer",
+                "Annotation",
+                f"Loaded micrometer (µm) coordinates from {Path(file_path).name} while pixel scale is uncalibrated (1.0). "
+                "Set physical scale (µm/px) to align cell coordinates.",
+            )
+
         if hasattr(ctx.state, "annotation_path"):
             try:
                 ctx.state.annotation_path = Path(file_path).resolve()
@@ -157,6 +214,40 @@ class AnnotationService:
             )
 
         ctx.state._data_adapter = adapter
+
+        master_adata = getattr(adapter, "_adata", None)
+        if not bool(getattr(ctx.state, "scale_calibrated", False)) and master_adata is not None:
+            iris_uns = (getattr(master_adata, "uns", None) or {}).get("iris")
+            if isinstance(iris_uns, dict) and bool(iris_uns.get("scale_calibrated", False)):
+                try:
+                    uns_sf = float(iris_uns.get("scale_factor", 1.0))
+                except (TypeError, ValueError):
+                    uns_sf = 1.0
+                if np.isfinite(uns_sf) and uns_sf > 0.0:
+                    if hasattr(ctx.state, "set_scale_calibration"):
+                        ctx.state.set_scale_calibration(uns_sf, True)
+                    else:
+                        ctx.state.scale_factor = uns_sf
+                        ctx.state.scale_calibrated = True
+                    if cw is not None and hasattr(cw, "set_scale_calibration"):
+                        cw.set_scale_calibration(uns_sf, True, emit=True)
+                    elif hasattr(ctx, "image_svc") and hasattr(ctx.image_svc, "update_scale"):
+                        ctx.image_svc.update_scale(uns_sf)
+                    if comp is not None and hasattr(comp, "set_scale_calibration"):
+                        comp.set_scale_calibration(uns_sf, True)
+
+        if master_adata is None and hasattr(adapter, "to_anndata"):
+            try:
+                master_adata = adapter.to_anndata()
+            except Exception:
+                master_adata = None
+        if hasattr(ctx.state, "master_adata"):
+            ctx.state.master_adata = master_adata
+        if hasattr(ctx.state, "sync_master_anndata"):
+            try:
+                ctx.state.sync_master_anndata()
+            except Exception:
+                pass
 
         if not ctx.state.markers and adapter.markers:
             ctx.state.markers = adapter.markers
@@ -185,11 +276,16 @@ class AnnotationService:
         sample_layers_map = getattr(ctx.state, "sample_layers_map", {}) or {}
         cur_sample = getattr(ctx.state, "current_sample_name", None)
         selected_s = list(sample_layers_map.keys()) or ([cur_sample] if cur_sample else [])
-        scale_val = (
-            float(cw.spin_scale.value())
-            if cw is not None and hasattr(cw, "spin_scale")
-            else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
-        )
+        if bool(getattr(ctx.state, "scale_calibrated", False)):
+            scale_val = (
+                float(cw.spin_scale.value())
+                if cw is not None and hasattr(cw, "spin_scale")
+                else float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+            )
+            if not np.isfinite(scale_val) or scale_val <= 0.0:
+                scale_val = 1.0
+        else:
+            scale_val = 1.0
 
         expr_w = getattr(ctx, "expression_widget", None) or getattr(ctx, "marker_widget", None)
         if expr_w is not None and hasattr(expr_w, "set_data"):

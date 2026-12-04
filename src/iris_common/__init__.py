@@ -1,6 +1,7 @@
-"""IRIS Common shared schema, types, logging, statistics, and studio utilities.
+"""IRIS Common shared schema, AnnData I/O, types, logging, statistics, and studio utilities.
 
-- ``schema``: canonical columns (``Image``, ``ObjectNumber``, ``Pos_X``, ``Pos_Y``, ``cell_type``) and alias lookup
+- ``anndata_io``: Scanpy/Squidpy-compatible AnnData conversions and ``.h5ad`` persistence
+- ``schema``: canonical columns (``Image``, ``ObjectNumber``, ``Pos_X``, ``Pos_Y``, ``cell_type``), ``CANONICAL_CELLTYPE_PALETTE``, and alias lookup
 - ``types``: ``MarkerPanel``, ``CellTypeRule``, ``CellTypePanel``, and ``BoundingBox`` dataclasses
 - ``logging``: prefixed terminal logging (``iris_log``, ``log_info``, ``log_warn``, ``log_error``)
 - ``engine``: sample-aware hypothesis testing, multiple-testing adjustment, and significance formatting
@@ -8,6 +9,15 @@
 """
 from __future__ import annotations
 
+from .anndata_io import (
+    anndata_to_dataframe,
+    dataframe_to_anndata,
+    is_anndata,
+    read_spatial_anndata,
+    sanitize_df_for_h5ad,
+    sync_dataframe_to_anndata,
+    write_spatial_anndata,
+)
 from .logging import (
     ALLOWED_MODULES,
     VALID_VERBOSITY_LEVELS,
@@ -23,6 +33,7 @@ from .logging import (
     set_log_verbosity,
 )
 from .schema import (
+    CANONICAL_CELLTYPE_PALETTE,
     COL_CELL_ID,
     COL_CELL_TYPE,
     COL_SAMPLE,
@@ -50,6 +61,7 @@ __all__ = [
     "log_info",
     "log_warn",
     "log_error",
+    "CANONICAL_CELLTYPE_PALETTE",
     "COL_SAMPLE",
     "COL_CELL_ID",
     "COL_X",
@@ -58,6 +70,13 @@ __all__ = [
     "find_sample_column",
     "resolve_marker_column",
     "ensure_canonical_dataframe",
+    "is_anndata",
+    "sanitize_df_for_h5ad",
+    "anndata_to_dataframe",
+    "dataframe_to_anndata",
+    "sync_dataframe_to_anndata",
+    "read_spatial_anndata",
+    "write_spatial_anndata",
     "MarkerPanel",
     "CellTypeRule",
     "CellTypePanel",

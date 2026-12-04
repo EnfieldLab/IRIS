@@ -10,7 +10,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.ndimage import binary_dilation, find_objects
+from scipy.ndimage import binary_dilation
+from scipy.optimize import linear_sum_assignment
 from skimage.segmentation import find_boundaries
 
 DISAGREEMENT_CATEGORIES: Tuple[str, ...] = (
@@ -79,6 +80,7 @@ class _MethodMaskInfo:
     max_label: int
     areas: np.ndarray
     cell_ids: np.ndarray
+    area_map: Dict[int, int]
     bboxes: Dict[int, Tuple[int, int, int, int]]
     centroids: Dict[int, Tuple[float, float]]
 
@@ -161,44 +163,60 @@ def _extract_masks_for_mode(
 
 
 def _extract_method_info(mask: np.ndarray) -> _MethodMaskInfo:
-    """Compute vectorized areas, bboxes (via find_objects), and centroids for one mask."""
-    max_lbl = int(mask.max()) if mask.size > 0 else 0
-    if max_lbl <= 0:
+    """Compute vectorized areas, bboxes, and centroids safely for sparse or contiguous IDs."""
+    h, w = mask.shape[:2]
+    pos = mask > 0
+    if mask.size == 0 or not np.any(pos):
         return _MethodMaskInfo(
             mask=mask,
             max_label=0,
-            areas=np.zeros(1, dtype=np.int64),
+            areas=np.zeros(0, dtype=np.int64),
             cell_ids=np.array([], dtype=np.int64),
+            area_map={},
             bboxes={},
             centroids={},
         )
 
-    areas = np.bincount(mask.ravel(), minlength=max_lbl + 1)
-    cell_ids = np.flatnonzero(areas[1:] > 0) + 1
-    slices = find_objects(mask)
+    y_nz, x_nz = np.nonzero(pos)
+    lbl_nz = np.asarray(mask[y_nz, x_nz], dtype=np.int64)
+    cell_ids, inv = np.unique(lbl_nz, return_inverse=True)
+    n_cells = int(cell_ids.size)
+    max_lbl = int(cell_ids[-1])
 
-    y_nz, x_nz = np.nonzero(mask > 0)
-    lbl_nz = mask[y_nz, x_nz]
-    sum_y = np.bincount(lbl_nz, weights=y_nz.astype(np.float64), minlength=max_lbl + 1)
-    sum_x = np.bincount(lbl_nz, weights=x_nz.astype(np.float64), minlength=max_lbl + 1)
+    counts = np.bincount(inv, minlength=n_cells).astype(np.int64)
+    sum_y = np.bincount(inv, weights=y_nz.astype(np.float64), minlength=n_cells)
+    sum_x = np.bincount(inv, weights=x_nz.astype(np.float64), minlength=n_cells)
 
+    min_y = np.full(n_cells, h, dtype=np.int64)
+    max_y = np.full(n_cells, -1, dtype=np.int64)
+    min_x = np.full(n_cells, w, dtype=np.int64)
+    max_x = np.full(n_cells, -1, dtype=np.int64)
+    np.minimum.at(min_y, inv, y_nz)
+    np.maximum.at(max_y, inv, y_nz)
+    np.minimum.at(min_x, inv, x_nz)
+    np.maximum.at(max_x, inv, x_nz)
+
+    area_map: Dict[int, int] = {}
     bboxes: Dict[int, Tuple[int, int, int, int]] = {}
     centroids: Dict[int, Tuple[float, float]] = {}
-    for cid in cell_ids:
+    for k, cid in enumerate(cell_ids):
         cid_int = int(cid)
-        sl = slices[cid_int - 1]
-        if sl is not None:
-            bboxes[cid_int] = (sl[0].start, sl[1].start, sl[0].stop, sl[1].stop)
-        else:
-            bboxes[cid_int] = (0, 0, mask.shape[0], mask.shape[1])
-        area_val = float(areas[cid_int])
-        centroids[cid_int] = (float(sum_y[cid_int] / area_val), float(sum_x[cid_int] / area_val))
+        c_area = int(counts[k])
+        area_map[cid_int] = c_area
+        bboxes[cid_int] = (
+            int(min_y[k]),
+            int(min_x[k]),
+            int(max_y[k]) + 1,
+            int(max_x[k]) + 1,
+        )
+        centroids[cid_int] = (float(sum_y[k] / c_area), float(sum_x[k] / c_area))
 
     return _MethodMaskInfo(
         mask=mask,
         max_label=max_lbl,
-        areas=areas,
+        areas=counts,
         cell_ids=cell_ids,
+        area_map=area_map,
         bboxes=bboxes,
         centroids=centroids,
     )
@@ -220,16 +238,20 @@ def _compute_sparse_overlaps(
     if not np.any(both):
         return a_to_b, b_to_a, edges
 
-    la = info_a.mask[both]
-    lb = info_b.mask[both]
-    stride = int(info_b.max_label) + 1
-    keys = la * stride + lb
+    la = np.asarray(info_a.mask[both], dtype=np.int64)
+    lb = np.asarray(info_b.mask[both], dtype=np.int64)
+    idx_a_pix = np.searchsorted(info_a.cell_ids, la)
+    idx_b_pix = np.searchsorted(info_b.cell_ids, lb)
+    stride = int(info_b.cell_ids.size) + 1
+    keys = idx_a_pix * stride + idx_b_pix
     uniq_keys, counts = np.unique(keys, return_counts=True)
 
-    a_ids = uniq_keys // stride
-    b_ids = uniq_keys % stride
-    areas_a = info_a.areas[a_ids]
-    areas_b = info_b.areas[b_ids]
+    a_indices = uniq_keys // stride
+    b_indices = uniq_keys % stride
+    a_ids = info_a.cell_ids[a_indices]
+    b_ids = info_b.cell_ids[b_indices]
+    areas_a = info_a.areas[a_indices]
+    areas_b = info_b.areas[b_indices]
     unions = areas_a + areas_b - counts
 
     ious = counts.astype(np.float64) / np.maximum(unions, 1)
@@ -263,7 +285,7 @@ def _matched_instance_iou(
     info_b: _MethodMaskInfo,
     edges: List[_OverlapEdge],
 ) -> float:
-    """Compute symmetric 1-to-1 matched-instance IoU between two masks."""
+    """Compute symmetric 1-to-1 matched-instance IoU via optimal component assignment."""
     n_a = int(info_a.cell_ids.size)
     n_b = int(info_b.cell_ids.size)
     if n_a == 0 and n_b == 0:
@@ -271,14 +293,50 @@ def _matched_instance_iou(
     if n_a == 0 or n_b == 0 or not edges:
         return 0.0
 
-    used_a = set()
-    used_b = set()
+    adj_a: Dict[int, List[_OverlapEdge]] = {}
+    adj_b: Dict[int, List[_OverlapEdge]] = {}
+    for edge in edges:
+        adj_a.setdefault(edge.a_id, []).append(edge)
+        adj_b.setdefault(edge.b_id, []).append(edge)
+
+    visited_a: set[int] = set()
+    visited_b: set[int] = set()
     iou_sum = 0.0
-    for edge in sorted(edges, key=lambda e: e.iou, reverse=True):
-        if edge.a_id not in used_a and edge.b_id not in used_b:
-            used_a.add(edge.a_id)
-            used_b.add(edge.b_id)
-            iou_sum += edge.iou
+
+    for seed_a in adj_a:
+        if seed_a in visited_a:
+            continue
+        comp_a: List[int] = []
+        comp_b: List[int] = []
+        comp_edges: List[_OverlapEdge] = []
+        queue_a: List[int] = [seed_a]
+        visited_a.add(seed_a)
+        while queue_a:
+            curr_a = queue_a.pop()
+            comp_a.append(curr_a)
+            for edge in adj_a.get(curr_a, ()):
+                comp_edges.append(edge)
+                if edge.b_id not in visited_b:
+                    visited_b.add(edge.b_id)
+                    comp_b.append(edge.b_id)
+                    for back_edge in adj_b.get(edge.b_id, ()):
+                        if back_edge.a_id not in visited_a:
+                            visited_a.add(back_edge.a_id)
+                            queue_a.append(back_edge.a_id)
+
+        if len(comp_a) == 1 or len(comp_b) == 1:
+            iou_sum += max(e.iou for e in comp_edges)
+        else:
+            a_idx = {aid: i for i, aid in enumerate(comp_a)}
+            b_idx = {bid: j for j, bid in enumerate(comp_b)}
+            score_mat = np.zeros((len(comp_a), len(comp_b)), dtype=np.float64)
+            for edge in comp_edges:
+                r = a_idx[edge.a_id]
+                c = b_idx[edge.b_id]
+                if edge.iou > score_mat[r, c]:
+                    score_mat[r, c] = edge.iou
+            row_ind, col_ind = linear_sum_assignment(score_mat, maximize=True)
+            iou_sum += float(score_mat[row_ind, col_ind].sum())
 
     return float(iou_sum / max(n_a, n_b))
 
@@ -298,7 +356,7 @@ def _weighted_centroid(
     sum_y = 0.0
     sum_x = 0.0
     for cid, info in cids_and_infos:
-        area = float(info.areas[cid])
+        area = float(info.area_map.get(cid, 0))
         cy, cx = info.centroids[cid]
         total_area += area
         sum_y += cy * area
@@ -397,7 +455,7 @@ def compute_model_disagreement(
     # Model summary table
     summary_rows = []
     for i, m in enumerate(methods):
-        m_areas = infos[m].areas[infos[m].cell_ids] if infos[m].cell_ids.size > 0 else np.array([])
+        m_areas = infos[m].areas
         med_area = float(np.median(m_areas)) if m_areas.size > 0 else 0.0
         if n_methods == 1:
             mean_peer_iou = 1.0
@@ -786,20 +844,28 @@ def render_disagreement_contours_rgba(
 
     if show_agreed and report.reference_method in masks:
         ref_mask = masks[report.reference_method]
-        max_ref = int(ref_mask.max()) if ref_mask.size > 0 else 0
-        if max_ref > 0:
+        if ref_mask.size > 0 and np.any(ref_mask > 0):
             disputed_ref_ids = set()
             for item in report.items:
                 disputed_ref_ids.update(item.method_cell_ids.get(report.reference_method, ()))
 
-            agreed_lookup = np.zeros(max_ref + 1, dtype=bool)
-            for cid in report.per_cell_iou:
-                if 0 < cid <= max_ref and cid not in disputed_ref_ids:
-                    agreed_lookup[cid] = True
-
-            ref_bounds = find_boundaries(ref_mask, mode="inner")
-            agreed_pixels = ref_bounds & agreed_lookup[ref_mask]
-            rgba[agreed_pixels] = _CATEGORY_COLORS_RGBA["Agreed"]
+            agreed_ids = [
+                int(cid)
+                for cid in report.per_cell_iou
+                if int(cid) > 0 and int(cid) not in disputed_ref_ids
+            ]
+            if agreed_ids:
+                ref_bounds = find_boundaries(ref_mask, mode="inner")
+                max_ref = int(ref_mask.max())
+                if max_ref <= 1_000_000:
+                    agreed_lookup = np.zeros(max_ref + 1, dtype=bool)
+                    for cid in agreed_ids:
+                        if cid <= max_ref:
+                            agreed_lookup[cid] = True
+                    agreed_pixels = ref_bounds & agreed_lookup[ref_mask]
+                else:
+                    agreed_pixels = ref_bounds & np.isin(ref_mask, agreed_ids)
+                rgba[agreed_pixels] = _CATEGORY_COLORS_RGBA["Agreed"]
 
     # Draw lowest-severity items first so highest-severity contours sit on top
     for item in sorted(report.items, key=lambda it: it.severity):

@@ -565,7 +565,8 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
         pts_layers = widget.render_canvas_overlay()
         assert len(pts_layers) == 1
         assert pts_layers[0].__class__.__name__ == "Points"
-        assert pts_layers[0].data.shape == (len(df_multi), 2)
+        assert pts_layers[0].data.shape == (int((df_multi["Image"] == "S1").sum()), 2)
+        assert pts_layers[0].metadata.get("sample_name") == "S1"
     finally:
         if studio is not None:
             studio.close()

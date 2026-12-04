@@ -59,6 +59,8 @@ from iris_analyzer.density import (
 from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_common.logging import iris_log
 from iris_common.schema import (
+    CANONICAL_CELLTYPE_PALETTE,
+    COL_CELL_TYPE,
     COL_SAMPLE,
     COL_X,
     COL_Y,
@@ -97,11 +99,44 @@ GEOMETRY_AUTO = "Auto (Mask -> Voronoi -> Centroid)"
 GEOMETRY_MASK = "Nuclear Segmentation Mask"
 GEOMETRY_VORONOI = "Voronoi Diagram (Cells)"
 GEOMETRY_CENTROID = "Centroid Points"
+DENSITY_GEOMETRY_CHOICES: Tuple[str, ...] = (
+    GEOMETRY_MASK,
+    GEOMETRY_VORONOI,
+)
 RENDER_GEOMETRY_CHOICES: Tuple[str, ...] = (
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
     GEOMETRY_CENTROID,
 )
+_NULL_TYPE_STRINGS = {"", "nan", "none", "<na>"}
+
+
+def _coerce_df_input(data: Any) -> Optional[pd.DataFrame]:
+    """Coerce a DataFrame or AnnData input into a canonical DataFrame without densifying sparse X."""
+    if data is None:
+        return None
+    if isinstance(data, pd.DataFrame):
+        return data
+    try:
+        from iris_common.anndata_io import is_anndata
+
+        if is_anndata(data):
+            return ensure_canonical_dataframe(
+                data,
+                inplace=False,
+                include_markers=False,
+                clean_sample_names=True,
+            )
+    except ImportError:
+        pass
+    if hasattr(data, "obs") and hasattr(data, "n_obs"):
+        return ensure_canonical_dataframe(
+            data,
+            inplace=False,
+            include_markers=False,
+            clean_sample_names=True,
+        )
+    return data
 
 _AUTO_GEOMETRY_ALIASES: set[str] = {
     "auto",
@@ -141,12 +176,13 @@ def is_auto_geometry_alias(text: Optional[str]) -> bool:
 
 def select_best_available_geometry(
     ctx: Any,
-    df: Optional[pd.DataFrame] = None,
+    df: Optional[Any] = None,
     *,
     scoped_samples: Sequence[str] = (),
 ) -> str:
     """Select best available explicit geometry: Nuclear Mask -> Voronoi -> Centroid."""
-    samples = resolve_scoped_samples(df, scoped_samples, ctx=ctx)
+    coerced_df = _coerce_df_input(df)
+    samples = resolve_scoped_samples(coerced_df, scoped_samples, ctx=ctx)
     total_cands = max(1, len(samples))
     if ctx is not None:
         if samples:
@@ -169,19 +205,22 @@ def select_best_available_geometry(
                         if _coerce_positive_mask_2d(marr) is not None:
                             return GEOMETRY_MASK
 
-    eff_df = df
-    if (eff_df is None or eff_df.empty) and ctx is not None:
+    eff_df = coerced_df
+    if (eff_df is None or (isinstance(eff_df, pd.DataFrame) and eff_df.empty)) and ctx is not None:
         state = getattr(ctx, "state", None)
         if state is not None:
             cand_df = getattr(state, "current_mapped_df", None)
             if cand_df is None or (isinstance(cand_df, pd.DataFrame) and cand_df.empty):
                 cand_df = getattr(state, "master_df", None)
+            if cand_df is None:
+                cand_df = getattr(state, "master_adata", None)
+            cand_df = _coerce_df_input(cand_df)
             if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
                 eff_df = cand_df
 
     viewer = getattr(ctx, "viewer", None) if ctx is not None else None
     can_shapes = viewer is None or hasattr(viewer, "add_shapes")
-    if eff_df is not None and not eff_df.empty and can_shapes:
+    if isinstance(eff_df, pd.DataFrame) and not eff_df.empty and can_shapes:
         if COL_X in eff_df.columns and COL_Y in eff_df.columns:
             xs = pd.to_numeric(eff_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
             ys = pd.to_numeric(eff_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
@@ -324,22 +363,23 @@ def normalize_sample_key(value: object) -> str:
 
 
 def resolve_scoped_samples(
-    df: Optional[pd.DataFrame],
+    df: Optional[Any],
     scoped_samples: Sequence[str] = (),
     ctx: Any = None,
 ) -> List[str]:
-    """Resolve active sample IDs from scoped DataFrame, scope bar selection, or context."""
-    if df is not None and not df.empty:
-        s_col = find_sample_column(df) or COL_SAMPLE
-        if s_col in df.columns:
+    """Resolve active sample IDs from scoped DataFrame/AnnData, scope bar selection, or context."""
+    coerced_df = _coerce_df_input(df)
+    if coerced_df is not None and isinstance(coerced_df, pd.DataFrame) and not coerced_df.empty:
+        s_col = find_sample_column(coerced_df) or COL_SAMPLE
+        if s_col in coerced_df.columns:
             vals = [
                 str(v).strip()
-                for v in df[s_col].dropna().unique().tolist()
+                for v in coerced_df[s_col].dropna().unique().tolist()
                 if str(v).strip()
             ]
             if vals:
                 return vals
-    if df is not None and df.empty:
+    if coerced_df is not None and isinstance(coerced_df, pd.DataFrame) and coerced_df.empty:
         return [str(s).strip() for s in scoped_samples if str(s).strip()]
     if scoped_samples:
         return [str(s).strip() for s in scoped_samples if str(s).strip()]
@@ -405,9 +445,11 @@ def resolve_ctx_celltype_colors(
     ctx: Any,
     categories: Optional[Sequence[str]] = None,
 ) -> Dict[str, str]:
-    """Resolve custom cell-type hex colors from legend_widget, color_svc, and state.
+    """Resolve custom cell-type hex colors from legend_widget, color_svc, state, and canonical palette.
 
-    - Reads ``ctx.legend_widget.ref_ct_rows``, ``ctx.color_svc``, and ``ctx.state.celltype_colors``
+    - Reads ``ctx.legend_widget.ref_ct_rows``, ``ctx.color_svc``, ``ctx.state.celltype_colors``,
+      and optional ``AnnData``/``DataFrame`` state metadata
+    - Falls back to ``CANONICAL_CELLTYPE_PALETTE`` ordered over sorted valid category names
     - Returns ``{category: hex_color}`` for matched entries when *categories* is provided
     """
     if ctx is None:
@@ -417,8 +459,10 @@ def resolve_ctx_celltype_colors(
 
     def _store(name: object, color_val: Any) -> None:
         clean = str(name or "").strip()
+        if not clean or clean.lower() in _NULL_TYPE_STRINGS:
+            return
         hex_c = _safe_to_hex(color_val)
-        if clean and hex_c:
+        if hex_c:
             lookup[clean] = hex_c
             lookup[clean.lower()] = hex_c
 
@@ -450,14 +494,77 @@ def resolve_ctx_celltype_colors(
         if isinstance(state_map, dict):
             for k, v in state_map.items():
                 _store(k, v)
+        master_adata = getattr(state, "master_adata", None)
+        if master_adata is not None and hasattr(master_adata, "uns"):
+            uns_map = master_adata.uns if isinstance(master_adata.uns, dict) else {}
+            iris_uns = uns_map.get("iris", {})
+            for cand_map in (
+                iris_uns.get("celltype_colors") if isinstance(iris_uns, dict) else None,
+                uns_map.get("celltype_colors"),
+            ):
+                if isinstance(cand_map, dict):
+                    for k, v in cand_map.items():
+                        _store(k, v)
 
     if categories is None:
         return lookup
+
+    if color_svc is not None and callable(getattr(color_svc, "resolve_celltype_palette", None)):
+        try:
+            pal_map = color_svc.resolve_celltype_palette(categories, persist=False)
+            if isinstance(pal_map, dict):
+                for k, v in pal_map.items():
+                    if str(k) not in lookup and str(k).lower() not in lookup:
+                        _store(k, v)
+        except Exception:
+            pass
+
+    ordered_fallback_types: List[str] = []
+    if state is not None:
+        cand_data = getattr(state, "current_mapped_df", None)
+        if cand_data is None:
+            cand_data = getattr(state, "master_df", None)
+        if cand_data is None:
+            cand_data = getattr(state, "master_adata", None)
+        cand_df = _coerce_df_input(cand_data)
+        if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
+            pref_col = str(getattr(state, "selected_phenotype_col", "") or COL_CELL_TYPE)
+            ct_col = pref_col if pref_col in cand_df.columns else (
+                COL_CELL_TYPE if COL_CELL_TYPE in cand_df.columns else ""
+            )
+            if ct_col:
+                ordered_fallback_types = sorted(
+                    {
+                        s
+                        for s in (
+                            str(v).strip()
+                            for v in cand_df[ct_col].dropna().unique().tolist()
+                        )
+                        if s and s.lower() not in _NULL_TYPE_STRINGS
+                    }
+                )
+    if not ordered_fallback_types and (color_svc is not None or state is not None):
+        ordered_fallback_types = sorted(
+            {
+                s
+                for s in (
+                    str(cat).strip()
+                    for cat in categories
+                    if cat is not None and not (isinstance(cat, float) and np.isnan(cat))
+                )
+                if s and s.lower() not in _NULL_TYPE_STRINGS
+            }
+        )
+    for idx, ct_name in enumerate(ordered_fallback_types):
+        if ct_name not in lookup and ct_name.lower() not in lookup:
+            _store(ct_name, CANONICAL_CELLTYPE_PALETTE[idx % len(CANONICAL_CELLTYPE_PALETTE)])
 
     resolved: Dict[str, str] = {}
     for cat in categories:
         s_cat = str(cat)
         stripped = s_cat.strip()
+        if not stripped or stripped.lower() in _NULL_TYPE_STRINGS:
+            continue
         val = (
             lookup.get(s_cat)
             or lookup.get(stripped)
@@ -614,6 +721,22 @@ def _resolve_scale_and_calibrated(
     cw = getattr(ctx, "control_widget", None) if ctx is not None else None
     state = getattr(ctx, "state", None) if ctx is not None else None
 
+    calibrated: Optional[bool] = None
+    if cw is not None and callable(getattr(cw, "is_scale_calibrated", None)):
+        try:
+            res = cw.is_scale_calibrated()
+            if isinstance(res, bool):
+                calibrated = res
+        except Exception:
+            pass
+    if calibrated is None and state is not None and hasattr(state, "scale_calibrated"):
+        calibrated = bool(state.scale_calibrated)
+    if calibrated is None:
+        calibrated = bool(default_calibrated)
+
+    if not calibrated:
+        return 1.0, False
+
     scale_val: Optional[float] = None
     if cw is not None and hasattr(cw, "spin_scale"):
         try:
@@ -636,20 +759,117 @@ def _resolve_scale_and_calibrated(
         except (TypeError, ValueError):
             scale_val = 1.0
 
-    calibrated: Optional[bool] = None
-    if cw is not None and callable(getattr(cw, "is_scale_calibrated", None)):
-        try:
-            res = cw.is_scale_calibrated()
-            if isinstance(res, bool):
-                calibrated = res
-        except Exception:
-            pass
-    if calibrated is None and state is not None and hasattr(state, "scale_calibrated"):
-        calibrated = bool(state.scale_calibrated)
-    if calibrated is None:
-        calibrated = bool(default_calibrated)
+    return float(scale_val), True
 
-    return float(scale_val), bool(calibrated)
+
+def _extract_layer_scale_x(layer: Any) -> Optional[float]:
+    """Return finite positive ``layer.scale[-1]`` when available."""
+    raw_sc = getattr(layer, "scale", None)
+    if raw_sc is None:
+        return None
+    try:
+        if len(raw_sc) < 1:
+            return None
+        val = float(raw_sc[-1])
+        return val if (np.isfinite(val) and val > 0.0) else None
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _resolve_active_canvas_layer_scale(
+    viewer: Any,
+    state: Any,
+    active_samples: Sequence[str],
+) -> Optional[float]:
+    """Derive ``scale[-1]`` from active canvas Bounds or raster image layers."""
+    active_exact = {str(s).strip() for s in active_samples if str(s).strip()}
+    active_norm = {normalize_sample_key(s) for s in active_exact if normalize_sample_key(s)}
+
+    def _matches_active(lyr: Any, sample_hint: Optional[str] = None) -> bool:
+        if not active_exact:
+            return True
+        cand = sample_hint
+        if not cand:
+            meta = getattr(lyr, "metadata", None)
+            if isinstance(meta, dict) and meta.get("sample_name"):
+                cand = str(meta["sample_name"]).strip()
+            else:
+                lname = str(getattr(lyr, "name", "") or "").strip()
+                if lname.startswith("Bounds - "):
+                    cand = lname[len("Bounds - ") :].strip()
+                elif lname.startswith("Boundary - "):
+                    cand = lname[len("Boundary - ") :].strip()
+                elif " [" in lname and lname.endswith("]"):
+                    cand = lname.rsplit(" [", 1)[-1][:-1].strip()
+        if not cand:
+            return False
+        return cand in active_exact or normalize_sample_key(cand) in active_norm
+
+    def _is_canvas_image_or_bounds(lyr: Any) -> Tuple[bool, bool]:
+        if lyr is None:
+            return False, False
+        lname = str(getattr(lyr, "name", "") or "").strip()
+        meta = getattr(lyr, "metadata", None)
+        ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+        if isinstance(meta, dict) and (
+            meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+        ):
+            return False, False
+        if ltype in (
+            SPATIAL_OVERLAY_LAYER_TYPE,
+            "roi_preview",
+            "outer_mask_contour",
+            "interaction_edges",
+            "niche",
+        ):
+            return False, False
+        if lname.startswith("Bounds - ") or ltype == "bounds":
+            return True, True
+        if _is_raster_layer(lyr):
+            return True, False
+        return False, False
+
+    matched_bounds: List[float] = []
+    matched_rasters: List[float] = []
+    any_bounds: List[float] = []
+    any_rasters: List[float] = []
+    seen_ids: set[int] = set()
+
+    def _consider(lyr: Any, sample_hint: Optional[str] = None) -> None:
+        if lyr is None or id(lyr) in seen_ids:
+            return
+        seen_ids.add(id(lyr))
+        ok, is_bounds = _is_canvas_image_or_bounds(lyr)
+        if not ok:
+            return
+        sc = _extract_layer_scale_x(lyr)
+        if sc is None:
+            return
+        if is_bounds:
+            any_bounds.append(sc)
+            if _matches_active(lyr, sample_hint):
+                matched_bounds.append(sc)
+        else:
+            any_rasters.append(sc)
+            if _matches_active(lyr, sample_hint):
+                matched_rasters.append(sc)
+
+    if viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            _consider(lyr)
+    if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+        for sname, s_layers in state.sample_layers_map.items():
+            for lyr in s_layers or ():
+                _consider(lyr, str(sname))
+
+    for pool in (matched_bounds, matched_rasters, any_bounds, any_rasters):
+        if not pool:
+            continue
+        for val in pool:
+            if abs(val - 1.0) > 1e-6:
+                return val
+        return pool[0]
+    return None
 
 
 def _extract_image_hw(arr: Any) -> Optional[Tuple[int, int]]:
@@ -685,13 +905,14 @@ def resolve_spatial_canvas_context(
     ctx: Any,
     tab_key: Optional[str] = None,
     *,
-    df: Optional[pd.DataFrame] = None,
+    df: Optional[Any] = None,
     scoped_samples: Sequence[str] = (),
     default_scale: float = 1.0,
     default_calibrated: bool = False,
 ) -> SpatialCanvasContext:
     """Resolve active canvas samples, translations, scale, boundary polygons, and image shapes."""
     _ = tab_key
+    coerced_df = _coerce_df_input(df)
     scale_val, calibrated = _resolve_scale_and_calibrated(
         ctx, default_scale=default_scale, default_calibrated=default_calibrated
     )
@@ -741,7 +962,7 @@ def resolve_spatial_canvas_context(
             elif lname.startswith("Boundary - "):
                 _add_candidate(lname[len("Boundary - ") :].strip())
 
-    df_samples = resolve_scoped_samples(df, scoped_samples, ctx=ctx)
+    df_samples = resolve_scoped_samples(coerced_df, scoped_samples, ctx=ctx)
     if canvas_candidates and df_samples:
         df_exact = set(df_samples)
         df_norm = {normalize_sample_key(s) for s in df_samples if normalize_sample_key(s)}
@@ -750,9 +971,22 @@ def resolve_spatial_canvas_context(
         ]
         active_samples = matched if matched else list(df_samples)
     elif canvas_candidates:
-        active_samples = [] if (df is not None and df.empty) else canvas_candidates
+        active_samples = (
+            []
+            if (isinstance(coerced_df, pd.DataFrame) and coerced_df.empty)
+            else canvas_candidates
+        )
     else:
         active_samples = list(df_samples)
+
+    canvas_layer_scale = _resolve_active_canvas_layer_scale(viewer, state, active_samples)
+    if not calibrated:
+        if canvas_layer_scale is not None and abs(canvas_layer_scale - 1.0) > 1e-6:
+            scale_val = float(canvas_layer_scale)
+        else:
+            scale_val = 1.0
+    elif canvas_layer_scale is not None:
+        scale_val = float(canvas_layer_scale)
 
     all_known_keys = list(dict.fromkeys(list(active_samples) + list(df_samples)))
 
@@ -930,14 +1164,21 @@ def map_values_to_rgba(
         return np.empty((0, 4), dtype=np.float32)
 
     finite = arr[np.isfinite(arr)]
-    lo = float(vmin) if vmin is not None else (float(np.min(finite)) if finite.size else 0.0)
-    hi = float(vmax) if vmax is not None else (float(np.max(finite)) if finite.size else 1.0)
-    if not np.isfinite(lo):
-        lo = 0.0
-    if not np.isfinite(hi) or hi <= lo + 1e-12:
-        hi = lo + 1.0
-
-    normed = np.clip((np.where(np.isfinite(arr), arr, lo) - lo) / (hi - lo), 0.0, 1.0)
+    lo = (
+        float(vmin)
+        if (vmin is not None and np.isfinite(vmin))
+        else (float(np.min(finite)) if finite.size else 0.0)
+    )
+    hi = (
+        float(vmax)
+        if (vmax is not None and np.isfinite(vmax))
+        else (float(np.max(finite)) if finite.size else 1.0)
+    )
+    const_tol = 1e-12 * max(abs(lo), abs(hi), 0.0)
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + const_tol:
+        normed = np.full(arr.shape, 0.5, dtype=np.float64)
+    else:
+        normed = np.clip((np.where(np.isfinite(arr), arr, lo) - lo) / (hi - lo), 0.0, 1.0)
     cmap = plt.colormaps.get_cmap(cmap_name)
     rgba = cmap(normed).astype(np.float32, copy=True)
     rgba[:, 3] = float(np.clip(alpha, 0.0, 1.0))
@@ -1116,6 +1357,95 @@ def resolve_sample_nuclear_mask(
     return None
 
 
+def resolve_sample_cell_mask(
+    ctx: Any,
+    sample_name: Optional[str],
+    total_candidates: int = 1,
+) -> Optional[np.ndarray]:
+    """Resolve union of nuclear and optional cytoplasm masks for *sample_name* from *ctx*."""
+    nuc = resolve_sample_nuclear_mask(ctx, sample_name, total_candidates=total_candidates)
+    if ctx is None:
+        return nuc
+
+    cyto: Optional[np.ndarray] = None
+    state = getattr(ctx, "state", None)
+    viewer = getattr(ctx, "viewer", None)
+    sname = str(sample_name).strip() if sample_name is not None else ""
+    norm_s = normalize_sample_key(sname)
+
+    if state is not None:
+        cyto_map = getattr(state, "cytoplasm_masks_map", None)
+        if isinstance(cyto_map, dict) and cyto_map:
+            if sname and sname in cyto_map:
+                cyto = _coerce_positive_mask_2d(cyto_map[sname])
+            if cyto is None and norm_s:
+                for mk, marr in cyto_map.items():
+                    if normalize_sample_key(mk) == norm_s:
+                        cyto = _coerce_positive_mask_2d(marr)
+                        if cyto is not None:
+                            break
+            if cyto is None and int(total_candidates) <= 1 and len(cyto_map) == 1:
+                cyto = _coerce_positive_mask_2d(next(iter(cyto_map.values())))
+
+        if cyto is None:
+            cur_raw = getattr(state, "current_sample_name", None)
+            cur_name = str(cur_raw).strip() if cur_raw else ""
+            cur_matches = (
+                (not cur_name)
+                or (sname == cur_name)
+                or (bool(norm_s) and normalize_sample_key(cur_name) == norm_s)
+                or (int(total_candidates) <= 1)
+            )
+            if cur_matches:
+                if callable(getattr(state, "get_active_masks", None)):
+                    try:
+                        _, c_act = state.get_active_masks()
+                        cyto = _coerce_positive_mask_2d(c_act)
+                    except Exception:
+                        cyto = None
+                if cyto is None:
+                    cyto = _coerce_positive_mask_2d(getattr(state, "cytoplasm_mask", None))
+
+    if cyto is None and viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            meta = getattr(lyr, "metadata", None)
+            ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            low_name = lname.lower()
+            seg_name = (
+                str(meta.get("segmentation_name", "") or "").lower()
+                if isinstance(meta, dict)
+                else ""
+            )
+            if not (
+                ("cyto" in low_name or "cyto" in seg_name)
+                and (ltype == "segmentation" or type(lyr).__name__ == "Labels")
+            ):
+                continue
+            lyr_sample = (
+                str(meta.get("sample_name")).strip()
+                if isinstance(meta, dict) and meta.get("sample_name")
+                else ""
+            )
+            if not lyr_sample and " - " in lname:
+                lyr_sample = lname.rsplit(" - ", 1)[-1].strip()
+            sample_ok = (
+                (bool(sname) and lyr_sample == sname)
+                or (bool(norm_s) and bool(lyr_sample) and normalize_sample_key(lyr_sample) == norm_s)
+                or (not lyr_sample and int(total_candidates) <= 1)
+            )
+            if sample_ok:
+                cyto = _coerce_positive_mask_2d(getattr(lyr, "data", None))
+                if cyto is not None:
+                    break
+
+    if nuc is not None and cyto is not None:
+        if nuc.shape == cyto.shape:
+            return ((nuc > 0) | (cyto > 0)).astype(np.uint8)
+        return nuc
+    return nuc if nuc is not None else cyto
+
+
 def resolve_cell_mask_ids(mask_2d: np.ndarray, sub_df: pd.DataFrame) -> np.ndarray:
     """Resolve positive mask label IDs per row via ``ObjectNumber`` or ``(Pos_Y, Pos_X)``."""
     if sub_df is None or len(sub_df) == 0:
@@ -1224,9 +1554,10 @@ def render_scalar_values_on_mask(
 
     v_valid = vals[valid]
     valid_ids = ids[valid]
-    lo = float(vmin) if (vmin is not None and np.isfinite(vmin)) else float(np.min(v_valid))
-    hi = float(vmax) if (vmax is not None and np.isfinite(vmax)) else float(np.max(v_valid))
-    if hi <= lo + 1e-12:
+    lo = float(vmin) if (vmin is not None and np.isfinite(vmin)) else (float(np.min(v_valid)) if v_valid.size else 0.0)
+    hi = float(vmax) if (vmax is not None and np.isfinite(vmax)) else (float(np.max(v_valid)) if v_valid.size else 1.0)
+    const_tol = 1e-12 * max(abs(lo), abs(hi), 0.0)
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + const_tol:
         bins = np.full(v_valid.shape, 128, dtype=np.uint8)
     else:
         normed = np.clip((v_valid - lo) / (hi - lo), 0.0, 1.0)
@@ -1266,8 +1597,9 @@ def render_scalar_values_on_mask(
         "scale": scale,
         "translate": translate,
     }
-    if metadata is not None:
-        kwargs["metadata"] = dict(metadata)
+    meta_dict = dict(metadata) if metadata is not None else {}
+    meta_dict.setdefault("scalar_mask", True)
+    kwargs["metadata"] = meta_dict
     return viewer.add_image(bin_img, **kwargs)
 
 
@@ -1355,7 +1687,7 @@ def register_spatial_overlay_layer(
     sample_name: Optional[str],
     tab_key: str,
     base_name: str,
-    legend_color: str = "#FFFFFF",
+    legend_color: Optional[str] = "#FFFFFF",
     layer_type: str = "shapes",
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> Any:
@@ -1371,7 +1703,8 @@ def register_spatial_overlay_layer(
             "base_name": base_name,
         }
     )
-    meta.setdefault("legend_color", legend_color)
+    if legend_color:
+        meta.setdefault("legend_color", legend_color)
     if layer_type == "shapes":
         raw_st = getattr(layer, "shape_type", None)
         if raw_st is not None:
@@ -1412,7 +1745,12 @@ def register_spatial_overlay_layer(
             s_layers.append(layer)
 
     legend_w = getattr(ctx, "legend_widget", None) if ctx is not None else None
-    if legend_w is not None and hasattr(legend_w, "add_ref_row"):
+    if (
+        legend_w is not None
+        and tab_key != "neighborhoods"
+        and legend_color
+        and hasattr(legend_w, "add_ref_row")
+    ):
         legend_w.add_ref_row(layer, base_name, legend_color, layer_type=layer_type)
     return layer
 
@@ -1930,10 +2268,15 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
             empty_note="No summary rows recorded.",
         )
 
+        stats_df = (
+            result.stats_df
+            if (result.stats_df is not None and not result.stats_df.empty)
+            else None
+        )
         self.set_export_payload(
             summary_df=result.summary_df,
             replicates_df=result.replicates_df,
-            stats_df=None,
+            stats_df=stats_df,
             metadata=result.metadata,
             extra_sheets={"ROI_Areas": result.roi_areas_df},
             categories=result.cell_types,
@@ -2117,16 +2460,44 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
         )
         vals = pivot.to_numpy(dtype=float)
         use_log = self.chk_heatmap_log.isChecked()
-        plot_vals = np.log10(np.maximum(vals, 0.0) + 1.0) if use_log else vals
+        stabilizer = 1.0
+        if use_log:
+            finite_raw = vals[np.isfinite(vals)]
+            pos_raw = finite_raw[finite_raw > 0.0]
+            if pos_raw.size:
+                stabilizer = max(1e-12, 0.01 * float(np.min(pos_raw)))
+            else:
+                unit_key = str((self.result.metadata or {}).get("unit", "")).strip().lower()
+                unit_rel = {
+                    "10^4 um2": 1e-2,
+                    "10^4 µm²": 1e-2,
+                    "1e4_um2": 1e-2,
+                    "1e4 um2": 1e-2,
+                    "um2": 1e-6,
+                    "µm²": 1e-6,
+                    "1e4_px2": 1e-2,
+                    "10^4 px2": 1e-2,
+                    "10^4 px²": 1e-2,
+                    "px2": 1e-6,
+                    "px²": 1e-6,
+                }
+                stabilizer = unit_rel.get(unit_key, 1.0)
+            plot_vals = np.log10(np.maximum(vals, 0.0) + stabilizer)
+            vmin = float(np.log10(stabilizer))
+            finite = plot_vals[np.isfinite(plot_vals)]
+            vmax = max(float(np.max(finite)), vmin + 1e-6) if finite.size else (vmin + 1.0)
+        else:
+            plot_vals = vals
+            vmin = 0.0
+            finite = plot_vals[np.isfinite(plot_vals)]
+            vmax = max(float(np.max(finite)), 1e-6) if finite.size else 1.0
 
-        finite = plot_vals[np.isfinite(plot_vals)]
-        vmax = max(float(np.max(finite)), 1e-6) if finite.size else 1.0
         cmap_name = (
             cfg.cmap_name
             if getattr(cfg, "cmap_name", "Auto") not in ("", "Auto")
             else "YlOrRd"
         )
-        im = ax.imshow(plot_vals, cmap=cmap_name, vmin=0.0, vmax=vmax, aspect="auto")
+        im = ax.imshow(plot_vals, cmap=cmap_name, vmin=vmin, vmax=vmax, aspect="auto")
 
         _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
         n_rows = len(ordered_units)
@@ -2146,7 +2517,7 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
         preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
         cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.04)
         cbar_lbl = (
-            f"log10(Density + 1) ({self.result.unit_label})"
+            f"log10(Density + {stabilizer:.3g}) ({self.result.unit_label})"
             if use_log
             else f"Density ({self.result.unit_label})"
         )
@@ -2345,6 +2716,14 @@ class CellDensityWidget(QWidget):
         int_grid.setColumnStretch(3, 1)
         int_layout.addLayout(int_grid)
 
+        self.chk_exclude_cell_holes = QCheckBox("Exclude Cell-Bearing Holes")
+        self.chk_exclude_cell_holes.setChecked(True)
+        self.chk_exclude_cell_holes.setToolTip(
+            "Prevent interior tissue holes that enclose segmented cells or centroids from being subtracted as acellular lumens."
+        )
+        self.chk_exclude_cell_holes.toggled.connect(self._on_intensity_params_changed)
+        int_layout.addWidget(self.chk_exclude_cell_holes)
+
         int_btn_row = QHBoxLayout()
         int_btn_row.setContentsMargins(0, 0, 0, 0)
         int_btn_row.setSpacing(6)
@@ -2439,11 +2818,12 @@ class CellDensityWidget(QWidget):
         cv_form.addRow("Overlay:", self.lbl_canvas_overlay_value)
 
         self.combo_render_geometry = _GeometryComboBox()
-        self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        self.combo_render_geometry.addItems(list(DENSITY_GEOMETRY_CHOICES))
         self.combo_render_geometry.configure_geometry_sync(
             auto_resolver=lambda: select_best_available_geometry(
                 self.ctx, self.df, scoped_samples=self._scoped_samples
             ),
+            choice_map={GEOMETRY_CENTROID: GEOMETRY_VORONOI},
             on_user_select=self._set_user_selected_geometry,
         )
         cv_form.addRow("Geometry:", self.combo_render_geometry)
@@ -2534,17 +2914,20 @@ class CellDensityWidget(QWidget):
 
     def _auto_select_render_geometry(self) -> str:
         if self._user_selected_geometry:
-            return normalize_render_geometry(
+            geom = normalize_render_geometry(
                 self.combo_render_geometry.currentText(),
                 ctx=self.ctx,
                 df=self.df,
                 scoped_samples=self._scoped_samples,
             )
+            return GEOMETRY_VORONOI if geom == GEOMETRY_CENTROID else geom
         best = select_best_available_geometry(
             self.ctx,
             self.df,
             scoped_samples=self._scoped_samples,
         )
+        if best == GEOMETRY_CENTROID:
+            best = GEOMETRY_VORONOI
         if hasattr(self, "combo_render_geometry"):
             self.combo_render_geometry.set_auto_selection_text(best)
         return best
@@ -2901,14 +3284,14 @@ class CellDensityWidget(QWidget):
 
     def set_data(
         self,
-        df: Optional[pd.DataFrame],
+        df: Optional[Any],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Bind single-cell table, markers, calibration scale (µm/px), and viewer context."""
+        """Bind single-cell table (DataFrame or AnnData), markers, calibration scale, and context."""
         if ctx is not None:
             self.ctx = ctx
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
@@ -2916,9 +3299,18 @@ class CellDensityWidget(QWidget):
             df = (
                 state.current_mapped_df
                 if getattr(state, "current_mapped_df", None) is not None
-                else getattr(state, "master_df", None)
+                else (
+                    getattr(state, "master_df", None)
+                    if getattr(state, "master_df", None) is not None
+                    else getattr(state, "master_adata", None)
+                )
             )
-        self.df = ensure_canonical_dataframe(df) if df is not None and not df.empty else df
+        coerced = _coerce_df_input(df)
+        self.df = (
+            ensure_canonical_dataframe(coerced)
+            if isinstance(coerced, pd.DataFrame) and not coerced.empty
+            else coerced
+        )
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
@@ -2970,6 +3362,10 @@ class CellDensityWidget(QWidget):
                 self.combo_canvas_celltype.setCurrentText(prev)
         finally:
             self.combo_canvas_celltype.blockSignals(False)
+
+    def current_rois(self) -> List[ROISpec]:
+        """Return active ``ROISpec`` definitions (tissue masks, inclusion ROIs, and exclusion holes)."""
+        return list(self.rois)
 
     def set_rois(
         self,
@@ -3381,8 +3777,51 @@ class CellDensityWidget(QWidget):
             )
         return new_rois
 
+    def _resolve_sample_cell_coords_yx(
+        self, sample_name: str, *, total_candidates: int = 1
+    ) -> Optional[np.ndarray]:
+        """Extract finite ``(N, 2)`` ``(Pos_Y, Pos_X)`` pixel coordinates for *sample_name*."""
+        work_df = _coerce_df_input(self.df)
+        if work_df is None or not isinstance(work_df, pd.DataFrame) or work_df.empty:
+            return None
+        if COL_X not in work_df.columns or COL_Y not in work_df.columns:
+            try:
+                work_df = ensure_canonical_dataframe(work_df, inplace=False, require_coordinates=False)
+            except Exception:
+                return None
+        if COL_X not in work_df.columns or COL_Y not in work_df.columns:
+            return None
+
+        sub_df = work_df
+        s_col = find_sample_column(work_df)
+        if s_col and s_col in work_df.columns:
+            norm_target = normalize_sample_key(sample_name)
+            s_vals = work_df[s_col].astype(str).str.strip()
+            mask = (s_vals == str(sample_name).strip()) | (
+                s_vals.map(normalize_sample_key) == norm_target
+            )
+            if mask.any():
+                sub_df = work_df.loc[mask]
+            elif total_candidates > 1 or int(work_df[s_col].nunique()) > 1:
+                return None
+            else:
+                return None
+        elif total_candidates > 1:
+            return None
+
+        ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+        xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+        finite = np.isfinite(ys) & np.isfinite(xs)
+        if not np.any(finite):
+            return None
+        return np.column_stack([ys[finite], xs[finite]])
+
+    def run_auto_intensity_mask(self) -> List[ROISpec]:
+        """Compatibility alias for ``run_auto_tissue_mask``."""
+        return self.run_auto_tissue_mask()
+
     def run_auto_tissue_mask(self) -> List[ROISpec]:
-        """Generate intensity-based tissue inclusion and lumen hole ROIs."""
+        """Generate intensity-based tissue inclusion and strictly acellular lumen hole ROIs."""
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         images: Dict[str, np.ndarray] = {}
         if state is not None:
@@ -3396,7 +3835,7 @@ class CellDensityWidget(QWidget):
         if images and (
             self.df is not None or self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED)
         ):
-            if self.df is not None and self.df.empty:
+            if self.df is not None and isinstance(self.df, pd.DataFrame) and self.df.empty:
                 images = {}
             elif self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) and not self._scoped_samples:
                 images = {}
@@ -3420,6 +3859,11 @@ class CellDensityWidget(QWidget):
         channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
             self._intensity_params_px()
         )
+        exclude_cell_holes = (
+            bool(self.chk_exclude_cell_holes.isChecked())
+            if hasattr(self, "chk_exclude_cell_holes")
+            else True
+        )
         ch_names = [
             self.combo_channel.itemText(i) or f"Ch {i}"
             for i in channels
@@ -3427,8 +3871,15 @@ class CellDensityWidget(QWidget):
         ]
         ch_label = ", ".join(ch_names) if ch_names else ", ".join(f"Ch {i}" for i in channels)
 
+        total_imgs = max(1, len(images))
         new_rois: List[ROISpec] = []
         for sample_name, img in images.items():
+            cell_mask = resolve_sample_cell_mask(
+                self.ctx, sample_name, total_candidates=total_imgs
+            )
+            cell_coords_yx = self._resolve_sample_cell_coords_yx(
+                sample_name, total_candidates=total_imgs
+            )
             _mask, incl, excl = generate_intensity_tissue_mask_and_polygons(
                 img,
                 channel_idx=channels[0] if channels else 0,
@@ -3438,6 +3889,9 @@ class CellDensityWidget(QWidget):
                 gaussian_sigma=sigma_px,
                 min_area_px=min_area_px,
                 min_hole_area_px=min_hole_px,
+                cell_mask=cell_mask,
+                cell_coords_yx=cell_coords_yx,
+                exclude_cell_holes=exclude_cell_holes,
             )
             if incl:
                 new_rois.append(
@@ -3458,6 +3912,7 @@ class CellDensityWidget(QWidget):
             round(sigma_px, 4),
             int(min_area_px),
             int(min_hole_px),
+            exclude_cell_holes,
             scope_key,
         )
         self.set_rois(new_rois, source_mode="Auto Intensity Mask" if new_rois else None)
@@ -3696,21 +4151,24 @@ class CellDensityWidget(QWidget):
         )
         return loaded
 
+    def _current_unit_code(self, *, calibrated: Optional[bool] = None) -> str:
+        is_cal = self.scale_calibrated if calibrated is None else bool(calibrated)
+        choices = CALIBRATED_UNIT_CHOICES if is_cal else UNCALIBRATED_UNIT_CHOICES
+        idx = self.combo_unit.currentIndex()
+        if 0 <= idx < len(choices) and self.combo_unit.currentText() == choices[idx][0]:
+            return choices[idx][1]
+        return density_unit_code_from_label(
+            self.combo_unit.currentText(),
+            calibrated=is_cal,
+        )
+
     def compute_density(self) -> Optional[DensityResult]:
         """Execute calibrated spatial density calculation and update preview and Studio."""
         if self.df is None or self.df.empty:
             self._render_preview()
             return None
 
-        choices = CALIBRATED_UNIT_CHOICES if self.scale_calibrated else UNCALIBRATED_UNIT_CHOICES
-        idx = self.combo_unit.currentIndex()
-        if 0 <= idx < len(choices) and self.combo_unit.currentText() == choices[idx][0]:
-            unit_code = choices[idx][1]
-        else:
-            unit_code = density_unit_code_from_label(
-                self.combo_unit.currentText(),
-                calibrated=self.scale_calibrated,
-            )
+        unit_code = self._current_unit_code(calibrated=self.scale_calibrated)
 
         area_mode = self.combo_area_mode.currentText()
         if self._roi_source_mode == "explicit" and self.rois:
@@ -3722,6 +4180,11 @@ class CellDensityWidget(QWidget):
             channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
                 self._intensity_params_px()
             )
+            exclude_cell_holes = (
+                bool(self.chk_exclude_cell_holes.isChecked())
+                if hasattr(self, "chk_exclude_cell_holes")
+                else True
+            )
             cur_key = (
                 tuple(channels),
                 method,
@@ -3729,6 +4192,7 @@ class CellDensityWidget(QWidget):
                 round(sigma_px, 4),
                 int(min_area_px),
                 int(min_hole_px),
+                exclude_cell_holes,
                 tuple(sorted(self._active_scope_samples())),
             )
             if (
@@ -3893,6 +4357,8 @@ class CellDensityWidget(QWidget):
                 self.ctx, self.df, scoped_samples=self._scoped_samples
             )
         )
+        if eff_geom == GEOMETRY_CENTROID:
+            eff_geom = GEOMETRY_VORONOI
         created = self._render_local_density_overlay(viewer, canvas_ctx, geometry=eff_geom)
         if created:
             _refresh_outer_contours_if_present(self.ctx)
@@ -3913,9 +4379,30 @@ class CellDensityWidget(QWidget):
             }
             s_series = work_df[s_col].astype(str).str.strip()
             mask = s_series.isin(exact) | s_series.map(normalize_sample_key).isin(norm)
-            if mask.any():
-                return work_df.loc[mask].reset_index(drop=True), s_col
+            return work_df.loc[mask].reset_index(drop=True), s_col
         return work_df.reset_index(drop=True), s_col
+
+    def _resolve_overlay_density_scale(self, vor_unit_label: str, *, calibrated: bool) -> Tuple[float, str]:
+        unit_code = self._current_unit_code(calibrated=calibrated)
+        label_by_code = {
+            "mm2": "cells/mm\u00b2",
+            "1e4_um2": "cells/10^4 \u00b5m\u00b2",
+            "um2": "cells/\u00b5m\u00b2",
+            "1e6_px2": "cells/10^6 px\u00b2",
+            "1e4_px2": "cells/10^4 px\u00b2",
+            "px2": "cells/px\u00b2",
+        }
+        rel_per_1e6 = {
+            "mm2": 1.0,
+            "1e4_um2": 1e-2,
+            "um2": 1e-6,
+            "1e6_px2": 1.0,
+            "1e4_px2": 1e-2,
+            "px2": 1e-6,
+        }
+        mult_rel = float(rel_per_1e6.get(unit_code, 1.0))
+        scale_mult = mult_rel if vor_unit_label == "cells/mm\u00b2" else (1_000_000.0 * mult_rel)
+        return scale_mult, label_by_code.get(unit_code, vor_unit_label)
 
     def _render_local_density_overlay(
         self,
@@ -3934,23 +4421,29 @@ class CellDensityWidget(QWidget):
             return []
 
         work_df, s_col = self._filter_df_to_active_canvas_samples(work_df, canvas_ctx)
+        if work_df.empty:
+            return []
+        eff_scale = float(canvas_ctx.scale_val)
         radius_px = self._get_voronoi_radius_px()
         vor_radius_arg = (
-            radius_px * float(canvas_ctx.scale_val) if canvas_ctx.calibrated else radius_px
+            radius_px * eff_scale if canvas_ctx.calibrated else radius_px
         )
         vor = compute_clipped_voronoi_cells(
             work_df,
             sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
             x_col=COL_X,
             y_col=COL_Y,
-            pixel_size_um=float(canvas_ctx.scale_val),
+            pixel_size_um=eff_scale,
             calibrated=bool(canvas_ctx.calibrated),
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
         )
 
-        dens_all = np.asarray(vor.local_density, dtype=np.float64)
+        unit_mult, overlay_unit_label = self._resolve_overlay_density_scale(
+            vor.unit_label, calibrated=bool(canvas_ctx.calibrated)
+        )
+        dens_all = np.asarray(vor.local_density, dtype=np.float64) * unit_mult
         valid_global = np.isfinite(dens_all) & (dens_all > 0.0)
         if not np.any(valid_global):
             return []
@@ -3964,6 +4457,8 @@ class CellDensityWidget(QWidget):
             df=work_df,
             scoped_samples=self._scoped_samples,
         )
+        if geom == GEOMETRY_CENTROID:
+            geom = GEOMETRY_VORONOI
         created: List[Any] = []
         n_samples = len(vor.sample_slices)
         multi = n_samples > 1
@@ -3994,7 +4489,7 @@ class CellDensityWidget(QWidget):
                             vmin=vmin,
                             vmax=vmax,
                             opacity=0.80,
-                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            scale=(eff_scale, eff_scale),
                             translate=trans,
                         )
                         if lyr is not None:
@@ -4008,7 +4503,7 @@ class CellDensityWidget(QWidget):
                                 layer_type="image",
                                 extra_metadata={
                                     "target_cell_type": focus,
-                                    "unit_label": vor.unit_label,
+                                    "unit_label": overlay_unit_label,
                                     "geometry": GEOMETRY_MASK,
                                 },
                             )
@@ -4041,7 +4536,7 @@ class CellDensityWidget(QWidget):
                         edge_width=0.5,
                         opacity=0.78,
                         name=layer_name,
-                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        scale=(eff_scale, eff_scale),
                         translate=trans,
                     )
                     register_spatial_overlay_layer(
@@ -4054,56 +4549,9 @@ class CellDensityWidget(QWidget):
                         layer_type="shapes",
                         extra_metadata={
                             "target_cell_type": focus,
-                            "unit_label": vor.unit_label,
+                            "unit_label": overlay_unit_label,
                             "geometry": GEOMETRY_VORONOI,
-                        },
-                    )
-                    created.append(lyr)
-
-            elif (
-                geom == GEOMETRY_CENTROID
-                and hasattr(viewer, "add_points")
-                and {COL_X, COL_Y}.issubset(sub_df.columns)
-            ):
-                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
-                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
-                pt_ok = (
-                    np.isfinite(xs)
-                    & np.isfinite(ys)
-                    & np.isfinite(sub_dens)
-                    & (sub_dens > 0.0)
-                )
-                if np.any(pt_ok):
-                    pts_yx = np.column_stack([ys[pt_ok], xs[pt_ok]])
-                    rgba = map_values_to_rgba(
-                        np.log10(sub_dens[pt_ok]),
-                        cmap_name="viridis",
-                        vmin=vmin,
-                        vmax=vmax,
-                        alpha=0.88,
-                    )
-                    layer_name = f"Density Centroids - {s_name}" if multi else "Density Centroids"
-                    lyr = viewer.add_points(
-                        pts_yx,
-                        face_color=rgba,
-                        size=8.0,
-                        opacity=0.88,
-                        name=layer_name,
-                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
-                        translate=trans,
-                    )
-                    register_spatial_overlay_layer(
-                        self.ctx,
-                        lyr,
-                        sample_name=s_name,
-                        tab_key="density",
-                        base_name="Density Centroids",
-                        legend_color="#35B779",
-                        layer_type="points",
-                        extra_metadata={
-                            "target_cell_type": focus,
-                            "unit_label": vor.unit_label,
-                            "geometry": GEOMETRY_CENTROID,
+                            "scalar_values": log_vals_list,
                         },
                     )
                     created.append(lyr)
@@ -4169,6 +4617,7 @@ __all__ = [
     "GEOMETRY_MASK",
     "GEOMETRY_VORONOI",
     "GEOMETRY_CENTROID",
+    "DENSITY_GEOMETRY_CHOICES",
     "RENDER_GEOMETRY_CHOICES",
     "SPATIAL_OVERLAY_LAYER_TYPE",
     "SpatialCanvasContext",
@@ -4178,6 +4627,7 @@ __all__ = [
     "normalize_render_geometry",
     "_GeometryComboBox",
     "resolve_sample_nuclear_mask",
+    "resolve_sample_cell_mask",
     "resolve_cell_mask_ids",
     "render_scalar_values_on_mask",
     "render_binary_mask_layer",

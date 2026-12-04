@@ -865,7 +865,7 @@ def predict_channel_map(
         prob_map = np.mean(np.stack(view_preds, axis=0), axis=0).astype(np.float32)
 
     if not np.isclose(scale, 1.0):
-        prob_map = _resize_2d(prob_map, (orig_h, orig_w), nearest=True)
+        prob_map = _resize_2d(prob_map, (orig_h, orig_w), nearest=False)
 
     return np.clip(prob_map, 0.0, 1.0).astype(np.float32)
 
@@ -1535,12 +1535,34 @@ def run_nimbus_on_directory(
                 "centroid_y": COL_Y,
             }
         )
+        expected_fov_names = [
+            Path(p).name.replace(suffix, "") if Path(p).is_file() else Path(p).name
+            for p in paths_str
+        ]
+        if COL_SAMPLE in cell_table.columns and COL_CELL_ID in cell_table.columns:
+            fov_rank_map = {name: idx for idx, name in enumerate(expected_fov_names)}
+            cell_table = (
+                cell_table.assign(
+                    _fov_rank=cell_table[COL_SAMPLE].astype(str).map(fov_rank_map).fillna(
+                        len(expected_fov_names)
+                    ),
+                    _cell_ord=pd.to_numeric(cell_table[COL_CELL_ID], errors="coerce").fillna(0),
+                )
+                .sort_values(["_fov_rank", "_cell_ord"], kind="mergesort")
+                .drop(columns=["_fov_rank", "_cell_ord"])
+                .reset_index(drop=True)
+            )
         if channel_names:
             ch_cols = [c for c in channel_names if c in dataset.channels]
         else:
             ch_cols = sorted(dataset.channels)
         positivity_df = cell_table[ch_cols].copy()
         positivity_df.index = pd.Index(cell_table[COL_CELL_ID].astype(int), name=COL_CELL_ID)
+        ordered_fovs = (
+            expected_fov_names
+            if set(expected_fov_names) == set(map(str, dataset.fovs))
+            else list(dataset.fovs)
+        )
         return NimbusPipelineOutput(
             positivity_df=positivity_df,
             cell_table=cell_table,
@@ -1552,7 +1574,7 @@ def run_nimbus_on_directory(
                 "test_time_aug": bool(test_time_aug),
                 "dataset_magnification": float(dataset_magnification),
                 "model_magnification": float(model_magnification),
-                "fovs": list(dataset.fovs),
+                "fovs": ordered_fovs,
                 "channels": ch_cols,
             },
         )

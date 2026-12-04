@@ -18,6 +18,35 @@ def _has_positive_labels(mask: Optional[np.ndarray]) -> bool:
     """Return True when *mask* contains at least one positive instance label."""
     return mask is not None and bool(np.any(np.asarray(mask) > 0))
 
+
+def _sanitize_label_mask(mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Clamp negative sentinel values (< 0 -> 0) and ensure integer labels."""
+    if mask is None:
+        return None
+    arr = np.asarray(mask)
+    if np.issubdtype(arr.dtype, np.unsignedinteger):
+        return arr
+    if np.issubdtype(arr.dtype, np.integer):
+        if np.any(arr < 0):
+            return np.where(arr > 0, arr, 0)
+        return arr
+    return np.where(arr > 0, arr, 0).astype(np.int64, copy=False)
+
+
+def _label_pixel_counts(mask: np.ndarray, object_ids: pd.Series) -> np.ndarray:
+    """Count pixels per positive instance ID safely for arbitrary sparse IDs."""
+    arr = _sanitize_label_mask(mask)
+    if arr is None or arr.size == 0 or len(object_ids) == 0:
+        return np.zeros(len(object_ids), dtype=np.float64)
+    pos = arr > 0
+    if not np.any(pos):
+        return np.zeros(len(object_ids), dtype=np.float64)
+    nz = np.asarray(arr[pos], dtype=np.int64)
+    uniq_ids, counts = np.unique(nz, return_counts=True)
+    mapping = dict(zip(uniq_ids.tolist(), counts.tolist()))
+    return object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
+
+
 MORPHOLOGY_FEATURES: Dict[str, str] = {
     "area": "Area (px²)",
     "perimeter": "Perimeter (px)",
@@ -28,9 +57,18 @@ MORPHOLOGY_FEATURES: Dict[str, str] = {
     "orientation": "Orientation (rad)",
     "extent": "Extent",
     "equivalent_diameter_area": "Equivalent Diameter (px)",
+    "circularity": "Circularity",
+    "compactness": "Compactness",
+    "elongation": "Elongation",
 }
 
-INTENSITY_FEATURES: List[str] = ["mean", "median", "min", "max", "sum"]
+_DERIVED_MORPHOLOGY_DEPS: Dict[str, tuple[str, ...]] = {
+    "circularity": ("area", "perimeter"),
+    "compactness": ("area", "perimeter"),
+    "elongation": ("major_axis_length", "minor_axis_length"),
+}
+
+INTENSITY_FEATURES: List[str] = ["mean", "median", "std", "min", "max", "sum"]
 
 _INTENSITY_PROP_MAP: Dict[str, str] = {
     "mean": "intensity_mean",
@@ -63,16 +101,29 @@ def _compute_compartment_intensities(
     if n_channels == 0 or not intensity_stats:
         return out
 
-    has_cells = comp_mask is not None and int(np.max(comp_mask)) > 0
+    safe_mask = _sanitize_label_mask(comp_mask)
+    has_cells = safe_mask is not None and int(np.max(safe_mask)) > 0
     skimage_props = [_INTENSITY_PROP_MAP[s] for s in intensity_stats if s in _INTENSITY_PROP_MAP]
     extra_props = []
     if "sum" in intensity_stats:
         extra_props.append(custom_sum_intensity)
     if "median" in intensity_stats:
         extra_props.append(custom_median_intensity)
+    need_std = "std" in intensity_stats
 
-    if not skimage_props and not extra_props:
+    if not skimage_props and not extra_props and not need_std:
         return out
+
+    std_pos: Optional[np.ndarray] = None
+    std_uniq: Optional[np.ndarray] = None
+    std_inv: Optional[np.ndarray] = None
+    std_counts: Optional[np.ndarray] = None
+    if has_cells and need_std:
+        assert safe_mask is not None
+        std_pos = safe_mask > 0
+        nz_lbls = np.asarray(safe_mask[std_pos], dtype=np.int64)
+        std_uniq, std_inv = np.unique(nz_lbls, return_inverse=True)
+        std_counts = np.bincount(std_inv, minlength=len(std_uniq)).astype(np.float64)
 
     zeros = np.zeros(len(object_ids), dtype=np.float64)
     col_prefix = f"_{infix}" if infix else ""
@@ -84,36 +135,59 @@ def _compute_compartment_intensities(
                 out[f"{marker_name}{col_prefix}_{stat}"] = zeros.copy()
             continue
 
+        assert safe_mask is not None
         plane = raw_image[ch_idx]
         if hasattr(plane, "compute"):
             plane = plane.compute()
         ch_data = np.asarray(plane)
-        ch_table = regionprops_table(
-            comp_mask,
-            intensity_image=ch_data,
-            properties=["label"] + skimage_props,
-            extra_properties=extra_props,
-        )
-        del plane, ch_data
-        lbls = ch_table["label"]
 
-        for req_stat, ski_key in _INTENSITY_PROP_MAP.items():
-            if req_stat in intensity_stats:
-                mapping = dict(zip(lbls, ch_table[ski_key]))
-                out[f"{marker_name}{col_prefix}_{req_stat}"] = (
+        if skimage_props or extra_props:
+            ch_table = regionprops_table(
+                safe_mask,
+                intensity_image=ch_data,
+                properties=["label"] + skimage_props,
+                extra_properties=extra_props,
+            )
+            lbls = ch_table["label"]
+
+            for req_stat, ski_key in _INTENSITY_PROP_MAP.items():
+                if req_stat in intensity_stats:
+                    mapping = dict(zip(lbls, ch_table[ski_key]))
+                    out[f"{marker_name}{col_prefix}_{req_stat}"] = (
+                        object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
+                    )
+
+            if "sum" in intensity_stats:
+                mapping = dict(zip(lbls, ch_table["custom_sum_intensity"]))
+                out[f"{marker_name}{col_prefix}_sum"] = (
+                    object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
+                )
+            if "median" in intensity_stats:
+                mapping = dict(zip(lbls, ch_table["custom_median_intensity"]))
+                out[f"{marker_name}{col_prefix}_median"] = (
                     object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
                 )
 
-        if "sum" in intensity_stats:
-            mapping = dict(zip(lbls, ch_table["custom_sum_intensity"]))
-            out[f"{marker_name}{col_prefix}_sum"] = (
-                object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
-            )
-        if "median" in intensity_stats:
-            mapping = dict(zip(lbls, ch_table["custom_median_intensity"]))
-            out[f"{marker_name}{col_prefix}_median"] = (
-                object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
-            )
+        if need_std and std_pos is not None and std_uniq is not None and std_inv is not None:
+            assert std_counts is not None
+            vals_nz = np.asarray(ch_data[std_pos], dtype=np.float64)
+            if vals_nz.size == 0:
+                out[f"{marker_name}{col_prefix}_std"] = zeros.copy()
+            else:
+                shift = float(np.mean(vals_nz))
+                shifted = vals_nz - shift
+                n_lbls = len(std_uniq)
+                sum_v = np.bincount(std_inv, weights=shifted, minlength=n_lbls)
+                sum_v2 = np.bincount(std_inv, weights=shifted * shifted, minlength=n_lbls)
+                mean_v = sum_v / np.maximum(std_counts, 1.0)
+                var_v = np.maximum(0.0, (sum_v2 / np.maximum(std_counts, 1.0)) - mean_v * mean_v)
+                std_vals = np.sqrt(var_v)
+                mapping = dict(zip(std_uniq.tolist(), std_vals.tolist()))
+                out[f"{marker_name}{col_prefix}_std"] = (
+                    object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
+                )
+
+        del plane, ch_data
 
     return out
 
@@ -125,32 +199,42 @@ def _assign_annotated_regions(
     region_id_to_name: Optional[Dict[int, str]],
 ) -> None:
     """Assign ``df['Annotated_Region']`` via positive-ID majority vote with centroid fallback."""
-    reg_arr = np.asarray(annotated_region_mask)
-    base_arr = np.asarray(base_mask)
-    if reg_arr.ndim != 2 or reg_arr.shape != base_arr.shape or len(df) == 0:
+    reg_arr = _sanitize_label_mask(annotated_region_mask)
+    base_arr = _sanitize_label_mask(base_mask)
+    if (
+        reg_arr is None
+        or base_arr is None
+        or reg_arr.ndim != 2
+        or reg_arr.shape != base_arr.shape
+        or len(df) == 0
+    ):
         return
 
     h, w = base_arr.shape
     obj_ids = df["ObjectNumber"].to_numpy(dtype=np.int64)
-    max_obj = int(np.max(obj_ids)) if obj_ids.size > 0 else 0
+    best_rid_map: Dict[int, int] = {}
 
     pos = (base_arr > 0) & (reg_arr > 0)
     if np.any(pos):
-        cell_nz = base_arr[pos].astype(np.int64, copy=False)
-        reg_nz = reg_arr[pos].astype(np.int64, copy=False)
-        max_lbl = max(max_obj, int(cell_nz.max()))
-        best_count = np.zeros(max_lbl + 1, dtype=np.int64)
-        best_rid = np.zeros(max_lbl + 1, dtype=np.int64)
+        cell_nz = np.asarray(base_arr[pos], dtype=np.int64)
+        reg_nz = np.asarray(reg_arr[pos], dtype=np.int64)
+        uniq_cells, cell_inv = np.unique(cell_nz, return_inverse=True)
+        n_uniq = len(uniq_cells)
+        best_count = np.zeros(n_uniq, dtype=np.int64)
+        best_rid = np.zeros(n_uniq, dtype=np.int64)
         for rid in np.unique(reg_nz):
             rid_int = int(rid)
             if rid_int <= 0:
                 continue
-            counts = np.bincount(cell_nz[reg_nz == rid_int], minlength=max_lbl + 1)
+            counts = np.bincount(cell_inv[reg_nz == rid_int], minlength=n_uniq)
             better = counts > best_count
             best_count = np.where(better, counts, best_count)
             best_rid = np.where(better, rid_int, best_rid)
-    else:
-        best_rid = np.zeros(max_obj + 1, dtype=np.int64)
+        best_rid_map = {
+            int(cid): int(rid_val)
+            for cid, rid_val in zip(uniq_cells.tolist(), best_rid.tolist())
+            if rid_val > 0
+        }
 
     id_lookup = QC_ID_TO_CLASS if region_id_to_name is None else region_id_to_name
     pos_y = df["Pos_Y"].to_numpy(dtype=np.float64)
@@ -158,7 +242,7 @@ def _assign_annotated_regions(
 
     region_names: List[str] = []
     for cid, py, px in zip(obj_ids, pos_y, pos_x):
-        assigned_rid = int(best_rid[cid]) if 0 <= int(cid) < len(best_rid) else 0
+        assigned_rid = best_rid_map.get(int(cid), 0)
         if assigned_rid <= 0:
             ry = min(h - 1, max(0, int(round(float(py)))))
             rx = min(w - 1, max(0, int(round(float(px)))))
@@ -194,6 +278,10 @@ def extract_cell_features(
     eff_scale = raw_scale if (is_cal and raw_scale > 0.0) else 1.0
     length_unit = "µm" if is_cal else "px"
     area_unit = "µm²" if is_cal else "px²"
+
+    mask = _sanitize_label_mask(mask)
+    cytoplasm_mask = _sanitize_label_mask(cytoplasm_mask)
+    annotated_region_mask = _sanitize_label_mask(annotated_region_mask)
 
     has_nuc = _has_positive_labels(mask)
     has_cyto_in = _has_positive_labels(cytoplasm_mask)
@@ -239,9 +327,20 @@ def extract_cell_features(
         else mask
     )
 
-    # Morphological features via regionprops
+    # Resolve native regionprops properties plus dependencies needed for derived metrics
+    native_morph_set = set(morph_keys) - set(_DERIVED_MORPHOLOGY_DEPS.keys())
+    temp_dep_cols: set[str] = set()
+    for dkey in morph_keys:
+        for dep in _DERIVED_MORPHOLOGY_DEPS.get(dkey, ()):
+            if dep not in native_morph_set:
+                native_morph_set.add(dep)
+                temp_dep_cols.add(dep)
+
+    native_morph_keys = [
+        k for k in MORPHOLOGY_FEATURES if k not in _DERIVED_MORPHOLOGY_DEPS and k in native_morph_set
+    ]
     base_props = ["label", "centroid"]
-    regionprops_keys = base_props + morph_keys
+    regionprops_keys = base_props + native_morph_keys
 
     try:
         props_table = regionprops_table(base_mask, properties=regionprops_keys)
@@ -253,6 +352,42 @@ def extract_cell_features(
         columns={"label": "ObjectNumber", "centroid-1": "Pos_X", "centroid-0": "Pos_Y"},
         inplace=True,
     )
+
+    # Compute derived scale-invariant shape metrics before dropping dependency columns
+    if "circularity" in morph_keys or "compactness" in morph_keys:
+        if "area" in df.columns and "perimeter" in df.columns:
+            area_px = df["area"].to_numpy(dtype=np.float64)
+            perim_px = df["perimeter"].to_numpy(dtype=np.float64)
+            if "circularity" in morph_keys:
+                df["circularity"] = np.where(
+                    perim_px > 0.0,
+                    np.clip(
+                        (4.0 * np.pi * area_px) / np.where(perim_px > 0.0, perim_px ** 2, 1.0),
+                        0.0,
+                        1.0,
+                    ),
+                    np.nan,
+                )
+            if "compactness" in morph_keys:
+                df["compactness"] = np.where(
+                    area_px > 0.0,
+                    (perim_px ** 2) / np.where(area_px > 0.0, 4.0 * np.pi * area_px, 1.0),
+                    np.nan,
+                )
+
+    if "elongation" in morph_keys and (
+        "major_axis_length" in df.columns and "minor_axis_length" in df.columns
+    ):
+        maj_px = df["major_axis_length"].to_numpy(dtype=np.float64)
+        min_px = df["minor_axis_length"].to_numpy(dtype=np.float64)
+        df["elongation"] = np.where(
+            min_px > 1e-12,
+            maj_px / np.where(min_px > 1e-12, min_px, 1.0),
+            np.nan,
+        )
+
+    if temp_dep_cols:
+        df.drop(columns=[c for c in temp_dep_cols if c in df.columns], inplace=True)
 
     # Scale calibrated linear and areal metrics
     if eff_scale != 1.0:
@@ -271,28 +406,21 @@ def extract_cell_features(
 
     # Fast compartment masks and area ratios when multi-compartment extraction is enabled
     if multi_compartment:
-        nuc_counts = np.bincount(np.asarray(mask, dtype=np.int64).ravel())
-        nuc_area_series = (
-            object_ids.map(
-                lambda cid: float(nuc_counts[int(cid)]) if int(cid) < len(nuc_counts) else 0.0
-            ).to_numpy(dtype=np.float64)
-            * (eff_scale ** 2)
-        )
+        nuc_area_series = _label_pixel_counts(mask, object_ids) * (eff_scale ** 2)
         if has_cyto:
             cyto_ring_mask = np.where((cytoplasm_mask > 0) & (mask == 0), cytoplasm_mask, 0)
-            cyto_counts = np.bincount(np.asarray(cyto_ring_mask, dtype=np.int64).ravel())
-            cyto_area_arr = (
-                object_ids.map(
-                    lambda cid: float(cyto_counts[int(cid)]) if int(cid) < len(cyto_counts) else 0.0
-                ).to_numpy(dtype=np.float64)
-                * (eff_scale ** 2)
-            )
+            cyto_area_arr = _label_pixel_counts(cyto_ring_mask, object_ids) * (eff_scale ** 2)
         else:
             cyto_ring_mask = np.zeros_like(mask)
             cyto_area_arr = np.zeros(len(df), dtype=np.float64)
 
+        df["nuclear_area"] = nuc_area_series
         df["cyto_area"] = cyto_area_arr
-        df["nc_area_ratio"] = nuc_area_series / (cyto_area_arr + 1e-6)
+        df["nc_area_ratio"] = np.where(
+            cyto_area_arr > 0.0,
+            nuc_area_series / np.where(cyto_area_arr > 0.0, cyto_area_arr, 1.0),
+            np.nan,
+        )
     else:
         cyto_ring_mask = None
 
@@ -364,7 +492,11 @@ def extract_cell_features(
                             )
                         cyto_vals = cyto_means[cyto_key]
 
-                    df[f"{mname}_nc_ratio"] = nuc_vals / (cyto_vals + 1e-6)
+                    df[f"{mname}_nc_ratio"] = np.where(
+                        cyto_vals > 1e-12,
+                        nuc_vals / np.where(cyto_vals > 1e-12, cyto_vals, 1.0),
+                        np.nan,
+                    )
 
     if annotated_region_mask is not None:
         _assign_annotated_regions(df, base_mask, annotated_region_mask, region_id_to_name)

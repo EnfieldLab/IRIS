@@ -13,7 +13,9 @@ from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log, log_warn
 from iris_viewer.core.layers import get_layer_base_name, get_layer_type
-from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
+from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE, DEFAULT_MARKER_COLORS
+
+_NULL_TYPE_STRINGS = {"", "nan", "none", "<na>"}
 
 
 class ColorService:
@@ -83,18 +85,251 @@ class ColorService:
                     pass
         return color_val
 
+    @staticmethod
+    def _lookup_color_ci(mapping: Any, key: str, key_low: str) -> Optional[str]:
+        if not isinstance(mapping, dict) or not mapping:
+            return None
+        if key in mapping and mapping[key]:
+            return str(mapping[key])
+        if key_low in mapping and mapping[key_low]:
+            return str(mapping[key_low])
+        for k, v in mapping.items():
+            if v and str(k).strip().lower() == key_low:
+                return str(v)
+        return None
+
+    def _collect_active_df_celltypes(self) -> list[str]:
+        """Collect sorted valid phenotype names from active state DataFrames."""
+        state = getattr(self.ctx, "state", None)
+        if state is None:
+            return []
+        cand_dfs: list[pd.DataFrame] = []
+        for attr in ("master_df", "current_mapped_df", "features_df"):
+            df = getattr(state, attr, None)
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                cand_dfs.append(df)
+        if not cand_dfs:
+            for rdf in (getattr(state, "resolved_dfs", None) or {}).values():
+                if isinstance(rdf, pd.DataFrame) and not rdf.empty:
+                    cand_dfs.append(rdf)
+        if not cand_dfs:
+            return []
+
+        df = cand_dfs[0]
+        pref_col = str(getattr(state, "selected_phenotype_col", "") or "").strip()
+        target_col = next(
+            (
+                c
+                for c in (
+                    pref_col,
+                    "cell_type",
+                    "Verified_CellType",
+                    "CellType",
+                    "GROUP",
+                    "Phenotype",
+                    "Label",
+                )
+                if c and c in df.columns
+            ),
+            None,
+        )
+        if not target_col:
+            return []
+        return sorted(
+            {
+                s
+                for s in (str(v).strip() for v in df[target_col].dropna().unique())
+                if s and s.lower() not in _NULL_TYPE_STRINGS
+            }
+        )
+
     def get_celltype_color(self, cell_type: str, fallback: str = "gray") -> str:
         """Resolve hex colour for a cell type, respecting user overrides."""
+        ct = str(cell_type or "").strip()
+        ct_low = ct.lower()
+        if not ct or ct_low in _NULL_TYPE_STRINGS:
+            return fallback
+
         ctx = self.ctx
-        if hasattr(ctx, "state") and hasattr(ctx.state, "celltype_colors"):
-            ctc = ctx.state.celltype_colors
-            for k in (cell_type, cell_type.lower()):
-                if k in ctc:
-                    return ctc[k]
-        for k in (cell_type, cell_type.lower()):
-            if k in self.celltype_colors:
-                return self.celltype_colors[k]
+        state = getattr(ctx, "state", None)
+        if state is not None and hasattr(state, "celltype_colors"):
+            found = self._lookup_color_ci(state.celltype_colors, ct, ct_low)
+            if found:
+                return found
+
+        found = self._lookup_color_ci(self.celltype_colors, ct, ct_low)
+        if found:
+            return found
+
+        msvc = getattr(ctx, "multi_sample_svc", None)
+        if msvc is not None and hasattr(msvc, "CELLTYPE_COLORS"):
+            found = self._lookup_color_ci(msvc.CELLTYPE_COLORS, ct, ct_low)
+            if found:
+                return found
+
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None:
+            for row in getattr(lw, "ref_ct_rows", ()) or ():
+                r_name = str(getattr(row, "name", "") or "").strip()
+                r_hex = getattr(row, "hex_color", None)
+                if r_hex and (r_name == ct or r_name.lower() == ct_low):
+                    return str(r_hex)
+
+        active_types = self._collect_active_df_celltypes()
+        if active_types:
+            for idx, valid_ct in enumerate(active_types):
+                if valid_ct == ct or valid_ct.lower() == ct_low:
+                    return DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
+
         return fallback
+
+    def resolve_celltype_palette(
+        self,
+        cell_types: Any,
+        *,
+        persist: bool = False,
+    ) -> dict[str, str]:
+        """Resolve canonical ``{cell_type: hex}`` matching ``IrisPhenotypeMapper`` ordering."""
+        unique_valid = sorted(
+            {
+                s
+                for s in (
+                    str(ct).strip()
+                    for ct in (cell_types or ())
+                    if ct is not None and pd.notna(ct)
+                )
+                if s and s.lower() not in _NULL_TYPE_STRINGS
+            }
+        )
+        resolved: dict[str, str] = {}
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        msvc = getattr(ctx, "multi_sample_svc", None)
+
+        for idx, ct in enumerate(unique_valid):
+            cand = self.get_celltype_color(ct, fallback="")
+            if not cand:
+                cand = DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
+            try:
+                hex_c = mcolors.to_hex(cand)
+            except Exception:
+                hex_c = DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)]
+            resolved[ct] = hex_c
+            if persist:
+                ct_low = ct.lower()
+                self.celltype_colors[ct] = hex_c
+                self.celltype_colors[ct_low] = hex_c
+                if state is not None and hasattr(state, "celltype_colors"):
+                    state.celltype_colors[ct] = hex_c
+                    state.celltype_colors[ct_low] = hex_c
+                if msvc is not None and hasattr(msvc, "CELLTYPE_COLORS"):
+                    msvc.CELLTYPE_COLORS[ct] = hex_c
+                    msvc.CELLTYPE_COLORS[ct_low] = hex_c
+        return resolved
+
+    def refresh_phenotype_linked_layers(self) -> int:
+        """Sync ``face_color`` on all canvas layers carrying ``metadata['cell_phenotypes']``."""
+        viewer = getattr(self.ctx, "viewer", None)
+        if viewer is None or not hasattr(viewer, "layers"):
+            return 0
+
+        updated_layers = 0
+        for layer in list(getattr(viewer, "layers", [])):
+            meta = getattr(layer, "metadata", None)
+            if not isinstance(meta, dict) or "cell_phenotypes" not in meta:
+                continue
+
+            raw_phenos = meta.get("cell_phenotypes")
+            if raw_phenos is None:
+                continue
+            phenotypes_list = list(raw_phenos)
+
+            try:
+                alpha = float(meta.get("phenotype_alpha", 0.5))
+            except (TypeError, ValueError):
+                alpha = 0.5
+            if not np.isfinite(alpha):
+                alpha = 0.5
+            alpha = max(0.0, min(1.0, alpha))
+
+            data = getattr(layer, "data", None)
+            if data is not None:
+                n_data = len(data)
+                if n_data == 0:
+                    single_ct = meta.get("cell_type")
+                    if single_ct and hasattr(layer, "current_face_color"):
+                        hex_c = self.get_celltype_color(str(single_ct), fallback="")
+                        if hex_c:
+                            try:
+                                rgb = mcolors.to_rgb(hex_c)
+                                layer.current_face_color = [
+                                    float(rgb[0]),
+                                    float(rgb[1]),
+                                    float(rgb[2]),
+                                    alpha,
+                                ]
+                                meta["legend_color"] = hex_c
+                            except Exception:
+                                pass
+                    continue
+                if len(phenotypes_list) != n_data:
+                    single_ct = meta.get("cell_type")
+                    if single_ct and get_layer_type(layer) == "phenotype":
+                        phenotypes_list = [str(single_ct)] * n_data
+                        meta["cell_phenotypes"] = phenotypes_list
+                    else:
+                        continue
+
+            if not phenotypes_list:
+                continue
+
+            palette = self.resolve_celltype_palette(phenotypes_list, persist=False)
+            rgba = np.empty((len(phenotypes_list), 4), dtype=np.float32)
+            rgb_cache: dict[str, tuple[float, float, float]] = {}
+
+            for idx, raw_ct in enumerate(phenotypes_list):
+                ct = "" if raw_ct is None else str(raw_ct).strip()
+                if not ct or ct.lower() in _NULL_TYPE_STRINGS:
+                    rgba[idx] = (0.8, 0.8, 0.8, alpha)
+                    continue
+                if ct not in rgb_cache:
+                    hex_c = palette.get(ct) or self.get_celltype_color(ct, fallback="#CCCCCC")
+                    try:
+                        r, g, b = mcolors.to_rgb(hex_c)
+                    except Exception:
+                        r, g, b = (0.8, 0.8, 0.8)
+                    rgb_cache[ct] = (float(r), float(g), float(b))
+                r, g, b = rgb_cache[ct]
+                rgba[idx] = (r, g, b, alpha)
+
+            prev_sync = getattr(layer, "_iris_prop_syncing", False)
+            layer._iris_prop_syncing = True
+            try:
+                if hasattr(layer, "face_color"):
+                    layer.face_color = rgba
+                if len(rgb_cache) == 1 and get_layer_type(layer) == "phenotype":
+                    only_ct = next(iter(rgb_cache))
+                    only_hex = palette.get(only_ct) or self.get_celltype_color(only_ct, fallback="")
+                    if only_hex:
+                        meta["legend_color"] = only_hex
+                    if hasattr(layer, "current_face_color") and len(rgba) > 0:
+                        layer.current_face_color = [
+                            float(rgba[0, 0]),
+                            float(rgba[0, 1]),
+                            float(rgba[0, 2]),
+                            alpha,
+                        ]
+                updated_layers += 1
+            except Exception as exc:
+                log_warn(
+                    "IRIS-Viewer",
+                    "Color",
+                    f"Could not refresh phenotype face_color for {getattr(layer, 'name', 'layer')}: {exc}",
+                )
+            finally:
+                layer._iris_prop_syncing = prev_sync
+
+        return updated_layers
 
     # Channel / Marker colours
 
@@ -261,6 +496,15 @@ class ColorService:
                     elif self._is_points_layer(layer) and get_layer_type(layer) != "centroids":
                         self._apply_points_color_to_layer(layer, c)
 
+            self.refresh_phenotype_linked_layers()
+            cw = getattr(ctx, "control_widget", None)
+            if cw is not None:
+                for attr in ("canvas_legend", "custom_legend", "legend_overlay"):
+                    ov = getattr(cw, attr, None)
+                    if ov is not None and hasattr(ov, "refresh"):
+                        ov.refresh()
+                        break
+
             unique_cts = len({k.lower() for k in color_map.keys()})
             iris_log("IRIS-Viewer", "Color", f"Applied {unique_cts} cell type color(s) from {Path(filepath).name}.")
             if show_dialog:
@@ -323,15 +567,37 @@ class ColorService:
 
     @staticmethod
     def _apply_points_color_to_layer(layer: Any, hex_color: str) -> None:
-        """Update face color on a centroid Points layer cleanly (including empty layers)."""
+        """Update face color on a centroid Points layer cleanly (preserving phenotype alpha)."""
         try:
+            meta = getattr(layer, "metadata", None)
+            has_pheno_alpha = isinstance(meta, dict) and (
+                "phenotype_alpha" in meta or "cell_phenotypes" in meta
+            )
+            color_val: Any = hex_color
+            alpha: Optional[float] = None
+            if has_pheno_alpha:
+                try:
+                    alpha = float(meta.get("phenotype_alpha", 0.5))
+                except (TypeError, ValueError):
+                    alpha = 0.5
+                rgb = mcolors.to_rgb(hex_color)
+                color_val = [float(rgb[0]), float(rgb[1]), float(rgb[2]), alpha]
+
             if hasattr(layer, "current_face_color"):
-                layer.current_face_color = hex_color
+                layer.current_face_color = color_val
+            if isinstance(meta, dict) and get_layer_type(layer) == "phenotype":
+                meta["legend_color"] = hex_color
             data = getattr(layer, "data", None)
             if data is not None and len(data) == 0:
                 return
             if hasattr(layer, "face_color"):
-                layer.face_color = hex_color
+                if alpha is not None and data is not None and len(data) > 0:
+                    layer.face_color = np.tile(
+                        np.array(color_val, dtype=np.float32),
+                        (len(data), 1),
+                    )
+                else:
+                    layer.face_color = color_val
         except Exception as exc:
             log_warn(
                 "IRIS-Viewer",

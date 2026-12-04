@@ -1007,7 +1007,7 @@ def test_ensemble_results_to_dataframe_without_and_with_object_number():
     out_idx = ens.results_to_dataframe(df_idx, final_types, confs, per_method)
     assert list(out_idx["cell_type"]) == ["Tumor", "T cell", "Tumor"]
     assert list(out_idx["ASTIR_cell_type"]) == ["Tumor", "T cell", "Tumor"]
-    assert list(out_idx["cell_type_confidence"]) == [1.0, 1.0, 1.0]
+    assert list(out_idx["cell_type_confidence"]) == pytest.approx([0.9, 0.8, 0.7])
 
     # With ObjectNumber
     df_obj = pd.DataFrame({"ObjectNumber": [30, 10, 20], "CD3": [0.2, 0.1, 5.0]})

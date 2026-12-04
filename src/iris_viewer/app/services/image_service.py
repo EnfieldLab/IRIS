@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -373,12 +373,16 @@ class ImageService:
             bool(ctx.state.markers) and not already_loaded
         )
 
+        probed_meta: Optional[Dict[str, Any]] = None
+        if not skip_dialog or not bool(getattr(ctx.state, "scale_calibrated", False)):
+            probed_meta = probe_panel_metadata(
+                sources[ref_sample_name], directory=target_dir
+            )
+
         if markers_override is not None:
             resolved_markers = deduplicate_marker_names(list(markers_override))
         elif not skip_dialog:
-            meta = probe_panel_metadata(
-                sources[ref_sample_name], directory=target_dir
-            )
+            meta = probed_meta or {}
             num_channels = int(meta.get("num_channels") or 1)
             initial_markers = list(meta.get("channel_names") or [])
             dialog = ViewerPanelConfigDialog(
@@ -398,6 +402,9 @@ class ImageService:
             sel_indices = list(dialog.selected_channel_indices)
         else:
             resolved_markers = list(ctx.state.markers)
+
+        if probed_meta and probed_meta.get("pixel_size_um") is not None:
+            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
 
         post_conflict = validate_directory_sample_sources(sources, sel_indices)
         if post_conflict is not None:
@@ -569,6 +576,17 @@ class ImageService:
         ctx.state.reset_sample_state()
         ctx.state.current_sample_name = sample_name
         img_path = ctx.state.file_map[sample_name]
+        if not bool(getattr(ctx.state, "scale_calibrated", False)):
+            src_map = getattr(ctx.state, "sample_sources", {}) or {}
+            probe_src = src_map.get(sample_name) or img_path
+            try:
+                sample_meta = probe_panel_metadata(
+                    probe_src, directory=getattr(ctx.state, "image_dir", None)
+                )
+                if sample_meta and sample_meta.get("pixel_size_um") is not None:
+                    self._apply_detected_pixel_size_um(sample_meta.get("pixel_size_um"))
+            except Exception:
+                pass
 
         @thread_worker
         def _load() -> tuple:
@@ -605,7 +623,7 @@ class ImageService:
         ctx = self.ctx
         raw_image, n_channels = result
         ctx.state.raw_image = raw_image
-        scale_val = ctx.control_widget.spin_scale.value()
+        scale_val = self._get_effective_scale()
 
         if sample_name not in ctx.state.sample_layers_map:
             ctx.state.sample_layers_map[sample_name] = []
@@ -728,7 +746,7 @@ class ImageService:
                     @t_lyr.events.data.connect
                     def _on_single_polygon_change(event):
                         if len(t_lyr.data) > 0:
-                            s_val = ctx.control_widget.spin_scale.value()
+                            s_val = self._get_effective_scale()
                             cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
                             new_a, _ = recompute_area_from_vertices(
                                 t_lyr.data[0], m_shape, s_val, calibrated=cal_now
@@ -781,7 +799,7 @@ class ImageService:
     def on_load_existing_mask(self, filepath: str) -> None:
         """Public slot — load a mask chosen by the user via the file dialog."""
         ctx = self.ctx
-        scale_val = ctx.control_widget.spin_scale.value()
+        scale_val = self._get_effective_scale()
         sample_name = ctx.state.current_sample_name or "External"
         self.load_and_display_mask(Path(filepath), sample_name, scale_val)
 
@@ -1286,14 +1304,105 @@ class ImageService:
 
     # Scale
 
+    def _get_effective_scale(self) -> float:
+        """Return calibrated µm/px factor, or 1.0 whenever scale is uncalibrated."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if not bool(getattr(state, "scale_calibrated", False)):
+            return 1.0
+        cw = getattr(ctx, "control_widget", None)
+        if cw is not None and hasattr(cw, "spin_scale"):
+            try:
+                val = float(cw.spin_scale.value())
+                if np.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        s_val = float(getattr(state, "scale_factor", 1.0) or 1.0)
+        return s_val if (np.isfinite(s_val) and s_val > 0.0) else 1.0
+
+    def _apply_detected_pixel_size_um(self, pixel_size_um: Any) -> None:
+        """Auto-apply finite positive TIFF/OME physical pixel size when uncalibrated."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if state is None or bool(getattr(state, "scale_calibrated", False)):
+            return
+        try:
+            mpp = float(pixel_size_um)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(mpp) or mpp <= 0.0:
+            return
+        if hasattr(state, "set_scale_calibration"):
+            state.set_scale_calibration(mpp, True)
+        else:
+            state.scale_factor = mpp
+            state.scale_calibrated = True
+        cw = getattr(ctx, "control_widget", None)
+        if cw is not None and hasattr(cw, "set_scale_calibration"):
+            cw.set_scale_calibration(mpp, True, emit=True)
+        else:
+            self.update_scale(mpp)
+        comp = getattr(ctx, "comparison_widget", None)
+        if comp is not None and hasattr(comp, "set_scale_calibration"):
+            comp.set_scale_calibration(mpp, True)
+
     def update_scale(self, scale_val: float) -> None:
-        """Apply a new physical scale (µm/px) to all existing viewer layers."""
+        """Apply a new physical scale (µm/px) and proportionally rescale translations."""
         ctx = self.ctx
         try:
             ctx.viewer.scale_bar.visible = False
         except AttributeError:
             pass
 
+        try:
+            target_scale = float(scale_val)
+        except (TypeError, ValueError):
+            target_scale = 1.0
+        if not np.isfinite(target_scale) or target_scale <= 0.0:
+            target_scale = 1.0
+
+        snapshots: List[Tuple[Any, float, float, float, float]] = []
         for layer in ctx.viewer.layers:
-            if hasattr(layer, 'scale'):
-                layer.scale = (scale_val, scale_val)
+            if not hasattr(layer, "scale"):
+                continue
+            cur_scale = getattr(layer, "scale", (1.0, 1.0))
+            try:
+                if np.ndim(cur_scale) >= 1 and len(cur_scale) >= 2:
+                    old_sy = float(cur_scale[-2])
+                    old_sx = float(cur_scale[-1])
+                else:
+                    old_sy = old_sx = float(cur_scale)
+            except (TypeError, ValueError, IndexError):
+                old_sy = old_sx = 1.0
+            if not np.isfinite(old_sy) or old_sy <= 0.0:
+                old_sy = 1.0
+            if not np.isfinite(old_sx) or old_sx <= 0.0:
+                old_sx = 1.0
+
+            cur_tr = getattr(layer, "translate", (0.0, 0.0))
+            try:
+                if np.ndim(cur_tr) >= 1 and len(cur_tr) >= 2:
+                    old_ty = float(cur_tr[-2])
+                    old_tx = float(cur_tr[-1])
+                else:
+                    old_ty = old_tx = float(cur_tr)
+            except (TypeError, ValueError, IndexError):
+                old_ty = old_tx = 0.0
+            if not np.isfinite(old_ty):
+                old_ty = 0.0
+            if not np.isfinite(old_tx):
+                old_tx = 0.0
+            snapshots.append((layer, old_sy, old_sx, old_ty, old_tx))
+
+        for layer, old_sy, old_sx, old_ty, old_tx in snapshots:
+            prev_sync = getattr(layer, "_iris_prop_syncing", False)
+            layer._iris_prop_syncing = True
+            try:
+                layer.scale = (target_scale, target_scale)
+                if hasattr(layer, "translate"):
+                    new_ty = old_ty * (target_scale / old_sy)
+                    new_tx = old_tx * (target_scale / old_sx)
+                    layer.translate = (new_ty, new_tx)
+            finally:
+                layer._iris_prop_syncing = prev_sync

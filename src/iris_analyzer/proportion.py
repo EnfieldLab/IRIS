@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -17,11 +17,19 @@ from scipy.spatial import cKDTree
 from iris_analyzer.density import (
     _STATS_COLUMNS,
     ROISpec,
+    _build_normalized_sample_lookup,
     _compute_group_stats_table,
     _resolve_sample_and_type_columns,
+    _resolve_sample_lookup_value,
     compute_polygon_area_and_filter,
 )
-from iris_common.engine.statistics import adjust_p_values, format_significance, run_group_comparison
+from iris_analyzer.graph import (
+    _coerce_analyzer_df,
+    _is_anndata_obj,
+    _sanitize_df_for_h5ad_safe,
+    _sanitize_uns_value,
+)
+from iris_common.engine.statistics import run_group_comparison
 from iris_common.schema import (
     COL_CELL_TYPE,
     COL_SAMPLE,
@@ -30,6 +38,15 @@ from iris_common.schema import (
     ensure_canonical_dataframe,
     find_sample_column,
 )
+
+_UNASSIGNED_TOKENS = frozenset({"", "unassigned", "nan", "none", "<na>"})
+
+
+def _unassigned_label_mask(series: pd.Series) -> np.ndarray:
+    """Return boolean mask identifying missing, blank, or ``'Unassigned'`` cell labels."""
+    isna = series.isna().to_numpy(dtype=bool)
+    lowered = series.fillna("").astype(str).str.strip().str.lower()
+    return isna | lowered.isin(_UNASSIGNED_TOKENS).to_numpy(dtype=bool)
 
 _DENOMINATOR_ALIASES: Dict[str, str] = {
     "total": "total",
@@ -60,12 +77,32 @@ class ProportionResult:
     denominator_mode: str
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def write_to_anndata(self, adata: Any) -> Any:
+        """Write compositional proportions, diversity, CLR, and stats into ``adata.uns``."""
+        if not _is_anndata_obj(adata):
+            raise TypeError(f"Expected anndata.AnnData, got {type(adata).__name__}.")
+        adata.uns["iris_proportion"] = {
+            "summary": _sanitize_df_for_h5ad_safe(self.summary_df),
+            "replicates": _sanitize_df_for_h5ad_safe(self.replicates_df),
+            "diversity": _sanitize_df_for_h5ad_safe(self.diversity_df),
+            "clr": _sanitize_df_for_h5ad_safe(self.clr_df),
+            "stats": _sanitize_df_for_h5ad_safe(self.stats_df),
+            "cell_types": [str(ct) for ct in self.cell_types],
+            "denominator_mode": str(self.denominator_mode),
+            "metadata": _sanitize_uns_value(self.metadata),
+        }
+        local_shannon = self.metadata.get("local_shannon")
+        if local_shannon is not None and len(local_shannon) == int(adata.n_obs):
+            adata.obs["Local_Shannon_Diversity"] = np.asarray(local_shannon, dtype=np.float64)
+        return adata
+
 
 def compute_sample_diversity(
     replicates_df: pd.DataFrame,
     sample_col: str = COL_SAMPLE,
     cell_type_col: str = "cell_type",
     count_col: str = "count",
+    include_unassigned: bool = False,
 ) -> pd.DataFrame:
     """Compute per-sample richness, Shannon H (nats), Pielou J, Simpson 1-D, and inverse Simpson."""
     base_cols = [
@@ -103,10 +140,16 @@ def compute_sample_diversity(
     rows: List[Dict[str, Any]] = []
     for sample_name in samples:
         sub = replicates_df[replicates_df[resolved_sample_col].astype(str) == sample_name]
+        if not include_unassigned and not sub.empty:
+            sub_valid = sub[~_unassigned_label_mask(sub[cell_type_col])]
+        else:
+            sub_valid = sub
         type_counts = (
-            sub.groupby(cell_type_col, observed=True)[resolved_count_col]
+            sub_valid.groupby(cell_type_col, observed=True)[resolved_count_col]
             .sum()
             .to_numpy(dtype=float)
+            if not sub_valid.empty
+            else np.empty(0, dtype=float)
         )
         pos_counts = type_counts[type_counts > 0.0]
         total = float(np.sum(pos_counts))
@@ -181,20 +224,12 @@ def _compute_diversity_stats(
     if not rows:
         return pd.DataFrame()
 
-    if len(rows) > 1 and p_adjust.lower().strip() != "tukey":
-        raw_ps = [r["p_value"] for r in rows]
-        adj_qs = adjust_p_values(raw_ps, method=p_adjust)
-        for row, q_val in zip(rows, adj_qs):
-            q_clean = float(q_val) if np.isfinite(q_val) else 1.0
-            row["q_value"] = q_clean
-            row["significant"] = bool(q_clean < 0.05)
-            row["significance_label"] = format_significance(q_clean, mode="stars")
-
+    # run_group_comparison already adjusts p-values per metric across group pairs.
     return pd.DataFrame(rows)
 
 
 def compute_cell_proportions(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     cell_type_col: str = "cell_type",
     sample_col: Optional[str] = None,
     denominator_mode: str = "total",
@@ -205,12 +240,15 @@ def compute_cell_proportions(
     stat_test: str = "mann_whitney",
     p_adjust: str = "fdr_bh",
     pseudocount: float = 1e-4,
+    include_unassigned: bool = False,
 ) -> ProportionResult:
     """Compute cell-type proportions, CLR transform, diversity, and cohort stats per unit.
 
     Args:
         denominator_mode: ``'total'``, ``'parent_lineage'``, or ``'roi_compartment'``.
         scale_factor: Micrometers per pixel (``um/px``) for ``ROISpec`` compartments.
+        include_unassigned: Whether to include missing/blank/``'Unassigned'`` labels
+            in denominators, cell-type lists, and diversity metrics.
     """
     mode_key = str(denominator_mode).strip().lower()
     if mode_key not in _DENOMINATOR_ALIASES:
@@ -220,15 +258,14 @@ def compute_cell_proportions(
         )
     mode = _DENOMINATOR_ALIASES[mode_key]
 
-    norm_group_map: Optional[Dict[str, str]] = (
-        {str(k): str(v) for k, v in group_map.items()} if group_map is not None else None
-    )
+    norm_group_map, group_norm_unique = _build_normalized_sample_lookup(group_map)
 
-    if df is None or df.empty:
+    work_input = _coerce_analyzer_df(df)
+    if work_input.empty:
         return ProportionResult(
             summary_df=pd.DataFrame(),
             replicates_df=pd.DataFrame(),
-            diversity_df=compute_sample_diversity(pd.DataFrame()),
+            diversity_df=compute_sample_diversity(pd.DataFrame(), include_unassigned=include_unassigned),
             clr_df=pd.DataFrame(),
             stats_df=pd.DataFrame(columns=_STATS_COLUMNS),
             cell_types=[],
@@ -236,26 +273,33 @@ def compute_cell_proportions(
             metadata={"n_samples": 0, "n_units": 0, "n_cells": 0},
         )
 
-    work, s_col, ct_col = _resolve_sample_and_type_columns(df, cell_type_col, sample_col)
+    work, s_col, ct_col = _resolve_sample_and_type_columns(work_input, cell_type_col, sample_col)
     all_samples = list(dict.fromkeys(work[s_col].tolist()))
+    work_denom = work if include_unassigned else work[~_unassigned_label_mask(work[ct_col])].copy()
 
     subset_list: List[str] = []
     if parent_subset is not None:
-        subset_list = list(dict.fromkeys(str(x) for x in parent_subset if str(x).strip()))
+        raw_subset = [str(x).strip() for x in parent_subset if str(x).strip()]
+        if not include_unassigned:
+            raw_subset = [x for x in raw_subset if x.lower() not in _UNASSIGNED_TOKENS]
+        subset_list = list(dict.fromkeys(raw_subset))
 
     if mode == "parent_lineage":
         if not subset_list:
             raise ValueError(
                 "parent_subset must be a non-empty list when denominator_mode='parent_lineage'."
             )
-        work_eval = work[work[ct_col].isin(set(subset_list))].copy()
+        work_eval = work_denom[work_denom[ct_col].isin(set(subset_list))].copy()
+        work_denom_source = work_eval
         cell_types = sorted(subset_list)
     else:
         if subset_list:
-            work_eval = work[work[ct_col].isin(set(subset_list))].copy()
+            work_eval = work_denom[work_denom[ct_col].isin(set(subset_list))].copy()
+            cell_types = sorted(subset_list)
         else:
-            work_eval = work
-        cell_types = sorted(work_eval[ct_col].unique().tolist())
+            work_eval = work_denom
+            cell_types = sorted(work_eval[ct_col].unique().tolist())
+        work_denom_source = work_denom
 
     if mode == "roi_compartment" and not rois:
         raise ValueError("rois must be provided when denominator_mode='roi_compartment'.")
@@ -263,50 +307,66 @@ def compute_cell_proportions(
     def _resolve_group(sample_name: str) -> str:
         if norm_group_map is None:
             return "All"
-        return norm_group_map.get(sample_name, "Unassigned")
+        _, grp_val = _resolve_sample_lookup_value(
+            sample_name, norm_group_map, group_norm_unique, default="Unassigned"
+        )
+        return str(grp_val)
 
-    units: List[Tuple[str, str, pd.DataFrame]] = []
+    units: List[Tuple[str, str, pd.DataFrame, pd.DataFrame]] = []
     if mode == "roi_compartment":
         scale = float(scale_factor)
+        subset_set = set(subset_list)
         for roi in rois or ():
             roi_scale = float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else scale
             target_sample = roi.sample
             if target_sample is None and len(all_samples) == 1:
                 target_sample = all_samples[0]
-            sub_roi, _, _ = compute_polygon_area_and_filter(
-                work_eval,
+            sub_roi_denom, _, _ = compute_polygon_area_and_filter(
+                work_denom_source,
                 roi.inclusion_polygons,
                 roi.exclusion_polygons,
                 scale_factor=roi_scale,
                 sample_col=s_col,
                 sample_name=target_sample,
             )
+            sub_roi_eval = (
+                sub_roi_denom[sub_roi_denom[ct_col].isin(subset_set)].copy()
+                if subset_list
+                else sub_roi_denom
+            )
             if target_sample is not None:
                 sample_label = str(target_sample)
-            elif not sub_roi.empty and sub_roi[s_col].nunique() == 1:
-                sample_label = str(sub_roi[s_col].iloc[0])
+            elif not sub_roi_denom.empty and sub_roi_denom[s_col].nunique() == 1:
+                sample_label = str(sub_roi_denom[s_col].iloc[0])
             else:
                 sample_label = roi.name
-            units.append((sample_label, roi.name, sub_roi))
+            units.append((sample_label, roi.name, sub_roi_eval, sub_roi_denom))
     else:
         for sample_name in all_samples:
-            sub = work_eval[work_eval[s_col] == sample_name]
-            units.append((sample_name, "Whole Sample", sub))
+            sub_eval = work_eval[work_eval[s_col] == sample_name]
+            sub_denom = (
+                sub_eval
+                if mode == "parent_lineage"
+                else work_denom_source[work_denom_source[s_col] == sample_name]
+            )
+            units.append((sample_name, "Whole Sample", sub_eval, sub_denom))
 
     eps = float(pseudocount) if pseudocount > 0.0 else 1e-4
     rep_rows: List[Dict[str, Any]] = []
     clr_rows: List[Dict[str, Any]] = []
 
-    for sample_name, roi_name, sub_df in units:
+    for sample_name, roi_name, sub_eval, sub_denom in units:
         grp = _resolve_group(sample_name)
-        denom = int(len(sub_df))
-        counts_map = sub_df[ct_col].value_counts().to_dict() if denom > 0 else {}
+        denom = int(len(sub_denom))
+        counts_map = sub_eval[ct_col].value_counts().to_dict() if len(sub_eval) > 0 else {}
         counts_vec = np.array([int(counts_map.get(ct, 0)) for ct in cell_types], dtype=float)
         if denom > 0:
             props_vec = counts_vec / float(denom)
             pcts_vec = props_vec * 100.0
-            if len(cell_types) > 0:
-                log_p = np.log(props_vec + eps)
+            n_ct = len(cell_types)
+            if n_ct > 0:
+                p_bayes = (counts_vec + 0.5) / (float(denom) + 0.5 * float(n_ct))
+                log_p = np.log(p_bayes)
                 clr_vec = log_p - float(np.mean(log_p))
             else:
                 clr_vec = np.empty(0, dtype=float)
@@ -346,6 +406,7 @@ def compute_cell_proportions(
         sample_col=COL_SAMPLE,
         cell_type_col="cell_type",
         count_col="count",
+        include_unassigned=include_unassigned,
     )
 
     summary_rows: List[Dict[str, Any]] = []
@@ -431,6 +492,7 @@ def compute_cell_proportions(
             "stat_test": stat_test,
             "p_adjust": p_adjust,
             "pseudocount": eps,
+            "include_unassigned": bool(include_unassigned),
             "n_samples": len(all_samples),
             "n_units": len(units),
             "n_cells": int(len(work_eval)),
@@ -443,25 +505,32 @@ def compute_cell_proportions(
 
 
 def compute_local_shannon_diversity(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     *,
     cell_type_col: Optional[str] = None,
     sample_col: Optional[str] = None,
     k_neighbors: Optional[int] = 15,
     max_radius_px: Optional[float] = None,
+    include_unassigned: bool = False,
 ) -> pd.Series:
     """Compute per-cell spatial neighborhood Shannon diversity ``H_i`` (nats) via ``cKDTree``.
 
     Neighborhoods are isolated per sample and consider up to ``k_neighbors`` nearest
     neighbors within ``max_radius_px`` (when provided), always including the cell itself
-    when coordinates are finite so isolated cells yield ``0.0`` nats.
+    when coordinates are finite so isolated cells yield ``0.0`` nats. By default
+    unassigned cells are excluded and assigned ``NaN``.
     """
     if df is None:
         return pd.Series(dtype=np.float64, name="local_shannon_H")
-    if df.empty:
-        return pd.Series(np.empty(0, dtype=np.float64), index=df.index, name="local_shannon_H")
+    work_input = _coerce_analyzer_df(df)
+    if work_input.empty:
+        return pd.Series(
+            np.empty(0, dtype=np.float64),
+            index=work_input.index,
+            name="local_shannon_H",
+        )
 
-    work = ensure_canonical_dataframe(df, inplace=False, require_coordinates=False)
+    work = ensure_canonical_dataframe(work_input, inplace=False, require_coordinates=False)
     if COL_X not in work.columns or COL_Y not in work.columns:
         raise ValueError(
             f"DataFrame missing spatial coordinate columns ({COL_X!r}, {COL_Y!r})."
@@ -469,14 +538,15 @@ def compute_local_shannon_diversity(
 
     if cell_type_col is not None and cell_type_col in work.columns:
         ct_series = work[cell_type_col]
-    elif cell_type_col is not None and cell_type_col in df.columns:
-        ct_series = df[cell_type_col]
+    elif cell_type_col is not None and cell_type_col in work_input.columns:
+        ct_series = work_input[cell_type_col]
     elif COL_CELL_TYPE in work.columns:
         ct_series = work[COL_CELL_TYPE]
     else:
         raise KeyError(
             f"Cell type column {cell_type_col or COL_CELL_TYPE!r} not found in DataFrame."
         )
+    unassigned_mask = _unassigned_label_mask(ct_series)
     ct_labels = (
         ct_series.fillna("Unassigned")
         .astype(str)
@@ -490,12 +560,16 @@ def compute_local_shannon_diversity(
         if (sample_col is not None and sample_col in work.columns)
         else (
             sample_col
-            if (sample_col is not None and sample_col in df.columns)
+            if (sample_col is not None and sample_col in work_input.columns)
             else find_sample_column(work)
         )
     )
     if resolved_s_col is not None:
-        raw_s = df[resolved_s_col] if resolved_s_col in df.columns else work[resolved_s_col]
+        raw_s = (
+            work_input[resolved_s_col]
+            if resolved_s_col in work_input.columns
+            else work[resolved_s_col]
+        )
         s_vals = raw_s.fillna("Sample_1").astype(str).str.strip().replace("", "Sample_1").to_numpy()
         sample_names = list(dict.fromkeys(s_vals.tolist()))
         sample_slices = [np.flatnonzero(s_vals == sn) for sn in sample_names]
@@ -506,7 +580,7 @@ def compute_local_shannon_diversity(
     y_all = pd.to_numeric(work[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
     r_lim: Optional[float] = (
         float(max_radius_px)
-        if (max_radius_px is not None and np.isfinite(max_radius_px) and float(max_radius_px) > 0.0)
+        if (max_radius_px is not None and np.isfinite(max_radius_px) and float(max_radius_px) >= 0.0)
         else None
     )
 
@@ -517,6 +591,8 @@ def compute_local_shannon_diversity(
         sx = x_all[s_idx]
         sy = y_all[s_idx]
         finite_mask = np.isfinite(sx) & np.isfinite(sy)
+        if not include_unassigned:
+            finite_mask = finite_mask & (~unassigned_mask[s_idx])
         if not np.any(finite_mask):
             continue
 
@@ -572,7 +648,7 @@ def compute_local_shannon_diversity(
         h_vals[totals.ravel() <= 0.0] = np.nan
         out[valid_global] = h_vals
 
-    return pd.Series(out, index=df.index, name="local_shannon_H", dtype=np.float64)
+    return pd.Series(out, index=work_input.index, name="local_shannon_H", dtype=np.float64)
 
 
 __all__ = [

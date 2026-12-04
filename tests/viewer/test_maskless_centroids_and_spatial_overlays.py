@@ -32,6 +32,7 @@ from iris_analyzer import (
     extract_graph_edge_segments_yx,
 )
 from iris_analyzer.widgets.density_widget import (
+    DENSITY_GEOMETRY_CHOICES,
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
@@ -40,6 +41,7 @@ from iris_analyzer.widgets.density_widget import (
 )
 from iris_analyzer.widgets.interactions_widget import (
     OVERLAY_KIND_CHOICES,
+    OVERLAY_NND,
     SHELL_GEOMETRY_CHOICES,
     SHELL_LAYER_DEPTH_CHOICES,
     PairwiseInteractionStudioDialog,
@@ -913,9 +915,16 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
                     matched_samples.add(sname)
             assert matched_samples == set(offsets.keys())
 
-        # 1. Density tab: Local Cell Density (Voronoi + Centroids) + Clear
+        # 1. Density tab: 2-choice geometry (legacy Centroid maps to Voronoi Shapes) + Clear
         panel.switch_tab(0)
         dw = panel.density_widget
+        assert list(DENSITY_GEOMETRY_CHOICES) == [
+            GEOMETRY_MASK,
+            GEOMETRY_VORONOI,
+        ]
+        assert [
+            dw.combo_render_geometry.itemText(i) for i in range(dw.combo_render_geometry.count())
+        ] == list(DENSITY_GEOMETRY_CHOICES)
         assert list(RENDER_GEOMETRY_CHOICES) == [
             GEOMETRY_MASK,
             GEOMETRY_VORONOI,
@@ -947,10 +956,11 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
         _assert_translations_match(dens_vor_layers)
 
         dw.combo_render_geometry.setCurrentText(GEOMETRY_CENTROID)
-        dens_pt_layers = dw.show_overlay_on_canvas()
-        assert len(dens_pt_layers) == 2
-        assert all(lyr.__class__.__name__ == "Points" for lyr in dens_pt_layers)
-        _assert_translations_match(dens_pt_layers)
+        assert dw.combo_render_geometry.currentText() == GEOMETRY_VORONOI
+        dens_legacy_layers = dw.show_overlay_on_canvas()
+        assert len(dens_legacy_layers) == 2
+        assert all(lyr.__class__.__name__ == "Shapes" for lyr in dens_legacy_layers)
+        _assert_translations_match(dens_legacy_layers)
 
         assert dw.clear_canvas_overlays() >= 2
         assert _tab_overlay_layers("density") == []
@@ -977,7 +987,7 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
         assert pw.clear_canvas_overlays() >= 2
         assert _tab_overlay_layers("proportion") == []
 
-        # 3. Interactions tab: all 5 canvas overlay modes + Studio 1-/2-/3-layer tab + Clear
+        # 3. Interactions tab: all 6 canvas overlay modes + Studio 1-/2-/3-layer tab + Clear
         panel.switch_tab(2)
         iw = panel.interactions_widget
         iw.spin_permutations.setValue(50)
@@ -990,6 +1000,7 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
             "Voronoi Diagram (Cells)",
             "Voronoi + Delaunay Dual Overlay",
             "1-, 2-, and 3-Layer Neighbor Shells",
+            OVERLAY_NND,
         ]
 
         iw.combo_overlay_kind.setCurrentText("Pairwise Interacting Edges (Source <-> Target)")
@@ -998,8 +1009,17 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
         segs_pair = iw.highlight_edges_on_canvas()
         assert len(segs_pair) > 0
         pair_layers = _tab_overlay_layers("interactions")
-        assert len(pair_layers) == 1
-        all_edge_xs = np.concatenate([np.asarray(seg)[:, 1] for seg in pair_layers[0].data])
+        assert len(pair_layers) == 2
+        assert all(lyr.__class__.__name__ == "Shapes" for lyr in pair_layers)
+        assert all(set(lyr.shape_type) == {"line"} for lyr in pair_layers)
+        _assert_translations_match(pair_layers)
+        all_edge_xs = np.concatenate(
+            [
+                np.asarray(seg)[:, 1] + float(lyr.translate[-1])
+                for lyr in pair_layers
+                for seg in lyr.data
+            ]
+        )
         c2_x_off = offsets["Core_r1c2"][1]
         assert np.any(all_edge_xs < c2_x_off)
         assert np.any(all_edge_xs >= c2_x_off)
@@ -1050,8 +1070,11 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
 
         studio = iw.open_popup_window()
         assert isinstance(studio, PairwiseInteractionStudioDialog)
-        assert studio.tabs.count() == 5
+        assert studio.tabs.count() == 8
         assert studio.tabs.tabText(3) == "1- / 2- / 3-Layer Shell Enrichment"
+        assert studio.tabs.tabText(4) == "Conditional Cell Ratio (CCR) Heatmap"
+        assert studio.tabs.tabText(5) == "Nearest-Neighbor Distance (Source -> Target)"
+        assert studio.tabs.tabText(6) == "Spatial Co-Occurrence"
         studio.tabs.setCurrentIndex(3)
         qapp.processEvents()
         assert len(studio.current_figure().axes) == 2

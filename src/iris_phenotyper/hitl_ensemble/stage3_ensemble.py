@@ -42,6 +42,30 @@ from .stage1_seeds import (
 from .stage2_models import Stage2Result, _as_1d_int, ensure_derived_features
 
 
+def _normalize_al_pair_counts(raw_pair_counts: Optional[Mapping[Any, Any]]) -> Dict[frozenset, float]:
+    """Normalize Active Learning pair keys (including ``'A || B'`` JSON strings) to frozensets."""
+    if not raw_pair_counts:
+        return {}
+    normalized: Dict[frozenset, float] = {}
+    for raw_key, raw_val in raw_pair_counts.items():
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(raw_key, frozenset):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, (set, tuple, list)):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, str):
+            parts = [p.strip() for p in raw_key.split("||") if p.strip()]
+            pair_key = frozenset(parts)
+        else:
+            continue
+        if len(pair_key) >= 1:
+            normalized[pair_key] = normalized.get(pair_key, 0.0) + val
+    return normalized
+
+
 @dataclass
 class Stage3Result:
     """Container for Stage 3 ensemble predictions, triage summary, and evaluations."""
@@ -225,13 +249,6 @@ def predict_ensemble_with_triage(
         preds_list.append(preds)
         np.add.at(vote_counts, (np.arange(n_cells), preds), 1)
 
-    if n_models > 1:
-        agree_mat = np.array([[np.mean(p1 == p2) for p2 in preds_list] for p1 in preds_list])
-        mean_peer_agree = (agree_mat.sum(axis=1) - 1.0) / (n_models - 1)
-        uniqueness = (1.0 - mean_peer_agree + 0.05) ** 2
-    else:
-        uniqueness = np.ones(n_models, dtype=float)
-
     qual = np.array(
         [
             float(model_qualities.get(m, 1.0)) if model_qualities else 1.0
@@ -240,8 +257,7 @@ def predict_ensemble_with_triage(
         dtype=float,
     )
     qual = np.where(np.isfinite(qual) & (qual > 0.0), qual, 1.0)
-    weights = uniqueness * qual
-    weights = weights / np.maximum(weights.sum(), 1e-12)
+    weights = qual / np.maximum(qual.sum(), 1e-12)
 
     mean_probs = sum(weights[i] * probs_stack[i] for i in range(n_models))
     mean_probs = mean_probs / np.maximum(mean_probs.sum(axis=1, keepdims=True), 1e-12)
@@ -324,7 +340,9 @@ def predict_ensemble_with_triage(
                 conflict_markers[r] = ", ".join(mk for mk, _ in hits)
                 conflict_details[r] = ", ".join(f"{mk} (+{val:.2f})" for mk, val in hits)
 
-    al_pair_counts = al_support.get("pair_counts", {}) if al_support else {}
+    al_pair_counts = _normalize_al_pair_counts(
+        al_support.get("pair_counts", {}) if al_support else None
+    )
     al_dim_counts = al_support.get("dim_class_counts", {}) if al_support else {}
     ver_human_map = {
         int(k): str(v)
@@ -703,19 +721,50 @@ def run_stage3_ensemble(
     if compute_evaluations and len(df_pred) > 0:
         prior_classes = list(eff_prior.index) if eff_prior is not None else list(class_names)
         if scores_df is not None and eff_cal_thresh is not None and eff_prior is not None:
-            sim_df = scores_df.copy()
-            if "cell_id" not in sim_df.columns and "cell_id" in df.columns:
-                sim_df["cell_id"] = df["cell_id"].to_numpy()
-            tier_summary = evaluate_certainty_tiers(
-                df_pred,
-                df,
-                sim_df,
-                eff_cal_thresh,
-                eff_prior,
-                cofactor=cfg.arcsinh_cofactor,
-                conflict_thresh=cfg.conflict_violation_threshold,
-                min_sim_margin=cfg.min_similarity_margin,
-            )
+            eff_prior_classes = [str(c) for c in eff_prior.index]
+            score_cols = set(map(str, scores_df.columns))
+            sim_df: Optional[pd.DataFrame] = None
+            if eff_prior_classes and set(eff_prior_classes).issubset(score_cols):
+                sim_df = scores_df.copy()
+                if "cell_id" not in sim_df.columns and "cell_id" in df.columns:
+                    sim_df["cell_id"] = df["cell_id"].to_numpy()
+            else:
+                p_markers = [str(m) for m in eff_prior.columns]
+                cal_marker_set = (
+                    set(eff_cal_thresh["marker"].astype(str))
+                    if "marker" in eff_cal_thresh.columns
+                    else set()
+                )
+                if (
+                    len(eff_prior.index) >= 1
+                    and len(p_markers) >= 1
+                    and all(m in df.columns for m in p_markers)
+                    and all(m in cal_marker_set for m in p_markers)
+                ):
+                    cal_dict = _build_prior_cal_dict(
+                        eff_cal_thresh, p_markers, cofactor=cfg.arcsinh_cofactor
+                    )
+                    cal_res = apply_prior_calibrator(df, cal_dict)
+                    p_scores_df, _ = compute_prior_similarity_scores(
+                        cal_res,
+                        eff_prior,
+                        conflict_thresh=cfg.conflict_violation_threshold,
+                    )
+                    sim_df = p_scores_df.copy()
+                    if "cell_id" not in sim_df.columns and "cell_id" in df.columns:
+                        sim_df["cell_id"] = df["cell_id"].to_numpy()
+
+            if sim_df is not None:
+                tier_summary = evaluate_certainty_tiers(
+                    df_pred,
+                    df,
+                    sim_df,
+                    eff_cal_thresh,
+                    eff_prior,
+                    cofactor=cfg.arcsinh_cofactor,
+                    conflict_thresh=cfg.conflict_violation_threshold,
+                    min_sim_margin=cfg.min_similarity_margin,
+                )
 
         per_core_summary = evaluate_per_core_concordance(df_pred, prior_classes)
 

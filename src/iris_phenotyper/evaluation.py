@@ -240,8 +240,10 @@ def evaluate_predictions(
 
     if labels is not None:
         class_labels = [str(c) for c in labels]
+        macro_labels = class_labels
     else:
         class_labels = sorted(set(yt_str.tolist()) | set(yp_str.tolist()))
+        macro_labels = sorted(set(yt_str.tolist()))
 
     acc = float(accuracy_score(yt_str, yp_str))
     with warnings.catch_warnings():
@@ -249,11 +251,11 @@ def evaluate_predictions(
         bal_acc = float(balanced_accuracy_score(yt_str, yp_str))
 
     macro_f1 = float(
-        f1_score(yt_str, yp_str, labels=class_labels, average="macro", zero_division=zero_division)
+        f1_score(yt_str, yp_str, labels=macro_labels, average="macro", zero_division=zero_division)
     )
     weighted_f1 = float(
         f1_score(
-            yt_str, yp_str, labels=class_labels, average="weighted", zero_division=zero_division
+            yt_str, yp_str, labels=macro_labels, average="weighted", zero_division=zero_division
         )
     )
 

@@ -332,9 +332,43 @@ def build_umap_connectivities(nbr_idx: np.ndarray, nbr_dist: np.ndarray) -> sp.c
     if n_cells == 0 or k == 0:
         return sp.csr_matrix((n_cells, n_cells), dtype=np.float32)
 
-    rho = dist_arr[:, 0:1]
-    sigma = np.maximum(np.median(dist_arr, axis=1, keepdims=True) - rho, np.float32(1e-6))
-    weights = np.exp(-np.maximum(dist_arr - rho, np.float32(0.0)) / sigma).astype(np.float32)
+    rho = dist_arr[:, 0:1].astype(np.float64)
+    diffs = np.maximum(dist_arr.astype(np.float64) - rho, 0.0)
+    if k <= 1:
+        sigma = np.ones((n_cells, 1), dtype=np.float64)
+    else:
+        target = float(np.log2(float(k)))
+        lo = np.zeros(n_cells, dtype=np.float64)
+        hi = np.full(n_cells, np.inf, dtype=np.float64)
+        mid = np.ones(n_cells, dtype=np.float64)
+        active = ~np.all(diffs == 0.0, axis=1)
+        for _ in range(64):
+            if not np.any(active):
+                break
+            idx_act = np.flatnonzero(active)
+            psum = np.sum(np.exp(-diffs[idx_act] / mid[idx_act, None]), axis=1)
+            diff = psum - target
+            converged = np.abs(diff) < 1e-5
+            hi_mask = diff > 0.0
+            hi_upd = idx_act[hi_mask]
+            lo_upd = idx_act[~hi_mask]
+            if hi_upd.size > 0:
+                hi[hi_upd] = mid[hi_upd]
+                mid[hi_upd] = 0.5 * (lo[hi_upd] + hi[hi_upd])
+            if lo_upd.size > 0:
+                lo[lo_upd] = mid[lo_upd]
+                is_inf = np.isinf(hi[lo_upd])
+                inf_lo = lo_upd[is_inf]
+                fin_lo = lo_upd[~is_inf]
+                if inf_lo.size > 0:
+                    mid[inf_lo] *= 2.0
+                if fin_lo.size > 0:
+                    mid[fin_lo] = 0.5 * (lo[fin_lo] + hi[fin_lo])
+            if np.any(converged):
+                active[idx_act[converged]] = False
+        sigma = np.maximum(mid[:, None], 1e-30)
+
+    weights = np.exp(-diffs / sigma).astype(np.float32)
 
     rows = np.repeat(np.arange(n_cells, dtype=np.int32), k)
     cols = idx_arr.ravel()
@@ -416,7 +450,9 @@ def build_jaccard_connectivities(nbr_idx: np.ndarray) -> sp.csr_matrix:
     B.sum_duplicates()
     B.data[:] = 1
 
-    S = (B @ B.T).tocsr()
+    knn_union = (B + B.T).tocsr()
+    knn_union.data[:] = 1
+    S = (B @ B.T).multiply(knn_union).tocsr()
     S.setdiag(0)
     S.eliminate_zeros()
     if S.nnz == 0:

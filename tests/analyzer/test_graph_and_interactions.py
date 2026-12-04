@@ -448,8 +448,10 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
         segs = widget.highlight_edges_on_canvas()
         assert segs.ndim == 3 and segs.shape[1:] == (2, 2)
         assert len(segs) > 0
-        assert len(added_layers) == 1
-        assert added_layers[0].shape_type == "line"
+        assert len(added_layers) >= 1
+        assert all(lyr.shape_type == "line" for lyr in added_layers)
+        assert all("Interaction Edges" in lyr.name for lyr in added_layers)
+        assert sum(len(lyr.data) for lyr in added_layers) == len(segs)
 
         # Verify direct extract_pair_edges_yx max_edges cap & homotypic deduplication
         src_mask = (full_df["cell_type"] == "TypeA").to_numpy()
@@ -466,12 +468,16 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
             # Verify no zero-length self-segments
             assert np.all(np.linalg.norm(homotypic[:, 0, :] - homotypic[:, 1, :], axis=1) > 0)
 
-        # Open Studio Dialog and verify Qt.Window flag + all 5 tabs
+        # Open Studio Dialog and verify Qt.Window flag + all 8 tabs
         studio = widget.open_popup_window()
         assert isinstance(studio, PairwiseInteractionStudioDialog)
         assert bool(studio.windowFlags() & Qt.Window)
-        assert studio.tabs.count() == 5
+        assert studio.tabs.count() == 8
         assert studio.tabs.tabText(3) == "1- / 2- / 3-Layer Shell Enrichment"
+        assert studio.tabs.tabText(4) == "Conditional Cell Ratio (CCR) Heatmap"
+        assert studio.tabs.tabText(5) == "Nearest-Neighbor Distance (Source -> Target)"
+        assert studio.tabs.tabText(6) == "Spatial Co-Occurrence"
+        assert studio.tabs.tabText(7) == "Pairwise Table"
 
         for tab_idx in range(studio.tabs.count()):
             studio.tabs.setCurrentIndex(tab_idx)

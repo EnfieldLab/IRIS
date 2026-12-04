@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -11,10 +12,24 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend, has_modules
+from .base import (
+    SegmentationBackend,
+    configure_segmentation_env,
+    has_modules,
+    resolve_segmentation_device,
+)
 
 warnings.filterwarnings("ignore", message=".*Disabling autocast.*")
 warnings.filterwarnings("ignore", message=".*`torch.jit.load` is deprecated.*")
+warnings.filterwarnings("ignore", message=".*Pixel size not provided.*")
+
+_QUANTILE_LOCK = threading.RLock()
+_NON_DEVICE_ERRORS = (
+    ImportError,
+    ModuleNotFoundError,
+    FileNotFoundError,
+    ValueError,
+)
 
 
 def _resolve_instanseg_model_and_target(
@@ -23,6 +38,8 @@ def _resolve_instanseg_model_and_target(
     skip_nuclear: bool = False,
 ) -> tuple[str, str]:
     """Map UI presets and BioImage.IO names to ``(resolved_model_name, target_head)``."""
+    configure_segmentation_env()
+
     clean = (model_name or "fluorescence_nuclei_and_cells").strip()
     norm_target = (explicit_target or "").strip()
     if not norm_target or norm_target.lower() == "auto":
@@ -30,19 +47,55 @@ def _resolve_instanseg_model_and_target(
     else:
         resolved_explicit = norm_target
 
-    bio_dir = os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", "")
-    if bio_dir and (Path(bio_dir) / clean / "instanseg.pt").is_file():
-        return clean, resolved_explicit or "all_outputs"
+    expanded = os.path.expanduser(clean)
+    expanded_path = Path(expanded)
+    if expanded_path.is_file() or (
+        expanded_path.is_dir() and (expanded_path / "instanseg.pt").is_file()
+    ):
+        return expanded, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
 
     if clean == "fluorescence_nuclei":
         return "fluorescence_nuclei_and_cells", resolved_explicit or "nuclei"
     if clean == "fluorescence_cells":
         return "fluorescence_nuclei_and_cells", resolved_explicit or "cells"
+
+    bio_dir = os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", "")
+    if bio_dir:
+        bio_model_dir = Path(bio_dir) / clean
+        if (bio_model_dir / "instanseg.pt").is_file() or (
+            bio_model_dir.is_dir() and any(bio_model_dir.glob("*/instanseg.pt"))
+        ):
+            if clean == "fluorescence_nuclei_and_cells":
+                if resolved_explicit in ("nuclei", "cells", "all_outputs"):
+                    return clean, resolved_explicit
+                return clean, ("cells" if skip_nuclear else "all_outputs")
+            return clean, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
+
     if clean == "fluorescence_nuclei_and_cells":
         if resolved_explicit in ("nuclei", "cells", "all_outputs"):
             return clean, resolved_explicit
         return clean, ("cells" if skip_nuclear else "all_outputs")
     return clean, resolved_explicit or "all_outputs"
+
+
+def _load_instanseg_model(
+    instanseg_cls: Any,
+    torch_mod: Any,
+    resolved_model: str,
+    device: str,
+) -> Any:
+    """Load a local TorchScript checkpoint or named InstanSeg model on *device*."""
+    model_path = Path(resolved_model)
+    pt_path: Optional[Path] = None
+    if model_path.is_file():
+        pt_path = model_path
+    elif model_path.is_dir() and (model_path / "instanseg.pt").is_file():
+        pt_path = model_path / "instanseg.pt"
+
+    if pt_path is not None and hasattr(torch_mod, "jit"):
+        jit_mod = torch_mod.jit.load(str(pt_path), map_location=device)
+        return instanseg_cls(jit_mod, device=device, verbosity=0)
+    return instanseg_cls(resolved_model, device=device, verbosity=0)
 
 
 class InstanSegBackend(SegmentationBackend):
@@ -107,6 +160,8 @@ class InstanSegBackend(SegmentationBackend):
         - Stacks ``[nuclear, membrane]`` (or ``[nuclear]`` alone) with MPS fallback
         - Reconciles paired outputs or expands nuclei by ``expand_radius`` if single-head
         """
+        configure_segmentation_env()
+
         import gc
 
         import torch
@@ -145,6 +200,12 @@ class InstanSegBackend(SegmentationBackend):
             skip_nuclear=(skip_nuclear and has_membrane),
         )
 
+        req_device = str(device or "").strip().lower()
+        if not req_device or req_device == "auto":
+            device = resolve_segmentation_device("auto")
+        else:
+            device = req_device
+
         backends_mod = getattr(torch, "backends", None)
         mps_mod = getattr(backends_mod, "mps", None)
         if device == "mps" and mps_mod is not None and not mps_mod.is_available():
@@ -156,7 +217,11 @@ class InstanSegBackend(SegmentationBackend):
             or self._cached_device != device
         ):
             try:
-                self._cached_model = InstanSeg(resolved_model, device=device, verbosity=0)
+                self._cached_model = _load_instanseg_model(
+                    InstanSeg, torch, resolved_model, device
+                )
+            except _NON_DEVICE_ERRORS:
+                raise
             except Exception as exc:
                 if device == "mps" and "not found in the release data" not in str(exc):
                     log_warn(
@@ -165,7 +230,9 @@ class InstanSegBackend(SegmentationBackend):
                         f"InstanSeg MPS init failed ({exc}), falling back to CPU.",
                     )
                     device = "cpu"
-                    self._cached_model = InstanSeg(resolved_model, device=device, verbosity=0)
+                    self._cached_model = _load_instanseg_model(
+                        InstanSeg, torch, resolved_model, device
+                    )
                 else:
                     raise
             self._cached_model_name = resolved_model
@@ -224,31 +291,6 @@ class InstanSegBackend(SegmentationBackend):
                 eval_kw[opt_key] = cast_fn(opt_val)
         eval_kw.update(extra_kw)
 
-        original_quantile = torch.quantile
-
-        def safe_quantile(input, q, dim=None, keepdim=False, *, interpolation="linear", out=None):
-            if input.dtype == torch.float32 and input.numel() > 16000000:
-                cpu_tensor = input.cpu().to(torch.float64)
-                q_cast = (
-                    q.to(device=cpu_tensor.device, dtype=torch.float64)
-                    if isinstance(q, torch.Tensor)
-                    else float(q)
-                )
-                res = original_quantile(
-                    cpu_tensor,
-                    q_cast,
-                    dim=dim,
-                    keepdim=keepdim,
-                    interpolation=interpolation,
-                    out=out,
-                )
-                return res.to(torch.float32).to(input.device)
-            return original_quantile(
-                input, q, dim=dim, keepdim=keepdim, interpolation=interpolation, out=out
-            )
-
-        torch.quantile = safe_quantile
-
         t0 = time.perf_counter()
         try:
             iris_log(
@@ -257,24 +299,74 @@ class InstanSegBackend(SegmentationBackend):
                 f"InstanSeg '{resolved_model}' (target={target}) running "
                 f"(shape={normalized_img.shape}, device={device})...",
             )
-            try:
-                eval_result = self._cached_model.eval_medium_image(input_tensor, **eval_kw)
-            except Exception as exc:
-                if device == "mps":
-                    log_warn(
-                        "IRIS-Viewer",
-                        "Segmentation",
-                        f"InstanSeg MPS eval failed ({exc}), retrying on CPU...",
-                    )
-                    device = "cpu"
-                    self._cached_model = InstanSeg(resolved_model, device="cpu", verbosity=0)
-                    self._cached_device = "cpu"
-                    eval_result = self._cached_model.eval_medium_image(input_tensor, **eval_kw)
-                else:
-                    raise
-            labeled_output = eval_result[0]
+            with _QUANTILE_LOCK:
+                original_quantile = getattr(torch, "quantile", None)
+                if original_quantile is not None:
+
+                    def safe_quantile(
+                        input,
+                        q,
+                        dim=None,
+                        keepdim=False,
+                        *,
+                        interpolation="linear",
+                        out=None,
+                    ):
+                        if input.dtype == torch.float32 and input.numel() > 16000000:
+                            cpu_tensor = input.cpu().to(torch.float64)
+                            q_cast = (
+                                q.to(device=cpu_tensor.device, dtype=torch.float64)
+                                if isinstance(q, torch.Tensor)
+                                else float(q)
+                            )
+                            res = original_quantile(
+                                cpu_tensor,
+                                q_cast,
+                                dim=dim,
+                                keepdim=keepdim,
+                                interpolation=interpolation,
+                                out=out,
+                            )
+                            return res.to(torch.float32).to(input.device)
+                        return original_quantile(
+                            input,
+                            q,
+                            dim=dim,
+                            keepdim=keepdim,
+                            interpolation=interpolation,
+                            out=out,
+                        )
+
+                    torch.quantile = safe_quantile
+                try:
+                    try:
+                        eval_result = self._cached_model.eval_medium_image(
+                            input_tensor, **eval_kw
+                        )
+                    except _NON_DEVICE_ERRORS:
+                        raise
+                    except Exception as exc:
+                        if device == "mps" and "not found in the release data" not in str(exc):
+                            log_warn(
+                                "IRIS-Viewer",
+                                "Segmentation",
+                                f"InstanSeg MPS eval failed ({exc}), retrying on CPU...",
+                            )
+                            device = "cpu"
+                            self._cached_model = _load_instanseg_model(
+                                InstanSeg, torch, resolved_model, "cpu"
+                            )
+                            self._cached_device = "cpu"
+                            eval_result = self._cached_model.eval_medium_image(
+                                input_tensor, **eval_kw
+                            )
+                        else:
+                            raise
+                    labeled_output = eval_result[0]
+                finally:
+                    if original_quantile is not None:
+                        torch.quantile = original_quantile
         finally:
-            torch.quantile = original_quantile
             if device == "mps" and hasattr(torch, "mps"):
                 torch.mps.empty_cache()
             elif device == "cuda" and hasattr(torch, "cuda"):

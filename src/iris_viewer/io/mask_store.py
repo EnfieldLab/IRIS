@@ -75,6 +75,38 @@ _DEFAULT_SUMMARY_COLUMNS = [
 ]
 
 
+def _safe_sample_component(sample_name: Any) -> str:
+    """Validate and return a single path-safe sample directory or filename component."""
+    raw = str(sample_name if sample_name is not None else "")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or ".." in Path(cleaned).parts
+    ):
+        raise ValueError(
+            f"Unsafe sample_name {sample_name!r}: must be a single non-empty path component."
+        )
+    return cleaned
+
+
+def _resolve_safe_sample_dir(root: Path, sample_name: Any) -> Path:
+    """Resolve ``root / safe_sample_name`` ensuring it stays within *root*."""
+    safe_name = _safe_sample_component(sample_name)
+    root_resolved = Path(root).resolve()
+    cand_resolved = (root_resolved / safe_name).resolve()
+    try:
+        cand_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"Sample path for {sample_name!r} escapes root {root!r}."
+        ) from exc
+    return Path(root) / safe_name
+
+
 def sanitize_pipeline_filename(pipeline_name: str) -> str:
     """Return a filesystem-safe stem for *pipeline_name*."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pipeline_name or "")).strip("_")
@@ -327,10 +359,11 @@ def save_pipeline_mask_for_sample(
     cytoplasm_mask: Optional[np.ndarray] = None,
 ) -> Optional[Path]:
     """Persist nuclear/cytoplasm masks as a zlib-compressed uint32 TIFF and update manifest."""
+    safe_sample = _safe_sample_component(sample_name)
     if nuclear_mask is None and cytoplasm_mask is None:
         return None
 
-    sample_dir = Path(mask_root) / str(sample_name)
+    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
 
     filename = f"{sanitize_pipeline_filename(pipeline_name)}_mask.tiff"
@@ -356,7 +389,7 @@ def save_pipeline_mask_for_sample(
     manifest_path = sample_dir / "manifest.json"
     with _MANIFEST_LOCK:
         manifest = _read_manifest_dict(manifest_path)
-        manifest["sample_name"] = str(sample_name)
+        manifest["sample_name"] = safe_sample
         pipelines = manifest.get("pipelines")
         if not isinstance(pipelines, dict):
             pipelines = {}
@@ -376,6 +409,7 @@ def save_companion_sample_mask(
     source_pipeline: Optional[str] = None,
 ) -> Optional[Path]:
     """Write ``<output_dir>/<sample_name>_mask.tiff`` and optionally record manifest metadata."""
+    safe_sample = _safe_sample_component(sample_name)
     if nuclear_mask is None and cytoplasm_mask is None:
         return None
 
@@ -402,17 +436,17 @@ def save_companion_sample_mask(
     assert primary is not None
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{sample_name}_mask.tiff"
+    out_path = _resolve_safe_sample_dir(out_dir, f"{safe_sample}_mask.tiff")
     export_segmentation_mask(out_path, primary, secondary)
 
     if mask_root is not None:
-        sample_dir = Path(mask_root) / str(sample_name)
+        sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
         sample_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = sample_dir / "manifest.json"
         size_bytes = out_path.stat().st_size if out_path.is_file() else 0
         with _MANIFEST_LOCK:
             manifest = _read_manifest_dict(manifest_path)
-            manifest["sample_name"] = str(sample_name)
+            manifest["sample_name"] = safe_sample
             manifest["companion_mask"] = {
                 "file": out_path.name,
                 "path": str(out_path),
@@ -458,7 +492,10 @@ def _scan_sample_subdir(
             rel_file = meta.get("file")
             if not rel_file:
                 continue
-            cand = sample_dir / str(rel_file)
+            try:
+                cand = _resolve_safe_sample_dir(sample_dir, rel_file)
+            except ValueError:
+                continue
             if cand.is_file():
                 entries[str(pipeline_name)] = cand
                 indexed_paths.append(cand)
@@ -666,6 +703,7 @@ def load_saved_sample_masks(
     discovered_entries: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, Dict[str, Optional[np.ndarray]]]:
     """Load saved pipeline masks (or companion/external TIFF fallback) for *sample_name*."""
+    safe_sample = _safe_sample_component(sample_name)
     results: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
     img_dir = Path(image_dir) if image_dir is not None else None
     requested = set(pipeline_names) if pipeline_names is not None else None
@@ -676,10 +714,10 @@ def load_saved_sample_masks(
     sample_dir: Optional[Path] = None
     manifest: Dict[str, Any] = {}
     for root in candidate_roots:
-        cand_dir = root / str(sample_name)
+        cand_dir = _resolve_safe_sample_dir(root, safe_sample)
         if not cand_dir.is_dir() and is_external and root.is_dir():
             for sub in sorted(root.iterdir()):
-                if sub.is_dir() and sub.name.lower() == str(sample_name).lower():
+                if sub.is_dir() and sub.name.lower() == safe_sample.lower():
                     cand_dir = sub
                     break
         if cand_dir.is_dir():
@@ -713,7 +751,10 @@ def load_saved_sample_masks(
                 rel_file = meta.get("file")
                 if not rel_file:
                     continue
-                cand = sample_dir / str(rel_file)
+                try:
+                    cand = _resolve_safe_sample_dir(sample_dir, rel_file)
+                except ValueError:
+                    continue
                 if cand.is_file():
                     indexed_paths.append(cand)
                     indexed_resolved.add(cand.resolve())
@@ -781,26 +822,26 @@ def load_saved_sample_masks(
     ):
         mr = Path(mask_root)
         exact_ext_candidates = [
-            mr / f"{sample_name}_mask.tiff",
-            mr / f"{sample_name}_mask.tif",
-            mr / f"{sample_name}_image_mask.tiff",
-            mr / f"{sample_name}_image_mask.tif",
-            mr / f"{sample_name}_segmentation_mask.tiff",
-            mr / f"{sample_name}_segmentation_mask.tif",
-            mr / f"{sample_name}_image_segmentation_mask.tiff",
-            mr / f"{sample_name}_image_segmentation_mask.tif",
-            mr / f"{sample_name}_whole_cell.tiff",
-            mr / f"{sample_name}_whole_cell.tif",
-            mr / f"{sample_name}_image_whole_cell.tiff",
-            mr / f"{sample_name}_image_whole_cell.tif",
-            mr / f"{sample_name}_cell_mask.tiff",
-            mr / f"{sample_name}_cell_mask.tif",
-            mr / f"{sample_name}_image_cell_mask.tiff",
-            mr / f"{sample_name}_image_cell_mask.tif",
-            mr / f"{sample_name}.ome.tiff",
-            mr / f"{sample_name}.ome.tif",
-            mr / f"{sample_name}.tiff",
-            mr / f"{sample_name}.tif",
+            mr / f"{safe_sample}_mask.tiff",
+            mr / f"{safe_sample}_mask.tif",
+            mr / f"{safe_sample}_image_mask.tiff",
+            mr / f"{safe_sample}_image_mask.tif",
+            mr / f"{safe_sample}_segmentation_mask.tiff",
+            mr / f"{safe_sample}_segmentation_mask.tif",
+            mr / f"{safe_sample}_image_segmentation_mask.tiff",
+            mr / f"{safe_sample}_image_segmentation_mask.tif",
+            mr / f"{safe_sample}_whole_cell.tiff",
+            mr / f"{safe_sample}_whole_cell.tif",
+            mr / f"{safe_sample}_image_whole_cell.tiff",
+            mr / f"{safe_sample}_image_whole_cell.tif",
+            mr / f"{safe_sample}_cell_mask.tiff",
+            mr / f"{safe_sample}_cell_mask.tif",
+            mr / f"{safe_sample}_image_cell_mask.tiff",
+            mr / f"{safe_sample}_image_cell_mask.tif",
+            mr / f"{safe_sample}.ome.tiff",
+            mr / f"{safe_sample}.ome.tif",
+            mr / f"{safe_sample}.tiff",
+            mr / f"{safe_sample}.tif",
         ]
         matched_ext: Optional[Path] = next((c for c in exact_ext_candidates if c.is_file()), None)
         if matched_ext is None and mr.is_dir():
@@ -814,7 +855,7 @@ def load_saved_sample_masks(
             ]
             for cand in ext_tiffs:
                 stem = _strip_external_mask_stem(cand.name)
-                if stem and stem.lower() == str(sample_name).lower():
+                if stem and stem.lower() == safe_sample.lower():
                     matched_ext = cand
                     break
             if (
@@ -841,14 +882,14 @@ def load_saved_sample_masks(
     if not is_external and img_dir is not None and img_dir.is_dir():
         if "Saved Mask" not in results and (requested is None or "Saved Mask" in requested):
             companion_candidates = [
-                img_dir / f"{sample_name}_mask.tiff",
-                img_dir / f"{sample_name}_mask.tif",
-                img_dir / f"{sample_name}_image_mask.tiff",
-                img_dir / f"{sample_name}_image_mask.tif",
-                img_dir / f"{sample_name}_segmentation_mask.tiff",
-                img_dir / f"{sample_name}_segmentation_mask.tif",
-                img_dir / f"{sample_name}_image_segmentation_mask.tiff",
-                img_dir / f"{sample_name}_image_segmentation_mask.tif",
+                img_dir / f"{safe_sample}_mask.tiff",
+                img_dir / f"{safe_sample}_mask.tif",
+                img_dir / f"{safe_sample}_image_mask.tiff",
+                img_dir / f"{safe_sample}_image_mask.tif",
+                img_dir / f"{safe_sample}_segmentation_mask.tiff",
+                img_dir / f"{safe_sample}_segmentation_mask.tif",
+                img_dir / f"{safe_sample}_image_segmentation_mask.tiff",
+                img_dir / f"{safe_sample}_image_segmentation_mask.tif",
             ]
             for cand in companion_candidates:
                 if cand.is_file():
@@ -870,6 +911,7 @@ def save_exclusion_mask_for_sample(
     region_classes: Optional[Sequence[Union[RegionClassSpec, Dict[str, Any]]]] = None,
 ) -> Optional[Path]:
     """Persist per-sample binary exclusion mask (and optional class map) as compressed TIFF."""
+    safe_sample = _safe_sample_component(sample_name)
     if exclusion_mask is None and class_map is None:
         return None
 
@@ -893,7 +935,7 @@ def save_exclusion_mask_for_sample(
             f"class_map shape {cls_u8.shape} does not match exclusion_mask shape {excl_u8.shape}."
         )
 
-    sample_dir = Path(mask_root) / str(sample_name)
+    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / EXCLUSION_MASK_FILENAME
 
@@ -903,7 +945,7 @@ def save_exclusion_mask_for_sample(
     manifest_path = sample_dir / "manifest.json"
     with _MANIFEST_LOCK:
         manifest = _read_manifest_dict(manifest_path)
-        manifest["sample_name"] = str(sample_name)
+        manifest["sample_name"] = safe_sample
         manifest["exclusion_mask"] = {
             "file": EXCLUSION_MASK_FILENAME,
             "has_class_map": cls_u8 is not None,
@@ -922,8 +964,9 @@ def load_exclusion_mask_for_sample(
     mask_root: Optional[Path] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """Load saved ``(exclusion_mask, class_map)`` for *sample_name*, or ``(None, None)``."""
+    safe_sample = _safe_sample_component(sample_name)
     for root in _resolve_candidate_roots(image_dir, mask_root):
-        sample_dir = root / str(sample_name)
+        sample_dir = _resolve_safe_sample_dir(root, safe_sample)
         if not sample_dir.is_dir():
             continue
         for fname in (EXCLUSION_MASK_FILENAME, "exclusion_mask.tif"):
@@ -946,6 +989,7 @@ def save_annotated_regions_mask_for_sample(
     region_classes: Optional[Sequence[Union[RegionClassSpec, Dict[str, Any]]]] = None,
 ) -> Optional[Path]:
     """Persist per-sample full multi-class ``annotated_mask`` as a compressed uint8 TIFF."""
+    safe_sample = _safe_sample_component(sample_name)
     if annotated_mask is None:
         return None
 
@@ -953,7 +997,7 @@ def save_annotated_regions_mask_for_sample(
     if ann_u8.ndim != 2:
         raise ValueError(f"Expected 2D annotated_mask, got shape {ann_u8.shape}.")
 
-    sample_dir = Path(mask_root) / str(sample_name)
+    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / ANNOTATED_REGIONS_MASK_FILENAME
     tifffile.imwrite(str(out_path), ann_u8, compression="zlib")
@@ -961,7 +1005,7 @@ def save_annotated_regions_mask_for_sample(
     manifest_path = sample_dir / "manifest.json"
     with _MANIFEST_LOCK:
         manifest = _read_manifest_dict(manifest_path)
-        manifest["sample_name"] = str(sample_name)
+        manifest["sample_name"] = safe_sample
         manifest["annotated_regions_mask"] = {
             "file": ANNOTATED_REGIONS_MASK_FILENAME,
             "annotated_pixels": int(np.count_nonzero(ann_u8)),
@@ -979,9 +1023,10 @@ def load_annotated_regions_mask_for_sample(
     mask_root: Optional[Path] = None,
 ) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]]]:
     """Load saved ``(annotated_mask, region_classes)`` for *sample_name*."""
+    safe_sample = _safe_sample_component(sample_name)
     found_classes: List[Dict[str, Any]] = []
     for root in _resolve_candidate_roots(image_dir, mask_root):
-        sample_dir = root / str(sample_name)
+        sample_dir = _resolve_safe_sample_dir(root, safe_sample)
         if not sample_dir.is_dir():
             continue
         manifest = _read_manifest_dict(sample_dir / "manifest.json")
@@ -1007,17 +1052,18 @@ def save_region_annotations_for_sample(
     region_classes: Optional[Sequence[Union[RegionClassSpec, Dict[str, Any]]]] = None,
 ) -> Path:
     """Persist per-sample vector region annotations and class definitions to JSON."""
+    safe_sample = _safe_sample_component(sample_name)
     specs = coerce_region_classes(region_classes)
-    normalized, specs = _normalize_annotation_list(str(sample_name), annotations or [], specs)
+    normalized, specs = _normalize_annotation_list(safe_sample, annotations or [], specs)
     serialized_classes = [s.to_dict() for s in specs]
 
-    sample_dir = Path(mask_root) / str(sample_name)
+    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / REGION_ANNOTATIONS_FILENAME
 
     payload = {
         "format": "iris_region_annotations_v1",
-        "sample_name": str(sample_name),
+        "sample_name": safe_sample,
         "classes": serialized_classes,
         "annotations": [
             {
@@ -1034,7 +1080,7 @@ def save_region_annotations_for_sample(
     manifest_path = sample_dir / "manifest.json"
     with _MANIFEST_LOCK:
         manifest = _read_manifest_dict(manifest_path)
-        manifest["sample_name"] = str(sample_name)
+        manifest["sample_name"] = safe_sample
         manifest["region_annotations"] = {
             "file": REGION_ANNOTATIONS_FILENAME,
             "count": len(normalized),
@@ -1051,9 +1097,10 @@ def load_region_annotations_for_sample(
     mask_root: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Load saved ``(annotations, region_classes)`` for *sample_name*."""
+    safe_sample = _safe_sample_component(sample_name)
     found_classes: List[Dict[str, Any]] = []
     for root in _resolve_candidate_roots(image_dir, mask_root):
-        sample_dir = root / str(sample_name)
+        sample_dir = _resolve_safe_sample_dir(root, safe_sample)
         if not sample_dir.is_dir():
             continue
         manifest = _read_manifest_dict(sample_dir / "manifest.json")
@@ -1082,7 +1129,7 @@ def load_region_annotations_for_sample(
             raw_anns = data.get("annotations") or []
             if not isinstance(raw_anns, list):
                 raw_anns = []
-            normalized, specs = _normalize_annotation_list(str(sample_name), raw_anns, specs)
+            normalized, specs = _normalize_annotation_list(safe_sample, raw_anns, specs)
             has_custom = any(not s.builtin for s in specs)
             out_classes = (
                 [s.to_dict() for s in specs]

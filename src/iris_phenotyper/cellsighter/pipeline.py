@@ -345,8 +345,17 @@ class ChannelNormalizer:
 
 
 def extend_slices_1d(slc: slice, crop_size: int, max_size: int) -> slice:
-    """Extend a 1D bounding slice symmetrically to exact length ``crop_size``."""
+    """Extend or center-crop a 1D bounding slice to exact length ``crop_size``."""
     span = slc.stop - slc.start
+    if span > crop_size:
+        if crop_size > max_size:
+            raise ValueError(
+                f"Requested crop_size={crop_size} exceeds axis length {max_size}."
+            )
+        mid = (slc.start + slc.stop) // 2
+        start = mid - (crop_size // 2)
+        start = max(0, min(start, max_size - crop_size))
+        return slice(start, start + crop_size)
     delta = crop_size - span
     start = slc.start - (delta // 2)
     stop = slc.stop + (delta + 1) // 2
@@ -466,13 +475,22 @@ def extract_crops_from_fov(
 ) -> List[CellCropRecord]:
     """Extract ``CellCropRecord`` entries for segmented cells in ``fov``."""
     objs = ndimage.find_objects(fov.mask_hw)
-    allowed_ids = {int(cid) for cid in object_ids} if object_ids is not None else None
     records: List[CellCropRecord] = []
 
-    for cell_id, obj in enumerate(objs, start=1):
+    if object_ids is not None:
+        ordered_entries: List[Tuple[int, Optional[Tuple[slice, slice]]]] = []
+        seen_ids: set[int] = set()
+        for raw_cid in object_ids:
+            cid = int(raw_cid)
+            if cid in seen_ids or cid < 1 or cid > len(objs):
+                continue
+            seen_ids.add(cid)
+            ordered_entries.append((cid, objs[cid - 1]))
+    else:
+        ordered_entries = list(enumerate(objs, start=1))
+
+    for cell_id, obj in ordered_entries:
         if obj is None:
-            continue
-        if allowed_ids is not None and cell_id not in allowed_ids:
             continue
         label = _resolve_cell_label(cell_id, labels, ignore_label)
         if drop_unlabeled and label < 0:
@@ -952,18 +970,63 @@ class CellSighterTrainer:
     ) -> Tuple[List[CellCropRecord], List[CellCropRecord]]:
         if self.config.val_fraction <= 0.0 or len(crops) < 10:
             return list(crops), []
+
+        groups = np.asarray([str(c.image_id) for c in crops], dtype=object)
+        labels = np.asarray([c.label for c in crops], dtype=np.int64)
+        unique_groups = np.unique(groups)
+        unique_classes = np.unique(labels)
+
+        if len(unique_groups) >= 2:
+            from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+
+            n_splits = max(
+                2,
+                min(
+                    len(unique_groups),
+                    int(round(1.0 / max(float(self.config.val_fraction), 1e-3))),
+                ),
+            )
+            candidates: List[Tuple[np.ndarray, np.ndarray]] = []
+            try:
+                sgkf = StratifiedGroupKFold(
+                    n_splits=n_splits, shuffle=True, random_state=int(seed)
+                )
+                candidates = list(sgkf.split(np.zeros(len(crops)), labels, groups))
+            except Exception:
+                gkf = GroupKFold(n_splits=n_splits)
+                candidates = list(gkf.split(np.zeros(len(crops)), labels, groups))
+
+            best_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
+            best_key: Optional[Tuple[int, int, float]] = None
+            target_val = float(self.config.val_fraction)
+            for tr_idx, va_idx in candidates:
+                if tr_idx.size == 0 or va_idx.size == 0:
+                    continue
+                n_tr_cls = int(np.unique(labels[tr_idx]).size)
+                n_va_cls = int(np.unique(labels[va_idx]).size)
+                frac_err = abs((va_idx.size / float(len(crops))) - target_val)
+                key = (n_tr_cls, n_va_cls, -frac_err)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_pair = (np.sort(tr_idx), np.sort(va_idx))
+
+            if best_pair is not None and best_key is not None:
+                min_req_cls = min(2, int(unique_classes.size))
+                if best_key[0] >= min_req_cls:
+                    tr_idx, va_idx = best_pair
+                    return [crops[int(i)] for i in tr_idx], [crops[int(i)] for i in va_idx]
+
         rng = np.random.default_rng(seed)
         indices = np.arange(len(crops))
-        labels = np.asarray([c.label for c in crops], dtype=np.int64)
         val_idx: List[int] = []
         train_idx: List[int] = []
-        for cls in np.unique(labels):
+        for cls in unique_classes:
             cls_pos = indices[labels == cls]
             rng.shuffle(cls_pos)
             n_val = max(1, int(round(len(cls_pos) * self.config.val_fraction))) if len(cls_pos) >= 3 else 0
             val_idx.extend(cls_pos[:n_val].tolist())
             train_idx.extend(cls_pos[n_val:].tolist())
-        return [crops[i] for i in train_idx], [crops[i] for i in val_idx]
+        return [crops[i] for i in sorted(train_idx)], [crops[i] for i in sorted(val_idx)]
 
     def _evaluate_model(
         self,

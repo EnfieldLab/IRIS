@@ -17,6 +17,9 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import issparse
 
+from iris_common.anndata_io import sanitize_df_for_h5ad
+from iris_common.schema import X_COORD_ALIASES, Y_COORD_ALIASES
+
 from .config import (
     ARCSINH_COFACTOR,
     GROUP_COL,
@@ -29,28 +32,29 @@ from .schema_bridge import classify_default_channel_roles, detect_available_mark
 
 def _sanitize_df_for_h5ad(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize DataFrame columns so AnnData ``write_h5ad`` succeeds cleanly."""
-    clean = df.copy()
-    clean.index = pd.Index(clean.index.astype(str), name=None)
-    for col in clean.columns:
-        s = clean[col]
-        if pd.api.types.is_bool_dtype(s.dtype):
-            clean[col] = s.fillna(False).astype(bool)
-        elif isinstance(s.dtype, pd.BooleanDtype):
-            clean[col] = s.fillna(False).astype(bool)
-        elif isinstance(s.dtype, pd.CategoricalDtype):
-            if "" not in s.cat.categories:
-                s = s.cat.add_categories([""])
-            clean[col] = s.fillna("").astype(str)
-        elif pd.api.types.is_integer_dtype(s.dtype):
-            if s.isna().any():
-                clean[col] = s.fillna(-1).astype(np.int64)
-            else:
-                clean[col] = s.astype(np.int64)
-        elif pd.api.types.is_float_dtype(s.dtype):
-            clean[col] = s.astype(np.float32)
-        else:
-            clean[col] = s.where(s.notna(), "").astype(str)
-    return clean
+    return sanitize_df_for_h5ad(df)
+
+
+def _resolve_coord_pair(df: pd.DataFrame) -> tuple[Optional[str], Optional[str]]:
+    """Resolve matching X and Y coordinate column names from *df*."""
+    lower_map = {str(c).strip().lower(): str(c) for c in df.columns}
+    x_col: Optional[str] = None
+    for alias in ("voron_x", *X_COORD_ALIASES):
+        if alias in df.columns:
+            x_col = alias
+            break
+        if alias.lower() in lower_map:
+            x_col = lower_map[alias.lower()]
+            break
+    y_col: Optional[str] = None
+    for alias in ("voron_y", *Y_COORD_ALIASES):
+        if alias in df.columns:
+            y_col = alias
+            break
+        if alias.lower() in lower_map:
+            y_col = lower_map[alias.lower()]
+            break
+    return x_col, y_col
 
 
 def _resolve_morphology_matrix(
@@ -147,8 +151,35 @@ def build_initial_cohort_adata(
         if MANUAL_GATING_COL in df_clean.columns
         else np.full(len(df_clean), "", dtype=object)
     )
+    x_col, y_col = _resolve_coord_pair(df_clean)
+    if x_col is not None and y_col is not None:
+        px = pd.to_numeric(df_clean[x_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        py = pd.to_numeric(df_clean[y_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        spatial = np.column_stack([px, py]).astype(np.float64)
+    else:
+        spatial = np.zeros((len(df_clean), 2), dtype=np.float64)
+
+    if "_orig_object_number" in df_clean.columns:
+        obj_nums = (
+            pd.to_numeric(df_clean["_orig_object_number"], errors="coerce")
+            .fillna(pd.Series(cell_ids + 1, index=df_clean.index))
+            .to_numpy(dtype=np.int64)
+        )
+    elif "ObjectNumber" in df_clean.columns:
+        obj_nums = (
+            pd.to_numeric(df_clean["ObjectNumber"], errors="coerce")
+            .fillna(pd.Series(cell_ids + 1, index=df_clean.index))
+            .to_numpy(dtype=np.int64)
+        )
+    else:
+        obj_nums = (cell_ids + 1).astype(np.int64)
+
     obs_data: Dict[str, Any] = {
         "cell_id": cell_ids,
+        "Image": file_vals,
+        "ObjectNumber": obj_nums,
+        "Pos_X": spatial[:, 0],
+        "Pos_Y": spatial[:, 1],
         GROUP_COL: file_vals,
         MANUAL_GATING_COL: group_vals,
     }
@@ -159,11 +190,6 @@ def build_initial_cohort_adata(
             ).fillna(-1).astype(np.int64).to_numpy()
 
     obs_df = pd.DataFrame(obs_data, index=pd.Index(cell_ids.astype(str), name=None))
-
-    if "voron_x" in df_clean.columns and "voron_y" in df_clean.columns:
-        spatial = df_clean[["voron_x", "voron_y"]].to_numpy(dtype=np.float32)
-    else:
-        spatial = np.zeros((len(df_clean), 2), dtype=np.float32)
 
     morphology = _resolve_morphology_matrix(df_clean, MORPHOLOGICAL_FEATURES)
 
@@ -177,6 +203,7 @@ def build_initial_cohort_adata(
         },
         obsm={
             "spatial": spatial,
+            "X_spatial": spatial.astype(np.float32),
             "morphology": morphology,
         },
         uns={
@@ -226,6 +253,10 @@ def extract_dataframe_view(
 
     if "spatial" in adata.obsm:
         coords = np.asarray(adata.obsm["spatial"])
+        out["voron_x"] = coords[:, 0].astype(np.float64)
+        out["voron_y"] = coords[:, 1].astype(np.float64)
+    elif "X_spatial" in adata.obsm:
+        coords = np.asarray(adata.obsm["X_spatial"])
         out["voron_x"] = coords[:, 0].astype(np.float64)
         out["voron_y"] = coords[:, 1].astype(np.float64)
     else:
@@ -420,6 +451,8 @@ def update_adata_stage3(
     for col in stage3_obs_cols:
         if col in df_pred.columns:
             adata.obs[col] = df_pred[col].to_numpy()
+    if "ensemble_label" in df_pred.columns:
+        adata.obs["cell_type"] = df_pred["ensemble_label"].astype(str).to_numpy()
 
     is_low = df_pred["confidence_level"].astype(str).to_numpy() == "LOW"
     has_prior_reviews = (

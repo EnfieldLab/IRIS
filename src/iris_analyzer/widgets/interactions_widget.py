@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
@@ -49,11 +50,20 @@ from iris_analyzer.graph import (
     extract_graph_edge_segments_yx,
     extract_pair_edges_yx,
 )
-from iris_analyzer.interactions import InteractionResult, run_pairwise_interactions
+from iris_analyzer.interactions import (
+    InteractionResult,
+    NearestNeighborDistanceResult,
+    compute_nearest_neighbor_distances,
+    compute_spatial_co_occurrence,
+    run_cozi_interactions,
+    run_pairwise_interactions,
+)
 from iris_analyzer.widgets.density_widget import (
     GEOMETRY_CENTROID,
     GEOMETRY_MASK,
     GEOMETRY_VORONOI,
+    RENDER_GEOMETRY_CHOICES,
+    _coerce_df_input,
     _GeometryComboBox,
     _layer_scale_and_translate,
     _refresh_outer_contours_if_present,
@@ -62,10 +72,12 @@ from iris_analyzer.widgets.density_widget import (
     hex_colors_to_rgba,
     is_auto_geometry_alias,
     make_transparent_scroll_area,
+    map_values_to_rgba,
     normalize_render_geometry,
     normalize_sample_key,
     register_spatial_overlay_layer,
     render_binary_mask_layer,
+    render_scalar_values_on_mask,
     resolve_cell_mask_ids,
     resolve_ctx_celltype_colors,
     resolve_sample_nuclear_mask,
@@ -74,6 +86,7 @@ from iris_analyzer.widgets.density_widget import (
 )
 from iris_common.logging import iris_log
 from iris_common.schema import (
+    CANONICAL_CELLTYPE_PALETTE,
     CELL_TYPE_ALIASES,
     COL_CELL_TYPE,
     COL_SAMPLE,
@@ -94,7 +107,6 @@ from iris_common.widgets.theme import (
     BUTTON_CTA,
     BUTTON_SECONDARY,
     COLOR_WELL_BG,
-    DEFAULT_CELLTYPE_PALETTE,
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
@@ -116,13 +128,31 @@ ATTRACTION_EDGE_COLOR = "#FF6B6B"
 AVOIDANCE_EDGE_COLOR = "#4DABF7"
 NS_EDGE_COLOR = "#9AA4B2"
 
+INTERACTION_METHOD_COZI = "COZI Conditional Z-Score (Bi-Directional)"
+INTERACTION_METHOD_CLASSICAL = "Classical / Squidpy Total-Count Z-Score"
+INTERACTION_METHOD_CHOICES: Tuple[str, ...] = (
+    INTERACTION_METHOD_COZI,
+    INTERACTION_METHOD_CLASSICAL,
+)
+_INTERACTION_METHOD_CODES: Dict[str, str] = {
+    INTERACTION_METHOD_COZI: "cozi",
+    INTERACTION_METHOD_CLASSICAL: "classical",
+    "cozi": "cozi",
+    "classical": "classical",
+}
+
+OVERLAY_NND = "Nearest-Neighbor Distance (Source -> Target)"
+
 OVERLAY_KIND_CHOICES: Tuple[str, ...] = (
     "Pairwise Interacting Edges (Source <-> Target)",
     "Delaunay Triangulation (Lines)",
     "Voronoi Diagram (Cells)",
     "Voronoi + Delaunay Dual Overlay",
     "1-, 2-, and 3-Layer Neighbor Shells",
+    OVERLAY_NND,
 )
+
+_NULL_TYPE_STRINGS = {"", "nan", "none", "<na>"}
 
 SHELL_LAYER_DEPTH_CHOICES: Dict[str, int] = {
     "Up to 3 Layers (1, 2, 3)": 3,
@@ -283,7 +313,10 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
     - Tab 1: Significance Bubble Matrix (-log10 q vs effect size)
     - Tab 2: Spatial Interaction Network (synced node colors, wide margin_x=0.85, external legend >=12 types)
     - Tab 3: 1- / 2- / 3-Layer Shell Enrichment (composition % and log2 enrichment)
-    - Tab 4: Searchable and class-filterable Pairwise Table
+    - Tab 4: Conditional Cell Ratio (CCR) Heatmap
+    - Tab 5: Nearest-Neighbor Distance (Source -> Target)
+    - Tab 6: Spatial Co-Occurrence
+    - Tab 7: Searchable and class-filterable Pairwise Table
     """
 
     def __init__(
@@ -298,8 +331,10 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         self._ctx: Any = ctx
-        self._df: Optional[pd.DataFrame] = df
+        self._df: Optional[pd.DataFrame] = _coerce_df_input(df)
         self._celltype_col: str = celltype_col or COL_CELL_TYPE
+        self._nnd_cache: Dict[Tuple[Any, ...], NearestNeighborDistanceResult] = {}
+        self._co_occ_cache: Dict[Tuple[Any, ...], pd.DataFrame] = {}
         base_cfg = config if config is not None else style_config
         styled_cfg = build_styled_plot_config(
             ctx,
@@ -410,6 +445,69 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             header_widget=tab_shell_hdr,
         )
 
+        tab_ccr_hdr = QWidget()
+        t_ccr_bar = QHBoxLayout(tab_ccr_hdr)
+        t_ccr_bar.setContentsMargins(0, 0, 0, 0)
+        self.chk_ccr_cluster = QCheckBox("Hierarchical Clustering")
+        self.chk_ccr_cluster.setChecked(True)
+        self.chk_ccr_cluster.toggled.connect(lambda _: self._render_tab_index(4))
+        t_ccr_bar.addWidget(self.chk_ccr_cluster)
+        self.chk_ccr_values = QCheckBox("Show CCR Values")
+        self.chk_ccr_values.setChecked(True)
+        self.chk_ccr_values.toggled.connect(lambda _: self._render_tab_index(4))
+        t_ccr_bar.addWidget(self.chk_ccr_values)
+        t_ccr_bar.addStretch(1)
+        self.add_plot_tab(
+            "Conditional Cell Ratio (CCR) Heatmap",
+            self._render_ccr_heatmap_tab,
+            header_widget=tab_ccr_hdr,
+        )
+
+        tab_nnd_hdr = QWidget()
+        t_nnd_bar = QHBoxLayout(tab_nnd_hdr)
+        t_nnd_bar.setContentsMargins(0, 0, 0, 0)
+        t_nnd_bar.addWidget(QLabel("View:"))
+        self.combo_nnd_view = QComboBox()
+        self.combo_nnd_view.addItems(
+            ["Pairwise Distance Matrix", "Distance Distribution (Source -> Target)"]
+        )
+        self.combo_nnd_view.currentIndexChanged.connect(lambda _: self._render_tab_index(5))
+        t_nnd_bar.addWidget(self.combo_nnd_view)
+        t_nnd_bar.addWidget(QLabel("Source:"))
+        self.combo_nnd_source = QComboBox()
+        self.combo_nnd_source.currentTextChanged.connect(lambda _: self._render_tab_index(5))
+        t_nnd_bar.addWidget(self.combo_nnd_source)
+        t_nnd_bar.addWidget(QLabel("Target:"))
+        self.combo_nnd_target = QComboBox()
+        self.combo_nnd_target.currentTextChanged.connect(lambda _: self._render_tab_index(5))
+        t_nnd_bar.addWidget(self.combo_nnd_target)
+        t_nnd_bar.addStretch(1)
+        self.add_plot_tab(
+            "Nearest-Neighbor Distance (Source -> Target)",
+            self._render_nnd_tab,
+            header_widget=tab_nnd_hdr,
+        )
+
+        tab_co_hdr = QWidget()
+        t_co_bar = QHBoxLayout(tab_co_hdr)
+        t_co_bar.setContentsMargins(0, 0, 0, 0)
+        t_co_bar.addWidget(QLabel("Reference:"))
+        self.combo_co_occ_ref = QComboBox()
+        self.combo_co_occ_ref.currentTextChanged.connect(lambda _: self._render_tab_index(6))
+        t_co_bar.addWidget(self.combo_co_occ_ref)
+        t_co_bar.addWidget(QLabel("Radial Bins:"))
+        self.spin_co_occ_splits = QSpinBox()
+        self.spin_co_occ_splits.setRange(3, 30)
+        self.spin_co_occ_splits.setValue(8)
+        self.spin_co_occ_splits.valueChanged.connect(lambda _: self._render_tab_index(6))
+        t_co_bar.addWidget(self.spin_co_occ_splits)
+        t_co_bar.addStretch(1)
+        self.add_plot_tab(
+            "Spatial Co-Occurrence",
+            self._render_co_occurrence_tab,
+            header_widget=tab_co_hdr,
+        )
+
         tab3_widget = QWidget()
         t3_layout = QVBoxLayout(tab3_widget)
         t3_layout.setContentsMargins(6, 6, 6, 6)
@@ -454,10 +552,12 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         if ctx is not None:
             self._ctx = ctx
         if df is not None:
-            self._df = df
+            self._df = _coerce_df_input(df)
         if celltype_col:
             self._celltype_col = celltype_col
         self.result = result
+        self._nnd_cache.clear()
+        self._co_occ_cache.clear()
 
         ctx_colors = resolve_ctx_celltype_colors(self._ctx, result.cell_types)
         if ctx_colors:
@@ -465,14 +565,24 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             merged.update(self.config.custom_colors)
             self.config.custom_colors = merged
 
-        if hasattr(self, "combo_shell_anchor"):
-            prev_anchor = self.combo_shell_anchor.currentText()
-            self.combo_shell_anchor.blockSignals(True)
-            self.combo_shell_anchor.clear()
-            self.combo_shell_anchor.addItems(list(result.cell_types))
-            if prev_anchor in result.cell_types:
-                self.combo_shell_anchor.setCurrentText(prev_anchor)
-            self.combo_shell_anchor.blockSignals(False)
+        types_list = list(result.cell_types)
+        for combo in (
+            getattr(self, "combo_shell_anchor", None),
+            getattr(self, "combo_nnd_source", None),
+            getattr(self, "combo_nnd_target", None),
+            getattr(self, "combo_co_occ_ref", None),
+        ):
+            if combo is None:
+                continue
+            prev_val = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(types_list)
+            if prev_val in types_list:
+                combo.setCurrentText(prev_val)
+            elif combo is getattr(self, "combo_nnd_target", None) and len(types_list) >= 2:
+                combo.setCurrentIndex(1)
+            combo.blockSignals(False)
 
         self._populate_pairwise_table()
         replicates = (
@@ -480,10 +590,16 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             if not result.replicates_df.empty
             else None
         )
+        cohort_stats = getattr(result, "cohort_stats_df", None)
+        stats_df = (
+            cohort_stats
+            if isinstance(cohort_stats, pd.DataFrame) and not cohort_stats.empty
+            else None
+        )
         self.set_export_payload(
             summary_df=result.pairwise_df,
             replicates_df=replicates,
-            stats_df=None,
+            stats_df=stats_df,
             metadata=result.metadata,
             categories=result.cell_types,
         )
@@ -587,21 +703,30 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
                             )
 
         if not config.title:
-            ax.set_title(
-                "Pairwise Spatial Interaction Z-Score"
-                if use_z
-                else "Pairwise Spatial Interaction Log2 Fold Change"
-            )
+            is_cozi = str(self.result.metadata.get("method", "")).lower() == "cozi"
+            if use_z:
+                ax.set_title(
+                    "COZI Conditional Interaction Z-Score"
+                    if is_cozi
+                    else "Pairwise Spatial Interaction Z-Score"
+                )
+            else:
+                ax.set_title("Pairwise Spatial Interaction Log2 Fold Change")
         if not config.xlabel:
             ax.set_xlabel("Target Cell Type")
         if not config.ylabel:
             ax.set_ylabel("Source Cell Type")
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        z_lbl = (
+            "COZI Conditional Z-Score"
+            if str(self.result.metadata.get("method", "")).lower() == "cozi"
+            else "Interaction Z-Score"
+        )
         _style_colorbar(
             cbar,
             config,
-            label="Interaction Z-Score" if use_z else "Log2 Fold Change",
+            label=z_lbl if use_z else "Log2 Fold Change",
         )
         return [ax]
 
@@ -627,13 +752,20 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         ordered_val = mat.loc[row_order, col_order].to_numpy(dtype=np.float64)
         ordered_q = self.result.q_matrix.loc[row_order, col_order].to_numpy(dtype=np.float64)
+        z_mat = getattr(self.result, "z_matrix", None)
+        if z_mat is not None and not z_mat.empty:
+            ordered_z = z_mat.reindex(index=row_order, columns=col_order).to_numpy(dtype=np.float64)
+        else:
+            ordered_z = ordered_val
         n_r, n_c = ordered_val.shape
 
         yy, xx = np.meshgrid(np.arange(n_r), np.arange(n_c), indexing="ij")
         flat_x = xx.ravel()
         flat_y = yy.ravel()
         flat_val = ordered_val.ravel()
-        flat_q = np.clip(np.nan_to_num(ordered_q.ravel(), nan=1.0), 1e-10, 1.0)
+        flat_q_raw = ordered_q.ravel()
+        flat_q = np.clip(np.nan_to_num(flat_q_raw, nan=1.0), 1e-10, 1.0)
+        flat_z = ordered_z.ravel()
         neg_log10_q = -np.log10(flat_q)
 
         max_nlq = max(float(np.max(neg_log10_q)), 2.0)
@@ -652,7 +784,13 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
         fdr_thr = float(self.result.metadata.get("fdr_threshold", 0.05))
-        sig_mask = flat_q < fdr_thr
+        z_thr = float(self.result.metadata.get("z_threshold", 1.96))
+        sig_mask = (
+            np.isfinite(flat_q_raw)
+            & (flat_q < fdr_thr)
+            & np.isfinite(flat_z)
+            & (np.abs(flat_z) >= z_thr)
+        )
         edge_colors = [
             preset["text_color"] if is_sig else preset["spine_color"]
             for is_sig in sig_mask
@@ -1100,6 +1238,407 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         )
         return [ax1, ax2]
 
+    def _resolve_scale_and_calibrated(self) -> Tuple[float, bool]:
+        """Resolve effective physical calibration scale and boolean calibrated flag."""
+        state = getattr(self._ctx, "state", None) if self._ctx is not None else None
+        if state is not None and hasattr(state, "scale_calibrated"):
+            sf = float(getattr(state, "scale_factor", 1.0) or 1.0)
+            is_cal = bool(getattr(state, "scale_calibrated", False) and sf > 0.0)
+            return (sf if is_cal else 1.0), is_cal
+        parent_w = self.parent()
+        if parent_w is not None and hasattr(parent_w, "scale_calibrated"):
+            sf = float(getattr(parent_w, "scale_factor", 1.0) or 1.0)
+            is_cal = bool(getattr(parent_w, "scale_calibrated", False) and sf > 0.0)
+            return (sf if is_cal else 1.0), is_cal
+        mpp = float(self.result.graph_result.params.get("microns_per_pixel", 1.0) or 1.0)
+        is_cal = bool(mpp > 0.0 and mpp != 1.0)
+        return (mpp if is_cal else 1.0), is_cal
+
+    @staticmethod
+    def _df_fingerprint(df_use: pd.DataFrame, ct_col: str) -> str:
+        """Compute deterministic content fingerprint to key NND and co-occurrence caches."""
+        s_col = find_sample_column(df_use)
+        cols = [c for c in (s_col, COL_X, COL_Y, ct_col) if c and c in df_use.columns]
+        sub = df_use[cols] if cols else df_use
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"{df_use.shape[0]}:{df_use.shape[1]}:{','.join(cols)}".encode("utf-8"))
+        try:
+            row_hashes = pd.util.hash_pandas_object(sub, index=True).to_numpy(dtype=np.uint64)
+            h.update(row_hashes.tobytes())
+        except Exception:
+            h.update(repr(sub.head(5).to_dict()).encode("utf-8"))
+            h.update(repr(sub.tail(5).to_dict()).encode("utf-8"))
+        return h.hexdigest()
+
+    def _get_ccr_matrix(self) -> pd.DataFrame:
+        ccr_mat = getattr(self.result, "ccr_matrix", None)
+        if isinstance(ccr_mat, pd.DataFrame) and not ccr_mat.empty:
+            return ccr_mat
+        pw = self.result.pairwise_df
+        if (
+            pw is not None
+            and not pw.empty
+            and "conditional_cell_ratio" in pw.columns
+            and self.result.cell_types
+        ):
+            cts = list(self.result.cell_types)
+            return (
+                pw.pivot(
+                    index="source_type",
+                    columns="target_type",
+                    values="conditional_cell_ratio",
+                )
+                .reindex(index=cts, columns=cts)
+                .fillna(0.0)
+            )
+        return pd.DataFrame()
+
+    def _render_ccr_heatmap_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
+        ax = fig.add_subplot(111)
+        mat = self._get_ccr_matrix()
+        if mat.empty:
+            ax.text(
+                0.5,
+                0.5,
+                "No Conditional Cell Ratio (CCR) matrix available.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        if self.chk_ccr_cluster.isChecked():
+            row_order, col_order = _cluster_order(mat, symmetric=False)
+        else:
+            row_order, col_order = list(mat.index), list(mat.columns)
+
+        ordered = mat.loc[row_order, col_order]
+        vals = ordered.to_numpy(dtype=np.float64)
+        cmap_override = getattr(config, "cmap_name", "Auto")
+        cmap_name = (
+            cmap_override
+            if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+            else "YlGnBu"
+        )
+        cmap_obj = plt.get_cmap(cmap_name)
+        norm = mcolors.Normalize(vmin=0.0, vmax=1.0)
+        im = ax.imshow(vals, cmap=cmap_obj, norm=norm, aspect="equal")
+
+        n_r, n_c = vals.shape
+        rot = config.tick_rotation if config.tick_rotation is not None else 45
+        ha = "right" if rot and 0 < int(rot) < 90 else "center"
+        ax.set_xticks(np.arange(n_c))
+        ax.set_xticklabels(col_order, rotation=int(rot), ha=ha)
+        ax.set_yticks(np.arange(n_r))
+        ax.set_yticklabels(row_order)
+
+        if self.chk_ccr_values.isChecked() and n_r <= 25 and n_c <= 25:
+            for r_i in range(n_r):
+                for c_j in range(n_c):
+                    v_cell = float(vals[r_i, c_j])
+                    if not np.isfinite(v_cell):
+                        continue
+                    txt_c = _contrast_text_color(v_cell, cmap_obj, norm)
+                    ax.text(
+                        c_j,
+                        r_i,
+                        f"{v_cell:.2f}",
+                        ha="center",
+                        va="center",
+                        fontsize=max(6.0, float(config.tick_size) - 1.5),
+                        fontfamily=config.font_family,
+                        color=txt_c,
+                    )
+
+        if not config.title:
+            ax.set_title("Conditional Cell Ratio (CCR: Source -> Target)")
+        if not config.xlabel:
+            ax.set_xlabel("Target Cell Type")
+        if not config.ylabel:
+            ax.set_ylabel("Source Cell Type")
+
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        _style_colorbar(cbar, config, label="CCR (Fraction of Source Cells)")
+        return [ax]
+
+    def _compute_cached_nnd(
+        self,
+        df_use: pd.DataFrame,
+        ct_col: str,
+        *,
+        source_type: Optional[str] = None,
+        target_type: Optional[str] = None,
+    ) -> NearestNeighborDistanceResult:
+        sf, is_cal = self._resolve_scale_and_calibrated()
+        fp = self._df_fingerprint(df_use, ct_col)
+        key = (fp, ct_col, source_type, target_type, round(sf, 6), is_cal)
+        cached = self._nnd_cache.get(key)
+        if cached is None:
+            cached = compute_nearest_neighbor_distances(
+                df_use,
+                cell_type_col=ct_col,
+                source_type=source_type,
+                target_type=target_type,
+                scale_factor=sf,
+                calibrated=is_cal,
+            )
+            self._nnd_cache[key] = cached
+        return cached
+
+    def _render_nnd_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
+        df_use, ct_col = self._resolve_shell_dataframe_and_col()
+        if df_use is None or not self.result.cell_types:
+            ax = fig.add_subplot(111)
+            ax.text(
+                0.5,
+                0.5,
+                "Single-cell DataFrame unavailable for nearest-neighbor distance analysis.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        ax = fig.add_subplot(111)
+        view_mode = (
+            self.combo_nnd_view.currentText()
+            if hasattr(self, "combo_nnd_view")
+            else "Pairwise Distance Matrix"
+        )
+        if view_mode == "Pairwise Distance Matrix":
+            nnd_res = self._compute_cached_nnd(df_use, ct_col)
+            mat = nnd_res.pair_matrix
+            if mat.empty:
+                ax.text(0.5, 0.5, "No nearest-neighbor distance matrix.", ha="center", va="center")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                return [ax]
+            vals = mat.to_numpy(dtype=np.float64)
+            finite = vals[np.isfinite(vals)]
+            vmin = float(np.min(finite)) if finite.size else 0.0
+            vmax = float(np.max(finite)) if finite.size else 1.0
+            if vmax <= vmin:
+                vmax = vmin + 1e-6
+            cmap_override = getattr(config, "cmap_name", "Auto")
+            cmap_name = (
+                cmap_override
+                if cmap_override not in ("", "Auto") and cmap_override in plt.colormaps()
+                else "viridis"
+            )
+            cmap_obj = plt.get_cmap(cmap_name)
+            norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+            im = ax.imshow(np.ma.masked_invalid(vals), cmap=cmap_obj, norm=norm, aspect="equal")
+
+            row_labels = [str(r) for r in mat.index]
+            col_labels = [str(c) for c in mat.columns]
+            n_r, n_c = vals.shape
+            rot = config.tick_rotation if config.tick_rotation is not None else 45
+            ha = "right" if rot and 0 < int(rot) < 90 else "center"
+            ax.set_xticks(np.arange(n_c))
+            ax.set_xticklabels(col_labels, rotation=int(rot), ha=ha)
+            ax.set_yticks(np.arange(n_r))
+            ax.set_yticklabels(row_labels)
+
+            if n_r <= 20 and n_c <= 20:
+                for r_i in range(n_r):
+                    for c_j in range(n_c):
+                        v_cell = float(vals[r_i, c_j])
+                        if not np.isfinite(v_cell):
+                            continue
+                        txt_c = _contrast_text_color(v_cell, cmap_obj, norm)
+                        ax.text(
+                            c_j,
+                            r_i,
+                            f"{v_cell:.1f}",
+                            ha="center",
+                            va="center",
+                            fontsize=max(6.0, float(config.tick_size) - 1.5),
+                            fontfamily=config.font_family,
+                            color=txt_c,
+                        )
+            if not config.title:
+                ax.set_title(f"Mean Nearest-Neighbor Distance ({nnd_res.unit_label})")
+            if not config.xlabel:
+                ax.set_xlabel("Target Cell Type")
+            if not config.ylabel:
+                ax.set_ylabel("Source Cell Type")
+            cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            _style_colorbar(cbar, config, label=f"Mean Distance ({nnd_res.unit_label})")
+            return [ax]
+
+        src_ct = self.combo_nnd_source.currentText().strip() or self.result.cell_types[0]
+        tgt_ct = self.combo_nnd_target.currentText().strip() or self.result.cell_types[-1]
+        nnd_pair = self._compute_cached_nnd(
+            df_use, ct_col, source_type=src_ct, target_type=tgt_ct
+        )
+        d_vals = nnd_pair.cell_distances.to_numpy(dtype=np.float64)
+        d_valid = d_vals[np.isfinite(d_vals)]
+        if d_valid.size == 0:
+            ax.text(
+                0.5,
+                0.5,
+                f"No measured nearest-neighbor pairs for {src_ct} -> {tgt_ct}.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        cat_cfg = config.copy()
+        if cat_cfg.palette_name in ("RdBu_r", "coolwarm", "Viridis", "viridis"):
+            cat_cfg.palette_name = "Vibrant"
+        ct_colors = resolve_category_colors(self.result.cell_types, cat_cfg)
+        hist_col = ct_colors.get(src_ct, "#3A6A9A")
+        preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
+        n_bins = min(35, max(8, int(np.sqrt(d_valid.size))))
+        ax.hist(
+            d_valid,
+            bins=n_bins,
+            color=hist_col,
+            edgecolor=preset["text_color"],
+            linewidth=0.6,
+            alpha=0.82,
+        )
+        med_v = float(np.median(d_valid))
+        mean_v = float(np.mean(d_valid))
+        ax.axvline(
+            med_v,
+            color=preset["bracket_color"],
+            linestyle="--",
+            linewidth=1.5,
+            label=f"Median = {med_v:.2f} {nnd_pair.unit_label}",
+        )
+        ax.axvline(
+            mean_v,
+            color=ATTRACTION_EDGE_COLOR,
+            linestyle=":",
+            linewidth=1.5,
+            label=f"Mean = {mean_v:.2f} {nnd_pair.unit_label}",
+        )
+        if not config.title:
+            ax.set_title(f"Nearest-Neighbor Distance: {src_ct} -> {tgt_ct} (n={d_valid.size})")
+        if not config.xlabel:
+            ax.set_xlabel(f"Distance to Nearest {tgt_ct} ({nnd_pair.unit_label})")
+        if not config.ylabel:
+            ax.set_ylabel("Source Cell Count")
+        ax.legend(loc="upper right", frameon=True)
+        return [ax]
+
+    def _render_co_occurrence_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
+        df_use, ct_col = self._resolve_shell_dataframe_and_col()
+        if df_use is None or not self.result.cell_types:
+            ax = fig.add_subplot(111)
+            ax.text(
+                0.5,
+                0.5,
+                "Single-cell DataFrame unavailable for spatial co-occurrence analysis.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        ref_ct = (
+            self.combo_co_occ_ref.currentText().strip()
+            if hasattr(self, "combo_co_occ_ref")
+            else self.result.cell_types[0]
+        )
+        if not ref_ct or ref_ct not in self.result.cell_types:
+            ref_ct = self.result.cell_types[0]
+        n_splits = int(self.spin_co_occ_splits.value()) if hasattr(self, "spin_co_occ_splits") else 8
+        sf, is_cal = self._resolve_scale_and_calibrated()
+        fp = self._df_fingerprint(df_use, ct_col)
+        cache_key = (fp, ct_col, ref_ct, n_splits, round(sf, 6), is_cal)
+        co_df = self._co_occ_cache.get(cache_key)
+        if co_df is None:
+            co_df = compute_spatial_co_occurrence(
+                df_use,
+                reference_type=ref_ct,
+                cell_type_col=ct_col,
+                n_splits=n_splits,
+                scale_factor=sf,
+                calibrated=is_cal,
+            )
+            self._co_occ_cache[cache_key] = co_df
+
+        ax = fig.add_subplot(111)
+        if co_df.empty:
+            ax.text(
+                0.5,
+                0.5,
+                f"No spatial co-occurrence data for reference '{ref_ct}'.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
+        cat_cfg = config.copy()
+        if cat_cfg.palette_name in ("RdBu_r", "coolwarm", "Viridis", "viridis"):
+            cat_cfg.palette_name = "Vibrant"
+        targets = list(self.result.cell_types)
+        for tgt in co_df["target_type"].astype(str).unique():
+            if tgt not in targets:
+                targets.append(tgt)
+        ct_colors = resolve_category_colors(targets, cat_cfg)
+
+        ax.axhline(
+            1.0,
+            color=preset["bracket_color"],
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.75,
+            label="Baseline (1.0)",
+        )
+        unit_lbl = str(co_df["unit"].iloc[0]) if "unit" in co_df.columns else ("um" if is_cal else "px")
+        for tgt in targets:
+            sub = co_df[co_df["target_type"].astype(str) == tgt].sort_values("r_mid")
+            if sub.empty:
+                continue
+            ax.plot(
+                sub["r_mid"].to_numpy(dtype=np.float64),
+                sub["co_occurrence_ratio"].to_numpy(dtype=np.float64),
+                marker="o",
+                linewidth=1.8,
+                markersize=4.5,
+                color=ct_colors.get(tgt, "#3A6A9A"),
+                label=config.custom_labels.get(tgt, tgt),
+            )
+
+        if not config.title:
+            ax.set_title(f"Spatial Co-Occurrence Relative to {ref_ct}")
+        if not config.xlabel:
+            ax.set_xlabel(f"Radial Distance Bin Midpoint ({unit_lbl})")
+        if not config.ylabel:
+            ax.set_ylabel("Co-Occurrence Ratio P(B | A, r) / P(B)")
+        n_col = 2 if len(targets) > 10 else 1
+        ax.legend(
+            bbox_to_anchor=(1.02, 1.0),
+            loc="upper left",
+            borderaxespad=0.0,
+            frameon=True,
+            ncol=n_col,
+        )
+        return [ax]
+
     def _populate_pairwise_table(self) -> None:
         df = self.result.pairwise_df
         if df is None or df.empty:
@@ -1125,8 +1664,13 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         self.pairwise_table.setColumnCount(len(view.columns))
         self.pairwise_table.setHorizontalHeaderLabels([str(c) for c in view.columns])
 
+        cls_col_idx = (
+            int(view.columns.get_loc("interaction_class"))
+            if "interaction_class" in view.columns
+            else len(view.columns) - 1
+        )
         for r_idx, row_vals in enumerate(view.itertuples(index=False, name=None)):
-            cls_name = str(row_vals[-1])
+            cls_name = str(row_vals[cls_col_idx])
             for c_idx, val in enumerate(row_vals):
                 if isinstance(val, (float, np.floating)):
                     if not np.isfinite(val):
@@ -1169,6 +1713,7 @@ class PairwiseInteractionsWidget(QWidget):
         self.scale_calibrated: bool = False
         self.ctx: Any = ctx
         self.last_result: Optional[InteractionResult] = None
+        self.last_nnd_result: Optional[NearestNeighborDistanceResult] = None
         self.last_graph: Optional[SpatialGraphResult] = None
         self.last_highlighted_edges: Optional[np.ndarray] = None
         self.popup_dialog: Optional[PairwiseInteractionStudioDialog] = None
@@ -1211,6 +1756,14 @@ class PairwiseInteractionsWidget(QWidget):
 
         form = QFormLayout()
         form.setSpacing(6)
+
+        self.combo_interaction_method = QComboBox()
+        self.combo_interaction_method.addItems(list(INTERACTION_METHOD_CHOICES))
+        self.combo_interaction_method.setToolTip(
+            "COZI: asymmetric conditional cell-type interaction Z-score and CCR.\n"
+            "Classical: symmetric total edge-count permutation Z-score."
+        )
+        form.addRow("Method:", self.combo_interaction_method)
 
         self.combo_graph_mode = QComboBox()
         self.combo_graph_mode.addItems(list(GRAPH_MODE_SPECS.keys()))
@@ -1296,6 +1849,17 @@ class PairwiseInteractionsWidget(QWidget):
         )
         ov_form.addRow(self.lbl_shell_geometry, self.combo_shell_geometry)
 
+        self.lbl_nnd_geometry = QLabel("NND Geometry:")
+        self.combo_nnd_geometry = _GeometryComboBox()
+        self.combo_nnd_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
+        self.combo_nnd_geometry.configure_geometry_sync(
+            auto_resolver=lambda: select_best_available_geometry(
+                self.ctx, self.df, scoped_samples=self._scoped_samples
+            ),
+            on_user_select=self._set_user_selected_geometry,
+        )
+        ov_form.addRow(self.lbl_nnd_geometry, self.combo_nnd_geometry)
+
         self.lbl_voronoi_radius = QLabel("Max Voronoi Radius (px):")
         self.spin_voronoi_radius = QDoubleSpinBox()
         self.spin_voronoi_radius.setRange(1.0, 100_000.0)
@@ -1377,16 +1941,20 @@ class PairwiseInteractionsWidget(QWidget):
         kind = self.combo_overlay_kind.currentText()
         is_pairwise = kind == "Pairwise Interacting Edges (Source <-> Target)"
         is_shells = kind == "1-, 2-, and 3-Layer Neighbor Shells"
+        is_nnd = kind == OVERLAY_NND
 
         self.lbl_source_type.setText("Anchor:" if is_shells else "Source:")
-        self.lbl_source_type.setVisible(is_pairwise or is_shells)
-        self.combo_source_type.setVisible(is_pairwise or is_shells)
-        self.lbl_target_type.setVisible(is_pairwise)
-        self.combo_target_type.setVisible(is_pairwise)
+        self.lbl_source_type.setVisible(is_pairwise or is_shells or is_nnd)
+        self.combo_source_type.setVisible(is_pairwise or is_shells or is_nnd)
+        self.lbl_target_type.setVisible(is_pairwise or is_nnd)
+        self.combo_target_type.setVisible(is_pairwise or is_nnd)
         self.lbl_shell_layers.setVisible(is_shells)
         self.combo_shell_layers.setVisible(is_shells)
         self.lbl_shell_geometry.setVisible(is_shells)
         self.combo_shell_geometry.setVisible(is_shells)
+        if hasattr(self, "lbl_nnd_geometry"):
+            self.lbl_nnd_geometry.setVisible(is_nnd)
+            self.combo_nnd_geometry.setVisible(is_nnd)
 
     def set_sample_scope(
         self,
@@ -1441,6 +2009,8 @@ class PairwiseInteractionsWidget(QWidget):
         target = _BASE_TO_SHELL_GEOMETRY.get(best, SHELL_GEOMETRY_CHOICES[1])
         if hasattr(self, "combo_shell_geometry"):
             self.combo_shell_geometry.set_auto_selection_text(target)
+        if hasattr(self, "combo_nnd_geometry"):
+            self.combo_nnd_geometry.set_auto_selection_text(best)
         return target
 
     def _get_voronoi_radius_px(self) -> float:
@@ -1489,20 +2059,31 @@ class PairwiseInteractionsWidget(QWidget):
 
     def set_data(
         self,
-        df: Optional[pd.DataFrame],
+        df: Optional[Any],
         markers: Optional[Sequence[str]] = None,
         celltype_col: str = "cell_type",
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
     ) -> None:
-        """Set active single-cell DataFrame, phenotype column, scale factor, and context."""
-        self.df = df
-        if markers is not None:
-            self.markers = list(markers)
-        self.celltype_col = _resolve_cell_type_col_safe(df, celltype_col)
+        """Set active single-cell DataFrame or AnnData, phenotype column, scale factor, and context."""
         if ctx is not None:
             self.ctx = ctx
+        if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
+            state = self.ctx.state
+            df = (
+                state.current_mapped_df
+                if getattr(state, "current_mapped_df", None) is not None
+                else (
+                    getattr(state, "master_df", None)
+                    if getattr(state, "master_df", None) is not None
+                    else getattr(state, "master_adata", None)
+                )
+            )
+        self.df = _coerce_df_input(df)
+        if markers is not None:
+            self.markers = list(markers)
+        self.celltype_col = _resolve_cell_type_col_safe(self.df, celltype_col)
 
         ctx_state = getattr(ctx, "state", None) if ctx is not None else None
         if scale_factor is None:
@@ -1587,14 +2168,33 @@ class PairwiseInteractionsWidget(QWidget):
         n_perm = int(self.spin_permutations.value())
         fdr_thr = float(self.spin_fdr.value())
         mode_label = self.combo_graph_mode.currentText()
+        method_label = (
+            self.combo_interaction_method.currentText()
+            if hasattr(self, "combo_interaction_method")
+            else INTERACTION_METHOD_COZI
+        )
+        method_code = _INTERACTION_METHOD_CODES.get(
+            method_label,
+            "classical" if "classical" in method_label.lower() else "cozi",
+        )
 
         def _run() -> InteractionResult:
+            if method_code == "cozi":
+                return run_cozi_interactions(
+                    df_snap,
+                    cell_type_col=ct_col,
+                    n_permutations=n_perm,
+                    fdr_threshold=fdr_thr,
+                    group_map=None,
+                    **kwargs,
+                )
             return run_pairwise_interactions(
                 df_snap,
                 cell_type_col=ct_col,
                 n_permutations=n_perm,
                 fdr_threshold=fdr_thr,
                 group_map=None,
+                method="classical",
                 **kwargs,
             )
 
@@ -1757,7 +2357,9 @@ class PairwiseInteractionsWidget(QWidget):
 
         cbar = self.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.ax.tick_params(colors="#D0D4DE", labelsize=8)
-        cbar.set_label("Z-Score", color="#E0E0E0", fontsize=9)
+        method_tag = str(result.metadata.get("method", "classical")).strip().lower()
+        cbar_lbl = "COZI Z-Score" if method_tag == "cozi" else "Z-Score"
+        cbar.set_label(cbar_lbl, color="#E0E0E0", fontsize=9)
         for spine in ax.spines.values():
             spine.set_color("#4A5162")
 
@@ -1830,19 +2432,42 @@ class PairwiseInteractionsWidget(QWidget):
             for s in canvas_ctx.active_samples
             if normalize_sample_key(s)
         }
-        matched = [s for s in avail if s in exact or normalize_sample_key(s) in norm]
-        return matched if matched else avail
+        return [s for s in avail if s in exact or normalize_sample_key(s) in norm]
+
+    @staticmethod
+    def _filter_df_to_active_canvas(
+        df_in: pd.DataFrame,
+        canvas_ctx: Any,
+    ) -> Tuple[pd.DataFrame, Optional[str]]:
+        """Filter DataFrame strictly to active canvas samples when sample column exists."""
+        s_col = find_sample_column(df_in)
+        active = list(getattr(canvas_ctx, "active_samples", []) or [])
+        if s_col and s_col in df_in.columns:
+            if not active:
+                return df_in, s_col
+            s_vals = df_in[s_col].fillna("").astype(str)
+            exact = set(active)
+            norm = {
+                normalize_sample_key(s)
+                for s in active
+                if normalize_sample_key(s)
+            }
+            mask = s_vals.isin(exact) | s_vals.map(normalize_sample_key).isin(norm)
+            return df_in.loc[mask].copy(), s_col
+        return df_in, None
 
     def _render_voronoi_cells_overlay(
         self,
         viewer: Any,
         canvas_ctx: Any,
         *,
-        opacity: float = 0.72,
+        opacity: float = 1.0,
     ) -> List[Any]:
         if viewer is None or not hasattr(viewer, "add_shapes"):
             return []
-        s_col = find_sample_column(self.df) or COL_SAMPLE
+        work_df, s_col = self._filter_df_to_active_canvas(self.df, canvas_ctx)
+        if work_df.empty:
+            return []
         radius_px = self._get_voronoi_radius_px()
         vor_radius_arg = (
             radius_px * float(canvas_ctx.scale_val)
@@ -1850,8 +2475,8 @@ class PairwiseInteractionsWidget(QWidget):
             else radius_px
         )
         vor = compute_clipped_voronoi_cells(
-            self.df,
-            sample_col=s_col if s_col in self.df.columns else COL_SAMPLE,
+            work_df,
+            sample_col=s_col if (s_col and s_col in work_df.columns) else COL_SAMPLE,
             x_col=COL_X,
             y_col=COL_Y,
             pixel_size_um=float(canvas_ctx.scale_val),
@@ -1861,37 +2486,61 @@ class PairwiseInteractionsWidget(QWidget):
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
         )
 
-        if self.celltype_col in self.df.columns:
-            labels = self.df[self.celltype_col].fillna("Unknown").astype(str).str.strip().tolist()
+        if self.celltype_col in work_df.columns:
+            raw_labels: List[str] = []
+            for val in work_df[self.celltype_col]:
+                if pd.isna(val):
+                    raw_labels.append("")
+                else:
+                    txt = str(val).strip()
+                    raw_labels.append("" if txt.lower() in _NULL_TYPE_STRINGS else txt)
         else:
-            labels = ["Cell"] * len(self.df)
-        unique_types = sorted({lbl or "Unknown" for lbl in labels})
-        ctx_colors = resolve_ctx_celltype_colors(self.ctx, unique_types)
+            raw_labels = ["Cell"] * len(work_df)
+
+        unique_valid = sorted({lbl for lbl in raw_labels if lbl})
+        ctx_colors = resolve_ctx_celltype_colors(self.ctx, unique_valid)
         color_map = {
-            ct: ctx_colors.get(ct, DEFAULT_CELLTYPE_PALETTE[idx % len(DEFAULT_CELLTYPE_PALETTE)])
-            for idx, ct in enumerate(unique_types)
+            ct: ctx_colors.get(
+                ct,
+                CANONICAL_CELLTYPE_PALETTE[idx % len(CANONICAL_CELLTYPE_PALETTE)],
+            )
+            for idx, ct in enumerate(unique_valid)
         }
 
-        target_samples = self._matching_canvas_samples(list(vor.sample_slices.keys()), canvas_ctx)
+        if s_col and s_col in work_df.columns:
+            target_samples = self._matching_canvas_samples(
+                list(vor.sample_slices.keys()), canvas_ctx
+            )
+        elif len(canvas_ctx.active_samples) <= 1:
+            target_samples = list(vor.sample_slices.keys())
+        else:
+            target_samples = []
         multi = len(target_samples) > 1
         created: List[Any] = []
         for s_name in target_samples:
+            reg_sample = (
+                s_name
+                if (s_col and s_col in work_df.columns)
+                else (canvas_ctx.active_samples[0] if len(canvas_ctx.active_samples) == 1 else None)
+            )
             idx_arr = vor.sample_slices.get(s_name, np.empty(0, dtype=np.int64))
             polys: List[np.ndarray] = []
             cell_hexes: List[str] = []
+            cell_hex_labels: List[str] = []
             for idx in idx_arr:
                 poly = vor.polygons_yx[int(idx)]
                 if poly is None or len(poly) < 3:
                     continue
-                ct = labels[int(idx)] or "Unknown"
+                ct = raw_labels[int(idx)]
                 polys.append(poly)
-                cell_hexes.append(color_map.get(ct, "#888888"))
+                cell_hex_labels.append(ct)
+                cell_hexes.append(color_map.get(ct, "#CCCCCC") if ct else "#CCCCCC")
             if not polys:
                 continue
 
-            rgba = hex_colors_to_rgba(cell_hexes, alpha=0.65)
+            rgba = hex_colors_to_rgba(cell_hexes, alpha=0.5)
             layer_name = f"Voronoi Cells - {s_name}" if multi else "Voronoi Cells"
-            trans = canvas_ctx.translation_for(s_name)
+            trans = canvas_ctx.translation_for(reg_sample or s_name)
             lyr = viewer.add_shapes(
                 polys,
                 shape_type="polygon",
@@ -1906,11 +2555,16 @@ class PairwiseInteractionsWidget(QWidget):
             register_spatial_overlay_layer(
                 self.ctx,
                 lyr,
-                sample_name=s_name,
+                sample_name=reg_sample,
                 tab_key="interactions",
                 base_name="Voronoi Cells",
                 legend_color="#44AA44",
                 layer_type="shapes",
+                extra_metadata={
+                    "cell_phenotypes": cell_hex_labels,
+                    "phenotype_alpha": 0.5,
+                    "geometry": GEOMETRY_VORONOI,
+                },
             )
             created.append(lyr)
         return created
@@ -1928,17 +2582,18 @@ class PairwiseInteractionsWidget(QWidget):
         max_edge_val = float(self.spin_max_edge.value())
         max_len_px: Optional[float] = None
         if max_edge_val > 0.0:
-            eff = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
+            eff = float(canvas_ctx.scale_val)
             max_len_px = max_edge_val / eff if eff > 0.0 else max_edge_val
 
-        target_samples = self._matching_canvas_samples(
-            list(delaunay_graph.sample_slices.keys()), canvas_ctx
-        )
-        if not target_samples:
+        if not delaunay_graph.sample_slices:
+            if len(canvas_ctx.active_samples) > 1:
+                return np.empty((0, 2, 2), dtype=np.float64)
             segs = extract_graph_edge_segments_yx(delaunay_graph, max_length_px=max_len_px)
             if len(segs) > 20000:
                 segs = segs[np.linspace(0, len(segs) - 1, 20000, dtype=int)]
             if len(segs) > 0 and viewer is not None and hasattr(viewer, "add_shapes"):
+                single_s = canvas_ctx.active_samples[0] if len(canvas_ctx.active_samples) == 1 else None
+                trans = canvas_ctx.translation_for(single_s) if single_s else (0.0, 0.0)
                 lyr = viewer.add_shapes(
                     segs,
                     shape_type="line",
@@ -1947,17 +2602,24 @@ class PairwiseInteractionsWidget(QWidget):
                     opacity=opacity,
                     name="Delaunay Triangulation",
                     scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                    translate=trans,
                 )
                 register_spatial_overlay_layer(
                     self.ctx,
                     lyr,
-                    sample_name=None,
+                    sample_name=single_s,
                     tab_key="interactions",
                     base_name="Delaunay Triangulation",
                     legend_color=edge_color,
                     layer_type="shapes",
                 )
             return segs
+
+        target_samples = self._matching_canvas_samples(
+            list(delaunay_graph.sample_slices.keys()), canvas_ctx
+        )
+        if not target_samples:
+            return np.empty((0, 2, 2), dtype=np.float64)
 
         multi = len(target_samples) > 1
         all_chunks: List[np.ndarray] = []
@@ -2031,11 +2693,18 @@ class PairwiseInteractionsWidget(QWidget):
         if coords_yx is None:
             return np.empty((0, 2, 2), dtype=np.float64)
 
-        target_samples = self._matching_canvas_samples(
-            list(g_res.sample_slices.keys()), canvas_ctx
-        )
-        if not target_samples:
+        if g_res.sample_slices:
+            target_samples = self._matching_canvas_samples(
+                list(g_res.sample_slices.keys()), canvas_ctx
+            )
+            if not target_samples:
+                return np.empty((0, 2, 2), dtype=np.float64)
+        elif len(canvas_ctx.active_samples) == 1:
+            target_samples = [canvas_ctx.active_samples[0]]
+        elif not canvas_ctx.active_samples:
             target_samples = [COL_SAMPLE]
+        else:
+            return np.empty((0, 2, 2), dtype=np.float64)
 
         n_target = len(target_samples)
         multi = n_target > 1
@@ -2268,6 +2937,290 @@ class PairwiseInteractionsWidget(QWidget):
             return np.empty((0, 2, 2), dtype=np.float64)
         return np.vstack(all_hop_segs)
 
+    def _render_nnd_overlay(
+        self,
+        viewer: Any,
+        canvas_ctx: Any,
+    ) -> Tuple[Optional[NearestNeighborDistanceResult], int]:
+        """Compute and render per-cell nearest-neighbor distances (Source -> Target)."""
+        src_type = self.combo_source_type.currentText().strip()
+        tgt_type = self.combo_target_type.currentText().strip()
+        if not src_type or not tgt_type or self.df is None or self.df.empty:
+            return None, 0
+        if self.celltype_col not in self.df.columns:
+            return None, 0
+
+        work_df, s_col = self._filter_df_to_active_canvas(self.df, canvas_ctx)
+        if work_df.empty:
+            self.last_nnd_result = None
+            return None, 0
+
+        has_slices = bool(s_col and s_col in work_df.columns)
+        nnd_res = compute_nearest_neighbor_distances(
+            work_df,
+            cell_type_col=self.celltype_col,
+            sample_col=s_col if has_slices else None,
+            source_type=src_type,
+            target_type=tgt_type,
+            scale_factor=float(canvas_ctx.scale_val),
+            calibrated=bool(canvas_ctx.calibrated),
+        )
+        self.last_nnd_result = nnd_res
+
+        dists_all = pd.to_numeric(nnd_res.cell_distances, errors="coerce").to_numpy(dtype=np.float64)
+        finite_global = dists_all[np.isfinite(dists_all)]
+        if finite_global.size == 0 or viewer is None:
+            return nnd_res, 0
+
+        vmin = float(np.min(finite_global))
+        vmax = float(np.max(finite_global))
+        if not np.isfinite(vmax) or vmax <= vmin + 1e-12:
+            vmax = vmin + 1.0
+
+        raw_geom = (
+            self.combo_nnd_geometry.currentText()
+            if hasattr(self, "combo_nnd_geometry")
+            else "Auto"
+        )
+        geom = normalize_render_geometry(
+            raw_geom,
+            ctx=self.ctx,
+            df=work_df,
+            scoped_samples=self._scoped_samples,
+        )
+
+        sample_slices: Dict[str, np.ndarray] = {}
+        if has_slices and s_col is not None:
+            s_vals = work_df[s_col].fillna("Sample").astype(str).to_numpy()
+            seen_samples: set[str] = set()
+            for sv in s_vals:
+                if sv not in seen_samples:
+                    seen_samples.add(sv)
+                    sample_slices[sv] = np.flatnonzero(s_vals == sv)
+            target_samples = self._matching_canvas_samples(
+                list(sample_slices.keys()), canvas_ctx
+            )
+            if not target_samples:
+                return nnd_res, 0
+        else:
+            if len(canvas_ctx.active_samples) > 1:
+                return nnd_res, 0
+            fallback_name = canvas_ctx.active_samples[0] if canvas_ctx.active_samples else "Sample"
+            sample_slices[fallback_name] = np.arange(len(work_df), dtype=np.int64)
+            target_samples = [fallback_name]
+
+        multi = len(target_samples) > 1
+        display_unit = "\u00b5m" if canvas_ctx.calibrated else "px"
+        base_name = f"NND: {src_type} -> {tgt_type}"
+        colorbar_lbl = f"NN Distance ({src_type} -> {tgt_type}) [{display_unit}]"
+
+        vor = None
+        if geom == GEOMETRY_VORONOI:
+            radius_px = self._get_voronoi_radius_px()
+            vor_radius_arg = (
+                radius_px * float(canvas_ctx.scale_val) if canvas_ctx.calibrated else radius_px
+            )
+            vor = compute_clipped_voronoi_cells(
+                work_df,
+                sample_col=s_col if has_slices else COL_SAMPLE,
+                x_col=COL_X,
+                y_col=COL_Y,
+                pixel_size_um=float(canvas_ctx.scale_val),
+                calibrated=bool(canvas_ctx.calibrated),
+                max_cell_radius_um=vor_radius_arg,
+                clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+                image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            )
+
+        def _ensure_voronoi() -> Any:
+            nonlocal vor
+            if vor is None:
+                radius_px = self._get_voronoi_radius_px()
+                vor_radius_arg = (
+                    radius_px * float(canvas_ctx.scale_val) if canvas_ctx.calibrated else radius_px
+                )
+                vor = compute_clipped_voronoi_cells(
+                    work_df,
+                    sample_col=s_col if has_slices else COL_SAMPLE,
+                    x_col=COL_X,
+                    y_col=COL_Y,
+                    pixel_size_um=float(canvas_ctx.scale_val),
+                    calibrated=bool(canvas_ctx.calibrated),
+                    max_cell_radius_um=vor_radius_arg,
+                    clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
+                    image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                )
+            return vor
+
+        rendered = 0
+        for s_name in target_samples:
+            idx_arr = sample_slices.get(s_name, np.empty(0, dtype=np.int64))
+            if idx_arr.size == 0:
+                continue
+            sub_df = work_df.iloc[idx_arr]
+            sub_vals = dists_all[idx_arr]
+            if not np.any(np.isfinite(sub_vals)):
+                continue
+
+            reg_sample = (
+                s_name
+                if (has_slices or len(canvas_ctx.active_samples) == 1)
+                else None
+            )
+            trans = canvas_ctx.translation_for(reg_sample or s_name)
+            layer_name = f"{base_name} - {s_name}" if multi else base_name
+            sample_rendered = False
+
+            def _make_meta(
+                used_geom: str,
+                scalar_vals: Optional[Sequence[float]] = None,
+            ) -> Dict[str, Any]:
+                meta_d: Dict[str, Any] = {
+                    "metric": "nearest_neighbor_distance",
+                    "source_type": src_type,
+                    "target_type": tgt_type,
+                    "unit_label": display_unit,
+                    "calibrated": bool(canvas_ctx.calibrated),
+                    "scale_factor": float(canvas_ctx.scale_val),
+                    "vmin": float(vmin),
+                    "vmax": float(vmax),
+                    "cmap": "viridis",
+                    "cmap_name": "viridis",
+                    "colorbar_label": colorbar_lbl,
+                    "geometry": used_geom,
+                }
+                if scalar_vals is not None:
+                    meta_d["scalar_values"] = [float(v) for v in scalar_vals]
+                return meta_d
+
+            if geom == GEOMETRY_MASK and hasattr(viewer, "add_image"):
+                mask_2d = resolve_sample_nuclear_mask(
+                    self.ctx,
+                    reg_sample,
+                    total_candidates=max(1, len(target_samples)),
+                )
+                if mask_2d is not None:
+                    obj_ids = resolve_cell_mask_ids(mask_2d, sub_df)
+                    valid_cells = (obj_ids > 0) & np.isfinite(sub_vals)
+                    if np.any(valid_cells):
+                        mask_vals = np.full(len(sub_df), np.nan, dtype=np.float64)
+                        mask_vals[valid_cells] = sub_vals[valid_cells]
+                        lyr = render_scalar_values_on_mask(
+                            viewer,
+                            mask_2d,
+                            obj_ids,
+                            mask_vals,
+                            name=layer_name,
+                            cmap_name="viridis",
+                            vmin=vmin,
+                            vmax=vmax,
+                            opacity=0.82,
+                            scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                            translate=trans,
+                        )
+                        if lyr is not None:
+                            register_spatial_overlay_layer(
+                                self.ctx,
+                                lyr,
+                                sample_name=reg_sample,
+                                tab_key="interactions",
+                                base_name=base_name,
+                                legend_color="#35B779",
+                                layer_type="image",
+                                extra_metadata=_make_meta(GEOMETRY_MASK),
+                            )
+                            rendered += 1
+                            sample_rendered = True
+
+            if (
+                not sample_rendered
+                and geom in (GEOMETRY_VORONOI, GEOMETRY_MASK)
+                and hasattr(viewer, "add_shapes")
+            ):
+                vor_obj = _ensure_voronoi()
+                vor_idx = vor_obj.sample_slices.get(s_name, idx_arr)
+                polys: List[np.ndarray] = []
+                poly_vals: List[float] = []
+                for idx in vor_idx:
+                    poly = vor_obj.polygons_yx[int(idx)]
+                    val = float(dists_all[int(idx)])
+                    if poly is None or len(poly) < 3 or not np.isfinite(val):
+                        continue
+                    polys.append(poly)
+                    poly_vals.append(val)
+                if polys:
+                    rgba = map_values_to_rgba(
+                        np.asarray(poly_vals, dtype=np.float64),
+                        cmap_name="viridis",
+                        vmin=vmin,
+                        vmax=vmax,
+                        alpha=0.72,
+                    )
+                    lyr = viewer.add_shapes(
+                        polys,
+                        shape_type="polygon",
+                        face_color=rgba,
+                        edge_color="#1F232B",
+                        edge_width=0.5,
+                        opacity=0.85,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=reg_sample,
+                        tab_key="interactions",
+                        base_name=base_name,
+                        legend_color="#35B779",
+                        layer_type="shapes",
+                        extra_metadata=_make_meta(GEOMETRY_VORONOI, poly_vals),
+                    )
+                    rendered += 1
+                    sample_rendered = True
+
+            if (
+                not sample_rendered
+                and hasattr(viewer, "add_points")
+                and {COL_X, COL_Y}.issubset(sub_df.columns)
+            ):
+                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+                pt_ok = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(sub_vals)
+                if np.any(pt_ok):
+                    pts_yx = np.column_stack([ys[pt_ok], xs[pt_ok]])
+                    pt_vals = sub_vals[pt_ok]
+                    rgba = map_values_to_rgba(
+                        pt_vals,
+                        cmap_name="viridis",
+                        vmin=vmin,
+                        vmax=vmax,
+                        alpha=0.90,
+                    )
+                    lyr = viewer.add_points(
+                        pts_yx,
+                        face_color=rgba,
+                        size=8.0,
+                        opacity=0.92,
+                        name=layer_name,
+                        scale=(canvas_ctx.scale_val, canvas_ctx.scale_val),
+                        translate=trans,
+                    )
+                    register_spatial_overlay_layer(
+                        self.ctx,
+                        lyr,
+                        sample_name=reg_sample,
+                        tab_key="interactions",
+                        base_name=base_name,
+                        legend_color="#35B779",
+                        layer_type="points",
+                        extra_metadata=_make_meta(GEOMETRY_CENTROID, pt_vals),
+                    )
+                    rendered += 1
+
+        return nnd_res, rendered
+
     def highlight_edges_on_canvas(self) -> np.ndarray:
         """Render the selected spatial interaction overlay onto the Napari viewer."""
         if self.df is None or self.df.empty:
@@ -2318,7 +3271,7 @@ class PairwiseInteractionsWidget(QWidget):
             return empty
 
         if kind == "Voronoi + Delaunay Dual Overlay":
-            self._render_voronoi_cells_overlay(viewer, canvas_ctx, opacity=0.62)
+            self._render_voronoi_cells_overlay(viewer, canvas_ctx, opacity=1.0)
             segs = self._render_delaunay_mesh_overlay(
                 viewer, canvas_ctx, edge_color="#E8EDF5", edge_width=0.9, opacity=0.80
             )
@@ -2333,6 +3286,27 @@ class PairwiseInteractionsWidget(QWidget):
             )
             _refresh_outer_contours_if_present(self.ctx)
             return segs
+
+        if kind == OVERLAY_NND:
+            nnd_res, n_layers = self._render_nnd_overlay(viewer, canvas_ctx)
+            empty = np.empty((0, 2, 2), dtype=np.float64)
+            self.last_highlighted_edges = empty
+            src_type = self.combo_source_type.currentText().strip()
+            tgt_type = self.combo_target_type.currentText().strip()
+            unit_lbl = "\u00b5m" if canvas_ctx.calibrated else "px"
+            mean_d = np.nan
+            if nnd_res is not None and not nnd_res.summary_df.empty:
+                mean_d = float(nnd_res.summary_df["mean_distance"].iloc[0])
+            msg = (
+                f"Rendered Nearest-Neighbor Distance ({src_type} -> {tgt_type}): "
+                f"mean {mean_d:.2f} {unit_lbl} across {n_layers} sample(s)."
+                if np.isfinite(mean_d)
+                else f"No measured Nearest-Neighbor Distances for {src_type} -> {tgt_type}."
+            )
+            self.lbl_status.setText(msg)
+            iris_log("IRIS-Analyzer", "Interactions", msg, flush=True)
+            _refresh_outer_contours_if_present(self.ctx)
+            return empty
 
         if kind == "1-, 2-, and 3-Layer Neighbor Shells":
             if not self._user_selected_geometry:
@@ -2364,44 +3338,57 @@ class PairwiseInteractionsWidget(QWidget):
         src_mask = (ct_series == src_type).to_numpy()
         tgt_mask = (ct_series == tgt_type).to_numpy()
 
-        n_samples = len(graph_res.sample_slices) or 1
-        max_per_sample = max(25, 5000 // max(1, n_samples))
+        matched_samples = (
+            self._matching_canvas_samples(list(graph_res.sample_slices.keys()), canvas_ctx)
+            if graph_res.sample_slices
+            else list(canvas_ctx.active_samples)
+        )
+        n_samples = max(
+            1,
+            len(matched_samples) if matched_samples else (len(graph_res.sample_slices) or 1),
+        )
+        max_per_sample = max(25, 5000 // n_samples)
 
-        segments, render_segs, has_translation = self._extract_capped_segments(
+        per_sample_segs = self._extract_capped_segments_by_sample(
             graph_res,
             src_mask,
             tgt_mask,
             max_per_sample=max_per_sample,
             canvas_ctx=canvas_ctx,
         )
+        segments = (
+            np.vstack(list(per_sample_segs.values()))
+            if per_sample_segs
+            else np.empty((0, 2, 2), dtype=np.float64)
+        )
         self.last_highlighted_edges = segments
         self.edgesHighlighted.emit(segments)
 
         edge_color, cls_name = self._resolve_pair_edge_style(src_type, tgt_type)
         if viewer is not None and hasattr(viewer, "layers") and hasattr(viewer, "add_shapes"):
-            if len(render_segs) > 0:
-                layer_name = f"Interaction Edges: {src_type} <-> {tgt_type}"
-                eff_scale = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
-                scale_tuple = (1.0, 1.0) if has_translation else (eff_scale, eff_scale)
+            base_name = f"Interaction Edges: {src_type} <-> {tgt_type}"
+            eff_scale = float(canvas_ctx.scale_val)
+            multi = len(per_sample_segs) > 1
+            for s_name, sub_segs in per_sample_segs.items():
+                if len(sub_segs) == 0:
+                    continue
+                layer_name = f"{base_name} - {s_name}" if (multi and s_name) else base_name
+                tr = canvas_ctx.translation_for(s_name) if s_name else (0.0, 0.0)
                 lyr = viewer.add_shapes(
-                    render_segs,
+                    sub_segs,
                     shape_type="line",
                     edge_color=edge_color,
                     edge_width=1.5,
                     name=layer_name,
-                    scale=scale_tuple,
-                )
-                single_sample = (
-                    canvas_ctx.active_samples[0]
-                    if len(canvas_ctx.active_samples) == 1
-                    else None
+                    scale=(eff_scale, eff_scale),
+                    translate=tr,
                 )
                 register_spatial_overlay_layer(
                     self.ctx,
                     lyr,
-                    sample_name=single_sample,
+                    sample_name=s_name,
                     tab_key="interactions",
-                    base_name=layer_name,
+                    base_name=base_name,
                     legend_color=edge_color,
                     layer_type="shapes",
                     extra_metadata={
@@ -2411,6 +3398,7 @@ class PairwiseInteractionsWidget(QWidget):
                     },
                 )
 
+        n_rendered_samples = max(1, len(per_sample_segs)) if per_sample_segs else n_samples
         self.lbl_status.setText(
             f"Highlighted {len(segments)} edges ({src_type} <-> {tgt_type}, {cls_name})."
         )
@@ -2418,11 +3406,80 @@ class PairwiseInteractionsWidget(QWidget):
             "IRIS-Analyzer",
             "Interactions",
             f"Highlighted {len(segments)} canvas edge(s) for {src_type} <-> {tgt_type} "
-            f"({cls_name}) across {n_samples} sample(s).",
+            f"({cls_name}) across {n_rendered_samples} sample(s).",
             flush=True,
         )
         _refresh_outer_contours_if_present(self.ctx)
         return segments
+
+    def _extract_capped_segments_by_sample(
+        self,
+        graph_res: SpatialGraphResult,
+        src_mask: np.ndarray,
+        tgt_mask: np.ndarray,
+        *,
+        max_per_sample: int,
+        canvas_ctx: Optional[Any] = None,
+    ) -> Dict[Optional[str], np.ndarray]:
+        """Extract capped per-sample local pixel-space edge segments filtered to canvas."""
+        active = list(getattr(canvas_ctx, "active_samples", []) or []) if canvas_ctx is not None else []
+        if not graph_res.sample_slices:
+            if canvas_ctx is not None and len(active) > 1:
+                return {}
+            segs = extract_pair_edges_yx(
+                self.df,
+                graph_res.adjacency,
+                src_mask,
+                tgt_mask,
+                max_edges=min(int(max_per_sample), 5000),
+            )
+            if len(segs) == 0:
+                return {}
+            single_s: Optional[str] = active[0] if len(active) == 1 else None
+            return {single_s: segs}
+
+        target_samples = (
+            self._matching_canvas_samples(list(graph_res.sample_slices.keys()), canvas_ctx)
+            if canvas_ctx is not None
+            else list(graph_res.sample_slices.keys())
+        )
+        if not target_samples:
+            return {}
+
+        adj = graph_res.adjacency
+        per_sample: Dict[Optional[str], np.ndarray] = {}
+        for s_name in target_samples:
+            s_idx = graph_res.sample_slices.get(s_name)
+            if s_idx is None or len(s_idx) == 0:
+                continue
+            sub_df = self.df.iloc[s_idx]
+            sub_adj = adj[s_idx][:, s_idx]
+            sub_segs = extract_pair_edges_yx(
+                sub_df,
+                sub_adj,
+                src_mask[s_idx],
+                tgt_mask[s_idx],
+                max_edges=max_per_sample,
+            )
+            if len(sub_segs) > 0:
+                per_sample[s_name] = sub_segs
+
+        total = sum(len(arr) for arr in per_sample.values())
+        if total > 5000:
+            ratio = 5000.0 / float(total)
+            remaining_budget = 5000
+            keys = list(per_sample.keys())
+            for i_k, k in enumerate(keys):
+                arr = per_sample[k]
+                if i_k == len(keys) - 1:
+                    cap = min(len(arr), remaining_budget)
+                else:
+                    cap = max(1, min(len(arr), int(np.floor(len(arr) * ratio))))
+                if len(arr) > cap > 0:
+                    keep = np.linspace(0, len(arr) - 1, cap, dtype=int)
+                    per_sample[k] = arr[keep]
+                remaining_budget = max(0, remaining_budget - len(per_sample[k]))
+        return {k: v for k, v in per_sample.items() if len(v) > 0}
 
     def _extract_capped_segments(
         self,
@@ -2434,8 +3491,19 @@ class PairwiseInteractionsWidget(QWidget):
         canvas_ctx: Optional[Any] = None,
     ) -> Tuple[np.ndarray, np.ndarray, bool]:
         """Extract globally capped per-sample local and translated world edge segments."""
+        per_sample = self._extract_capped_segments_by_sample(
+            graph_res,
+            src_mask,
+            tgt_mask,
+            max_per_sample=max_per_sample,
+            canvas_ctx=canvas_ctx,
+        )
+        if not per_sample:
+            empty = np.empty((0, 2, 2), dtype=np.float64)
+            return empty, empty, False
+
         if canvas_ctx is not None:
-            eff_scale = float(canvas_ctx.scale_val) if canvas_ctx.calibrated else 1.0
+            eff_scale = float(canvas_ctx.scale_val)
         else:
             eff_scale = float(self.scale_factor) if self.scale_calibrated else 1.0
         translations: Dict[str, Tuple[float, float]] = {}
@@ -2457,54 +3525,24 @@ class PairwiseInteractionsWidget(QWidget):
                             if norm and norm not in translations:
                                 translations[norm] = (ty, tx)
 
-        if not graph_res.sample_slices:
-            segs = extract_pair_edges_yx(
-                self.df,
-                graph_res.adjacency,
-                src_mask,
-                tgt_mask,
-                max_edges=max_per_sample,
-            )
-            return segs, segs, False
-
-        adj = graph_res.adjacency
+        has_translation = bool(translations)
         local_chunks: List[np.ndarray] = []
         world_chunks: List[np.ndarray] = []
-        has_translation = bool(translations)
-
-        for s_name, s_idx in graph_res.sample_slices.items():
-            sub_df = self.df.iloc[s_idx]
-            sub_adj = adj[s_idx][:, s_idx]
-            sub_segs = extract_pair_edges_yx(
-                sub_df,
-                sub_adj,
-                src_mask[s_idx],
-                tgt_mask[s_idx],
-                max_edges=max_per_sample,
-            )
-            if len(sub_segs) == 0:
-                continue
+        for s_name, sub_segs in per_sample.items():
             local_chunks.append(sub_segs)
             if has_translation:
+                s_key = str(s_name or "")
                 ty, tx = translations.get(
-                    s_name,
-                    translations.get(normalize_sample_key(s_name), (0.0, 0.0)),
+                    s_key,
+                    translations.get(normalize_sample_key(s_key), (0.0, 0.0)),
                 )
                 scaled = sub_segs * eff_scale
                 scaled[:, :, 0] += ty
                 scaled[:, :, 1] += tx
                 world_chunks.append(scaled)
 
-        if not local_chunks:
-            empty = np.empty((0, 2, 2), dtype=np.float64)
-            return empty, empty, False
-
         local_segs = np.vstack(local_chunks)
         world_segs = np.vstack(world_chunks) if has_translation else local_segs
-        if len(local_segs) > 5000:
-            keep = np.linspace(0, len(local_segs) - 1, 5000, dtype=int)
-            local_segs = local_segs[keep]
-            world_segs = world_segs[keep] if has_translation else local_segs
         return local_segs, world_segs, has_translation
 
     def _on_canvas_double_click(self, _event: Any) -> None:
@@ -2559,7 +3597,11 @@ __all__ = [
     "ATTRACTION_EDGE_COLOR",
     "AVOIDANCE_EDGE_COLOR",
     "GRAPH_MODE_SPECS",
+    "INTERACTION_METHOD_CHOICES",
+    "INTERACTION_METHOD_CLASSICAL",
+    "INTERACTION_METHOD_COZI",
     "OVERLAY_KIND_CHOICES",
+    "OVERLAY_NND",
     "SHELL_GEOMETRY_CHOICES",
     "SHELL_LAYER_DEPTH_CHOICES",
     "SHELL_LAYER_SPECS",

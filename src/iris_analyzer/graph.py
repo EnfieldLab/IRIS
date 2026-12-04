@@ -9,9 +9,9 @@
 """
 from __future__ import annotations
 
-import re
+import os
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -22,6 +22,8 @@ from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 
 from iris_common.schema import (
+    CELL_TYPE_ALIASES,
+    COL_CELL_TYPE,
     COL_SAMPLE,
     COL_X,
     COL_Y,
@@ -29,6 +31,7 @@ from iris_common.schema import (
     Y_COORD_ALIASES,
     ensure_canonical_dataframe,
     find_sample_column,
+    normalize_sample_id,
 )
 
 VALID_GRAPH_MODES: Tuple[str, ...] = ("delaunay", "knn", "knn_radius", "radius")
@@ -60,6 +63,241 @@ _MODE_ALIASES: Dict[str, Tuple[str, Optional[int]]] = {
 }
 
 
+def _is_anndata_obj(obj: Any) -> bool:
+    """Return True if *obj* is an ``anndata.AnnData`` without importing Qt or torch."""
+    if obj is None or isinstance(obj, pd.DataFrame):
+        return False
+    try:
+        from iris_common.anndata_io import is_anndata
+
+        return bool(is_anndata(obj))
+    except ImportError:
+        pass
+    cls = type(obj)
+    if cls.__name__ == "AnnData" and "anndata" in cls.__module__:
+        return True
+    return (
+        hasattr(obj, "obs")
+        and hasattr(obj, "var")
+        and hasattr(obj, "obsm")
+        and hasattr(obj, "X")
+        and hasattr(obj, "n_obs")
+    )
+
+
+def _coerce_analyzer_df(
+    data: Any,
+    *,
+    require_coordinates: bool = False,
+    default_sample: Optional[str] = None,
+) -> pd.DataFrame:
+    """Convert a DataFrame or AnnData input into a DataFrame without densifying sparse ``X``."""
+    if data is None:
+        return pd.DataFrame()
+    if isinstance(data, pd.DataFrame):
+        return data
+    if not _is_anndata_obj(data):
+        raise TypeError(
+            f"Expected pandas.DataFrame or anndata.AnnData, got {type(data).__name__}."
+        )
+
+    obs_index = data.obs.index
+    df: Optional[pd.DataFrame] = None
+    try:
+        from iris_common.anndata_io import anndata_to_dataframe
+
+        df = anndata_to_dataframe(data, include_markers=False)
+    except ImportError:
+        df = None
+
+    if df is None:
+        df = data.obs.copy()
+        if COL_X not in df.columns or COL_Y not in df.columns:
+            spatial_key = (
+                "spatial"
+                if "spatial" in data.obsm
+                else ("X_spatial" if "X_spatial" in data.obsm else None)
+            )
+            if spatial_key is not None:
+                coords = np.asarray(data.obsm[spatial_key], dtype=np.float64)
+                if coords.ndim == 2 and coords.shape[1] >= 2 and len(coords) == len(df):
+                    if COL_X not in df.columns:
+                        df[COL_X] = coords[:, 0]
+                    if COL_Y not in df.columns:
+                        df[COL_Y] = coords[:, 1]
+
+        if COL_CELL_TYPE not in df.columns:
+            lower_map = {str(c).strip().lower(): str(c) for c in df.columns}
+            has_std_alias = any(
+                (a in df.columns or a.lower() in lower_map) for a in CELL_TYPE_ALIASES
+            )
+            if not has_std_alias:
+                for fallback_ct in ("leiden", "louvain", "cluster", "clusters"):
+                    cand = lower_map.get(fallback_ct)
+                    if cand is not None and not pd.api.types.is_float_dtype(df[cand]):
+                        df[COL_CELL_TYPE] = df[cand].astype(str)
+                        break
+
+    canon = ensure_canonical_dataframe(
+        df,
+        inplace=False,
+        default_sample=default_sample,
+        require_coordinates=require_coordinates,
+    )
+    if len(canon) == len(obs_index) and not canon.index.equals(obs_index):
+        canon.index = obs_index
+    return canon
+
+
+def _sanitize_df_for_h5ad_safe(df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Normalize DataFrame columns so AnnData ``write_h5ad`` succeeds cleanly."""
+    if df is None:
+        return pd.DataFrame()
+    clean = df.copy()
+    clean.columns = pd.Index([str(c) for c in clean.columns], name=None)
+    clean.index = pd.Index(clean.index.astype(str), name=None)
+    for col in clean.columns:
+        s = clean[col]
+        if isinstance(s.dtype, pd.BooleanDtype) or pd.api.types.is_bool_dtype(s.dtype):
+            clean[col] = s.fillna(False).astype(bool)
+        elif isinstance(s.dtype, pd.CategoricalDtype):
+            if "" not in s.cat.categories:
+                s = s.cat.add_categories([""])
+            clean[col] = s.fillna("").astype(str)
+        elif pd.api.types.is_integer_dtype(s.dtype):
+            if s.isna().any():
+                if str(col) in ("Cellular_Neighborhood_ID", "CN_ID"):
+                    clean[col] = s.fillna(-1).astype(np.int64)
+                else:
+                    clean[col] = pd.to_numeric(s, errors="coerce").astype(np.float64)
+            else:
+                clean[col] = s.astype(np.int64)
+        elif pd.api.types.is_float_dtype(s.dtype):
+            clean[col] = s.astype(np.float64)
+        else:
+            clean[col] = s.where(s.notna(), "").astype(str)
+    return clean
+
+
+def _sanitize_uns_value(val: Any) -> Any:
+    """Convert arbitrary Python/pandas/NumPy objects into h5ad-serializable ``uns`` entries."""
+    from pathlib import Path
+
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, pd.DataFrame):
+        return _sanitize_df_for_h5ad_safe(val)
+    if isinstance(val, pd.Series):
+        arr = val.to_numpy()
+        if arr.dtype == object:
+            return np.asarray(["" if pd.isna(x) else str(x) for x in arr], dtype=str)
+        return arr
+    if isinstance(val, dict):
+        out_dict: Dict[str, Any] = {}
+        for k, v in val.items():
+            if v is None:
+                continue
+            cleaned = _sanitize_uns_value(v)
+            if cleaned is not None:
+                out_dict[str(k)] = cleaned
+        return out_dict
+    if isinstance(val, (list, tuple)):
+        items = [_sanitize_uns_value(v) for v in val if v is not None]
+        if not items:
+            return np.empty(0, dtype=np.float64)
+        if all(isinstance(x, str) for x in items):
+            return items
+        if all(isinstance(x, (bool, np.bool_)) for x in items):
+            return np.asarray(items, dtype=bool)
+        if all(isinstance(x, (int, float, np.integer, np.floating)) for x in items):
+            return np.asarray(items, dtype=np.float64)
+        return [str(x) for x in items]
+    if isinstance(val, np.ndarray):
+        if val.dtype == object:
+            return np.asarray(["" if x is None else str(x) for x in val.ravel()], dtype=str).reshape(
+                val.shape
+            )
+        return val
+    if isinstance(val, np.bool_):
+        return bool(val)
+    if isinstance(val, np.integer):
+        return int(val)
+    if isinstance(val, np.floating):
+        return float(val)
+    return val
+
+
+def _assign_obs_column_safe(adata: Any, col_name: str, values: Any) -> None:
+    """Assign *values* into ``adata.obs[col_name]`` in an h5ad-safe dtype."""
+    series = pd.Series(values, index=adata.obs.index)
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        if "" not in series.cat.categories:
+            series = series.cat.add_categories([""])
+        adata.obs[col_name] = series.fillna("").astype(str)
+    elif pd.api.types.is_bool_dtype(series.dtype) or isinstance(series.dtype, pd.BooleanDtype):
+        adata.obs[col_name] = series.fillna(False).astype(bool)
+    elif pd.api.types.is_integer_dtype(series.dtype):
+        adata.obs[col_name] = (
+            series.fillna(-1).astype(np.int64) if series.isna().any() else series.astype(np.int64)
+        )
+    elif pd.api.types.is_float_dtype(series.dtype):
+        adata.obs[col_name] = series.astype(np.float64)
+    else:
+        adata.obs[col_name] = series.where(series.notna(), "").astype(str)
+
+
+def _sync_or_build_anndata(
+    df: pd.DataFrame,
+    adata_template: Optional[Any] = None,
+) -> Any:
+    """Sync *df* into a copy of *adata_template* (preserving sparse X) or build a new AnnData."""
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    if adata_template is not None and _is_anndata_obj(adata_template):
+        try:
+            from iris_common.anndata_io import sync_dataframe_to_anndata
+
+            return sync_dataframe_to_anndata(adata_template.copy(), df)
+        except ImportError:
+            pass
+        out = adata_template.copy()
+        if len(df) == out.n_obs:
+            clean = _sanitize_df_for_h5ad_safe(df)
+            for col in clean.columns:
+                out.obs[col] = clean[col].to_numpy()
+            if COL_X in df.columns and COL_Y in df.columns:
+                xy = np.column_stack(
+                    [
+                        pd.to_numeric(df[COL_X], errors="coerce").to_numpy(dtype=np.float64),
+                        pd.to_numeric(df[COL_Y], errors="coerce").to_numpy(dtype=np.float64),
+                    ]
+                )
+                out.obsm["spatial"] = xy
+        return out
+
+    try:
+        from iris_common.anndata_io import dataframe_to_anndata
+
+        return dataframe_to_anndata(df)
+    except ImportError:
+        pass
+    import anndata as ad
+
+    clean = _sanitize_df_for_h5ad_safe(df)
+    obsm: Dict[str, Any] = {}
+    if COL_X in df.columns and COL_Y in df.columns:
+        obsm["spatial"] = np.column_stack(
+            [
+                pd.to_numeric(df[COL_X], errors="coerce").to_numpy(dtype=np.float64),
+                pd.to_numeric(df[COL_Y], errors="coerce").to_numpy(dtype=np.float64),
+            ]
+        )
+    return ad.AnnData(
+        X=np.empty((len(clean), 0), dtype=np.float32),
+        obs=clean,
+        obsm=obsm,
+    )
+
+
 @dataclass
 class SpatialGraphResult:
     """Container holding a per-sample block-diagonal spatial adjacency graph."""
@@ -73,6 +311,54 @@ class SpatialGraphResult:
     sample_slices: Dict[str, np.ndarray]
     edge_lengths_um: Optional[np.ndarray] = None
     coords_yx: Optional[np.ndarray] = None
+
+    def write_to_anndata(self, adata: Any) -> Any:
+        """Write graph connectivities, distances, and parameters into *adata* (Squidpy-compatible)."""
+        if not _is_anndata_obj(adata):
+            raise TypeError(f"Expected anndata.AnnData, got {type(adata).__name__}.")
+        if int(adata.n_obs) != int(self.n_cells):
+            raise ValueError(
+                f"AnnData n_obs ({adata.n_obs}) does not match graph n_cells ({self.n_cells})."
+            )
+
+        conn = self.adjacency.astype(np.float64).tocsr()
+        adata.obsp["spatial_connectivities"] = conn
+
+        r, c = conn.nonzero()
+        if (
+            self.coords_yx is not None
+            and len(self.coords_yx) == self.n_cells
+            and r.size > 0
+        ):
+            scale = float(self.params.get("microns_per_pixel", 1.0) or 1.0)
+            dy = (self.coords_yx[r, 0] - self.coords_yx[c, 0]) * scale
+            dx = (self.coords_yx[r, 1] - self.coords_yx[c, 1]) * scale
+            d_vals = np.nan_to_num(np.hypot(dx, dy), nan=0.0, posinf=0.0, neginf=0.0)
+            dist_csr = sp.csr_matrix((d_vals, (r, c)), shape=conn.shape, dtype=np.float64)
+        else:
+            dist_csr = sp.csr_matrix(conn.shape, dtype=np.float64)
+        adata.obsp["spatial_distances"] = dist_csr
+
+        if self.coords_yx is not None and len(self.coords_yx) == self.n_cells:
+            if "spatial" not in adata.obsm:
+                adata.obsm["spatial"] = np.column_stack(
+                    [self.coords_yx[:, 1], self.coords_yx[:, 0]]
+                ).astype(np.float64)
+
+        clean_params = _sanitize_uns_value(dict(self.params))
+        adata.uns["iris_spatial_graph"] = {
+            "mode": str(self.mode),
+            "n_cells": int(self.n_cells),
+            "mean_degree": float(self.mean_degree),
+            "edge_count": int(self.edge_count),
+            "params": clean_params,
+        }
+        adata.uns["spatial_neighbors"] = {
+            "connectivities_key": "spatial_connectivities",
+            "distances_key": "spatial_distances",
+            "params": clean_params,
+        }
+        return adata
 
 
 @dataclass
@@ -363,8 +649,10 @@ def _build_knn_csr(
     tree = cKDTree(coords_um)
     query_k = min(n, k_eff + 1)
     query_kwargs: Dict[str, Any] = {"k": query_k}
+    upper_bound: Optional[float] = None
     if radius_um is not None:
-        query_kwargs["distance_upper_bound"] = float(radius_um)
+        upper_bound = float(np.nextafter(float(radius_um), np.inf)) * (1.0 + 1e-12)
+        query_kwargs["distance_upper_bound"] = upper_bound
 
     dists, indices = tree.query(coords_um, **query_kwargs)
     dists = np.atleast_2d(dists)
@@ -378,8 +666,8 @@ def _build_knn_csr(
 
     row_arange = np.arange(n, dtype=np.int64)[:, None]
     valid = (indices < n) & (indices != row_arange) & np.isfinite(dists)
-    if radius_um is not None:
-        valid &= dists <= float(radius_um)
+    if upper_bound is not None:
+        valid &= dists <= upper_bound
 
     # Keep at most k_eff non-self neighbors per row (handles coincident points).
     for row_i in range(n):
@@ -484,7 +772,7 @@ def _build_sample_subgraph(
 
 
 def build_spatial_graph(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     mode: str = "delaunay",
     hop: int = 1,
     exact_ring: bool = True,
@@ -495,7 +783,7 @@ def build_spatial_graph(
     sample_col: Optional[str] = None,
     symmetric: bool = True,
 ) -> SpatialGraphResult:
-    """Build a strictly per-sample block-diagonal spatial cell graph.
+    """Build a strictly per-sample block-diagonal spatial cell graph from a DataFrame or AnnData.
 
     Args:
         mode: ``"delaunay"``, ``"knn"``, ``"knn_radius"``, or ``"radius"`` (or UI aliases).
@@ -514,13 +802,14 @@ def build_spatial_graph(
     if max_edge_um is not None and float(max_edge_um) <= 0.0:
         max_edge_um = None
 
-    n_cells = len(df)
+    work_df = _coerce_analyzer_df(df)
+    n_cells = len(work_df)
     if sample_col is not None:
-        if sample_col not in df.columns:
+        if sample_col not in work_df.columns:
             raise KeyError(f"Sample column {sample_col!r} not found in DataFrame.")
         resolved_sample_col: Optional[str] = sample_col
     else:
-        resolved_sample_col = find_sample_column(df)
+        resolved_sample_col = find_sample_column(work_df)
 
     if n_cells == 0:
         return SpatialGraphResult(
@@ -545,13 +834,13 @@ def build_spatial_graph(
             coords_yx=np.empty((0, 2), dtype=np.float64),
         )
 
-    x_px, y_px = _extract_xy_pixels(df)
+    x_px, y_px = _extract_xy_pixels(work_df)
     scale = float(microns_per_pixel)
     coords_um_all = np.column_stack([x_px * scale, y_px * scale])
     coords_yx_all = np.column_stack([y_px, x_px]).astype(np.float64, copy=False)
 
     sample_slices = _partition_sample_slices(
-        df,
+        work_df,
         resolved_sample_col,
         fallback_key=COL_SAMPLE,
     )
@@ -607,7 +896,8 @@ def build_spatial_graph(
     else:
         edge_lengths_um = np.empty(0, dtype=np.float64)
 
-    mean_degree = float(adjacency.nnz / n_cells) if n_cells > 0 else 0.0
+    n_valid_vertices = int(np.sum(np.isfinite(coords_um_all).all(axis=1)))
+    mean_degree = float(adjacency.nnz) / float(max(1, n_valid_vertices)) if n_valid_vertices > 0 else 0.0
 
     params = {
         "mode": norm_mode,
@@ -635,14 +925,15 @@ def build_spatial_graph(
 
 
 def extract_pair_edges_yx(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     adjacency: sp.spmatrix,
     source_mask: np.ndarray | pd.Series | Sequence[bool] | Iterable[bool],
     target_mask: np.ndarray | pd.Series | Sequence[bool] | Iterable[bool],
     max_edges: Optional[int] = 5000,
 ) -> np.ndarray:
     """Extract deduplicated ``(E, 2, 2)`` line segments ``[[y_src, x_src], [y_tgt, x_tgt]]`` in px."""
-    n_cells = len(df)
+    work_df = _coerce_analyzer_df(df)
+    n_cells = len(work_df)
     if adjacency.shape != (n_cells, n_cells):
         raise ValueError(
             f"Adjacency shape {adjacency.shape} does not match DataFrame length {n_cells}."
@@ -659,7 +950,7 @@ def extract_pair_edges_yx(
             f"Mask lengths ({src.size}, {tgt.size}) must match DataFrame length {n_cells}."
         )
 
-    x_px, y_px = _extract_xy_pixels(df)
+    x_px, y_px = _extract_xy_pixels(work_df)
     u, v = adjacency.nonzero()
     if u.size == 0:
         return np.empty((0, 2, 2), dtype=np.float64)
@@ -700,9 +991,6 @@ def extract_pair_edges_yx(
     return segments
 
 
-_SAMPLE_EXT_RE = re.compile(r"(?:\.ome)?\.tiff?$", re.IGNORECASE)
-_SAMPLE_ROLE_RE = re.compile(r"(?:_image|_mask)$", re.IGNORECASE)
-
 _LAYER_SUMMARY_COLUMNS: Tuple[str, ...] = (
     "layer",
     "cell_type",
@@ -717,14 +1005,7 @@ _LAYER_SUMMARY_COLUMNS: Tuple[str, ...] = (
 
 def _normalize_sample_key(value: object) -> str:
     """Strip whitespace, TIFF extensions, and ``_image``/``_mask`` suffixes."""
-    if value is None:
-        return ""
-    text = str(value).strip()
-    if not text:
-        return ""
-    text = _SAMPLE_EXT_RE.sub("", text)
-    text = _SAMPLE_ROLE_RE.sub("", text)
-    return text.strip()
+    return normalize_sample_id(value)
 
 
 def _lookup_sample_entry(
@@ -811,45 +1092,99 @@ def _jitter_coincident_points_xy(
     return out
 
 
+def _extract_polygons_xy_list(
+    raw_polys: Optional[Sequence[np.ndarray]],
+) -> List[BaseGeometry]:
+    """Convert ``(K, 2)`` ``(Y, X)`` polygon arrays into valid positive-area ``(X, Y)`` Shapely polygons."""
+    out: List[BaseGeometry] = []
+    if raw_polys is None:
+        return out
+    for poly_yx in raw_polys:
+        if poly_yx is None:
+            continue
+        arr = np.asarray(poly_yx, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] < 2:
+            continue
+        arr = arr[:, :2]
+        arr = arr[np.all(np.isfinite(arr), axis=1)]
+        if len(arr) < 3:
+            continue
+        geom = Polygon(arr[:, [1, 0]])
+        if not geom.is_valid:
+            geom = geom.buffer(0)
+        if not geom.is_empty and geom.area > 0.0:
+            out.append(geom)
+    return out
+
+
+def _unpack_clip_and_exclusion_polys(
+    clip_polygons_yx: Any,
+    exclusion_polygons_yx: Optional[Sequence[np.ndarray]],
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Extract inclusion and exclusion ``(Y, X)`` polygon lists from arrays or ROISpec entries."""
+    incl: List[np.ndarray] = []
+    excl: List[np.ndarray] = []
+    if clip_polygons_yx is not None:
+        if hasattr(clip_polygons_yx, "inclusion_polygons"):
+            incl.extend(getattr(clip_polygons_yx, "inclusion_polygons", []) or ())
+            excl.extend(getattr(clip_polygons_yx, "exclusion_polygons", []) or ())
+        elif isinstance(clip_polygons_yx, dict):
+            incl.extend(clip_polygons_yx.get("inclusion_polygons", []) or ())
+            excl.extend(clip_polygons_yx.get("exclusion_polygons", []) or ())
+        else:
+            for item in clip_polygons_yx:
+                if item is None:
+                    continue
+                if hasattr(item, "inclusion_polygons"):
+                    incl.extend(getattr(item, "inclusion_polygons", []) or ())
+                    excl.extend(getattr(item, "exclusion_polygons", []) or ())
+                else:
+                    incl.append(item)
+    if exclusion_polygons_yx is not None:
+        for item in exclusion_polygons_yx:
+            if item is not None:
+                excl.append(item)
+    return incl, excl
+
+
 def _build_sample_clip_geometry_xy(
     pts_xy: np.ndarray,
-    clip_polygons_yx: Optional[Sequence[np.ndarray]],
+    clip_polygons_yx: Optional[Any],
     image_shape_hw: Optional[Tuple[int, int]],
     pad_px: float,
+    exclusion_polygons_yx: Optional[Sequence[np.ndarray]] = None,
 ) -> Optional[BaseGeometry]:
-    """Construct valid Shapely ``(X, Y)`` clipping geometry for one sample."""
-    if clip_polygons_yx is not None:
-        valid_polys: List[BaseGeometry] = []
-        for poly_yx in clip_polygons_yx:
-            if poly_yx is None:
-                continue
-            arr = np.asarray(poly_yx, dtype=np.float64)
-            if arr.ndim != 2 or arr.shape[1] < 2:
-                continue
-            arr = arr[:, :2]
-            arr = arr[np.all(np.isfinite(arr), axis=1)]
-            if len(arr) < 3:
-                continue
-            geom = Polygon(arr[:, [1, 0]])
-            if not geom.is_valid:
-                geom = geom.buffer(0)
-            if not geom.is_empty and geom.area > 0.0:
-                valid_polys.append(geom)
-        if valid_polys:
-            unioned = shapely.unary_union(valid_polys)
-            if not unioned.is_valid:
-                unioned = unioned.buffer(0)
-            if not unioned.is_empty and unioned.area > 0.0:
-                return unioned
+    """Construct valid Shapely ``(X, Y)`` clipping geometry for one sample, subtracting exclusions."""
+    incl_raw, excl_raw = _unpack_clip_and_exclusion_polys(clip_polygons_yx, exclusion_polygons_yx)
+    valid_polys = _extract_polygons_xy_list(incl_raw)
 
-    hull = shapely.convex_hull(shapely.multipoints(pts_xy))
-    clip = hull.buffer(float(pad_px), quad_segs=12)
-    if image_shape_hw is not None and len(image_shape_hw) >= 2:
-        h = float(image_shape_hw[0])
-        w = float(image_shape_hw[1])
-        if np.isfinite(h) and np.isfinite(w) and h > 0.0 and w > 0.0:
-            clip = clip.intersection(shapely.box(0.0, 0.0, w, h))
+    clip: Optional[BaseGeometry] = None
+    if valid_polys:
+        unioned = shapely.unary_union(valid_polys)
+        if not unioned.is_valid:
+            unioned = unioned.buffer(0)
+        if not unioned.is_empty and unioned.area > 0.0:
+            clip = unioned
 
+    if clip is None:
+        hull = shapely.convex_hull(shapely.multipoints(pts_xy))
+        clip = hull.buffer(float(pad_px), quad_segs=12)
+        if image_shape_hw is not None and len(image_shape_hw) >= 2:
+            h = float(image_shape_hw[0])
+            w = float(image_shape_hw[1])
+            if np.isfinite(h) and np.isfinite(w) and h > 0.0 and w > 0.0:
+                clip = clip.intersection(shapely.box(0.0, 0.0, w, h))
+
+    excl_polys = _extract_polygons_xy_list(excl_raw)
+    if excl_polys and clip is not None and not clip.is_empty:
+        excl_union = shapely.unary_union(excl_polys)
+        if not excl_union.is_valid:
+            excl_union = excl_union.buffer(0)
+        if not excl_union.is_empty and excl_union.area > 0.0:
+            clip = clip.difference(excl_union)
+
+    if clip is None:
+        return None
     if not clip.is_valid:
         clip = clip.buffer(0)
     if clip.is_empty or clip.area <= 0.0:
@@ -930,7 +1265,7 @@ def _estimate_sample_pad_px(pts_xy: np.ndarray, r_px: Optional[float]) -> float:
 
 
 def compute_clipped_voronoi_cells(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     *,
     sample_col: str = COL_SAMPLE,
     x_col: str = COL_X,
@@ -938,12 +1273,17 @@ def compute_clipped_voronoi_cells(
     pixel_size_um: float = 1.0,
     calibrated: bool = True,
     max_cell_radius_um: Optional[float] = 50.0,
-    clip_polygons_yx_by_sample: Optional[Dict[str, Sequence[np.ndarray]]] = None,
+    clip_polygons_yx_by_sample: Optional[Dict[str, Any]] = None,
     image_shapes_by_sample: Optional[Dict[str, Tuple[int, int]]] = None,
+    exclusion_polygons_yx_by_sample: Optional[Dict[str, Sequence[np.ndarray]]] = None,
+    rois: Optional[Sequence[Any]] = None,
 ) -> VoronoiTessellationResult:
     """Compute sample-isolated, boundary- and radius-clipped Voronoi cell polygons.
 
     - Partitions rows by sample so Voronoi cells never cross sample boundaries
+    - Subtracts optional ``ROISpec.exclusion_polygons`` / exclusion holes before cell clipping
+    - Computes exact ``areas_px2`` across full ``Polygon``/``MultiPolygon`` geometries prior to
+      extracting display shell vertices
     - Jitters coincident coordinates deterministically and handles ``N < 3`` gracefully
     - Returns ``(V_i, 2)`` float64 rings in ``(Y, X)`` order plus calibrated local cell density
     """
@@ -965,7 +1305,8 @@ def compute_clipped_voronoi_cells(
             else float(max_cell_radius_um)
         )
 
-    n_cells = len(df) if df is not None else 0
+    work_df = _coerce_analyzer_df(df)
+    n_cells = len(work_df)
     if n_cells == 0:
         return VoronoiTessellationResult(
             polygons_yx=[],
@@ -976,16 +1317,16 @@ def compute_clipped_voronoi_cells(
             unit_label=unit_label,
         )
 
-    x_px, y_px = _resolve_df_xy_pixels(df, x_col, y_col)
-    if sample_col in df.columns:
+    x_px, y_px = _resolve_df_xy_pixels(work_df, x_col, y_col)
+    if sample_col in work_df.columns:
         resolved_sample_col: Optional[str] = sample_col
     elif sample_col == COL_SAMPLE:
-        resolved_sample_col = find_sample_column(df)
+        resolved_sample_col = find_sample_column(work_df)
     else:
         resolved_sample_col = None
 
     sample_slices = _partition_sample_slices(
-        df,
+        work_df,
         resolved_sample_col,
         fallback_key="Sample_0",
     )
@@ -1012,8 +1353,38 @@ def compute_clipped_voronoi_cells(
 
         pad_px = _estimate_sample_pad_px(orig_xy, r_px)
         clip_polys = _lookup_sample_entry(clip_polygons_yx_by_sample, s_name)
+        excl_polys = _lookup_sample_entry(exclusion_polygons_yx_by_sample, s_name)
+        if rois:
+            norm_s = _normalize_sample_key(s_name)
+            roi_incl: List[np.ndarray] = []
+            roi_excl: List[np.ndarray] = []
+            for roi in rois:
+                if roi is None:
+                    continue
+                r_samp = getattr(roi, "sample", None)
+                if r_samp is None or not str(r_samp).strip():
+                    if len(sample_slices) != 1:
+                        continue
+                elif str(r_samp) != s_name and _normalize_sample_key(r_samp) != norm_s:
+                    continue
+                roi_incl.extend(getattr(roi, "inclusion_polygons", []) or ())
+                roi_excl.extend(getattr(roi, "exclusion_polygons", []) or ())
+            if roi_incl:
+                base_incl, base_excl = _unpack_clip_and_exclusion_polys(clip_polys, excl_polys)
+                clip_polys = list(base_incl) + roi_incl
+                excl_polys = list(base_excl) + roi_excl
+            elif roi_excl:
+                _, base_excl = _unpack_clip_and_exclusion_polys(None, excl_polys)
+                excl_polys = list(base_excl) + roi_excl
+
         img_shape = _lookup_sample_entry(image_shapes_by_sample, s_name)
-        clip_geom = _build_sample_clip_geometry_xy(orig_xy, clip_polys, img_shape, pad_px)
+        clip_geom = _build_sample_clip_geometry_xy(
+            orig_xy,
+            clip_polys,
+            img_shape,
+            pad_px,
+            exclusion_polygons_yx=excl_polys,
+        )
         if clip_geom is None:
             continue
 
@@ -1045,13 +1416,23 @@ def compute_clipped_voronoi_cells(
             cell_geoms = shapely.intersection(disks, clip_geom)
 
         for k in range(m):
-            poly = _select_cell_polygon_xy(cell_geoms[k], orig_pts[k], jitter_pts[k])
+            geom_k = cell_geoms[k]
+            if geom_k is None or geom_k.is_empty:
+                continue
+            if not geom_k.is_valid:
+                geom_k = geom_k.buffer(0)
+                if geom_k.is_empty:
+                    continue
+            parts = _extract_polygon_parts(geom_k)
+            if not parts:
+                continue
+            area_px = float(sum(p.area for p in parts))
+            poly = _select_cell_polygon_xy(geom_k, orig_pts[k], jitter_pts[k])
             if poly is None:
                 continue
             poly_yx = _polygon_xy_to_yx_array(poly)
             if poly_yx is None:
                 continue
-            area_px = float(poly.area)
             area_u = area_px * unit_factor
             if area_px > 0.0 and area_u > 0.0 and np.isfinite(area_u):
                 g_idx = int(valid_global[k])
@@ -1280,6 +1661,7 @@ def compute_concentric_neighbor_layers(
 
     hop_u_parts: Dict[int, List[np.ndarray]] = {k: [] for k in range(1, n_layers + 1)}
     hop_v_parts: Dict[int, List[np.ndarray]] = {k: [] for k in range(1, n_layers + 1)}
+    anchored_sample_indices: List[np.ndarray] = []
 
     for s_idx in sample_groups:
         s_mask = np.zeros(n_cells, dtype=bool)
@@ -1287,6 +1669,7 @@ def compute_concentric_neighbor_layers(
         is_anchor = s_mask & np.isin(clean_labels, anchor_list)
         if not np.any(is_anchor):
             continue
+        anchored_sample_indices.append(s_idx)
 
         cell_layer[is_anchor] = 0
         frontier = np.flatnonzero(is_anchor).astype(np.int64)
@@ -1319,7 +1702,7 @@ def compute_concentric_neighbor_layers(
         else:
             hop_edges_by_layer[k] = empty_hops[k]
 
-    if not np.any(cell_layer == 0):
+    if not np.any(cell_layer == 0) or not anchored_sample_indices:
         return ConcentricLayerResult(
             anchor_types=anchor_list,
             max_layers=n_layers,
@@ -1328,7 +1711,8 @@ def compute_concentric_neighbor_layers(
             hop_edges_by_layer=hop_edges_by_layer,
         )
 
-    valid_scoped = scoped_indices[clean_labels[scoped_indices] != ""]
+    anchored_scoped = np.concatenate(anchored_sample_indices)
+    valid_scoped = anchored_scoped[clean_labels[anchored_scoped] != ""]
     if valid_scoped.size == 0:
         return ConcentricLayerResult(
             anchor_types=anchor_list,
@@ -1338,15 +1722,26 @@ def compute_concentric_neighbor_layers(
             hop_edges_by_layer=hop_edges_by_layer,
         )
 
+    anchor_set = set(anchor_list)
     unique_types, base_counts = np.unique(clean_labels[valid_scoped], return_counts=True)
     cell_types = sorted(unique_types.tolist())
-    total_scoped = float(valid_scoped.size)
+    # Baseline among non-anchor cells across anchor-bearing samples so CSR gives log2_enrichment == 0.0
+    non_anchor_total = float(
+        sum(
+            cnt
+            for ct, cnt in zip(unique_types.tolist(), base_counts.tolist())
+            if str(ct) not in anchor_set
+        )
+    )
     baseline_props = {
-        str(ct): float(cnt) / total_scoped
+        str(ct): (
+            float(cnt) / non_anchor_total
+            if (str(ct) not in anchor_set and non_anchor_total > 0.0)
+            else 0.0
+        )
         for ct, cnt in zip(unique_types.tolist(), base_counts.tolist())
     }
 
-    eps = 1e-4
     rows: List[Dict[str, Any]] = []
     for k in range(1, n_layers + 1):
         layer_labels = clean_labels[(cell_layer == k) & (clean_labels != "")]
@@ -1363,11 +1758,17 @@ def compute_concentric_neighbor_layers(
             if layer_total > 0:
                 prop = float(cnt) / float(layer_total)
                 pct = prop * 100.0
-                log2_e = float(np.log2((prop + eps) / (base_p + eps)))
             else:
                 prop = 0.0
                 pct = 0.0
+
+            # Structural-zero anchor rows in shells k >= 1 and empty layers report finite 0.0 enrichment;
+            # non-anchor types use empirical-Bayes smoothing against the non-anchor conditional baseline.
+            if ct in anchor_set or layer_total == 0 or base_p <= 0.0:
                 log2_e = 0.0
+            else:
+                smooth_p = (float(cnt) + 0.5 * base_p) / (float(layer_total) + 0.5)
+                log2_e = float(np.log2(smooth_p / base_p))
             rows.append(
                 {
                     "layer": k,

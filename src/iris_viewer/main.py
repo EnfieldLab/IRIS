@@ -1,7 +1,8 @@
 """CLI entry point and headless diagnostics for the IRIS spatial-omics viewer.
 
-- Configures cross-platform OpenMP, UTF-8 streams, Qt binding, and cache paths
-- Provides headless ``iris info`` and ``iris inspect`` commands without importing Qt or napari
+- Configures cross-platform OpenMP, TensorFlow/Keras, UTF-8 streams, Qt binding, and caches
+- Provides headless ``iris info``, ``iris inspect``, ``iris analyze``, and
+  ``iris setup-segmentation`` commands without importing Qt or napari
 - Launches the napari desktop viewer and applies CLI workspace/logging startup flags
 """
 from __future__ import annotations
@@ -69,6 +70,9 @@ def _configure_runtime_env() -> None:
     if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+    os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
     if "QT_API" not in os.environ:
         detected_qt = "pyqt5"
@@ -250,6 +254,8 @@ def collect_runtime_info() -> Dict[str, Any]:
         ("cellpose", ("cellpose",), ("cellpose",)),
         ("stardist", ("stardist",), ("stardist",)),
         ("instanseg", ("instanseg",), ("instanseg-torch", "instanseg")),
+        ("tensorflow", ("tensorflow",), ("tensorflow",)),
+        ("keras", ("keras",), ("keras",)),
         ("cellsam", ("cellSAM", "cellsam"), ("cellSAM", "cellsam")),
         ("astir", ("astir",), ("astir",)),
         ("torch_geometric (stellar)", ("torch_geometric",), ("torch_geometric", "torch-geometric")),
@@ -258,6 +264,16 @@ def collect_runtime_info() -> Dict[str, Any]:
     packages: Dict[str, Tuple[bool, Optional[str]]] = {}
     for label, mod_names, dist_names in package_specs:
         packages[label] = _probe_optional_package(mod_names, dist_names)
+
+    segmentation_backends: Dict[str, Any] = {}
+    try:
+        from iris_viewer.engine.segmentation import diagnose_segmentation_backends
+
+        diag = diagnose_segmentation_backends()
+        if isinstance(diag, dict):
+            segmentation_backends = diag
+    except Exception:
+        segmentation_backends = {}
 
     cache_dirs = {
         "CELLPOSE_LOCAL_MODELS_PATH": os.environ.get("CELLPOSE_LOCAL_MODELS_PATH", ""),
@@ -279,12 +295,58 @@ def collect_runtime_info() -> Dict[str, Any]:
         "ram_gb": _detect_total_ram_gb(),
         "torch": torch_info,
         "packages": packages,
+        "segmentation_backends": segmentation_backends,
         "cache_dirs": cache_dirs,
         "qt_api": os.environ.get("QT_API", ""),
         "compute_device": os.environ.get("IRIS_COMPUTE_DEVICE", "auto"),
         "log_verbosity": get_log_verbosity(),
         "log_file": get_log_file(),
     }
+
+
+_SEGMENTATION_SUITE_KEYS: Tuple[str, ...] = ("cellpose", "instanseg", "stardist")
+_DEFAULT_BACKEND_INSTALL_HINTS: Dict[str, str] = {
+    "cellpose": 'pip install -e ".[cellpose]"',
+    "instanseg": 'pip install -e ".[instanseg]"',
+    "stardist": 'pip install -e ".[stardist]"',
+}
+
+
+def _ordered_segmentation_keys(
+    mapping: Dict[str, Any], requested: Optional[Sequence[str]] = None
+) -> List[str]:
+    """Return segmentation backend keys in canonical or requested order."""
+    if requested:
+        return [str(k) for k in requested]
+    keys = [k for k in _SEGMENTATION_SUITE_KEYS if k in mapping]
+    for k in mapping:
+        if k not in keys:
+            keys.append(str(k))
+    return keys
+
+
+def _format_backend_readiness_text(key: str, entry: Dict[str, Any]) -> Tuple[str, str]:
+    """Return ``(display_name, status_summary)`` for a segmentation diagnostics entry."""
+    disp_name = str(entry.get("name") or key)
+    if entry.get("available"):
+        ver = entry.get("version")
+        ver_txt = f"installed ({ver})" if ver else "installed"
+        default_model = str(entry.get("default_model") or "default")
+        weight_txt = "weights cached" if entry.get("weights_cached") else "auto-download on run"
+        return disp_name, f"{ver_txt} | default={default_model} ({weight_txt})"
+    hint = str(entry.get("install_hint") or _DEFAULT_BACKEND_INSTALL_HINTS.get(key, "")).strip()
+    status_txt = f"not installed | {hint}" if hint else "not installed"
+    return disp_name, status_txt
+
+
+def _write_backend_notes(entry: Dict[str, Any]) -> None:
+    """Emit any diagnostic notes attached to a segmentation backend entry."""
+    notes = entry.get("notes") or []
+    if isinstance(notes, (list, tuple)):
+        for note in notes:
+            note_txt = str(note).strip()
+            if note_txt:
+                _cli_write(f"    note: {note_txt}")
 
 
 def _run_iris_info() -> int:
@@ -329,6 +391,19 @@ def _run_iris_info() -> int:
         else:
             status = "not installed"
         _cli_write(f"  - {pkg_label}: {status}")
+
+    seg_backends = info.get("segmentation_backends") or {}
+    _cli_write("Segmentation Suite (Cellpose / InstanSeg / StarDist):")
+    if isinstance(seg_backends, dict) and seg_backends:
+        for key in _ordered_segmentation_keys(seg_backends):
+            entry = seg_backends.get(key)
+            if not isinstance(entry, dict):
+                continue
+            disp_name, status_txt = _format_backend_readiness_text(key, entry)
+            _cli_write(f"  - {disp_name}: {status_txt}")
+            _write_backend_notes(entry)
+    else:
+        _cli_write("  - diagnostics unavailable")
 
     _cli_write("Cache Directories:")
     for env_key, dir_val in info["cache_dirs"].items():
@@ -484,6 +559,84 @@ def _inspect_table_target(target_path: Path) -> int:
     if pheno_cols:
         primary_col = pheno_cols[0]
         raw_vals = df[primary_col].where(df[primary_col].notna(), "").astype(str).str.strip()
+        clean_vals = raw_vals[~raw_vals.str.lower().isin(_NULL_STRINGS)]
+        counts = clean_vals.value_counts().head(10)
+        _cli_write(f"Top Cell Types ({primary_col}):")
+        if counts.empty:
+            _cli_write("  - none")
+        else:
+            for label, cnt in counts.items():
+                _cli_write(f"  - {label}: {int(cnt):,}")
+    return 0
+
+
+def _inspect_h5ad_target(target_path: Path) -> int:
+    """Inspect a Scanpy/Squidpy-compatible ``.h5ad`` AnnData file headlessly."""
+    import scipy.sparse as sp
+
+    from iris_common.anndata_io import read_spatial_anndata
+    from iris_common.schema import find_sample_column
+    from iris_viewer.io.data_adapter import _NULL_STRINGS
+
+    try:
+        adata = read_spatial_anndata(target_path)
+    except Exception as exc:
+        _cli_write(f"Error: Failed to parse H5AD '{target_path}': {exc}", stream=sys.stderr)
+        return 1
+
+    obs = adata.obs
+    n_cells = int(adata.n_obs)
+    var_names = [str(v) for v in adata.var_names]
+    obs_cols = [str(c) for c in obs.columns]
+    obsm_keys = [str(k) for k in adata.obsm.keys()] if hasattr(adata, "obsm") else []
+    layer_keys = [str(k) for k in adata.layers.keys()] if hasattr(adata, "layers") else []
+    uns_keys = [str(k) for k in adata.uns.keys()] if hasattr(adata, "uns") else []
+
+    if adata.X is None:
+        matrix_desc = "none"
+    elif sp.issparse(adata.X):
+        matrix_desc = f"sparse ({type(adata.X).__name__}, nnz={int(adata.X.nnz):,})"
+    else:
+        matrix_desc = f"dense ({getattr(adata.X, 'dtype', 'unknown')})"
+
+    s_col = find_sample_column(obs)
+    if s_col and s_col in obs.columns:
+        samples = [
+            s
+            for s in obs[s_col].dropna().astype(str).str.strip().unique().tolist()
+            if s and s.lower() not in _NULL_STRINGS
+        ]
+    else:
+        samples = []
+
+    pheno_cols = _detect_phenotype_columns(obs, var_names)
+
+    _cli_write(f"Target: {target_path}")
+    _cli_write("Format: H5AD (AnnData)")
+    _cli_write(f"Cells: {n_cells:,}")
+    _cli_write(f"Features ({len(var_names)}): {_format_preview_list(var_names)}")
+    _cli_write(f"Matrix X: {matrix_desc}")
+    _cli_write(f"Samples ({len(samples)}): {_format_preview_list(samples)}")
+    _cli_write(f"Obs Columns ({len(obs_cols)}): {_format_preview_list(obs_cols)}")
+    _cli_write(f"Obsm Keys ({len(obsm_keys)}): {_format_preview_list(obsm_keys)}")
+    _cli_write(f"Layers ({len(layer_keys)}): {_format_preview_list(layer_keys)}")
+    _cli_write(f"Uns Keys ({len(uns_keys)}): {_format_preview_list(uns_keys)}")
+    _cli_write(f"Phenotype Columns ({len(pheno_cols)}): {_format_preview_list(pheno_cols)}")
+
+    iris_meta = adata.uns.get("iris") if hasattr(adata, "uns") else None
+    if isinstance(iris_meta, dict):
+        modality = iris_meta.get("modality")
+        px_size = iris_meta.get("scale_factor")
+        calibrated = iris_meta.get("scale_calibrated")
+        if modality:
+            _cli_write(f"Modality: {modality}")
+        if px_size is not None:
+            cal_txt = f"{float(px_size):.4g} um/px" if calibrated else f"uncalibrated ({px_size})"
+            _cli_write(f"Pixel Size: {cal_txt}")
+
+    if pheno_cols:
+        primary_col = pheno_cols[0]
+        raw_vals = obs[primary_col].where(obs[primary_col].notna(), "").astype(str).str.strip()
         clean_vals = raw_vals[~raw_vals.str.lower().isin(_NULL_STRINGS)]
         counts = clean_vals.value_counts().head(10)
         _cli_write(f"Top Cell Types ({primary_col}):")
@@ -681,6 +834,8 @@ def _run_iris_inspect(target: Optional[str]) -> int:
     if target_path.is_file():
         lower = target_path.name.lower()
         suffix = target_path.suffix.lower()
+        if suffix == ".h5ad":
+            return _inspect_h5ad_target(target_path)
         if suffix in _TABLE_SUFFIXES:
             return _inspect_table_target(target_path)
         if lower.endswith(_TIFF_SUFFIXES):
@@ -734,45 +889,8 @@ def _normalize_cli_argv(raw_argv: Sequence[str]) -> List[str]:
     return normalized
 
 
-def build_cli_parser() -> argparse.ArgumentParser:
-    """Create the IRIS CLI argument parser supporting headless commands and GUI flags."""
-    parser = argparse.ArgumentParser(
-        prog="iris",
-        description=(
-            "IRIS (Interactive Research viewer for Integrated Spatial-omics) "
-            "desktop application and headless dataset diagnostics."
-        ),
-        epilog=(
-            "Headless Commands:\n"
-            "  iris info              Inspect OS, CPU, RAM, PyTorch/MPS/CUDA, packages, and caches\n"
-            "  iris inspect <target>  Inspect an image directory, TIFF/QPTIFF, or CSV/TSV/XLSX/Parquet"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"IRIS {__version__}",
-    )
-    parser.add_argument(
-        "--info",
-        action="store_true",
-        help="Print headless runtime, compute, package, and cache diagnostics and exit.",
-    )
-    parser.add_argument(
-        "--inspect",
-        nargs="?",
-        const="",
-        default=None,
-        metavar="TARGET",
-        help="Inspect a dataset directory, TIFF/QPTIFF image, or cell table and exit.",
-    )
-    parser.add_argument(
-        "target",
-        nargs="?",
-        default=None,
-        help="Optional session .json file, image directory, or TIFF/QPTIFF file to load on startup.",
-    )
+def _add_cli_logging_arguments(parser: argparse.ArgumentParser) -> None:
+    """Attach standard terminal verbosity and log-file CLI flags to *parser*."""
     parser.add_argument(
         "--verbosity",
         choices=VALID_VERBOSITY_LEVELS,
@@ -801,6 +919,50 @@ def build_cli_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append terminal logs to UTF-8 file PATH.",
     )
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Create the IRIS CLI argument parser supporting headless commands and GUI flags."""
+    parser = argparse.ArgumentParser(
+        prog="iris",
+        description=(
+            "IRIS (Interactive Research viewer for Integrated Spatial-omics) "
+            "desktop application and headless dataset diagnostics."
+        ),
+        epilog=(
+            "Headless Commands:\n"
+            "  iris info                 Inspect OS, CPU, RAM, PyTorch/MPS/CUDA, packages, and caches\n"
+            "  iris inspect <target>     Inspect an image directory, TIFF/QPTIFF, CSV/TSV/XLSX/Parquet, or .h5ad\n"
+            "  iris analyze <input>      Run headless spatial batch analysis and export tables/figures\n"
+            "  iris setup-segmentation   Check, pre-cache weights, and verify Cellpose/InstanSeg/StarDist"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"IRIS {__version__}",
+    )
+    parser.add_argument(
+        "--info",
+        action="store_true",
+        help="Print headless runtime, compute, package, and cache diagnostics and exit.",
+    )
+    parser.add_argument(
+        "--inspect",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TARGET",
+        help="Inspect a dataset directory, TIFF/QPTIFF image, cell table, or .h5ad and exit.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional session .json file, image directory, or TIFF/QPTIFF file to load on startup.",
+    )
+    _add_cli_logging_arguments(parser)
     parser.add_argument(
         "--image-dir",
         default=None,
@@ -958,10 +1120,22 @@ def _reset_partial_single_sample_state(controller: Any) -> None:
                 setattr(state, attr, None)
 
 
-def _prepopulate_markers_from_dir(controller: Any, image_dir: Path) -> None:
-    """Populate empty state markers from panel metadata so CLI launch avoids modal dialogs."""
+def _prepopulate_markers_from_dir(
+    controller: Any,
+    image_dir: Path,
+    *,
+    implied_tiff_path: Optional[Path] = None,
+    allow_auto_scale: bool = False,
+) -> None:
+    """Populate empty markers (and embedded OME pixel scale if uncalibrated)."""
     state = getattr(controller, "state", None)
-    if state is None or getattr(state, "markers", None):
+    need_markers = state is not None and not getattr(state, "markers", None)
+    need_scale = bool(
+        allow_auto_scale
+        and state is not None
+        and not bool(getattr(state, "scale_calibrated", False))
+    )
+    if state is None or (not need_markers and not need_scale):
         return
     try:
         from iris_viewer.io.loaders import (
@@ -971,16 +1145,30 @@ def _prepopulate_markers_from_dir(controller: Any, image_dir: Path) -> None:
         )
 
         sources = discover_sample_sources(image_dir)
-        if not sources:
+        meta: Optional[Dict[str, Any]] = None
+        if implied_tiff_path is not None:
+            meta = probe_panel_metadata(implied_tiff_path, directory=image_dir)
+        elif sources:
+            first_key = sorted(sources.keys())[0]
+            meta = probe_panel_metadata(sources[first_key], directory=image_dir)
+        if not meta:
             return
-        first_key = sorted(sources.keys())[0]
-        meta = probe_panel_metadata(sources[first_key], directory=image_dir)
-        probed = [str(m) for m in (meta.get("channel_names") or []) if str(m).strip()]
-        if probed:
-            state.markers = deduplicate_marker_names(probed)
-        else:
-            n_ch = max(1, int(meta.get("num_channels") or 1))
-            state.markers = [f"Ch_{idx + 1}" for idx in range(n_ch)]
+        if need_markers:
+            probed = [str(m) for m in (meta.get("channel_names") or []) if str(m).strip()]
+            if probed:
+                state.markers = deduplicate_marker_names(probed)
+            else:
+                n_ch = max(1, int(meta.get("num_channels") or 1))
+                state.markers = [f"Ch_{idx + 1}" for idx in range(n_ch)]
+        if need_scale:
+            px_um = meta.get("pixel_size_um")
+            if px_um is not None:
+                try:
+                    mpp = float(px_um)
+                    if math.isfinite(mpp) and mpp > 0.0:
+                        _apply_scale_option(controller, mpp)
+                except (TypeError, ValueError):
+                    pass
     except Exception:
         pass
 
@@ -1119,7 +1307,12 @@ def apply_cli_launch_options(controller: Any, args: Any) -> None:
     if raw_image_dir:
         img_dir_path = Path(str(raw_image_dir)).expanduser()
         if img_dir_path.is_dir():
-            _prepopulate_markers_from_dir(controller, img_dir_path)
+            _prepopulate_markers_from_dir(
+                controller,
+                img_dir_path,
+                implied_tiff_path=implied_tiff_path,
+                allow_auto_scale=(raw_scale is None),
+            )
             cw = getattr(controller, "control_widget", None)
             if cw is not None and hasattr(cw, "lbl_dir_path"):
                 cw.lbl_dir_path.setText(str(img_dir_path))
@@ -1228,11 +1421,502 @@ def apply_cli_launch_options(controller: Any, args: Any) -> None:
             log_warn("IRIS-Viewer", "CLI", f"Mask file not found: {mask_path}")
 
 
+def _extract_subcommand_argv(
+    raw_argv: Sequence[str],
+    subcommand: str,
+) -> Optional[List[str]]:
+    """Return remaining arguments when the first CLI command token matches *subcommand*."""
+    expect_value = False
+    for idx, token in enumerate(raw_argv):
+        if token == "--":
+            return None
+        if expect_value:
+            expect_value = False
+            continue
+        if token in _VALUE_OPTIONS:
+            expect_value = True
+            continue
+        if token.startswith("-"):
+            continue
+        if token == subcommand:
+            return list(raw_argv[:idx]) + list(raw_argv[idx + 1 :])
+        return None
+    return None
+
+
+def _extract_analyze_subcommand_argv(raw_argv: Sequence[str]) -> Optional[List[str]]:
+    """Return remaining arguments when the first CLI command token is ``analyze``."""
+    return _extract_subcommand_argv(raw_argv, "analyze")
+
+
+def _extract_setup_segmentation_subcommand_argv(
+    raw_argv: Sequence[str],
+) -> Optional[List[str]]:
+    """Return remaining arguments when the first CLI command token is ``setup-segmentation``."""
+    return _extract_subcommand_argv(raw_argv, "setup-segmentation")
+
+
+def build_setup_segmentation_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for headless ``iris setup-segmentation``."""
+    parser = argparse.ArgumentParser(
+        prog="iris setup-segmentation",
+        description=(
+            "Check segmentation backend readiness, pre-cache default pretrained weights, "
+            "and optionally verify 64x64 inference for Cellpose, InstanSeg, and StarDist."
+        ),
+    )
+    parser.add_argument(
+        "--models",
+        default=None,
+        metavar="MODELS",
+        help=(
+            "Comma-separated subset of segmentation backends "
+            "(cellpose,instanseg,stardist). Default: all three."
+        ),
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Inspect backend readiness and cached weights without downloading.",
+    )
+    parser.add_argument(
+        "--download-weights",
+        action="store_true",
+        help="Download and cache default pretrained weights for available backends.",
+    )
+    parser.add_argument(
+        "--verify-inference",
+        action="store_true",
+        help="Run synthetic 64x64 inference verification on available backends.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return exit code 1 if any requested segmentation backend is unavailable.",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "mps", "cuda", "cpu"),
+        default="auto",
+        help="Compute device for weight setup and verification (default: auto).",
+    )
+    _add_cli_logging_arguments(parser)
+    return parser
+
+
+def _parse_segmentation_models_arg(raw_models: Any) -> Optional[List[str]]:
+    """Parse ``--models`` comma-separated names into deduplicated lowercase tokens."""
+    if raw_models is None:
+        return None
+    tokens = list(raw_models) if isinstance(raw_models, (list, tuple)) else [str(raw_models)]
+    out: List[str] = []
+    for tok in tokens:
+        for part in str(tok).split(","):
+            cleaned = part.strip().lower()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out
+
+
+def _run_iris_setup_segmentation(args: Any) -> int:
+    """Execute headless ``iris setup-segmentation`` without importing Qt or napari."""
+    parsed_models = _parse_segmentation_models_arg(getattr(args, "models", None))
+    if parsed_models is not None:
+        if not parsed_models:
+            _cli_write(
+                f"Error: Empty --models specification. Expected subset of {_SEGMENTATION_SUITE_KEYS}.",
+                stream=sys.stderr,
+            )
+            return 1
+        invalid = [m for m in parsed_models if m not in _SEGMENTATION_SUITE_KEYS]
+        if invalid:
+            _cli_write(
+                f"Error: Unsupported segmentation model(s) {invalid!r}. "
+                f"Expected subset of {_SEGMENTATION_SUITE_KEYS}.",
+                stream=sys.stderr,
+            )
+            return 1
+
+    _configure_runtime_env()
+
+    check_only = bool(getattr(args, "check_only", False))
+    download_weights = False if check_only else bool(getattr(args, "download_weights", False))
+    verify_inference = bool(getattr(args, "verify_inference", False))
+    device = str(getattr(args, "device", "auto") or "auto")
+
+    try:
+        from iris_viewer.engine.segmentation import setup_segmentation_models
+
+        results = setup_segmentation_models(
+            models=parsed_models,
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+        )
+    except ValueError as exc:
+        _cli_write(f"Error: {exc}", stream=sys.stderr)
+        return 1
+    except Exception as exc:
+        _cli_write(f"Error: Segmentation setup failed: {exc}", stream=sys.stderr)
+        return 1
+
+    if not isinstance(results, dict):
+        _cli_write("Error: Invalid segmentation setup diagnostics payload.", stream=sys.stderr)
+        return 1
+
+    target_keys = _ordered_segmentation_keys(results, requested=parsed_models)
+    _cli_write(f"IRIS Segmentation Setup (device={device}):")
+
+    any_unavailable = False
+    any_download_error = False
+    any_inference_error = False
+
+    for key in target_keys:
+        entry = results.get(key)
+        if not isinstance(entry, dict):
+            any_unavailable = True
+            hint = _DEFAULT_BACKEND_INSTALL_HINTS.get(key, 'pip install -e ".[segmentation]"')
+            _cli_write(f"  - {key}: not installed | {hint}")
+            continue
+
+        disp_name, status_txt = _format_backend_readiness_text(key, entry)
+        if not entry.get("available"):
+            any_unavailable = True
+            _cli_write(f"  - {disp_name}: {status_txt}")
+            _write_backend_notes(entry)
+            continue
+
+        parts = [status_txt]
+        if "downloaded" in entry:
+            if entry.get("downloaded"):
+                parts.append("download=ok")
+            else:
+                any_download_error = True
+                err = entry.get("download_error") or entry.get("error") or "download failed"
+                parts.append(f"download=FAILED ({err})")
+        if "inference_ok" in entry:
+            if entry.get("inference_ok"):
+                dev_used = entry.get("device_used") or device
+                nuclei = entry.get("detected_nuclei")
+                nuc_txt = f", nuclei={nuclei}" if nuclei is not None else ""
+                parts.append(f"inference=ok (device={dev_used}{nuc_txt})")
+            else:
+                any_inference_error = True
+                err = entry.get("inference_error") or entry.get("error") or "inference failed"
+                parts.append(f"inference=FAILED ({err})")
+        elif entry.get("error"):
+            if download_weights:
+                any_download_error = True
+            if verify_inference:
+                any_inference_error = True
+            parts.append(f"error={entry['error']}")
+
+        _cli_write(f"  - {disp_name}: {' | '.join(parts)}")
+        weights_path = entry.get("weights_path")
+        if weights_path:
+            _cli_write(f"    weights: {weights_path}")
+        _write_backend_notes(entry)
+
+    if any_unavailable:
+        _cli_write('Install all three backends with: pip install -e ".[segmentation]"')
+
+    if any_download_error or any_inference_error:
+        return 1
+    if getattr(args, "strict", False) and any_unavailable:
+        return 1
+    return 0
+
+
+def build_analyze_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for headless ``iris analyze`` batch spatial pipelines."""
+    parser = argparse.ArgumentParser(
+        prog="iris analyze",
+        description=(
+            "Run headless spatial analysis (Density, Proportions, Interactions, "
+            "Cellular Neighborhoods) on a single-cell table or .h5ad AnnData file."
+        ),
+    )
+    parser.add_argument(
+        "input_path",
+        metavar="INPUT",
+        help="Input single-cell CSV/TSV/XLSX/Parquet table or .h5ad AnnData file.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default="iris_spatial_export",
+        metavar="DIR",
+        help="Output directory for exported tables, manifest, AnnData, and figures.",
+    )
+    parser.add_argument(
+        "--export-mode",
+        choices=("results_only", "figures_only", "both"),
+        default="results_only",
+        help="Artifacts to export (default: results_only).",
+    )
+    parser.add_argument(
+        "--modules",
+        nargs="+",
+        default=None,
+        metavar="MOD",
+        help="Subset of spatial modules to run (density, proportions, interactions, neighborhoods).",
+    )
+    parser.add_argument(
+        "--interaction-method",
+        choices=("cozi", "classical"),
+        default="cozi",
+        help="Pairwise spatial interaction statistics method (default: cozi).",
+    )
+    parser.add_argument(
+        "--cn-method",
+        choices=("moving_window", "cozi", "spatial_lda"),
+        default="moving_window",
+        help="Cellular neighborhood discovery algorithm (default: moving_window).",
+    )
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        metavar="UM_PER_PX",
+        help="Physical pixel scale (um/px); marks measurements as physically calibrated.",
+    )
+    parser.add_argument(
+        "--celltype-col",
+        default=None,
+        metavar="COL",
+        help="Phenotype / cell-type column name in the input table or AnnData obs.",
+    )
+    parser.add_argument(
+        "--sample-col",
+        default=None,
+        metavar="COL",
+        help="Optional sample identifier column name.",
+    )
+    parser.add_argument(
+        "--figure-formats",
+        nargs="+",
+        default=("pdf", "png", "svg"),
+        metavar="FMT",
+        help="Figure export formats when export-mode includes figures (default: pdf png svg).",
+    )
+    parser.add_argument(
+        "--figure-theme",
+        default="Classic White",
+        help="Headless Matplotlib figure theme preset (default: Classic White).",
+    )
+    parser.add_argument(
+        "--figure-dpi",
+        type=int,
+        default=300,
+        help="Raster DPI for exported figures (default: 300).",
+    )
+    parser.add_argument(
+        "--no-h5ad",
+        action="store_true",
+        help="Omit single-cell .h5ad export when writing results.",
+    )
+    _add_cli_logging_arguments(parser)
+    return parser
+
+
+def _parse_comma_list_tokens(raw_tokens: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if not raw_tokens:
+        return None
+    out: List[str] = []
+    for tok in raw_tokens:
+        for part in str(tok).split(","):
+            cleaned = part.strip().lower().lstrip(".")
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out or None
+
+
+def _run_iris_analyze(args: Any) -> int:
+    """Execute headless ``iris analyze`` spatial pipeline without importing Qt or napari."""
+    import json
+
+    import pandas as pd
+
+    from iris_analyzer.batch_export import (
+        VALID_MODULES,
+        SpatialBatchExportConfig,
+        run_spatial_batch_export,
+    )
+
+    in_path = Path(str(args.input_path)).expanduser()
+    if not in_path.is_file():
+        _cli_write(f"Error: Input file not found: {in_path}", stream=sys.stderr)
+        return 1
+
+    modules = _parse_comma_list_tokens(args.modules)
+    if modules is not None:
+        invalid = [m for m in modules if m not in VALID_MODULES]
+        if invalid:
+            _cli_write(
+                f"Error: Unsupported module(s) {invalid!r}. Expected subset of {VALID_MODULES}.",
+                stream=sys.stderr,
+            )
+            return 1
+
+    if args.scale is not None and (not math.isfinite(float(args.scale)) or float(args.scale) <= 0.0):
+        _cli_write("Error: --scale must be a positive finite number.", stream=sys.stderr)
+        return 1
+
+    suffix = in_path.suffix.lower()
+    inferred_scale = 1.0
+    inferred_cal = False
+    inferred_ct_col = "cell_type"
+
+    try:
+        if suffix == ".h5ad":
+            from iris_common.anndata_io import read_spatial_anndata
+
+            data_obj: Any = read_spatial_anndata(in_path)
+            iris_meta = data_obj.uns.get("iris") if hasattr(data_obj, "uns") else None
+            if isinstance(iris_meta, dict):
+                raw_sf = iris_meta.get("scale_factor")
+                if raw_sf is not None and math.isfinite(float(raw_sf)) and float(raw_sf) > 0.0:
+                    inferred_scale = float(raw_sf)
+                    inferred_cal = bool(iris_meta.get("scale_calibrated", False))
+            pheno_cols = _detect_phenotype_columns(
+                data_obj.obs, [str(v) for v in data_obj.var_names]
+            )
+            if pheno_cols:
+                inferred_ct_col = pheno_cols[0]
+        elif suffix in _TABLE_SUFFIXES:
+            from iris_viewer.io.data_adapter import IrisDataAdapter
+
+            cli_mpp = (
+                float(args.scale)
+                if args.scale is not None and math.isfinite(float(args.scale)) and float(args.scale) > 0.0
+                else None
+            )
+            cli_units = str(getattr(args, "coordinate_units", "auto") or "auto")
+            try:
+                adapter = IrisDataAdapter.from_file(
+                    in_path,
+                    coordinate_units=cli_units,
+                    microns_per_pixel=cli_mpp,
+                )
+            except ValueError as exc:
+                if "Unsupported file format" in str(exc) and suffix == ".tsv":
+                    adapter = IrisDataAdapter(
+                        pd.read_csv(in_path, sep="\t"),
+                        coordinate_units=cli_units,
+                        microns_per_pixel=cli_mpp,
+                    )
+                elif "Unsupported file format" in str(exc) and suffix == ".parquet":
+                    adapter = IrisDataAdapter(
+                        pd.read_parquet(in_path),
+                        coordinate_units=cli_units,
+                        microns_per_pixel=cli_mpp,
+                    )
+                else:
+                    raise
+            data_obj = adapter.normalised
+            pheno_cols = _detect_phenotype_columns(
+                data_obj, [str(m) for m in (adapter.markers or [])]
+            )
+            if pheno_cols:
+                inferred_ct_col = pheno_cols[0]
+        else:
+            _cli_write(
+                f"Error: Unsupported input file type '{in_path.suffix}' for analyze.",
+                stream=sys.stderr,
+            )
+            return 1
+    except Exception as exc:
+        _cli_write(f"Error: Failed to load input '{in_path}': {exc}", stream=sys.stderr)
+        return 1
+
+    scale_val = float(args.scale) if args.scale is not None else inferred_scale
+    scale_cal = True if args.scale is not None else inferred_cal
+    celltype_col = str(args.celltype_col).strip() if args.celltype_col else inferred_ct_col
+    fig_formats = _parse_comma_list_tokens(args.figure_formats) or ["pdf", "png", "svg"]
+
+    try:
+        cfg = SpatialBatchExportConfig(
+            output_dir=Path(str(args.output_dir)).expanduser(),
+            export_mode=str(args.export_mode),
+            modules=modules,
+            cell_type_col=celltype_col,
+            sample_col=str(args.sample_col).strip() if args.sample_col else None,
+            scale_factor=scale_val,
+            scale_calibrated=scale_cal,
+            interaction_method=str(args.interaction_method),
+            cn_method=str(args.cn_method),
+            figure_formats=tuple(fig_formats),
+            figure_theme=str(args.figure_theme),
+            figure_dpi=int(args.figure_dpi),
+            dataset_name=in_path.stem,
+        )
+        res = run_spatial_batch_export(data_obj, cfg)
+    except Exception as exc:
+        _cli_write(f"Error: Spatial batch analysis failed: {exc}", stream=sys.stderr)
+        return 1
+
+    if getattr(args, "no_h5ad", False) and res.written_single_cell:
+        kept_sc: List[Path] = []
+        removed_names: set[str] = set()
+        for p in res.written_single_cell:
+            if p.suffix.lower() == ".h5ad":
+                p.unlink(missing_ok=True)
+                removed_names.add(str(p))
+            else:
+                kept_sc.append(p)
+        res.written_single_cell = kept_sc
+        if res.manifest_path is not None and res.manifest_path.is_file() and removed_names:
+            try:
+                manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict) and isinstance(manifest.get("single_cell_files"), list):
+                    manifest["single_cell_files"] = [
+                        f for f in manifest["single_cell_files"] if not str(f).endswith(".h5ad")
+                    ]
+                    res.manifest_path.write_text(
+                        json.dumps(manifest, indent=2), encoding="utf-8"
+                    )
+            except Exception:
+                pass
+
+    n_tbl = len(res.written_tables) + len(res.written_single_cell)
+    n_fig = len(res.written_figures)
+    _cli_write(f"IRIS Spatial Analysis Complete: {res.output_dir}")
+    _cli_write(f"Export Mode: {res.export_mode}")
+    _cli_write(f"Modules: {', '.join(cfg.selected_modules)}")
+    _cli_write(f"Cell-Type Column: {celltype_col}")
+    _cli_write(
+        f"Scale: {scale_val:.4g} um/px ({'calibrated' if scale_cal else 'uncalibrated'})"
+    )
+    _cli_write(f"Tables Written: {n_tbl}")
+    _cli_write(f"Figures Written: {n_fig}")
+    if res.report_xlsx_path is not None:
+        _cli_write(f"Workbook: {res.report_xlsx_path}")
+    if res.manifest_path is not None:
+        _cli_write(f"Manifest: {res.manifest_path}")
+    for mod_name, err_msg in res.errors.items():
+        _cli_write(f"Warning [{mod_name}]: {err_msg}", stream=sys.stderr)
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse CLI arguments, handle headless commands, or launch the IRIS viewer."""
     multiprocessing.freeze_support()
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    analyze_argv = _extract_analyze_subcommand_argv(raw_argv)
+    if analyze_argv is not None:
+        analyze_parser = build_analyze_parser()
+        analyze_args = analyze_parser.parse_args(analyze_argv)
+        _apply_cli_logging_options(analyze_args)
+        return _run_iris_analyze(analyze_args)
+
+    setup_seg_argv = _extract_setup_segmentation_subcommand_argv(raw_argv)
+    if setup_seg_argv is not None:
+        setup_seg_parser = build_setup_segmentation_parser()
+        setup_seg_args = setup_seg_parser.parse_args(setup_seg_argv)
+        _apply_cli_logging_options(setup_seg_args)
+        return _run_iris_setup_segmentation(setup_seg_args)
+
     parser = build_cli_parser()
     args = parser.parse_args(_normalize_cli_argv(raw_argv))
 
