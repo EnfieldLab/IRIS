@@ -1624,7 +1624,7 @@ class StepWidget(QFrame):
 
     def get_step_config(self, markers_list: List[str]) -> SegmentationStep:
         step_type = self.combo_type.currentText()
-        method = self.combo_method.currentText()
+        method = self.combo_method.currentText() or self._preferred_method
         rule = "Independent" if step_type == "Independent (Whole-Cell / Dual)" else step_type
         eff = self._effective_scale()
 
@@ -1789,9 +1789,11 @@ class StepWidget(QFrame):
             self._sync_method_combo_for_step_type()
 
             method = str(cfg.get("method_name") or "")
+            if method:
+                self._preferred_method = method
             if method and self.combo_method.findText(method) >= 0:
                 self.combo_method.setCurrentText(method)
-            else:
+            elif not method:
                 method = self.combo_method.currentText()
 
             nuc_name = cfg.get("nuclear_channel_name")

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 import tifffile
 
 from iris_analyzer.density import ROISpec
@@ -187,7 +188,7 @@ def test_round2_sample_scope_bar_and_analyzer(qapp):
 
 def test_round2_phenotyper_and_marker_expression_sample_scope(qapp, monkeypatch):
     """Verify Phenotyper (Clustering, MAPS, ASTIR, Nimbus, Gating) & Marker Expression scope."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from iris_phenotyper.nimbus.pipeline import _get_unet_classes
 
@@ -356,6 +357,21 @@ def test_round2_viewer_segmentation_and_feature_extraction_scopes(qapp, tmp_path
         assert set(ctrl.state.features_df["Image"].unique()) == {"SampleA"}
 
         # 2. Folder Selected Samples Scope (SampleB + SampleC without loading onto canvas)
+        if "StarDist" not in ctrl.pipeline_service.backends:
+            def _mock_sd_segment(image, **_kw):
+                h, w = image.shape[-2:]
+                yy, xx = np.ogrid[:h, :w]
+                m = np.zeros((h, w), dtype=np.uint32)
+                m[(yy - 30) ** 2 + (xx - 60) ** 2 <= 25] = 1
+                m[(yy - 70) ** 2 + (xx - 30) ** 2 <= 25] = 2
+                return {"nuclear": m, "cytoplasm": None}
+
+            ctrl.pipeline_service.backends["StarDist"] = SimpleNamespace(
+                name="StarDist",
+                supports_cytoplasm=False,
+                is_available=lambda: True,
+                segment=_mock_sd_segment,
+            )
         pb.sample_scope_bar.set_checked_samples(["SampleB", "SampleC"])
         pb.sample_scope_bar.set_scope_mode(SCOPE_SELECTED)
         ctrl._run_segmentation_pipeline(

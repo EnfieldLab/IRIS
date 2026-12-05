@@ -230,11 +230,11 @@ def test_zero_rewrite_loading_subset_reuse_and_conflict_guard(
     assert p2.stat().st_mtime_ns == orig_mtimes[p2]
 
     # 2. ImageService.on_load_directory accepting all 17 channels writes ZERO bytes
-    def _accept_all_17(dlg_self: ViewerPanelConfigDialog) -> int:
+    def _accept_all_17(dlg_self: ViewerPanelConfigDialog) -> Any:
         dlg_self._validate_and_accept()
-        return int(QDialog.Accepted)
+        return QDialog.Accepted
 
-    monkeypatch.setattr(ViewerPanelConfigDialog, "exec_", _accept_all_17)
+    monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _accept_all_17)
 
     ctrl = ViewerController()
     try:
@@ -253,15 +253,15 @@ def test_zero_rewrite_loading_subset_reuse_and_conflict_guard(
         assert ctrl.state.raw_image.shape[0] == 17
 
         # 3. Subsetting 17 -> 15 channels writes <sample>_subset_image.tiff once
-        def _accept_subset_15(dlg_self: ViewerPanelConfigDialog) -> int:
+        def _accept_subset_15(dlg_self: ViewerPanelConfigDialog) -> Any:
             for ch_idx in (15, 16):
                 item = dlg_self.table.item(ch_idx, 0)
                 if item is not None:
                     item.setCheckState(Qt.Unchecked)
             dlg_self._validate_and_accept()
-            return int(QDialog.Accepted)
+            return QDialog.Accepted
 
-        monkeypatch.setattr(ViewerPanelConfigDialog, "exec_", _accept_subset_15)
+        monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _accept_subset_15)
         ctrl.state.markers = []
         ctrl.state._directory_loaded_once = False
         ctrl.image_svc.on_load_directory(str(full_dir))
@@ -308,7 +308,7 @@ def test_zero_rewrite_loading_subset_reuse_and_conflict_guard(
         assert is_subset_sample_source("A1_r1c3_ALL_NM_subset")
         assert strip_subset_suffix("A1_r1c3_ALL_NM_subset") == "A1_r1c3_ALL_NM"
 
-        monkeypatch.setattr(ViewerPanelConfigDialog, "exec_", _accept_all_17)
+        monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _accept_all_17)
         ctrl.state.markers = []
         ctrl.state._directory_loaded_once = False
         ctrl.image_svc.on_load_directory(str(sep_subset_dir))
@@ -347,7 +347,7 @@ def test_zero_rewrite_loading_subset_reuse_and_conflict_guard(
                 lambda _parent, title, text, *_args, **_kw: warnings_seen.append(
                     (str(title), str(text))
                 )
-                or int(QMessageBox.Ok)
+                or QMessageBox.Ok
             ),
         )
 

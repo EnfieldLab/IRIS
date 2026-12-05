@@ -182,6 +182,7 @@ def test_downstream_clustering_edge_cases() -> None:
 
 
 def test_nimbus_unet_single_shot_and_tiling_forward(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
     ckpt_path = _save_mock_checkpoint(tmp_path / "mock_nimbus.pt")
     img, mask, channels = _make_synthetic_fov(height=288, width=288)
 
@@ -209,7 +210,7 @@ def test_nimbus_unet_single_shot_and_tiling_forward(tmp_path: Path) -> None:
 
 
 def test_nimbus_phenotyper_predict_contract_with_panel_and_clustering() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     class _IntensityTrackingModel(torch.nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -272,6 +273,7 @@ def test_nimbus_phenotyper_predict_contract_with_panel_and_clustering() -> None:
 
 
 def test_nimbus_directory_inference_native_and_empty_mask(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
     ckpt_path = _save_mock_checkpoint(tmp_path / "mock_nimbus.pt")
     img, mask, channels = _make_synthetic_fov(height=64, width=64)
 
@@ -314,6 +316,7 @@ def test_nimbus_directory_inference_native_and_empty_mask(tmp_path: Path) -> Non
     reason="nimbus_inference not installed in env",
 )
 def test_upstream_nimbus_directory_integration(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
     ckpt_path = _save_mock_checkpoint(tmp_path / "mock_nimbus_upstream.pt")
     img, mask, channels = _make_synthetic_fov(height=64, width=64)
 
@@ -372,6 +375,7 @@ def test_upstream_nimbus_directory_integration(tmp_path: Path) -> None:
 
 def test_benchmark_checkpoint_inference(iris_benchmarks_dir: Path) -> None:
     """Verify real Nimbus benchmark checkpoint runs cleanly when IRIS_Benchmarks is available."""
+    pytest.importorskip("torch")
     ckpt = iris_benchmarks_dir / "nimbus" / "checkpoints" / "V1.pt"
     if not ckpt.is_file():
         pytest.skip(f"Nimbus benchmark checkpoint not found: {ckpt}")

@@ -1189,6 +1189,10 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         ctrl.phenotyper_panel.patch_gallery = gallery
         studio = ctrl.phenotyper_panel._ensure_ensemble_studio_dialog(refresh=False)
 
+        if "Cellpose" not in ctrl.segmentation_panel.pipeline_builder.available_methods:
+            ctrl.segmentation_panel.update_available_methods(
+                ["Cellpose", "StarDist", "InstanSeg"]
+            )
         group_widget = ctrl.segmentation_panel.pipeline_builder.tab_widget.widget(0)
         step_widget = group_widget.step_widgets[0]
         step_widget.combo_method.setCurrentText("Cellpose")

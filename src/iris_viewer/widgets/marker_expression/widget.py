@@ -367,7 +367,7 @@ class IrisMarkerExpressionWidget(QWidget):
         all_samples = sorted([str(s) for s in self.df[img_col].dropna().unique()])
         current_sel = set(self.sample_scope_bar.get_checked_samples()) or set(self.selected_subset)
         dialog = SampleSubsetDialog(all_samples, current_sel, parent=self)
-        if dialog.exec_():
+        if dialog.exec():
             self._dataset_none = False
             self._user_customized_subset = True
             self.selected_subset = set(dialog.selected_samples)

@@ -869,7 +869,7 @@ class MarkerExpressionDialog(QDialog):
         all_samples = sorted([str(s) for s in self.df[img_col].dropna().unique()])
         current_sel = set(self.selected_subset) or set(self.selected_samples)
         dialog = SampleSubsetDialog(all_samples, current_sel, parent=self)
-        if dialog.exec_():
+        if dialog.exec():
             self.selected_subset = set(dialog.selected_samples)
             self._subset_explicitly_set = True
             self.combo_dataset.blockSignals(True)

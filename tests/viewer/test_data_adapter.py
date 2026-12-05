@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import pytest
 from qtpy.QtWidgets import QComboBox
 
 from iris_phenotyper.astir.pipeline import normalize_marker_config
@@ -463,7 +464,7 @@ def test_round18_sparse_mask_id_resolution_and_patch_collision_guard(
     fake_cs_mod.CellSighterPhenotyper = _MockCellSighter
     monkeypatch.setitem(sys.modules, "iris_phenotyper.cellsighter", fake_cs_mod)
 
-    import torch
+    torch = pytest.importorskip("torch")
 
     from iris_phenotyper.nimbus.pipeline import _get_unet_classes
 

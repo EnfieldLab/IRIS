@@ -88,6 +88,7 @@ class TestCropExtractionAndNormalization:
         norm = ChannelNormalizer(mode="quantile", clip_quantile=0.99).fit(
             [fov_padded.image_hwc], channels_first=False
         )
+        pytest.importorskip("torch")
         ds = CellCropsDataset(
             crops_padded, crop_input_size=28, normalizer=norm, augment=False
         )
@@ -114,7 +115,8 @@ class TestCropExtractionAndNormalization:
 
 class TestModelAndSampling:
     def test_resnet50_forward_train_and_eval_modes(self) -> None:
-        import torch
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("torchvision")
 
         net = CellSighterNet(in_channels=8, num_classes=4, backbone="resnet50")
         assert net.model.conv1.in_channels == 8
@@ -143,7 +145,8 @@ class TestModelAndSampling:
         assert w_arr[:10].sum() == pytest.approx(w_arr[10:12].sum(), rel=1e-6)
 
     def test_ensemble_probability_averaging(self) -> None:
-        import torch
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("torchvision")
         from torch.utils.data import DataLoader
 
         img, mask, labels = _make_synthetic_fov(n_per_class=2, size=96, seed=7)
@@ -167,7 +170,19 @@ class TestModelAndSampling:
 
 
 class TestCellSighterAdapter:
+    def test_cellsighter_contract_without_requiring_torch(self) -> None:
+        model = CellSighterPhenotyper(device="cpu")
+        assert isinstance(model, PhenotyperMethodBase)
+        assert model.name == "CellSighter"
+        assert model.input_modality == "image_and_mask"
+        assert model.requires_training is True
+        assert isinstance(model.is_available(), bool)
+        assert "crop_input_size" in model.get_default_params()
+
     def test_fit_predict_schema_and_checkpoint_roundtrip(self, tmp_path: Path) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("torchvision")
+
         train_img, train_mask, train_labels = _make_synthetic_fov(
             n_per_class=8, size=160, seed=10
         )
@@ -220,6 +235,9 @@ class TestCellSighterAdapter:
         )
 
     def test_directory_load_fit_predict_with_blacklist(self, tmp_path: Path) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("torchvision")
+
         img, mask, labels = _make_synthetic_fov(n_per_class=6, size=128, seed=99)
         class_list = ["B cell", "T cell", "Tumor"]
         cls_map = {name: i for i, name in enumerate(class_list)}

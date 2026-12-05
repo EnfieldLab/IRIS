@@ -581,12 +581,12 @@ def test_image_service_on_load_directory_standardizes_single_and_cohort(
 
     seen_initial: List[List[str]] = []
 
-    def _auto_accept_dialog(dlg_self: ViewerPanelConfigDialog) -> int:
+    def _auto_accept_dialog(dlg_self: ViewerPanelConfigDialog) -> Any:
         seen_initial.append(list(dlg_self._initial_markers))
         dlg_self._validate_and_accept()
-        return int(QDialog.Accepted)
+        return QDialog.Accepted
 
-    monkeypatch.setattr(ViewerPanelConfigDialog, "exec_", _auto_accept_dialog)
+    monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _auto_accept_dialog)
 
     ctrl = ViewerController()
     try:
@@ -992,8 +992,8 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
     qapp: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Load all 5 /examples folders into ViewerController (QT_API=pyqt5) without touching disk."""
-    assert qtpy.API_NAME == "PyQt5"
+    """Load all 5 /examples folders into ViewerController without touching disk."""
+    assert qtpy.API_NAME in ("PyQt5", "PyQt6", "PySide6", "PySide2")
 
     expected_datasets: Tuple[Tuple[str, int], ...] = (
         ("LATTICe-A Hallmarks", 5),
@@ -1017,13 +1017,13 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
         QMessageBox,
         "critical",
         lambda _parent, title, text, *_args: modal_errors.append(f"CRITICAL [{title}]: {text}")
-        or int(QMessageBox.Ok),
+        or QMessageBox.Ok,
     )
     monkeypatch.setattr(
         QMessageBox,
         "warning",
         lambda _parent, title, text, *_args: modal_errors.append(f"WARNING [{title}]: {text}")
-        or int(QMessageBox.Ok),
+        or QMessageBox.Ok,
     )
 
     ctrl = ViewerController()

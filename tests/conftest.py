@@ -1,11 +1,26 @@
 """Shared pytest configuration, Qt application fixture, and portable data paths."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 from pathlib import Path
 
-os.environ.setdefault("QT_API", "pyqt5")
+if "QT_API" not in os.environ:
+    _detected_qt = "pyqt5"
+    for _mod_name, _api_name in (
+        ("PyQt5", "pyqt5"),
+        ("PyQt6", "pyqt6"),
+        ("PySide6", "pyside6"),
+        ("PySide2", "pyside2"),
+    ):
+        try:
+            if importlib.util.find_spec(_mod_name) is not None:
+                _detected_qt = _api_name
+                break
+        except Exception:
+            continue
+    os.environ["QT_API"] = _detected_qt
 if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")

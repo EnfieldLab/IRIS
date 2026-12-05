@@ -570,7 +570,8 @@ def test_phase3_disagreement_roi_extraction_studio_and_controller(qapp, tmp_path
 
 def test_phase3_five_method_phenotyping_and_diagnostics_concordance(qapp, tmp_path, monkeypatch):
     """Run all 5 phenotyping methods (ASTIR, MAPS, STELLAR, CellSighter, Nimbus) + Concordance."""
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchvision")
 
     from iris_phenotyper.nimbus.pipeline import _get_unet_classes
 

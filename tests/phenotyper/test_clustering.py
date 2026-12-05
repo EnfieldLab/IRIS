@@ -152,7 +152,7 @@ def _run_in_qthread(fn):
     runner.done.connect(_on_done)
     thread.started.connect(runner.run)
     thread.start()
-    loop.exec_()
+    loop.exec()
     thread.quit()
     thread.wait(10000)
     return out[0]
@@ -218,7 +218,7 @@ panel.spin_leiden_res.setValue(0.8)
 t2 = time.perf_counter()
 panel._run_clustering()
 if workers or not panel.btn_run_cluster.isEnabled():
-    panel_loop.exec_()
+    panel_loop.exec()
 t_panel = time.perf_counter() - t2
 app.processEvents()
 
@@ -234,7 +234,7 @@ print(
 """
     env = dict(os.environ)
     env.pop("QT_QPA_PLATFORM", None)
-    env["QT_API"] = "pyqt5"
+    env.setdefault("QT_API", os.environ.get("QT_API", "pyqt5"))
     if sys.platform in ("darwin", "win32"):
         env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
         env["OMP_NUM_THREADS"] = "1"

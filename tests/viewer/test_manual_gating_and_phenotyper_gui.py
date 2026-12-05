@@ -603,6 +603,7 @@ def test_manual_gating_and_clustering_tabs(qapp):
 
 def test_astir_tab_yaml_load_and_vi_inference(qapp, tmp_path):
     """Verify ASTIR YAML loading (jackson-2020 format), VI bridge, and column propagation."""
+    pytest.importorskip("torch")
     df, markers, img, mask = _make_synthetic_cohort()
     ctx = _make_ctx(df, markers, img, mask)
     panel = PhenotyperPanelWidget(ctx=ctx)
@@ -668,6 +669,7 @@ hierarchy:
 
 def test_maps_tab_trained_checkpoint_and_fallback(qapp, tmp_path):
     """Verify true MAPS MLP UI controls plus Fallback, Trained, and Checkpoint modes."""
+    pytest.importorskip("torch")
     df, markers, img, mask = _make_synthetic_cohort()
     ctx = _make_ctx(df, markers, img, mask)
     panel = PhenotyperPanelWidget(ctx=ctx)
@@ -745,6 +747,7 @@ def test_maps_tab_trained_checkpoint_and_fallback(qapp, tmp_path):
 
 def test_stellar_tab_transfer_and_novelty(qapp):
     """Verify STELLAR reference -> target transfer, IsNovel flag, and state propagation."""
+    pytest.importorskip("torch")
     df, markers, img, mask = _make_synthetic_cohort()
     ctx = _make_ctx(df, markers, img, mask)
     panel = PhenotyperPanelWidget(ctx=ctx)
@@ -777,6 +780,8 @@ def test_stellar_tab_transfer_and_novelty(qapp):
 
 def test_cellsighter_tab_train_and_predict_fast(qapp, tmp_path):
     """Verify CellSighter tab trains & predicts quickly on active image + mask."""
+    pytest.importorskip("torch")
+    pytest.importorskip("torchvision")
     df, markers, img, mask = _make_synthetic_cohort()
     # Align first 6 rows of df to Sample_A mask IDs 1..6
     df_cs = df.iloc[:6].copy()
@@ -813,7 +818,7 @@ def test_nimbus_tab_positivity_columns_and_default_ckpt(
     qapp, monkeypatch, iris_benchmarks_dir: Path
 ):
     """Verify Nimbus default V1.pt path, U-Net inference, and positivity columns."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from iris_phenotyper.nimbus.pipeline import _get_unet_classes
 
@@ -1110,6 +1115,7 @@ def test_resolve_marker_col_and_transform_values():
     )
 
 def test_extracted_features_work_end_to_end_in_gating_phenotyper_expression(qapp):
+    pytest.importorskip("torch")
     from iris_viewer.widgets.marker_expression import (
         IrisMarkerExpressionWidget,
         MarkerExpressionDialog,
@@ -1326,6 +1332,7 @@ def test_sample_impact_dialog_sample_selected_wired(qapp):
 
 
 def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
+    pytest.importorskip("torch")
     import napari.qt
 
     from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget

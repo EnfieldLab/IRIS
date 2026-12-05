@@ -156,17 +156,20 @@ class TestMarkerAndPreprocessing:
 
 class TestASTIRPhenotyperAndPipeline:
     def test_adapter_contract_and_defaults(self) -> None:
+        import importlib.util
+
         model = ASTIRPhenotyper(engine="iris")
         assert isinstance(model, PhenotyperMethodBase)
         assert model.name == "ASTIR"
         assert model.input_modality == "tabular"
         assert model.requires_training is False
-        assert model.is_available() is True
+        assert model.is_available() is (importlib.util.find_spec("torch") is not None)
         defaults = model.get_default_params()
         assert defaults["arcsinh_cofactor"] == 5.0
         assert "max_epochs" in defaults
 
     def test_fit_predict_synthetic_with_mean_suffix_and_states(self) -> None:
+        pytest.importorskip("torch")
         df, y_true, cfg = _build_synthetic_dataset(
             n_per_type=40, raw_scale=True, with_mean_suffix=True, seed=11
         )
@@ -205,6 +208,7 @@ class TestASTIRPhenotyperAndPipeline:
         assert float(states_df.max().max()) <= 1.0 + 1e-9
 
     def test_unknown_gating_and_hierarchy_and_diagnostics(self) -> None:
+        pytest.importorskip("torch")
         df, _, cfg = _build_synthetic_dataset(n_per_type=30, raw_scale=False, seed=7)
         pipe = ASTIRPipeline(
             df,
@@ -251,6 +255,7 @@ class TestASTIRPhenotyperAndPipeline:
         ]
 
     def test_anndata_input_and_transfer_vs_autorefit(self) -> None:
+        pytest.importorskip("torch")
         import anndata as ad
 
         df, _, cfg = _build_synthetic_dataset(n_per_type=30, raw_scale=False, seed=99)
@@ -297,6 +302,7 @@ class TestASTIRPhenotyperAndPipeline:
         assert set(res_new.probabilities.columns) == {"T cells", "B cells", "Other"}
 
     def test_edge_case_shared_marker_and_single_type_raises(self) -> None:
+        pytest.importorskip("torch")
         df = pd.DataFrame(
             {
                 "ObjectNumber": [1, 2, 3, 4],
@@ -320,6 +326,7 @@ class TestASTIRPhenotyperAndPipeline:
         assert probs.shape == (4, 3)
 
     def test_dtype_float32_max_assignment_and_cached_fit_predict(self) -> None:
+        pytest.importorskip("torch")
         df, _, cfg = _build_synthetic_dataset(n_per_type=20, raw_scale=False, seed=21)
         pheno = ASTIRPhenotyper(
             marker_config=cfg,

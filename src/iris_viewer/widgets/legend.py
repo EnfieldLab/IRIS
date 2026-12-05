@@ -59,6 +59,14 @@ _CHECKED_VAL = getattr(Qt.Checked, "value", Qt.Checked)
 _UNCHECKED_VAL = getattr(Qt.Unchecked, "value", Qt.Unchecked)
 _PARTIAL_VAL = getattr(Qt.PartiallyChecked, "value", Qt.PartiallyChecked)
 
+
+def _qt_flag_int(*flags: Any) -> int:
+    """Combine Qt flags or enums into an integer across PyQt5, PyQt6, and PySide."""
+    total = 0
+    for flag in flags:
+        total |= int(getattr(flag, "value", flag))
+    return total
+
 _CHEVRON_COLLAPSED = "\u25b8"
 _CHEVRON_EXPANDED = "\u25be"
 
@@ -349,7 +357,7 @@ class _ElidedLegendLabel(QLabel):
             painter.setPen(color)
             painter.drawText(
                 rect,
-                int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine),
+                _qt_flag_int(Qt.AlignLeft, Qt.AlignVCenter, Qt.TextSingleLine),
                 self.displayed_text(),
             )
         finally:
@@ -1674,7 +1682,7 @@ class ViewerLegendWidget(QWidget):
             title="Create Channel Group",
             parent=self,
         )
-        if dlg.exec_() == QDialog.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             g_name = dlg.get_group_name()
             if g_name:
                 self.create_channel_group(g_name, dlg.get_selected_markers())
@@ -1690,7 +1698,7 @@ class ViewerLegendWidget(QWidget):
             title=f"Edit Group: {group_name}",
             parent=self,
         )
-        if dlg.exec_() == QDialog.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             new_name = dlg.get_group_name()
             new_members = _unique_ordered(dlg.get_selected_markers())
             if not new_name:
@@ -1711,7 +1719,7 @@ class ViewerLegendWidget(QWidget):
         dlg.setWindowTitle("Rename Channel Group")
         dlg.setLabelText(f"New name for '{group_name}':")
         dlg.setTextValue(group_name)
-        if dlg.exec_() == QInputDialog.Accepted:
+        if dlg.exec() == QInputDialog.Accepted:
             new_name = dlg.textValue().strip()
             if new_name and new_name != group_name:
                 self.rename_channel_group(group_name, new_name)
@@ -1721,7 +1729,7 @@ class ViewerLegendWidget(QWidget):
         dlg.setStyleSheet(DIALOG_DARK_THEME)
         dlg.setWindowTitle("Add to New Group")
         dlg.setLabelText(f"New group name for '{marker}':")
-        if dlg.exec_() == QInputDialog.Accepted:
+        if dlg.exec() == QInputDialog.Accepted:
             g_name = dlg.textValue().strip()
             if g_name:
                 self.create_channel_group(g_name, [marker])
@@ -1758,7 +1766,7 @@ class ViewerLegendWidget(QWidget):
 
     def _show_group_context_menu(self, section: _ChannelGroupSection, pos) -> None:
         menu = self._build_group_context_menu(section.group_name)
-        menu.exec_(section.header_widget.mapToGlobal(pos))
+        menu.exec(section.header_widget.mapToGlobal(pos))
 
     def _build_channel_context_menu(
         self, marker: str, current_group: Optional[str] = None
@@ -1808,7 +1816,7 @@ class ViewerLegendWidget(QWidget):
         menu = self._build_channel_context_menu(
             row.name, current_group=getattr(row, "_channel_group_name", None)
         )
-        menu.exec_(row.mapToGlobal(pos))
+        menu.exec(row.mapToGlobal(pos))
 
     def _pick_channel_color(self, marker: str) -> None:
         entry = self._channel_registry.get(marker)

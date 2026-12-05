@@ -155,16 +155,19 @@ class TestSTELLARPhenotyper:
     """End-to-end tests for STELLARPhenotyper adapter and novel discovery."""
 
     def test_metadata_and_availability(self):
+        import importlib.util
+
         pheno = STELLARPhenotyper()
         assert pheno.name == "STELLAR"
         assert pheno.input_modality == "spatial_tabular"
         assert pheno.requires_training is True
-        assert pheno.is_available() is True
+        assert pheno.is_available() is (importlib.util.find_spec("torch") is not None)
         defaults = pheno.get_default_params()
         assert defaults["distance_thres"] == 50.0
         assert defaults["epochs"] == 20
 
     def test_label_transfer_canonical_schema(self):
+        pytest.importorskip("torch")
         train_df = _make_spatial_codex_dataset(n_per_type=40, include_novel=False, seed=10)
         test_df = _make_spatial_codex_dataset(n_per_type=35, include_novel=False, seed=99)
         test_unlabeled = test_df.drop(columns=["cell_type"])
@@ -197,6 +200,7 @@ class TestSTELLARPhenotyper:
         assert len(inductive_res.labels) == len(extra_df)
 
     def test_novel_cell_type_discovery_and_dryad_aliases(self):
+        pytest.importorskip("torch")
         train_df = _make_spatial_codex_dataset(
             n_per_type=40, include_novel=False, seed=5, canonical_cols=False
         )

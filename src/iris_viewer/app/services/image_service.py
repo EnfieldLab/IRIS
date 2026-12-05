@@ -390,7 +390,7 @@ class ImageService:
                 parent=_resolve_qt_parent(ctx),
                 initial_markers=initial_markers,
             )
-            if not dialog.exec_():
+            if not dialog.exec():
                 QMessageBox.warning(
                     _resolve_qt_parent(ctx),
                     "Cancelled",

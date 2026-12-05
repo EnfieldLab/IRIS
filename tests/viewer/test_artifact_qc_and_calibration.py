@@ -1938,6 +1938,10 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         cw: ImageControlWidget = ctrl.control_widget
         fp: FeaturePanelWidget = ctrl.feature_panel
         pb: PipelineBuilderWidget = ctrl.segmentation_panel.pipeline_builder
+        if "Cellpose" not in pb.available_methods:
+            ctrl.segmentation_panel.update_available_methods(
+                ["Cellpose", "StarDist", "InstanSeg"]
+            )
         grp0 = pb.tab_widget.widget(0)
         step0 = grp0.step_widgets[0]
         ap: ArtifactQCPanelWidget = ctrl.artifact_qc_panel

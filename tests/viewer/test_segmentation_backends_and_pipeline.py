@@ -3968,7 +3968,7 @@ def test_controller_sync_segmentation_sources_and_auto_preview(qapp):
     loop = QEventLoop()
     pb.previewRoiRequested.connect(lambda *_args: loop.quit())
     QTimer.singleShot(1500, loop.quit)
-    loop.exec_()
+    loop.exec()
     assert len(emitted_previews) == 1
     assert emitted_previews[0][0] == pb.tab_widget.tabText(0)
     assert emitted_previews[0][1][0].params["diameter"] == 38.0

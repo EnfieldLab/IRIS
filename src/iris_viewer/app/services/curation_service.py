@@ -336,7 +336,7 @@ class CurationService:
         add_new_action.triggered.connect(
             lambda: self.prompt_new_phenotype(obj_id, ref_col, sample_name)
         )
-        menu.exec_(QCursor.pos())
+        menu.exec(QCursor.pos())
 
     def prompt_new_phenotype(self, obj_id: int, ref_col: str, sample_name: str) -> None:
         """Allows creating a brand new phenotypic label ad-hoc."""

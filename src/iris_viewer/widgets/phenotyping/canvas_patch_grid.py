@@ -3148,7 +3148,7 @@ class CanvasPatchGridController(QObject):
             if idx is not None:
                 menu = self.build_tile_context_menu(idx)
                 if menu is not None:
-                    menu.exec_(QCursor.pos())
+                    menu.exec(QCursor.pos())
             return
         self._on_viewer_mouse_click(event, y_val, x_val)
 

@@ -65,6 +65,8 @@ except ImportError:
     WeightedRandomSampler = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
+_ModuleBase: Any = nn.Module if _HAS_TORCH else object
+
 
 PathLike = Union[str, os.PathLike]
 
@@ -787,7 +789,7 @@ def _build_resnet_backbone(backbone: str, num_classes: int) -> "nn.Module":
     return builders[backbone](weights=None, num_classes=num_classes)
 
 
-class CellSighterNet(nn.Module):  # type: ignore[misc]
+class CellSighterNet(_ModuleBase):  # type: ignore[misc]
     """ResNet classifier with ``C + 2`` input channels matching ``upstream_repo/model.py``."""
 
     def __init__(

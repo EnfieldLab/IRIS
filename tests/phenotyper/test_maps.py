@@ -58,12 +58,14 @@ def _make_synthetic_iris_df(
 
 
 def test_maps_contract_and_defaults() -> None:
+    import importlib.util
+
     model = MAPSPhenotyper()
     assert isinstance(model, PhenotyperMethodBase)
     assert model.name == "MAPS"
     assert model.input_modality == "tabular"
     assert model.requires_training is True
-    assert model.is_available() is True
+    assert model.is_available() is (importlib.util.find_spec("torch") is not None)
 
     params = model.get_default_params()
     assert params["hidden_dim"] == 512
@@ -73,7 +75,7 @@ def test_maps_contract_and_defaults() -> None:
 
 
 def test_maps_mlp_architecture_shapes_and_keys() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     net = MAPSMLP(input_dim=10, hidden_dim=32, num_classes=4, dropout=0.2)
     keys = set(net.state_dict().keys())
@@ -110,6 +112,7 @@ def test_standardize_features_and_zero_variance_guard() -> None:
 
 
 def test_fit_predict_roundtrip_canonical_iris_schema() -> None:
+    pytest.importorskip("torch")
     train_df = _make_synthetic_iris_df(n_per_class=45, seed=7, start_id=1)
     test_df = _make_synthetic_iris_df(n_per_class=15, seed=99, start_id=501)
     y_test = test_df["cell_type"].copy()
@@ -155,6 +158,8 @@ def test_fit_predict_roundtrip_canonical_iris_schema() -> None:
 
 
 def test_explicit_valid_and_alias_bridging_and_checkpoint_roundtrip(tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+
     train_raw = pd.DataFrame(
         {
             "CD20": [0.9, 0.85, 0.1, 0.12, 0.15, 0.1, 0.88, 0.12],
@@ -195,8 +200,6 @@ def test_explicit_valid_and_alias_bridging_and_checkpoint_roundtrip(tmp_path) ->
     ckpt_path = model.save(tmp_path / "maps_roundtrip.pt")
     assert ckpt_path.exists()
 
-    import torch
-
     raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert {"model_parameters", "train_data_mean", "train_data_std"}.issubset(raw_ckpt.keys())
 
@@ -213,7 +216,7 @@ def test_explicit_valid_and_alias_bridging_and_checkpoint_roundtrip(tmp_path) ->
 
 
 def test_device_resolution_mps_and_edge_cases() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     cpu_dev = resolve_device("cpu")
     assert cpu_dev.type == "cpu"
@@ -274,6 +277,7 @@ def test_device_resolution_mps_and_edge_cases() -> None:
 
 
 def test_csv_dataset_and_result_conversions(tmp_path) -> None:
+    pytest.importorskip("torch")
     df = _make_synthetic_iris_df(n_per_class=12, seed=21, start_id=5)
     csv_df = df[["CD20_mean", "CD3_mean", "CD68_mean", "HLA_DR_mean", "area"]].copy()
     csv_df["cell_label"] = df["cell_type"].map({"B cell": 0, "Macrophage": 1, "T cell": 2})

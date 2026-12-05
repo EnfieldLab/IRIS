@@ -341,5 +341,5 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert "windows-latest" in matrix_os
     test_env = test_job["env"]
     assert test_env.get("QT_QPA_PLATFORM") != "offscreen"
-    assert test_env.get("QT_API") == "pyqt5"
+    assert test_env.get("QT_API") in ("pyqt5", "pyqt6")
     assert test_env.get("PYTHONUTF8") == "1"
