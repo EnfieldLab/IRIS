@@ -1,15 +1,21 @@
 """StarDist 2D star-convex polygon nuclear segmentation backend."""
 from __future__ import annotations
 
+import atexit
 import gc
 import importlib.util
 import inspect
+import io
+import json
 import os
 import shutil
+import struct
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, BinaryIO, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -99,10 +105,484 @@ def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> An
         raise
 
 
+_ORIG_LOAD_STARDIST_PRETRAINED_SAFE = _load_stardist_pretrained_safe
+
+_WORKER_ENV_KEYS: Tuple[str, ...] = (
+    "KERAS_HOME",
+    "IRIS_DATA_DIR",
+    "CUDA_VISIBLE_DEVICES",
+    "OMP_NUM_THREADS",
+    "TF_CPP_MIN_LOG_LEVEL",
+    "KERAS_BACKEND",
+    "TF_USE_LEGACY_KERAS",
+    "TF_FORCE_GPU_ALLOW_GROWTH",
+)
+_WORKER_LOCK = threading.Lock()
+_WORKER_PROC: Optional[subprocess.Popen[bytes]] = None
+_WORKER_ENV_SIG: Optional[Tuple[Tuple[str, Optional[str]], ...]] = None
+_ATEXIT_REGISTERED = False
+
+
+def _is_mock_object(obj: Any) -> bool:
+    """Return True when *obj* appears to be a ``unittest.mock`` test double."""
+    return obj is not None and (
+        getattr(obj, "_mock_name", None) is not None
+        or type(obj).__module__.startswith("unittest.mock")
+    )
+
+
+def _is_stardist_mocked() -> bool:
+    """Return True when ``stardist``, ``stardist.models``, or loader helper is mocked."""
+    if _load_stardist_pretrained_safe is not _ORIG_LOAD_STARDIST_PRETRAINED_SAFE:
+        return True
+    sd_mod = sys.modules.get("stardist")
+    if sd_mod is not None:
+        if _is_mock_object(sd_mod):
+            return True
+        if getattr(sd_mod, "__file__", None) is None and not hasattr(sd_mod, "__path__"):
+            return True
+    sd_models = sys.modules.get("stardist.models")
+    if sd_models is not None:
+        if _is_mock_object(sd_models):
+            return True
+        if getattr(sd_models, "__file__", None) is None and not hasattr(
+            sd_models, "__path__"
+        ):
+            return True
+        sd_cls = getattr(sd_models, "StarDist2D", None)
+        if sd_cls is not None:
+            if _is_mock_object(sd_cls):
+                return True
+            cls_mod = getattr(sd_cls, "__module__", "") or ""
+            if not cls_mod.startswith("stardist"):
+                return True
+    return False
+
+
+def _read_exact(stream: BinaryIO, nbytes: int) -> bytes:
+    """Read exactly *nbytes* from binary *stream* or raise ``EOFError``."""
+    chunks: list[bytes] = []
+    remaining = nbytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError("Unexpected EOF reading from StarDist worker pipe.")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _write_worker_frame(
+    stream: BinaryIO,
+    header: Dict[str, Any],
+    arr: Optional[np.ndarray] = None,
+) -> None:
+    """Write a length-prefixed JSON header and optional ``.npy`` array frame."""
+    header_bytes = json.dumps(header).encode("utf-8")
+    if arr is not None:
+        buf = io.BytesIO()
+        np.save(buf, np.ascontiguousarray(arr), allow_pickle=False)
+        arr_bytes = buf.getvalue()
+    else:
+        arr_bytes = b""
+    prefix = struct.pack(">QQ", len(header_bytes), len(arr_bytes))
+    stream.write(prefix)
+    stream.write(header_bytes)
+    if arr_bytes:
+        stream.write(arr_bytes)
+    stream.flush()
+
+
+def _read_worker_frame(stream: BinaryIO) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
+    """Read a length-prefixed JSON header and optional ``.npy`` array frame."""
+    len_buf = _read_exact(stream, 16)
+    header_len, arr_len = struct.unpack(">QQ", len_buf)
+    header_bytes = _read_exact(stream, header_len)
+    header = json.loads(header_bytes.decode("utf-8"))
+    if arr_len > 0:
+        arr_bytes = _read_exact(stream, arr_len)
+        arr = np.load(io.BytesIO(arr_bytes), allow_pickle=False)
+    else:
+        arr = None
+    return header, arr
+
+
+def _filter_predict_kwargs(model: Any, predict_kw: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter *predict_kw* to parameters accepted by ``model.predict_instances``."""
+    kw = dict(predict_kw)
+    if "n_tiles" in kw and isinstance(kw["n_tiles"], list):
+        kw["n_tiles"] = tuple(int(v) for v in kw["n_tiles"])
+    pred_sig = inspect.signature(model.predict_instances)
+    if not any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in pred_sig.parameters.values()
+    ):
+        accepted = set(pred_sig.parameters.keys())
+        kw = {k: v for k, v in kw.items() if k in accepted}
+    return kw
+
+
+_STARDIST_WORKER_SCRIPT = """
+import os
+import sys
+import traceback
+from pathlib import Path
+
+_orig_py_stdout = sys.stdout
+try:
+    _orig_py_stdout.flush()
+except Exception:
+    pass
+_proto_out = _orig_py_stdout.buffer
+try:
+    _orig_fd = os.dup(1)
+    os.dup2(2, 1)
+    _proto_out = os.fdopen(_orig_fd, "wb")
+except OSError:
+    pass
+sys.stdout = sys.stderr
+
+try:
+    import tqdm.std as _tqdm_std
+
+    _tqdm_std.TqdmDefaultWriteLock.mp_lock = None
+except Exception:
+    pass
+
+if len(sys.argv) > 1 and sys.argv[1] and sys.argv[1] not in sys.path:
+    sys.path.insert(0, sys.argv[1])
+
+import numpy as np
+
+from iris_viewer.engine.segmentation.stardist_backend import (
+    _filter_predict_kwargs,
+    _load_stardist_pretrained_safe,
+    _prepare_tensorflow_and_keras_env,
+    _read_worker_frame,
+    _write_worker_frame,
+)
+
+
+def _resolve_local_cached_model(sd_cls, model_type: str):
+    keras_home = Path(
+        os.path.expanduser(
+            os.environ.get("KERAS_HOME", "").strip() or str(Path.home() / ".keras")
+        )
+    )
+    base_dir = keras_home / "models" / "StarDist2D" / model_type
+    for candidate in (base_dir / model_type, base_dir):
+        if (candidate / "config.json").is_file():
+            return sd_cls(None, name=candidate.name, basedir=str(candidate.parent))
+    raise FileNotFoundError(
+        f"Cached StarDist model '{model_type}' not found under '{base_dir}' "
+        f"with allow_download=False."
+    )
+
+
+def _detect_tf_device(req_device: str) -> str:
+    norm_req = str(req_device or "").strip().lower()
+    if norm_req in ("cpu", "mps"):
+        return "cpu"
+    tf_mod = sys.modules.get("tensorflow")
+    tf_cfg = getattr(tf_mod, "config", None) if tf_mod is not None else None
+    list_gpus = getattr(tf_cfg, "list_physical_devices", None)
+    if callable(list_gpus):
+        try:
+            if list_gpus("GPU"):
+                return "gpu"
+        except Exception:
+            pass
+    return "cpu"
+
+
+def _serve() -> int:
+    proto_in = sys.stdin.buffer
+    sd_cls = None
+    cached_model = None
+    cached_key = None
+
+    while True:
+        try:
+            req_header, nuc_img = _read_worker_frame(proto_in)
+        except EOFError:
+            break
+
+        if req_header.get("cmd") == "shutdown":
+            _write_worker_frame(_proto_out, {"status": "ok"})
+            break
+
+        try:
+            if sd_cls is None:
+                _prepare_tensorflow_and_keras_env()
+                from stardist.models import StarDist2D as _StarDist2D
+
+                sd_cls = _StarDist2D
+
+            model_type = str(req_header.get("model_type") or "2D_versatile_fluo")
+            weights_path = req_header.get("weights_path")
+            allow_download = bool(req_header.get("allow_download", True))
+            req_key = (model_type, weights_path, allow_download)
+
+            if cached_model is None or cached_key != req_key:
+                if weights_path:
+                    local_path = Path(str(weights_path))
+                    cached_model = sd_cls(
+                        None,
+                        name=local_path.name,
+                        basedir=str(local_path.parent),
+                    )
+                elif allow_download:
+                    cached_model = _load_stardist_pretrained_safe(sd_cls, model_type)
+                else:
+                    cached_model = _resolve_local_cached_model(sd_cls, model_type)
+                cached_key = req_key
+
+            if nuc_img is None or nuc_img.ndim != 2:
+                shape_val = None if nuc_img is None else nuc_img.shape
+                raise ValueError(
+                    f"Expected 2D nuclear plane for StarDist, got shape {shape_val}."
+                )
+
+            model_cfg = getattr(cached_model, "config", None)
+            n_chan_in = (
+                int(getattr(model_cfg, "n_channel_in", 1) or 1)
+                if model_cfg is not None
+                else 1
+            )
+            if n_chan_in > 1 and nuc_img.ndim == 2:
+                raise ValueError(
+                    f"StarDist model '{model_type}' requires {n_chan_in} input channels "
+                    f"but received a single 2D nuclear plane. Choose a single-channel "
+                    f"nuclear model such as '2D_versatile_fluo'."
+                )
+
+            predict_kw = _filter_predict_kwargs(
+                cached_model, dict(req_header.get("predict_kw") or {})
+            )
+            labels, _ = cached_model.predict_instances(nuc_img, **predict_kw)
+            used_dev = _detect_tf_device(str(req_header.get("device") or "auto"))
+            _write_worker_frame(
+                _proto_out,
+                {"status": "ok", "device": used_dev},
+                np.asarray(labels),
+            )
+        except Exception as exc:
+            _write_worker_frame(
+                _proto_out,
+                {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_serve())
+"""
+
+
+def _get_worker_env_sig() -> Tuple[Tuple[str, Optional[str]], ...]:
+    """Capture current StarDist-relevant environment variables for respawn detection."""
+    return tuple((key, os.environ.get(key)) for key in _WORKER_ENV_KEYS)
+
+
+def _build_stardist_worker_env() -> Dict[str, str]:
+    """Build clean environment variables for the isolated StarDist worker subprocess."""
+    child_env = os.environ.copy()
+    child_env.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+    child_env.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    child_env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    child_env.setdefault("OMP_NUM_THREADS", "1")
+    child_env["PYTHONIOENCODING"] = "utf-8"
+
+    src_root = str(Path(__file__).resolve().parents[3])
+    existing_pp = child_env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if src_root not in pp_parts:
+        pp_parts.insert(0, src_root)
+    child_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    return child_env
+
+
+def _terminate_worker_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
+    """Terminate a persistent StarDist worker subprocess cleanly across platforms."""
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def shutdown_stardist_worker() -> None:
+    """Stop the persistent StarDist worker subprocess if running."""
+    global _WORKER_PROC, _WORKER_ENV_SIG
+    with _WORKER_LOCK:
+        proc = _WORKER_PROC
+        _WORKER_PROC = None
+        _WORKER_ENV_SIG = None
+    _terminate_worker_proc(proc)
+
+
+def _atexit_shutdown_stardist_worker() -> None:
+    """Best-effort non-blocking shutdown of the StarDist worker on interpreter exit."""
+    global _WORKER_PROC, _WORKER_ENV_SIG
+    acquired = _WORKER_LOCK.acquire(timeout=1.0)
+    try:
+        proc = _WORKER_PROC
+        _WORKER_PROC = None
+        _WORKER_ENV_SIG = None
+    finally:
+        if acquired:
+            _WORKER_LOCK.release()
+    _terminate_worker_proc(proc)
+
+
+def _ensure_atexit_registered() -> None:
+    """Register the StarDist worker exit cleanup handler once per process."""
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_atexit_shutdown_stardist_worker)
+        _ATEXIT_REGISTERED = True
+
+
+def _spawn_stardist_worker_locked(
+    env_sig: Tuple[Tuple[str, Optional[str]], ...],
+) -> subprocess.Popen[bytes]:
+    """Spawn a new persistent StarDist worker subprocess while holding ``_WORKER_LOCK``."""
+    global _WORKER_PROC, _WORKER_ENV_SIG
+    _ensure_atexit_registered()
+    src_root = str(Path(__file__).resolve().parents[3])
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "env": _build_stardist_worker_env(),
+    }
+    if sys.platform == "win32":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            popen_kwargs["creationflags"] = create_no_window
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STARDIST_WORKER_SCRIPT, src_root],
+        **popen_kwargs,
+    )
+    _WORKER_PROC = proc
+    _WORKER_ENV_SIG = env_sig
+    return proc
+
+
+def _raise_worker_error(resp_header: Dict[str, Any]) -> None:
+    """Re-raise an error returned from the StarDist worker with faithful exception type."""
+    err_type = str(resp_header.get("error_type") or "RuntimeError")
+    err_msg = str(resp_header.get("error") or "StarDist worker failed.")
+    exc_map = {
+        "ValueError": ValueError,
+        "FileNotFoundError": FileNotFoundError,
+        "ModuleNotFoundError": ModuleNotFoundError,
+        "ImportError": ImportError,
+        "OSError": OSError,
+        "TypeError": TypeError,
+    }
+    exc_cls = exc_map.get(err_type)
+    if exc_cls is not None:
+        raise exc_cls(err_msg)
+    raise RuntimeError(f"{err_type}: {err_msg}")
+
+
+def _run_stardist_worker_inference(
+    nuc_img: np.ndarray,
+    *,
+    model_type: str,
+    weights_path: Optional[str],
+    allow_download: bool,
+    predict_kw: Dict[str, Any],
+    device: str,
+) -> Tuple[np.ndarray, str]:
+    """Execute ``StarDist2D`` prediction inside the persistent worker subprocess."""
+    global _WORKER_PROC, _WORKER_ENV_SIG
+    configure_segmentation_env()
+    env_sig = _get_worker_env_sig()
+
+    serializable_kw = dict(predict_kw)
+    if "n_tiles" in serializable_kw and serializable_kw["n_tiles"] is not None:
+        serializable_kw["n_tiles"] = [int(v) for v in serializable_kw["n_tiles"]]
+
+    req_header: Dict[str, Any] = {
+        "cmd": "predict",
+        "model_type": model_type,
+        "weights_path": weights_path,
+        "allow_download": bool(allow_download),
+        "predict_kw": serializable_kw,
+        "device": device,
+    }
+
+    with _WORKER_LOCK:
+        fresh_spawn = False
+        if (
+            _WORKER_PROC is None
+            or _WORKER_PROC.poll() is not None
+            or _WORKER_ENV_SIG != env_sig
+        ):
+            old_proc = _WORKER_PROC
+            _WORKER_PROC = None
+            _WORKER_ENV_SIG = None
+            _terminate_worker_proc(old_proc)
+            _spawn_stardist_worker_locked(env_sig)
+            fresh_spawn = True
+
+        for attempt in range(2):
+            proc = _WORKER_PROC
+            assert proc is not None and proc.stdin is not None and proc.stdout is not None
+            try:
+                _write_worker_frame(proc.stdin, req_header, nuc_img)
+                resp_header, labels = _read_worker_frame(proc.stdout)
+                break
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                rc = proc.poll()
+                _WORKER_PROC = None
+                _WORKER_ENV_SIG = None
+                _terminate_worker_proc(proc)
+                if fresh_spawn or attempt == 1:
+                    raise RuntimeError(
+                        f"StarDist worker exited unexpectedly (returncode={rc})."
+                    ) from exc
+                _spawn_stardist_worker_locked(env_sig)
+                fresh_spawn = True
+
+    if resp_header.get("status") != "ok":
+        _raise_worker_error(resp_header)
+    if labels is None:
+        raise RuntimeError("StarDist worker returned no label array.")
+    return labels, str(resp_header.get("device") or "cpu")
+
+
 class StardistBackend(SegmentationBackend):
     """StarDist 2D star-convex polygon nuclear segmentation backend.
 
     - Runs pretrained or local ``StarDist2D`` models on a single nuclear plane
+    - Isolates TensorFlow/StarDist execution in a persistent worker subprocess
     - Supports optional distance or membrane-guided watershed cytoplasm expansion
     """
 
@@ -112,6 +592,12 @@ class StardistBackend(SegmentationBackend):
     def __init__(self) -> None:
         self._cached_model = None
         self._cached_model_name = None
+        self._cached_device: Optional[str] = None
+
+    @classmethod
+    def shutdown_worker(cls) -> None:
+        """Terminate the shared persistent StarDist worker subprocess if running."""
+        shutdown_stardist_worker()
 
     def is_available(self) -> bool:
         """Return True when ``stardist``, ``csbdeep``, ``tensorflow``, and C-ext are available."""
@@ -139,6 +625,56 @@ class StardistBackend(SegmentationBackend):
             "extra_kwargs": {},
         }
 
+    def _predict_inprocess(
+        self,
+        nuc_img: np.ndarray,
+        *,
+        model_name_raw: str,
+        expanded_dir: str,
+        is_local_dir: bool,
+        cache_key: str,
+        predict_kw: Dict[str, Any],
+    ) -> np.ndarray:
+        """Run mocked/test-double StarDist inference in-process without importing TF."""
+        if "tensorflow" in sys.modules:
+            _prepare_tensorflow_and_keras_env()
+        else:
+            configure_segmentation_env()
+
+        from stardist.models import StarDist2D
+
+        if self._cached_model is None or self._cached_model_name != cache_key:
+            if is_local_dir:
+                local_path = Path(expanded_dir)
+                self._cached_model = StarDist2D(
+                    None,
+                    name=local_path.name,
+                    basedir=str(local_path.parent),
+                )
+            else:
+                self._cached_model = _load_stardist_pretrained_safe(
+                    StarDist2D, model_name_raw
+                )
+            self._cached_model_name = cache_key
+
+        model_cfg = getattr(self._cached_model, "config", None)
+        n_chan_in = (
+            int(getattr(model_cfg, "n_channel_in", 1) or 1)
+            if model_cfg is not None
+            else 1
+        )
+        if n_chan_in > 1 and nuc_img.ndim == 2:
+            raise ValueError(
+                f"StarDist model '{model_name_raw}' requires {n_chan_in} input channels "
+                f"but received a single 2D nuclear plane. Choose a single-channel "
+                f"nuclear model such as '2D_versatile_fluo'."
+            )
+
+        filtered_kw = _filter_predict_kwargs(self._cached_model, predict_kw)
+        labels, _ = self._cached_model.predict_instances(nuc_img, **filtered_kw)
+        gc.collect()
+        return np.asarray(labels)
+
     def segment(
         self,
         image: np.ndarray,
@@ -152,15 +688,14 @@ class StardistBackend(SegmentationBackend):
         """Segment nuclei from ``nuclear_channel`` and optionally expand to cytoplasm.
 
         - Extracts and normalizes ``nuclear_channel`` for ``StarDist2D.predict_instances``
+        - Runs real TensorFlow/StarDist inference inside an isolated worker subprocess
         - Expands nuclei via distance transform or watershed when ``expand_radius > 0``
         """
-        _prepare_tensorflow_and_keras_env()
-        from stardist.models import StarDist2D
-
         model_name_raw = str(kwargs.get("model_name") or "2D_versatile_fluo").strip()
         expanded_dir = os.path.expanduser(model_name_raw)
         is_local_dir = os.path.isdir(expanded_dir)
         cache_key = expanded_dir if is_local_dir else model_name_raw
+        allow_download = bool(kwargs.get("allow_download", not is_local_dir))
 
         if "use_model_default_thresholds" in kwargs:
             use_defaults = bool(kwargs["use_model_default_thresholds"])
@@ -189,18 +724,6 @@ class StardistBackend(SegmentationBackend):
         expansion_mode = str(kwargs.get("expansion_mode", "distance"))
         extra_kw = self._parse_extra_kwargs(kwargs.get("extra_kwargs"))
 
-        if self._cached_model is None or self._cached_model_name != cache_key:
-            if is_local_dir:
-                local_path = Path(expanded_dir)
-                self._cached_model = StarDist2D(
-                    None,
-                    name=local_path.name,
-                    basedir=str(local_path.parent),
-                )
-            else:
-                self._cached_model = _load_stardist_pretrained_safe(StarDist2D, model_name_raw)
-            self._cached_model_name = cache_key
-
         nuc_raw = np.asarray(image[nuclear_channel] if image.ndim == 3 else image)
         mem_raw = (
             np.asarray(image[membrane_channel])
@@ -223,17 +746,9 @@ class StardistBackend(SegmentationBackend):
             dtype=np.float32,
         )
 
-        model_cfg = getattr(self._cached_model, "config", None)
-        n_chan_in = (
-            int(getattr(model_cfg, "n_channel_in", 1) or 1)
-            if model_cfg is not None
-            else 1
-        )
-        if n_chan_in > 1 and nuc_img.ndim == 2:
+        if nuc_img.ndim != 2:
             raise ValueError(
-                f"StarDist model '{model_name_raw}' requires {n_chan_in} input channels "
-                f"but received a single 2D nuclear plane. Choose a single-channel "
-                f"nuclear model such as '2D_versatile_fluo'."
+                f"Expected 2D nuclear plane for StarDist, got shape {nuc_img.shape}."
             )
 
         h, w = nuc_img.shape
@@ -252,14 +767,6 @@ class StardistBackend(SegmentationBackend):
         }
         predict_kw.update(extra_kw)
 
-        pred_sig = inspect.signature(self._cached_model.predict_instances)
-        if not any(
-            p.kind == inspect.Parameter.VAR_KEYWORD
-            for p in pred_sig.parameters.values()
-        ):
-            accepted = set(pred_sig.parameters.keys())
-            predict_kw = {k: v for k, v in predict_kw.items() if k in accepted}
-
         t0 = time.perf_counter()
         iris_log(
             "IRIS-Viewer",
@@ -267,8 +774,28 @@ class StardistBackend(SegmentationBackend):
             f"StarDist '{model_name_raw}' running (shape={nuc_img.shape}, tiles={n_tiles})...",
         )
 
-        labels, _ = self._cached_model.predict_instances(nuc_img, **predict_kw)
-        gc.collect()
+        if _is_stardist_mocked():
+            labels = self._predict_inprocess(
+                nuc_img,
+                model_name_raw=model_name_raw,
+                expanded_dir=expanded_dir,
+                is_local_dir=is_local_dir,
+                cache_key=cache_key,
+                predict_kw=predict_kw,
+            )
+            self._cached_device = "cpu"
+        else:
+            labels, used_dev = _run_stardist_worker_inference(
+                nuc_img,
+                model_type=model_name_raw,
+                weights_path=expanded_dir if is_local_dir else None,
+                allow_download=allow_download,
+                predict_kw=predict_kw,
+                device=device,
+            )
+            self._cached_model = None
+            self._cached_model_name = cache_key
+            self._cached_device = used_dev
 
         labels = self._filter_mask_by_area(
             labels, min_area=min_cell_area, max_area=max_cell_area

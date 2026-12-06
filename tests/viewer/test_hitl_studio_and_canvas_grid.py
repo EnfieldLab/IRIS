@@ -19,6 +19,7 @@ from qtpy.QtGui import QImage
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import (
     QAction,
+    QApplication,
     QCheckBox,
     QComboBox,
     QGraphicsPathItem,
@@ -3826,6 +3827,41 @@ def _build_synthetic_round17_cohort(
     return pd.DataFrame(rows), prior, images, fov_clims
 
 
+def _teardown_round17_studio(env: Dict[str, Any], qapp: Any = None) -> None:
+    """Close and schedule deletion for all Qt widgets created by ``_setup_round17_studio``."""
+    studio = env.get("studio")
+    ctrl = getattr(studio, "canvas_grid_ctrl", None) if studio is not None else None
+    if ctrl is not None:
+        try:
+            ctrl.exit_grid()
+        except Exception:
+            pass
+        hud = getattr(ctrl, "hud", None)
+        if hud is not None:
+            try:
+                hud.close()
+                hud.deleteLater()
+            except Exception:
+                pass
+    for key in ("studio", "panel", "lw", "overlay", "combo_ref"):
+        widget = env.get(key)
+        if widget is not None:
+            try:
+                widget.close()
+                widget.deleteLater()
+            except Exception:
+                pass
+    viewer = env.get("viewer")
+    if viewer is not None:
+        try:
+            viewer.close()
+        except Exception:
+            pass
+    eff_qapp = qapp if qapp is not None else QApplication.instance()
+    if eff_qapp is not None:
+        eff_qapp.processEvents()
+
+
 def _setup_round17_studio(
     tmp_path: Path,
     *,
@@ -3846,67 +3882,79 @@ def _setup_round17_studio(
         "CK": "#e53935",
     }
 
-    viewer = napari.Viewer(show=False)
-    state = ViewerAppState()
-    state.features_df = df_cohort
-    state.master_df = df_cohort.copy()
-    state.current_mapped_df = df_cohort.copy()
-    state.markers = list(markers)
-    state.current_sample_name = "Sample_Alpha"
-    state.channel_colors = dict(custom_hex)
-    state.channel_contrast_limits = {m: list(fov_clims[m]) for m in markers}
+    env: Dict[str, Any] = {}
+    try:
+        viewer = napari.Viewer(show=False)
+        env["viewer"] = viewer
+        state = ViewerAppState()
+        state.features_df = df_cohort
+        state.master_df = df_cohort.copy()
+        state.current_mapped_df = df_cohort.copy()
+        state.markers = list(markers)
+        state.current_sample_name = "Sample_Alpha"
+        state.channel_colors = dict(custom_hex)
+        state.channel_contrast_limits = {m: list(fov_clims[m]) for m in markers}
 
-    lw = ViewerLegendWidget(viewer)
-    overlay = CanvasLegendOverlay(viewer)
-    overlay.set_visible(True)
-    combo_ref = QComboBox()
-    combo_ref.addItems(["GROUP"])
-    cw = SimpleNamespace(combo_ref=combo_ref, custom_legend=overlay)
-    ctx = AppContext(viewer=viewer, state=state, control_widget=cw, legend_widget=lw)
-    lw.ctx = ctx
+        lw = ViewerLegendWidget(viewer)
+        env["lw"] = lw
+        overlay = CanvasLegendOverlay(viewer)
+        env["overlay"] = overlay
+        overlay.set_visible(True)
+        combo_ref = QComboBox()
+        env["combo_ref"] = combo_ref
+        combo_ref.addItems(["GROUP"])
+        cw = SimpleNamespace(combo_ref=combo_ref, custom_legend=overlay)
+        ctx = AppContext(viewer=viewer, state=state, control_widget=cw, legend_widget=lw)
+        lw.ctx = ctx
 
-    alpha_img = images["Sample_Alpha"]
-    for ch_i, m in enumerate(markers):
-        rgb = list(mcolors.to_rgb(custom_hex[m]))
-        cmap = Colormap(np.array([[0, 0, 0, 0], rgb + [1.0]], dtype=np.float32), name=f"r17_{m}")
-        lyr = viewer.add_image(
-            alpha_img[ch_i],
-            name=m,
-            colormap=cmap,
-            contrast_limits=list(fov_clims[m]),
-            blending="additive",
-            visible=(m in ("DAPI", "CD3")),
-            metadata={"sample_name": "Sample_Alpha", "marker": m, "layer_type": "channel"},
+        alpha_img = images["Sample_Alpha"]
+        for ch_i, m in enumerate(markers):
+            rgb = list(mcolors.to_rgb(custom_hex[m]))
+            cmap = Colormap(
+                np.array([[0, 0, 0, 0], rgb + [1.0]], dtype=np.float32), name=f"r17_{m}"
+            )
+            lyr = viewer.add_image(
+                alpha_img[ch_i],
+                name=m,
+                colormap=cmap,
+                contrast_limits=list(fov_clims[m]),
+                blending="additive",
+                visible=(m in ("DAPI", "CD3")),
+                metadata={"sample_name": "Sample_Alpha", "marker": m, "layer_type": "channel"},
+            )
+            lw.add_channel_row(lyr, m, custom_hex[m])
+
+        panel = PhenotyperPanelWidget(ctx=ctx)
+        env["panel"] = panel
+        panel.set_data(df=df_cohort, markers=markers)
+        studio = panel.open_ensemble_studio_dialog(stage_index=0)
+        env["studio"] = studio
+        studio._patch_provider.set_default_channel_names(markers)
+        studio._patch_provider.set_external_folder(str(tmp_path))
+
+        studio.prior_widget.set_prior(prior, all_markers=list(prior.columns))
+        studio.spin_min_seeds.setValue(10)
+        studio._on_run_stage1_clicked()
+        studio.chk_outer_cv.setChecked(False)
+        studio.combo_stage2_mode.setCurrentText("Fast Calibrated Preset")
+        studio._on_run_stage2_clicked()
+        studio.spin_agree_thresh.setValue(0.85)
+        studio.spin_top2_margin.setValue(0.95)
+        studio.chk_unanimous_relief.setChecked(False)
+        studio._on_run_stage3_clicked()
+
+        env.update(
+            {
+                "state": state,
+                "ctx": ctx,
+                "prior": prior,
+                "markers": markers,
+            }
         )
-        lw.add_channel_row(lyr, m, custom_hex[m])
-
-    panel = PhenotyperPanelWidget(ctx=ctx)
-    panel.set_data(df=df_cohort, markers=markers)
-    studio = panel.open_ensemble_studio_dialog(stage_index=0)
-    studio._patch_provider.set_default_channel_names(markers)
-    studio._patch_provider.set_external_folder(str(tmp_path))
-
-    studio.prior_widget.set_prior(prior, all_markers=list(prior.columns))
-    studio.spin_min_seeds.setValue(10)
-    studio._on_run_stage1_clicked()
-    studio.chk_outer_cv.setChecked(False)
-    studio.combo_stage2_mode.setCurrentText("Fast Calibrated Preset")
-    studio._on_run_stage2_clicked()
-    studio.spin_agree_thresh.setValue(0.85)
-    studio.spin_top2_margin.setValue(0.95)
-    studio.chk_unanimous_relief.setChecked(False)
-    studio._on_run_stage3_clicked()
-
-    return {
-        "viewer": viewer,
-        "state": state,
-        "lw": lw,
-        "ctx": ctx,
-        "panel": panel,
-        "studio": studio,
-        "prior": prior,
-        "markers": markers,
-    }
+        return env
+    except Exception:
+        _teardown_round17_studio(env)
+        raise
 
 
 def test_round17_split_compartment_masks_and_contour_styles_unit():
@@ -4091,7 +4139,6 @@ def test_round17_rows_cols_row_gap_and_removed_all_clusters(qapp, tmp_path):
     assert GRID_MODE_ALL_CLUSTERS not in CANVAS_GRID_MODES
 
     env = _setup_round17_studio(tmp_path, n_per_core=64)
-    viewer = env["viewer"]
     panel = env["panel"]
     studio = env["studio"]
     ctrl = studio.canvas_grid_ctrl
@@ -4171,11 +4218,7 @@ def test_round17_rows_cols_row_gap_and_removed_all_clusters(qapp, tmp_path):
         qapp.processEvents()
         assert len(ctrl.tiles) == 6
     finally:
-        ctrl.exit_grid()
-        studio.close()
-        panel.close()
-        viewer.close()
-        qapp.processEvents()
+        _teardown_round17_studio(env, qapp)
 
 
 # 2d. Floating CanvasPatchReviewHUD, Paint-Outlier, Context Menu & Auto-Channels
@@ -4184,8 +4227,6 @@ def test_round17_rows_cols_row_gap_and_removed_all_clusters(qapp, tmp_path):
 def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, tmp_path):
     """Verify CanvasPatchReviewHUD, Paint Tile + Accept, context menu, and Auto-Channels."""
     env = _setup_round17_studio(tmp_path, n_per_core=64)
-    viewer = env["viewer"]
-    panel = env["panel"]
     studio = env["studio"]
     ctrl = studio.canvas_grid_ctrl
     assert isinstance(ctrl, CanvasPatchGridController)
@@ -4331,22 +4372,27 @@ def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, t
 
         menu = ctrl.build_tile_context_menu(1)
         assert isinstance(menu, QMenu)
-        action_texts = [act.text() for act in menu.actions() if act.text()]
-        assert "Accept Tile(s)" in action_texts
-        assert "Assign Runner-Up" in action_texts
-        assert "Mark Tile(s) Unassigned" in action_texts
-        assert "Assign Phenotype" in action_texts
-        assert "Focus Defining Channels" in action_texts
+        try:
+            action_texts = [act.text() for act in menu.actions() if act.text()]
+            assert "Accept Tile(s)" in action_texts
+            assert "Assign Runner-Up" in action_texts
+            assert "Mark Tile(s) Unassigned" in action_texts
+            assert "Assign Phenotype" in action_texts
+            assert "Focus Defining Channels" in action_texts
 
-        tile1_ctx_df_idx = ctrl.tiles[1]["row"]["_studio_df_idx"]
-        other_ctx_idxs = [idx for idx in mc_ctx.member_df_indices if idx != tile1_ctx_df_idx]
-        act_unass = next(a for a in menu.actions() if a.text() == "Mark Tile(s) Unassigned")
-        act_unass.trigger()
-        qapp.processEvents()
-        assert studio.df_working.at[tile1_ctx_df_idx, "review_status"] == "reviewed"
-        assert studio.df_working.at[tile1_ctx_df_idx, "confidence_level"] == "VERIFIED_UNASSIGNED"
-        assert studio.df_working.at[tile1_ctx_df_idx, "human_label"] == "Unassigned"
-        assert (studio.df_working.loc[other_ctx_idxs, "review_status"] != "reviewed").all()
+            tile1_ctx_df_idx = ctrl.tiles[1]["row"]["_studio_df_idx"]
+            other_ctx_idxs = [idx for idx in mc_ctx.member_df_indices if idx != tile1_ctx_df_idx]
+            act_unass = next(a for a in menu.actions() if a.text() == "Mark Tile(s) Unassigned")
+            act_unass.trigger()
+            qapp.processEvents()
+            assert studio.df_working.at[tile1_ctx_df_idx, "review_status"] == "reviewed"
+            assert studio.df_working.at[tile1_ctx_df_idx, "confidence_level"] == "VERIFIED_UNASSIGNED"
+            assert studio.df_working.at[tile1_ctx_df_idx, "human_label"] == "Unassigned"
+            assert (studio.df_working.loc[other_ctx_idxs, "review_status"] != "reviewed").all()
+        finally:
+            menu.close()
+            menu.deleteLater()
+            qapp.processEvents()
 
         # 4. focus_defining_channels & Auto-Channels toggle
         for m in ctrl.available_channels():
@@ -4377,11 +4423,7 @@ def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, t
         qapp.processEvents()
         assert hud.isHidden() is True
     finally:
-        ctrl.exit_grid()
-        studio.close()
-        panel.close()
-        viewer.close()
-        qapp.processEvents()
+        _teardown_round17_studio(env, qapp)
 
 
 # 2e. Docked Panel Sync (panel.py)
@@ -4390,7 +4432,6 @@ def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, t
 def test_round17_docked_panel_two_way_sync(qapp, tmp_path):
     """Verify Rows x Cols, Nuc/Cyto styles, Focus Channels, dynamic labels, and numeric IDs."""
     env = _setup_round17_studio(tmp_path, n_per_core=64)
-    viewer = env["viewer"]
     panel = env["panel"]
     studio = env["studio"]
     ctrl = studio.canvas_grid_ctrl
@@ -4498,11 +4539,7 @@ def test_round17_docked_panel_two_way_sync(qapp, tmp_path):
         assert panel.btn_dock_accept.text() == "Accept"
         assert panel.btn_dock_runner_up.text() == "Runner-Up"
     finally:
-        ctrl.exit_grid()
-        studio.close()
-        panel.close()
-        viewer.close()
-        qapp.processEvents()
+        _teardown_round17_studio(env, qapp)
 
 
 def _make_cd8_pd1_prior(*, wildcard_cd8_pd1: bool = False) -> pd.DataFrame:

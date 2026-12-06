@@ -9,6 +9,9 @@
 """
 from __future__ import annotations
 
+import sys
+import types as _types
+
 from .anndata_io import (
     anndata_to_dataframe,
     dataframe_to_anndata,
@@ -45,10 +48,36 @@ from .schema import (
 )
 from .types import BoundingBox, CellTypePanel, CellTypeRule, MarkerPanel
 
+
+def install_umap_parametric_isolation_stub() -> None:
+    """Prevent ``umap`` from eagerly importing ``tensorflow`` in-process alongside PyTorch."""
+    if "umap.parametric_umap" in sys.modules or "tensorflow" in sys.modules:
+        return
+    stub = _types.ModuleType("umap.parametric_umap")
+
+    class _DisabledParametricUMAP:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise ImportError(
+                "umap.parametric_umap is disabled in-process to isolate TensorFlow from PyTorch."
+            )
+
+    def _disabled_load_parametric_umap(*args: object, **kwargs: object) -> object:
+        raise ImportError(
+            "umap.parametric_umap is disabled in-process to isolate TensorFlow from PyTorch."
+        )
+
+    stub.ParametricUMAP = _DisabledParametricUMAP  # type: ignore[attr-defined]
+    stub.load_ParametricUMAP = _disabled_load_parametric_umap  # type: ignore[attr-defined]
+    sys.modules["umap.parametric_umap"] = stub
+
+
+install_umap_parametric_isolation_stub()
+
 __version__ = "1.0.0"
 
 __all__ = [
     "__version__",
+    "install_umap_parametric_isolation_stub",
     "ALLOWED_MODULES",
     "VALID_VERBOSITY_LEVELS",
     "resolve_iris_module",

@@ -207,7 +207,7 @@ def test_canvas_scalebar_background_opacity_rendering(test_viewer, qapp):
 
 
 def test_zero_scale_bar_deprecation_warnings(qapp):
-    """Test 1: ViewerController and update_scale emit zero ScaleBar.unit warnings."""
+    """Test 1: ViewerController and update_scale emit zero ScaleBar deprecation warnings."""
     ctrl = None
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -220,11 +220,16 @@ def test_zero_scale_bar_deprecation_warnings(qapp):
             str(item.message)
             for item in caught
             if "scalebar" in str(item.message).lower()
-            or "scale_bar.unit" in str(item.message).lower()
+            or "scale_bar" in str(item.message).lower()
         ]
         assert sb_warnings == []
-        assert ctrl.viewer.scale_bar.visible is False
-        assert ctrl.viewer.scale_bar.unit is None
+        overlays = getattr(getattr(ctrl.viewer, "canvas", None), "overlays", None)
+        sb = getattr(overlays, "scale_bar", None) if overlays is not None else None
+        if sb is None:
+            sb = ctrl.viewer.scale_bar
+        assert sb.visible is False
+        if hasattr(sb, "unit"):
+            assert sb.unit is None
     finally:
         if ctrl is not None:
             _close_controller(ctrl, qapp)

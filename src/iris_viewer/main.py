@@ -90,12 +90,16 @@ def _configure_runtime_env() -> None:
                 continue
         os.environ["QT_API"] = detected_qt
 
-    if "IRIS_DATA_DIR" in os.environ:
-        user_cache_dir = Path(os.environ["IRIS_DATA_DIR"])
+    iris_data_dir = os.environ.get("IRIS_DATA_DIR", "").strip()
+    if iris_data_dir:
+        user_cache_dir = Path(iris_data_dir).expanduser()
+        has_iris_data_dir = True
     elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
         user_cache_dir = Path(os.environ["LOCALAPPDATA"]) / "iris"
+        has_iris_data_dir = False
     else:
         user_cache_dir = Path.home() / ".cache" / "iris"
+        has_iris_data_dir = False
 
     pkg_data_dir = Path(__file__).parent / "data"
     bioimageio_dir = (
@@ -109,6 +113,16 @@ def _configure_runtime_env() -> None:
     _setenv("INSTANSEG_BIOIMAGEIO_PATH", bioimageio_dir)
     _setenv("TORCH_HOME", user_cache_dir / "torch")
     _setenv("HF_HOME", user_cache_dir / "huggingface")
+
+    if has_iris_data_dir and (
+        "KERAS_HOME" not in os.environ or not os.environ["KERAS_HOME"].strip()
+    ):
+        keras_dir = user_cache_dir / "keras"
+        try:
+            keras_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        os.environ["KERAS_HOME"] = str(keras_dir)
 
 
 def _cli_write(text: str, *, stream: Optional[TextIO] = None) -> None:
@@ -281,8 +295,10 @@ def collect_runtime_info() -> Dict[str, Any]:
         "INSTANSEG_BIOIMAGEIO_PATH": os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", ""),
         "TORCH_HOME": os.environ.get("TORCH_HOME", ""),
         "HF_HOME": os.environ.get("HF_HOME", ""),
+        "KERAS_HOME": os.environ.get("KERAS_HOME", "").strip()
+        or str(Path.home() / ".keras"),
     }
-    if "IRIS_DATA_DIR" in os.environ:
+    if os.environ.get("IRIS_DATA_DIR", "").strip():
         cache_dirs["IRIS_DATA_DIR"] = os.environ["IRIS_DATA_DIR"]
 
     return {

@@ -1021,6 +1021,8 @@ class DisagreementPanelWidget(QWidget):
         self._mini_marker_pill_widgets: List[QWidget] = []
         self._flicker_pair: Optional[tuple[str, str]] = None
         self._last_review_item: Any = None
+        self._app_event_filter_installed: bool = False
+        self._destroyed_filter_hooked: bool = False
         self._pending_threshold_emit: bool = False
         self._threshold_debounce_timer = QTimer(self)
         self._threshold_debounce_timer.setSingleShot(True)
@@ -2539,6 +2541,37 @@ class DisagreementPanelWidget(QWidget):
         self.fig_mini_hotspot.tight_layout(pad=0.3)
         self.canvas_mini_hotspot.draw()
 
+    def _ensure_app_event_filter(self) -> None:
+        """Install the application-wide shortcut event filter once while active."""
+        if self._app_event_filter_installed:
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        app.installEventFilter(self)
+        self._app_event_filter_installed = True
+        if not self._destroyed_filter_hooked:
+            self._destroyed_filter_hooked = True
+
+            def _remove_app_filter(obj: Any = None, qapp_ref: Any = app) -> None:
+                if obj is not None:
+                    try:
+                        qapp_ref.removeEventFilter(obj)
+                    except Exception:
+                        pass
+
+            self.destroyed.connect(_remove_app_filter)
+
+    def _remove_app_event_filter(self) -> None:
+        """Detach the application-wide event filter if currently installed."""
+        app = QApplication.instance()
+        if app is not None and self._app_event_filter_installed:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        self._app_event_filter_installed = False
+
     def _install_hotspot_event_filters(self) -> None:
         for target in (
             self,
@@ -2551,18 +2584,19 @@ class DisagreementPanelWidget(QWidget):
         ):
             target.installEventFilter(self)
 
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
+        self._ensure_app_event_filter()
 
-            def _remove_app_filter(obj: Any = None, qapp_ref: Any = app) -> None:
-                if obj is not None:
-                    try:
-                        qapp_ref.removeEventFilter(obj)
-                    except Exception:
-                        pass
+    def showEvent(self, event: Any) -> None:
+        """Restore the application shortcut event filter when the panel is shown."""
+        self._ensure_app_event_filter()
+        super().showEvent(event)
 
-            self.destroyed.connect(_remove_app_filter)
+    def closeEvent(self, event: Any) -> None:
+        """Detach the application shortcut event filter and stop timers on close."""
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._remove_app_event_filter()
+        super().closeEvent(event)
 
     def trigger_hotspot_key(self, key: int, text: str = "") -> bool:
         """Trigger Keep [1..9], No Cell [0], Skip [Space], or Manual Draw shortcuts."""

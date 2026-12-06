@@ -54,6 +54,47 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
+      - name: Increase Windows python.exe stack reserve to 8 MB
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $targets = @((Get-Command python).Source)
+          $sysPy = (python -c "import sys; print(sys.executable)").Trim()
+          if ($sysPy -and ($targets -notcontains $sysPy)) {
+            $targets += $sysPy
+          }
+          $targetStack = [uint64](8 * 1024 * 1024)
+          foreach ($pyPath in $targets) {
+            $bytes = [System.IO.File]::ReadAllBytes($pyPath)
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+            if (
+              $bytes[$peOffset] -ne 0x50 -or
+              $bytes[$peOffset + 1] -ne 0x45 -or
+              $bytes[$peOffset + 2] -ne 0 -or
+              $bytes[$peOffset + 3] -ne 0
+            ) {
+              throw "Invalid PE signature in $pyPath"
+            }
+            $optOffset = $peOffset + 24
+            $magic = [System.BitConverter]::ToUInt16($bytes, $optOffset)
+            if ($magic -ne 0x020B) {
+              throw ("Expected PE32+ (0x020B), got 0x{0:X4} in $pyPath" -f $magic)
+            }
+            $stackOffset = $optOffset + 72
+            $before = [System.BitConverter]::ToUInt64($bytes, $stackOffset)
+            $stackBytes = [System.BitConverter]::GetBytes($targetStack)
+            [System.Array]::Copy($stackBytes, 0, $bytes, $stackOffset, 8)
+            [System.IO.File]::WriteAllBytes($pyPath, $bytes)
+            $after = [System.BitConverter]::ToUInt64([System.IO.File]::ReadAllBytes($pyPath), $stackOffset)
+            if ($after -ne $targetStack) {
+              throw "Failed to verify SizeOfStackReserve update on $pyPath"
+            }
+            Write-Host "Patched SizeOfStackReserve on ${pyPath}: $before -> $after"
+          }
+      - name: Install OpenMP runtime on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew list libomp >/dev/null 2>&1 || brew install libomp
       - name: Configure segmentation cache directory
         shell: bash
         run: |
@@ -79,7 +120,7 @@ jobs:
         shell: bash
         run: |
           iris --version
-          iris setup-segmentation --download-weights --strict --device cpu
+          iris setup-segmentation --download-weights --verify-inference --strict --device cpu
           iris info
       - name: Run pytest suite
-        run: pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper" -q
+        run: python -m pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper" -q

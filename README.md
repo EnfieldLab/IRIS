@@ -124,6 +124,8 @@ pip install -e ".[all]"
 pip install -e ".[all]"
 ```
 
+*(macOS pip note: on fresh macOS environments, install OpenMP with `brew install libomp` so PyPI `xgboost` and `lightgbm` wheels load `@rpath/libomp.dylib` cleanly; Option A Conda already includes `llvm-openmp`.)*
+
 *(Windows notes: if using CUDA GPUs, install the matching PyTorch CUDA wheel from `pytorch.org` before `pip install -e ".[segmentation]"` or `".[all]"`; IRIS sets safe OpenMP and TensorFlow GPU growth defaults automatically on both macOS and Windows, and resolves cached Nimbus weights via `IRIS_NIMBUS_CHECKPOINT` or `%LOCALAPPDATA%\iris\nimbus\V1.pt`.)*
 
 ### Optional Dependency Extras

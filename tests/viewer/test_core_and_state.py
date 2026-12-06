@@ -196,7 +196,7 @@ class TestSessionPersistence:
         d = st.to_session_dict(disagreement_threshold=0.75)
 
         assert d["version"] == 2
-        assert d["image_dir"] == "/some/dir"
+        assert d["image_dir"] == str(Path("/some/dir"))
         assert d["markers"] == ["DAPI", "CD45", "CK"]
         assert d["current_sample_name"] == "sample_01"
         assert d["active_segmentation_method"] == "Cellpose"

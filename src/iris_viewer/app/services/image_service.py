@@ -39,6 +39,18 @@ from iris_viewer.widgets.config_dialogs import ViewerPanelConfigDialog
 from iris_viewer.widgets.styles import DEFAULT_MARKER_COLORS
 
 
+def resolve_napari_scale_bar(viewer: Any) -> Any:
+    """Return Napari's scale bar overlay, preferring canvas.overlays over viewer.scale_bar."""
+    if viewer is None:
+        return None
+    # Napari >= 0.9 deprecated viewer.scale_bar in favor of viewer.canvas.overlays.scale_bar.
+    overlays = getattr(getattr(viewer, "canvas", None), "overlays", None)
+    sb = getattr(overlays, "scale_bar", None) if overlays is not None else None
+    if sb is not None:
+        return sb
+    return getattr(viewer, "scale_bar", None)
+
+
 def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
     """Compute finite ``[1%, 99.9%]`` contrast limits for a sub-sampled channel."""
     arr = np.asarray(small_chan, dtype=np.float64)
@@ -1350,10 +1362,15 @@ class ImageService:
     def update_scale(self, scale_val: float) -> None:
         """Apply a new physical scale (µm/px) and proportionally rescale translations."""
         ctx = self.ctx
-        try:
-            ctx.viewer.scale_bar.visible = False
-        except AttributeError:
-            pass
+        sb = resolve_napari_scale_bar(getattr(ctx, "viewer", None))
+        if sb is not None:
+            try:
+                if hasattr(sb, "visible"):
+                    sb.visible = False
+                if hasattr(sb, "unit"):
+                    sb.unit = None
+            except AttributeError:
+                pass
 
         try:
             target_scale = float(scale_val)

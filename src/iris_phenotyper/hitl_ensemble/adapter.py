@@ -6,10 +6,10 @@ pipeline behind ``PhenotyperMethodBase`` and emits canonical
 """
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Union
 
 import numpy as np
 import pandas as pd
@@ -31,20 +31,15 @@ from .stage1_seeds import (
     run_stage1_seed_selection,
 )
 from .stage2_models import (
+    _MODEL_PACKAGE_MAP,
     Stage2Result,
+    is_model_backend_available,
     load_model_bundle,
     save_model_bundle,
     train_stage2_models,
 )
 from .stage3_ensemble import Stage3Result, run_stage3_ensemble
 from .stage4_active_learning import ActiveLearningRoundResult, run_active_learning_round
-
-_MODEL_PACKAGE_MAP: Dict[str, str] = {
-    "xgboost": "xgboost",
-    "catboost": "catboost",
-    "lightgbm": "lightgbm",
-    "random_forest": "sklearn",
-}
 
 
 class HITLEnsemblePhenotyper(PhenotyperMethodBase):
@@ -120,11 +115,12 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
     def is_available(self) -> bool:
         """Return True if core scientific dependencies and selected backends are importable."""
         for pkg in ("numpy", "pandas", "scipy", "sklearn", "anndata"):
-            if importlib.util.find_spec(pkg) is None:
+            try:
+                importlib.import_module(pkg)
+            except (ImportError, OSError, Exception):
                 return False
         for mname in self.config.model_names or MODEL_NAMES:
-            pkg = _MODEL_PACKAGE_MAP.get(mname)
-            if pkg and importlib.util.find_spec(pkg) is None:
+            if mname in _MODEL_PACKAGE_MAP and not is_model_backend_available(mname):
                 return False
         return True
 
@@ -247,6 +243,13 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         self.cal_thresh_df_ = stage1_res.cal_thresh_df
         return self
 
+    def _resolve_trained_model_names(self) -> List[str]:
+        """Return configured model names present in ``stage2_result_``, or all trained keys."""
+        assert self.stage2_result_ is not None
+        trained = tuple(self.stage2_result_.models.keys())
+        eff = [m for m in (self.config.model_names or trained) if m in self.stage2_result_.models]
+        return eff or list(trained)
+
     def predict(
         self,
         df: pd.DataFrame,
@@ -333,13 +336,15 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         if self.stage1_result_ is not None and len(df_eval) == len(self.stage1_result_.scores_df):
             scores_df = self.stage1_result_.scores_df
 
+        eff_models = self._resolve_trained_model_names()
+
         stage3_res = run_stage3_ensemble(
             df_eval,
             self.stage2_result_,
             cal_thresh_df=self.cal_thresh_df_,
             prior=self.prior_,
             scores_df=scores_df,
-            model_names=self.config.model_names,
+            model_names=eff_models,
             config=self.config,
             al_support=al_support,
             verified_unassigned_ids=verified_unassigned_ids,
@@ -412,6 +417,8 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         base_corpus_df["label_source"] = "stage1_seed"
         base_corpus_df["sample_weight"] = 1.0
 
+        eff_al_models = self._resolve_trained_model_names()
+
         al_res = run_active_learning_round(
             base_corpus_df,
             reviewed_df,
@@ -420,7 +427,7 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             self.prior_,
             self.stage2_result_,
             config=self.config,
-            model_names=self.config.model_names,
+            model_names=eff_al_models,
             dry_run=dry_run,
             adata=(self.stage1_result_.adata if not dry_run else None),
             round_num=round_num,

@@ -1021,7 +1021,7 @@ def test_cellpose_native_upstream_parity(parity_crop):
     assert cyto_ids <= nuc_ids
 
 
-def test_stardist_native_upstream_parity(parity_crop):
+def test_stardist_native_upstream_parity(parity_crop, tmp_path):
     """StardistBackend matches csbdeep.normalize(clip=False) + StarDist2D defaults."""
     backend = StardistBackend()
     if not backend.is_available():
@@ -1031,10 +1031,61 @@ def test_stardist_native_upstream_parity(parity_crop):
     assert defaults["use_model_default_thresholds"] is True
     assert defaults["pre_normalize_clip"] is False
 
-    from csbdeep.utils import normalize as csb_normalize
-    from stardist.models import StarDist2D
+    configure_segmentation_env()
+    input_path = tmp_path / "parity_nuc.npy"
+    norm_path = tmp_path / "nat_norm.npy"
+    labels_path = tmp_path / "nat_labels.npy"
+    np.save(input_path, np.asarray(parity_crop[0]), allow_pickle=False)
 
-    nat_norm = csb_normalize(parity_crop[0], 1.0, 99.8, clip=False)
+    upstream_script = "\n".join(
+        [
+            "import os, shutil, sys",
+            "from pathlib import Path",
+            "import numpy as np",
+            "os.environ.setdefault('TF_FORCE_GPU_ALLOW_GROWTH', 'true')",
+            "os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')",
+            "if os.environ.get('KERAS_BACKEND', '').strip().lower() in ('torch', 'jax'):",
+            "    os.environ['KERAS_BACKEND'] = 'tensorflow'",
+            "from csbdeep.utils import normalize as csb_normalize",
+            "from stardist.models import StarDist2D",
+            "img = np.load(sys.argv[1], allow_pickle=False)",
+            "nat_norm = csb_normalize(img, 1.0, 99.8, clip=False)",
+            "try:",
+            "    native_model = StarDist2D.from_pretrained('2D_versatile_fluo')",
+            "except OSError:",
+            "    kh = Path(os.path.expanduser(os.environ.get('KERAS_HOME', '').strip() or str(Path.home() / '.keras')))",
+            "    base_dir = kh / 'models' / 'StarDist2D' / '2D_versatile_fluo'",
+            "    extracted = base_dir / '2D_versatile_fluo_extracted'",
+            "    target = base_dir / '2D_versatile_fluo'",
+            "    if extracted.is_dir() and (extracted / 'config.json').is_file():",
+            "        shutil.copytree(extracted, target, dirs_exist_ok=True)",
+            "        native_model = StarDist2D(None, name=target.name, basedir=str(target.parent))",
+            "    else:",
+            "        raise",
+            "nat_labels, _ = native_model.predict_instances(nat_norm, show_tile_progress=False)",
+            "np.save(sys.argv[2], np.asarray(nat_norm), allow_pickle=False)",
+            "np.save(sys.argv[3], np.asarray(nat_labels), allow_pickle=False)",
+        ]
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            upstream_script,
+            str(input_path),
+            str(norm_path),
+            str(labels_path),
+        ],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    nat_norm = np.load(norm_path, allow_pickle=False)
+    nat_labels = np.load(labels_path, allow_pickle=False)
+
     be_norm = backend._preprocess_channel(
         parity_crop[0],
         gaussian_sigma=0.0,
@@ -1045,9 +1096,6 @@ def test_stardist_native_upstream_parity(parity_crop):
     np.testing.assert_allclose(be_norm, nat_norm, atol=1e-6)
     assert float(be_norm.max()) > 1.0
 
-    native_model = StarDist2D.from_pretrained("2D_versatile_fluo")
-    nat_labels, _ = native_model.predict_instances(nat_norm, show_tile_progress=False)
-
     be_res = backend.segment(
         parity_crop,
         nuclear_channel=0,
@@ -1056,6 +1104,8 @@ def test_stardist_native_upstream_parity(parity_crop):
     )
     assert int(be_res["nuclear"].max()) > 0
     np.testing.assert_array_equal(nat_labels.astype(np.uint32), be_res["nuclear"])
+    assert "tensorflow" not in sys.modules
+    assert "stardist" not in sys.modules
 
 
 def test_instanseg_native_upstream_parity(parity_crop):
@@ -4766,6 +4816,7 @@ def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration()
         verify_inference=False,
     )
     assert set(setup_res.keys()) == {"cellpose", "instanseg", "stardist"}
+    assert "tensorflow" not in sys.modules
 
     sd = StardistBackend()
     ins = InstanSegBackend()
@@ -4847,3 +4898,230 @@ def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration()
     assert cyto_ids <= nuc_ids
     for cid in cyto_ids:
         assert np.all(out_cyto[out_nuc == cid] == cid)
+    assert "tensorflow" not in sys.modules
+
+
+def test_round32_segmentation_subprocess_isolation_and_keras_env(
+    monkeypatch, tmp_path: Path
+):
+    """Verify setup isolation, persistent StarDist worker protocol, and KERAS_HOME config."""
+    import io
+
+    import iris_viewer.engine.segmentation as seg_mod
+    import iris_viewer.engine.segmentation.stardist_backend as sd_mod
+    from iris_viewer.main import _configure_runtime_env, collect_runtime_info
+
+    # 1. main._configure_runtime_env & collect_runtime_info KERAS_HOME behavior
+    for var in ("IRIS_DATA_DIR", "KERAS_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    for var in (
+        "CELLPOSE_LOCAL_MODELS_PATH",
+        "INSTANSEG_MODEL_PATH",
+        "INSTANSEG_BIOIMAGEIO_PATH",
+        "TORCH_HOME",
+        "HF_HOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    _configure_runtime_env()
+    assert "KERAS_HOME" not in os.environ
+    info_default = collect_runtime_info()
+    assert info_default["cache_dirs"]["KERAS_HOME"] == str(Path.home() / ".keras")
+
+    iris_dir = tmp_path / "iris_data"
+    monkeypatch.setenv("IRIS_DATA_DIR", str(iris_dir))
+    monkeypatch.delenv("KERAS_HOME", raising=False)
+    for var in (
+        "CELLPOSE_LOCAL_MODELS_PATH",
+        "INSTANSEG_MODEL_PATH",
+        "INSTANSEG_BIOIMAGEIO_PATH",
+        "TORCH_HOME",
+        "HF_HOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    _configure_runtime_env()
+    expected_keras = str(iris_dir / "keras")
+    assert os.environ.get("KERAS_HOME") == expected_keras
+    assert Path(expected_keras).is_dir()
+    info_data_dir = collect_runtime_info()
+    assert info_data_dir["cache_dirs"]["KERAS_HOME"] == expected_keras
+
+    # 2. setup_segmentation_models runs sequentially per backend without torch in parent
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        seg_mod,
+        "resolve_segmentation_device",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("resolve_segmentation_device must not run in parent")
+        ),
+    )
+    fake_baseline = {
+        "cellpose": {
+            "name": "Cellpose",
+            "available": True,
+            "version": "4.0.0",
+            "default_model": "cpsam_v2",
+            "weights_cached": False,
+            "weights_path": None,
+            "install_hint": "",
+            "notes": [],
+        },
+        "instanseg": {
+            "name": "InstanSeg",
+            "available": True,
+            "version": "0.1.0",
+            "default_model": "fluorescence_nuclei_and_cells",
+            "weights_cached": False,
+            "weights_path": None,
+            "install_hint": "",
+            "notes": [],
+        },
+        "stardist": {
+            "name": "StarDist",
+            "available": True,
+            "version": "0.9.2",
+            "default_model": "2D_versatile_fluo",
+            "weights_cached": False,
+            "weights_path": None,
+            "install_hint": "",
+            "notes": [],
+        },
+    }
+    monkeypatch.setattr(
+        seg_mod, "diagnose_segmentation_backends", lambda include_cellsam=False: fake_baseline
+    )
+
+    seen_backends: List[str] = []
+
+    def _fake_subproc_run(cmd, **_kwargs):
+        cfg = json.loads(cmd[3])
+        bkey = cfg["backend"]
+        seen_backends.append(bkey)
+        if bkey == "cellpose":
+            payload = {
+                "status": "ok",
+                "backend": "cellpose",
+                "version": "4.0.0",
+                "device": "cpu",
+                "available": True,
+                "downloaded": True,
+                "verified": True,
+                "weights_dir": str(tmp_path),
+                "detected_nuclei": 2,
+                "error": None,
+                "traceback": None,
+            }
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(payload) + "\n", stderr=""
+            )
+        if bkey == "instanseg":
+            return subprocess.CompletedProcess(
+                cmd, 139, stdout="", stderr="simulated segfault"
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="noisy non-json stdout", stderr=""
+        )
+
+    monkeypatch.setattr(seg_mod.subprocess, "run", _fake_subproc_run)
+    setup_out = seg_mod.setup_segmentation_models(
+        models=["cellpose", "instanseg", "stardist"],
+        download_weights=True,
+        verify_inference=True,
+        device="auto",
+    )
+    assert seen_backends == ["cellpose", "instanseg", "stardist"]
+    assert setup_out["cellpose"]["status"] == "ok"
+    assert setup_out["cellpose"]["downloaded"] is True
+    assert setup_out["cellpose"]["inference_ok"] is True
+    assert setup_out["cellpose"]["detected_nuclei"] == 2
+    assert setup_out["instanseg"]["status"] == "error"
+    assert setup_out["instanseg"]["downloaded"] is False
+    assert setup_out["instanseg"]["inference_ok"] is False
+    assert "139" in setup_out["instanseg"]["error"]
+    assert setup_out["stardist"]["status"] == "error"
+    assert "invalid JSON" in setup_out["stardist"]["error"]
+
+    # 3. _is_stardist_mocked detection & binary worker framing
+    assert sd_mod._is_stardist_mocked() is False
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "stardist", types.ModuleType("stardist"))
+        assert sd_mod._is_stardist_mocked() is True
+    with monkeypatch.context() as mp:
+        mp.setattr(sd_mod, "_load_stardist_pretrained_safe", lambda *_a: None)
+        assert sd_mod._is_stardist_mocked() is True
+    assert sd_mod._is_stardist_mocked() is False
+
+    buf = io.BytesIO()
+    arr_in = np.arange(12, dtype=np.float32).reshape(3, 4)
+    sd_mod._write_worker_frame(buf, {"status": "ok", "n": 1}, arr_in)
+    buf.seek(0)
+    hdr_out, arr_out = sd_mod._read_worker_frame(buf)
+    assert hdr_out == {"status": "ok", "n": 1}
+    np.testing.assert_array_equal(arr_out, arr_in)
+
+    # 4. Persistent StarDist worker lifecycle (reuse, env respawn, ValueError, shutdown)
+    fake_worker_script = "\n".join(
+        [
+            "import os, sys",
+            "if len(sys.argv) > 1 and sys.argv[1] not in sys.path:",
+            "    sys.path.insert(0, sys.argv[1])",
+            "import numpy as np",
+            "from iris_viewer.engine.segmentation.stardist_backend import (",
+            "    _read_worker_frame, _write_worker_frame",
+            ")",
+            "proto_in = sys.stdin.buffer",
+            "proto_out = sys.stdout.buffer",
+            "while True:",
+            "    try:",
+            "        hdr, arr = _read_worker_frame(proto_in)",
+            "    except EOFError:",
+            "        break",
+            "    if hdr.get('model_type') == 'invalid_model':",
+            "        _write_worker_frame(proto_out, {",
+            "            'status': 'error',",
+            "            'error_type': 'ValueError',",
+            "            'error': 'Unknown StarDist model invalid_model',",
+            "        })",
+            "        continue",
+            "    out = np.zeros(arr.shape, dtype=np.int32)",
+            "    out[2:8, 2:8] = 1",
+            "    _write_worker_frame(proto_out, {'status': 'ok', 'device': 'cpu'}, out)",
+        ]
+    )
+    sd_mod.shutdown_stardist_worker()
+    monkeypatch.setattr(sd_mod, "_STARDIST_WORKER_SCRIPT", fake_worker_script)
+
+    try:
+        sd = StardistBackend()
+        img = np.zeros((2, 16, 16), dtype=np.uint16)
+        img[0, 2:8, 2:8] = 500
+        res1 = sd.segment(img, nuclear_channel=0, membrane_channel=None)
+        assert int(res1["nuclear"].max()) == 1
+        assert sd_mod._WORKER_PROC is not None
+        pid_first = sd_mod._WORKER_PROC.pid
+
+        res2 = sd.segment(img, nuclear_channel=0, membrane_channel=None)
+        assert int(res2["nuclear"].max()) == 1
+        assert sd_mod._WORKER_PROC is not None
+        assert sd_mod._WORKER_PROC.pid == pid_first
+
+        monkeypatch.setenv("KERAS_HOME", str(tmp_path / "keras_respawn"))
+        res3 = sd.segment(img, nuclear_channel=0, membrane_channel=None)
+        assert int(res3["nuclear"].max()) == 1
+        assert sd_mod._WORKER_PROC is not None
+        assert sd_mod._WORKER_PROC.pid != pid_first
+
+        with pytest.raises(ValueError, match="Unknown StarDist model invalid_model"):
+            sd.segment(
+                img,
+                nuclear_channel=0,
+                membrane_channel=None,
+                model_name="invalid_model",
+            )
+
+        assert "tensorflow" not in sys.modules
+        StardistBackend.shutdown_worker()
+        assert sd_mod._WORKER_PROC is None
+    finally:
+        sd_mod.shutdown_stardist_worker()

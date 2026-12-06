@@ -44,6 +44,7 @@ from iris_viewer.app.services import (
 )
 from iris_viewer.app.services.image_service import (
     _discover_masks_safe,
+    resolve_napari_scale_bar,
     standardize_directory_samples,
 )
 from iris_viewer.core import (
@@ -158,14 +159,22 @@ class ViewerController:
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
-        try:
-            self.viewer.scale_bar.visible = False
-            self.viewer.scale_bar.ticks = False
-            self.viewer.scale_bar.box = False
-            self.viewer.scale_bar.font_size = 26.0
-            self.viewer.scale_bar.position = "bottom_left"
-        except AttributeError:
-            pass
+        sb = resolve_napari_scale_bar(self.viewer)
+        if sb is not None:
+            try:
+                if hasattr(sb, "unit"):
+                    sb.unit = None
+                for attr, val in (
+                    ("visible", False),
+                    ("ticks", False),
+                    ("box", False),
+                    ("font_size", 26.0),
+                    ("position", "bottom_left"),
+                ):
+                    if hasattr(sb, attr):
+                        setattr(sb, attr, val)
+            except AttributeError:
+                pass
 
         # Widgets
         self.control_widget = ImageControlWidget(viewer=self.viewer)

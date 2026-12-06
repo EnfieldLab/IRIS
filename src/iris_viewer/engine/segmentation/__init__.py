@@ -13,7 +13,9 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import gc
 import importlib.metadata
 import importlib.util
+import json
 import platform
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -24,14 +26,12 @@ from .base import (
     reconcile_nuclear_and_cytoplasm_masks,
     resolve_segmentation_device,
 )
-from .cellpose_backend import CellposeBackend, _resolve_torch_device
+from .cellpose_backend import CellposeBackend
 from .cellsam_backend import CellSAMBackend
 from .instanseg_backend import InstanSegBackend
 from .stardist_backend import (
     StardistBackend,
     _has_stardist_cext,
-    _load_stardist_pretrained_safe,
-    _prepare_tensorflow_and_keras_env,
 )
 
 AVAILABLE_BACKENDS = [
@@ -318,6 +318,476 @@ def _cleanup_inference_memory() -> None:
     gc.collect()
 
 
+_SETUP_CHILD_SCRIPT = """
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+
+_orig_py_stdout = sys.stdout
+try:
+    _orig_py_stdout.flush()
+except Exception:
+    pass
+orig_stdout = _orig_py_stdout
+try:
+    _orig_fd = os.dup(1)
+    os.dup2(2, 1)
+    orig_stdout = os.fdopen(_orig_fd, "w", encoding="utf-8")
+except OSError:
+    pass
+sys.stdout = sys.stderr
+
+try:
+    import tqdm.std as _tqdm_std
+
+    _tqdm_std.TqdmDefaultWriteLock.mp_lock = None
+except Exception:
+    pass
+
+
+def _default_weights_dir(backend_key: str) -> str | None:
+    env_map = {
+        "cellpose": ("CELLPOSE_LOCAL_MODELS_PATH",),
+        "instanseg": ("INSTANSEG_BIOIMAGEIO_MODEL_DIR", "INSTANSEG_BIOIMAGEIO_PATH"),
+        "stardist": ("KERAS_HOME",),
+    }
+    for env_key in env_map.get(backend_key, ()):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return None
+
+
+def _main() -> int:
+    cfg = json.loads(sys.argv[1])
+    backend_key = str(cfg["backend"])
+    download_weights = bool(cfg.get("download_weights"))
+    verify_inference = bool(cfg.get("verify_inference"))
+    req_device = str(cfg.get("device") or "auto")
+    src_root = cfg.get("src_root")
+    if src_root and src_root not in sys.path:
+        sys.path.insert(0, src_root)
+
+    result = {
+        "status": "ok",
+        "backend": backend_key,
+        "version": None,
+        "device": req_device,
+        "available": False,
+        "downloaded": False if download_weights else None,
+        "verified": False if verify_inference else None,
+        "weights_dir": _default_weights_dir(backend_key),
+        "weights_cached": False,
+        "weights_path": None,
+        "detected_nuclei": None,
+        "download_error": None,
+        "inference_error": None,
+        "error": None,
+        "traceback": None,
+    }
+
+    try:
+        from iris_viewer.engine.segmentation import (
+            CellposeBackend,
+            InstanSegBackend,
+            StardistBackend,
+            _cleanup_inference_memory,
+            _make_synthetic_verification_image,
+            diagnose_segmentation_backends,
+        )
+        from iris_viewer.engine.segmentation.base import (
+            configure_segmentation_env,
+            resolve_segmentation_device,
+        )
+
+        configure_segmentation_env()
+        diag_before = diagnose_segmentation_backends(include_cellsam=False)[backend_key]
+        result["version"] = diag_before.get("version")
+        result["available"] = bool(diag_before.get("available"))
+        result["weights_cached"] = bool(diag_before.get("weights_cached"))
+        result["weights_path"] = diag_before.get("weights_path")
+        if diag_before.get("weights_path"):
+            result["weights_dir"] = str(Path(str(diag_before["weights_path"])).parent)
+        elif result["weights_dir"] is None:
+            result["weights_dir"] = _default_weights_dir(backend_key)
+
+        if not result["available"]:
+            result["status"] = "error"
+            result["error"] = f"Backend '{backend_key}' is not available."
+            return 0
+
+        if backend_key in ("cellpose", "instanseg"):
+            eff_device = resolve_segmentation_device(req_device)
+        else:
+            norm_req = req_device.strip().lower()
+            eff_device = "cpu" if norm_req in ("cpu", "mps") else req_device
+        result["device"] = eff_device
+
+        if download_weights:
+            try:
+                if backend_key == "cellpose":
+                    import inspect
+
+                    import torch
+                    from cellpose import models as cp_models
+                    from iris_viewer.engine.segmentation.cellpose_backend import (
+                        _resolve_torch_device,
+                    )
+
+                    sig = inspect.signature(cp_models.CellposeModel.eval)
+                    is_v4 = "channel_axis" in sig.parameters
+                    cp_backend = CellposeBackend()
+                    torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
+                        torch, eff_device
+                    )
+                    result["device"] = resolved_cp_dev
+                    default_mt = diag_before["default_model"] if is_v4 else "cyto3"
+                    cp_model = cp_backend._build_model(
+                        cp_models, torch_device, use_gpu, default_mt, is_v4
+                    )
+                    del cp_model
+                elif backend_key == "instanseg":
+                    from instanseg import InstanSeg
+
+                    try:
+                        ins_model = InstanSeg(
+                            "fluorescence_nuclei_and_cells",
+                            device=eff_device,
+                            verbosity=0,
+                        )
+                    except Exception:
+                        if eff_device == "mps":
+                            ins_model = InstanSeg(
+                                "fluorescence_nuclei_and_cells",
+                                device="cpu",
+                                verbosity=0,
+                            )
+                            result["device"] = "cpu"
+                        else:
+                            raise
+                    del ins_model
+                elif backend_key == "stardist":
+                    from iris_viewer.engine.segmentation.stardist_backend import (
+                        _load_stardist_pretrained_safe,
+                        _prepare_tensorflow_and_keras_env,
+                    )
+
+                    _prepare_tensorflow_and_keras_env()
+                    from stardist.models import StarDist2D
+
+                    sd_dev = "cpu"
+                    if eff_device.strip().lower() in ("auto", "cuda", "gpu"):
+                        tf_mod = sys.modules.get("tensorflow")
+                        tf_cfg = (
+                            getattr(tf_mod, "config", None)
+                            if tf_mod is not None
+                            else None
+                        )
+                        list_gpus = getattr(tf_cfg, "list_physical_devices", None)
+                        if callable(list_gpus):
+                            try:
+                                if list_gpus("GPU"):
+                                    sd_dev = "gpu"
+                            except Exception:
+                                pass
+                    result["device"] = sd_dev
+                    sd_model = _load_stardist_pretrained_safe(
+                        StarDist2D, "2D_versatile_fluo"
+                    )
+                    del sd_model
+                result["downloaded"] = True
+            except Exception as exc:
+                result["status"] = "error"
+                result["downloaded"] = False
+                result["download_error"] = str(exc)
+                result["error"] = str(exc)
+                result["traceback"] = traceback.format_exc()
+            finally:
+                _cleanup_inference_memory()
+
+        if verify_inference:
+            backend = None
+            res = None
+            try:
+                import numpy as np
+
+                synth_img = _make_synthetic_verification_image()
+                if backend_key == "cellpose":
+                    backend = CellposeBackend()
+                    res = backend.segment(
+                        synth_img,
+                        nuclear_channel=0,
+                        membrane_channel=1,
+                        diameter=None,
+                        device=eff_device,
+                    )
+                    device_used = str(
+                        getattr(backend, "_cached_device", None) or eff_device
+                    )
+                elif backend_key == "instanseg":
+                    backend = InstanSegBackend()
+                    res = backend.segment(
+                        synth_img,
+                        nuclear_channel=0,
+                        membrane_channel=1,
+                        diameter=None,
+                        device=eff_device,
+                    )
+                    device_used = str(
+                        getattr(backend, "_cached_device", None) or eff_device
+                    )
+                else:
+                    backend = StardistBackend()
+                    try:
+                        res = backend.segment(
+                            synth_img,
+                            nuclear_channel=0,
+                            membrane_channel=None,
+                            diameter=None,
+                            device=eff_device,
+                        )
+                        device_used = str(
+                            getattr(backend, "_cached_device", None) or "cpu"
+                        )
+                    finally:
+                        StardistBackend.shutdown_worker()
+
+                nuc_mask = res.get("nuclear") if isinstance(res, dict) else None
+                if (
+                    not isinstance(nuc_mask, np.ndarray)
+                    or nuc_mask.dtype != np.uint32
+                    or nuc_mask.shape != (64, 64)
+                ):
+                    raise RuntimeError(
+                        f"{diag_before['name']} returned invalid nuclear mask "
+                        f"(dtype={getattr(nuc_mask, 'dtype', None)}, "
+                        f"shape={getattr(nuc_mask, 'shape', None)})."
+                    )
+                detected_nuclei = int((np.unique(nuc_mask) > 0).sum())
+                result["device"] = device_used
+                result["detected_nuclei"] = detected_nuclei
+                if detected_nuclei <= 0:
+                    err_msg = (
+                        f"{diag_before['name']} verification detected 0 nuclei on synthetic input."
+                    )
+                    result["status"] = "error"
+                    result["verified"] = False
+                    result["inference_error"] = err_msg
+                    result["error"] = err_msg
+                else:
+                    result["verified"] = True
+            except Exception as exc:
+                result["status"] = "error"
+                result["verified"] = False
+                if backend_key == "stardist" and eff_device not in ("cpu", "gpu"):
+                    result["device"] = "cpu"
+                else:
+                    result["device"] = eff_device
+                result["detected_nuclei"] = 0
+                result["inference_error"] = str(exc)
+                result["error"] = str(exc)
+                result["traceback"] = traceback.format_exc()
+            finally:
+                del res
+                del backend
+                _cleanup_inference_memory()
+
+        refreshed = diagnose_segmentation_backends(include_cellsam=False)[backend_key]
+        result["weights_cached"] = bool(refreshed.get("weights_cached"))
+        result["weights_path"] = refreshed.get("weights_path")
+        if refreshed.get("weights_path"):
+            result["weights_dir"] = str(Path(str(refreshed["weights_path"])).parent)
+    except Exception as exc:
+        result["status"] = "error"
+        if download_weights and result["downloaded"] is None:
+            result["downloaded"] = False
+        if verify_inference and result["verified"] is None:
+            result["verified"] = False
+        result["error"] = str(exc)
+        result["traceback"] = traceback.format_exc()
+    finally:
+        orig_stdout.write(json.dumps(result) + "\\n")
+        orig_stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+"""
+
+
+def _build_setup_subprocess_env() -> Dict[str, str]:
+    """Build clean runtime environment variables for isolated setup child processes."""
+    child_env = os.environ.copy()
+    child_env["KMP_DUPLICATE_LIB_OK"] = (
+        os.environ.get("KMP_DUPLICATE_LIB_OK", "").strip() or "TRUE"
+    )
+    child_env["OMP_NUM_THREADS"] = os.environ.get("OMP_NUM_THREADS", "").strip() or "1"
+    child_env["TF_CPP_MIN_LOG_LEVEL"] = (
+        os.environ.get("TF_CPP_MIN_LOG_LEVEL", "").strip() or "2"
+    )
+    child_env["TF_FORCE_GPU_ALLOW_GROWTH"] = (
+        os.environ.get("TF_FORCE_GPU_ALLOW_GROWTH", "").strip() or "true"
+    )
+    child_env["PYTHONIOENCODING"] = "utf-8"
+
+    src_root = str(Path(__file__).resolve().parents[3])
+    existing_pp = child_env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if src_root not in pp_parts:
+        pp_parts.insert(0, src_root)
+    child_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    return child_env
+
+
+def _apply_setup_error(
+    entry: Dict[str, Any],
+    err_msg: str,
+    *,
+    download_weights: bool,
+    verify_inference: bool,
+    device: str,
+    tb_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Populate explicit error fields on a segmentation setup result entry."""
+    entry["status"] = "error"
+    entry["error"] = err_msg
+    if tb_text:
+        entry["traceback"] = tb_text
+    if download_weights and not entry.get("downloaded"):
+        entry["downloaded"] = False
+        entry["download_error"] = entry.get("download_error") or err_msg
+    if verify_inference and not entry.get("inference_ok"):
+        entry["inference_ok"] = False
+        entry["verified"] = False
+        entry["device_used"] = entry.get("device_used") or device
+        entry["detected_nuclei"] = entry.get("detected_nuclei") or 0
+        entry["inference_error"] = entry.get("inference_error") or err_msg
+    return entry
+
+
+def _run_setup_backend_subprocess(
+    key: str,
+    entry: Dict[str, Any],
+    *,
+    download_weights: bool,
+    verify_inference: bool,
+    device: str,
+) -> Dict[str, Any]:
+    """Run download and/or inference verification for one backend in an isolated process."""
+    payload = {
+        "backend": key,
+        "download_weights": bool(download_weights),
+        "verify_inference": bool(verify_inference),
+        "device": str(device or "auto"),
+        "src_root": str(Path(__file__).resolve().parents[3]),
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _SETUP_CHILD_SCRIPT, json.dumps(payload)],
+            env=_build_setup_subprocess_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _apply_setup_error(
+            entry,
+            f"{entry['name']} setup subprocess timed out after {exc.timeout}s.",
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+        )
+    except OSError as exc:
+        return _apply_setup_error(
+            entry,
+            f"{entry['name']} setup subprocess failed to launch: {exc}",
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+        )
+
+    raw_stdout = (proc.stdout or "").strip()
+    child_res: Optional[Dict[str, Any]] = None
+    if raw_stdout:
+        try:
+            parsed = json.loads(raw_stdout)
+            if isinstance(parsed, dict):
+                child_res = parsed
+        except (ValueError, TypeError):
+            child_res = None
+
+    if child_res is None:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        detail = f": {stderr_tail}" if stderr_tail else ""
+        if proc.returncode != 0:
+            err_msg = f"{entry['name']} setup subprocess exited with code {proc.returncode}{detail}"
+        else:
+            err_msg = f"{entry['name']} setup subprocess emitted invalid JSON{detail}"
+        return _apply_setup_error(
+            entry,
+            err_msg,
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+            tb_text=(proc.stderr or "").strip() or None,
+        )
+
+    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
+    entry["weights_cached"] = bool(
+        child_res.get("weights_cached", refreshed["weights_cached"])
+    )
+    entry["weights_path"] = child_res.get("weights_path") or refreshed["weights_path"]
+    if child_res.get("weights_dir") is not None:
+        entry["weights_dir"] = child_res["weights_dir"]
+    if child_res.get("version") is not None:
+        entry["version"] = child_res["version"]
+    entry["status"] = str(child_res.get("status") or ("ok" if proc.returncode == 0 else "error"))
+
+    if download_weights:
+        entry["downloaded"] = bool(child_res.get("downloaded"))
+        if child_res.get("download_error"):
+            entry["download_error"] = child_res["download_error"]
+
+    if verify_inference:
+        verified = bool(child_res.get("verified"))
+        entry["inference_ok"] = verified
+        entry["verified"] = verified
+        entry["device_used"] = str(child_res.get("device") or device)
+        nuclei_val = child_res.get("detected_nuclei")
+        entry["detected_nuclei"] = int(nuclei_val) if nuclei_val is not None else 0
+        if child_res.get("inference_error"):
+            entry["inference_error"] = child_res["inference_error"]
+
+    if child_res.get("error"):
+        entry["error"] = child_res["error"]
+    if child_res.get("traceback"):
+        entry["traceback"] = child_res["traceback"]
+
+    if proc.returncode != 0:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        fallback_err = (
+            entry.get("error")
+            or f"{entry['name']} setup subprocess exited with code {proc.returncode}"
+            + (f": {stderr_tail}" if stderr_tail else "")
+        )
+        return _apply_setup_error(
+            entry,
+            str(fallback_err),
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+            tb_text=entry.get("traceback") or (proc.stderr or "").strip() or None,
+        )
+
+    return entry
+
+
 def setup_segmentation_models(
     models: Optional[Sequence[str]] = None,
     download_weights: bool = False,
@@ -345,159 +815,28 @@ def setup_segmentation_models(
                 selected.append(key)
 
     configure_segmentation_env()
-    eff_device = resolve_segmentation_device(device)
     baseline = diagnose_segmentation_backends(include_cellsam=False)
+
+    if not download_weights and not verify_inference:
+        return {key: dict(baseline[key]) for key in selected}
 
     results: Dict[str, Dict[str, Any]] = {}
     for key in selected:
         entry = dict(baseline[key])
-        results[key] = entry
-
-        if download_weights:
-            if not entry["available"]:
+        if not entry["available"]:
+            if download_weights:
                 entry["downloaded"] = False
-            else:
-                try:
-                    if key == "cellpose":
-                        import inspect
-
-                        import torch
-                        from cellpose import models as cp_models
-
-                        sig = inspect.signature(cp_models.CellposeModel.eval)
-                        is_v4 = "channel_axis" in sig.parameters
-                        cp_backend = CellposeBackend()
-                        torch_device, use_gpu, _ = _resolve_torch_device(torch, eff_device)
-                        default_mt = entry["default_model"] if is_v4 else "cyto3"
-                        cp_model = cp_backend._build_model(
-                            cp_models, torch_device, use_gpu, default_mt, is_v4
-                        )
-                        del cp_model
-                    elif key == "instanseg":
-                        from instanseg import InstanSeg
-
-                        try:
-                            ins_model = InstanSeg(
-                                "fluorescence_nuclei_and_cells",
-                                device=eff_device,
-                                verbosity=0,
-                            )
-                        except Exception:
-                            if eff_device == "mps":
-                                ins_model = InstanSeg(
-                                    "fluorescence_nuclei_and_cells",
-                                    device="cpu",
-                                    verbosity=0,
-                                )
-                            else:
-                                raise
-                        del ins_model
-                    elif key == "stardist":
-                        _prepare_tensorflow_and_keras_env()
-                        from stardist.models import StarDist2D
-
-                        sd_model = _load_stardist_pretrained_safe(
-                            StarDist2D, "2D_versatile_fluo"
-                        )
-                        del sd_model
-
-                    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
-                    entry["weights_cached"] = refreshed["weights_cached"]
-                    entry["weights_path"] = refreshed["weights_path"]
-                    entry["downloaded"] = True
-                except Exception as exc:
-                    entry["downloaded"] = False
-                    entry["download_error"] = str(exc)
-                    entry["error"] = str(exc)
-                finally:
-                    _cleanup_inference_memory()
-
-        if verify_inference:
-            if not entry["available"]:
+            if verify_inference:
                 entry["inference_ok"] = False
-            else:
-                backend: Any = None
-                res: Optional[Dict[str, Any]] = None
-                try:
-                    import numpy as np
-
-                    synth_img = _make_synthetic_verification_image()
-                    if key == "cellpose":
-                        backend = CellposeBackend()
-                        res = backend.segment(
-                            synth_img,
-                            nuclear_channel=0,
-                            membrane_channel=1,
-                            diameter=None,
-                            device=eff_device,
-                        )
-                        device_used = str(getattr(backend, "_cached_device", None) or eff_device)
-                    elif key == "instanseg":
-                        backend = InstanSegBackend()
-                        res = backend.segment(
-                            synth_img,
-                            nuclear_channel=0,
-                            membrane_channel=1,
-                            diameter=None,
-                            device=eff_device,
-                        )
-                        device_used = str(getattr(backend, "_cached_device", None) or eff_device)
-                    else:
-                        backend = StardistBackend()
-                        res = backend.segment(
-                            synth_img,
-                            nuclear_channel=0,
-                            membrane_channel=None,
-                            diameter=None,
-                            device=eff_device,
-                        )
-                        device_used = "cpu"
-                        tf_mod = sys.modules.get("tensorflow")
-                        tf_cfg = getattr(tf_mod, "config", None) if tf_mod is not None else None
-                        list_gpus = getattr(tf_cfg, "list_physical_devices", None)
-                        if callable(list_gpus) and eff_device == "cuda":
-                            try:
-                                if list_gpus("GPU"):
-                                    device_used = "cuda"
-                            except Exception:
-                                pass
-
-                    nuc_mask = res.get("nuclear") if isinstance(res, dict) else None
-                    if (
-                        not isinstance(nuc_mask, np.ndarray)
-                        or nuc_mask.dtype != np.uint32
-                        or nuc_mask.shape != (64, 64)
-                    ):
-                        raise RuntimeError(
-                            f"{entry['name']} returned invalid nuclear mask "
-                            f"(dtype={getattr(nuc_mask, 'dtype', None)}, "
-                            f"shape={getattr(nuc_mask, 'shape', None)})."
-                        )
-                    detected_nuclei = int((np.unique(nuc_mask) > 0).sum())
-                    entry["device_used"] = device_used
-                    entry["detected_nuclei"] = detected_nuclei
-                    if detected_nuclei <= 0:
-                        entry["inference_ok"] = False
-                        err_msg = (
-                            f"{entry['name']} verification detected 0 nuclei on synthetic input."
-                        )
-                        entry["inference_error"] = err_msg
-                        entry["error"] = err_msg
-                    else:
-                        entry["inference_ok"] = True
-                    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
-                    entry["weights_cached"] = refreshed["weights_cached"]
-                    entry["weights_path"] = refreshed["weights_path"]
-                except Exception as exc:
-                    entry["inference_ok"] = False
-                    entry["device_used"] = eff_device
-                    entry["detected_nuclei"] = 0
-                    entry["inference_error"] = str(exc)
-                    entry["error"] = str(exc)
-                finally:
-                    del res
-                    del backend
-                    _cleanup_inference_memory()
+            results[key] = entry
+            continue
+        results[key] = _run_setup_backend_subprocess(
+            key,
+            entry,
+            download_weights=download_weights,
+            verify_inference=verify_inference,
+            device=device,
+        )
 
     return results
 

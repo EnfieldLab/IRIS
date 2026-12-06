@@ -298,9 +298,17 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     all_reqs = [Requirement(spec) for spec in extras["all"]]
     all_names = {r.name.lower() for r in all_reqs}
     assert "opencv-python-headless" in all_names
+    assert "tqdm" in all_names
     assert "astir" not in all_names
     assert "squidpy" not in all_names
     assert "cellsam" not in all_names
+
+    for seg_extra in ("instanseg", "segmentation"):
+        seg_names = {Requirement(spec).name.lower() for spec in extras[seg_extra]}
+        assert {"requests", "tqdm"}.issubset(seg_names)
+
+    dev_names = {Requirement(spec).name.lower() for spec in extras["dev"]}
+    assert "tomli" in dev_names
 
     cs_names = {Requirement(spec).name.lower() for spec in extras["cellsighter"]}
     assert "opencv-python-headless" in cs_names
@@ -360,9 +368,13 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert "cellsighter" not in install_cmd
     assert "nimbus" not in install_cmd
 
+    assert "libomp" in test_runs
+    assert "--verify-inference" in test_runs
+    assert "SizeOfStackReserve" in test_runs
     assert "test_segmentation_backends_and_pipeline.py" not in test_runs
+    pytest_line_re = re.compile(r"^\s*(?:python(?:3)?\s+-m\s+)?pytest(?:\s|$)")
     pytest_lines = [
-        line for line in test_runs.splitlines() if line.strip().startswith("pytest")
+        line for line in test_runs.splitlines() if pytest_line_re.match(line)
     ]
     assert pytest_lines, "Expected pytest run step in jobs.test"
     pytest_cmd = "\n".join(pytest_lines)

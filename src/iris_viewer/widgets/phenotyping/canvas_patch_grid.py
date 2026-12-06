@@ -91,7 +91,33 @@ _HUD_FRAME_QSS = (
     "QFrame#CanvasPatchReviewHUD QComboBox { "
     f"background-color: {COLOR_INPUT_BG}; color: #FFFFFF; "
     f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 4px; "
-    "padding: 2px 6px; font-size: 11px; min-height: 22px; "
+    "padding: 2px 22px 2px 6px; font-size: 11px; min-height: 22px; "
+    "} "
+    "QFrame#CanvasPatchReviewHUD QComboBox:editable { "
+    f"background-color: {COLOR_INPUT_BG}; color: #FFFFFF; "
+    "} "
+    "QFrame#CanvasPatchReviewHUD QComboBox QLineEdit { "
+    "background-color: transparent; color: #FFFFFF; "
+    "border: none; padding: 0px; "
+    f"selection-background-color: {COLOR_STUDIO}; selection-color: #FFFFFF; "
+    "} "
+    "QFrame#CanvasPatchReviewHUD QComboBox::drop-down { "
+    "subcontrol-origin: padding; subcontrol-position: top right; "
+    f"width: 18px; border-left: 1px solid {COLOR_INPUT_BORDER}; "
+    "border-top-right-radius: 4px; border-bottom-right-radius: 4px; "
+    f"background-color: {COLOR_INPUT_BG}; "
+    "} "
+    "QFrame#CanvasPatchReviewHUD QComboBox::down-arrow { "
+    "subcontrol-origin: padding; subcontrol-position: center; "
+    "width: 0px; height: 0px; "
+    "border-left: 4px solid transparent; "
+    "border-right: 4px solid transparent; "
+    f"border-top: 5px solid {COLOR_TEXT_HEADER}; "
+    "} "
+    "QFrame#CanvasPatchReviewHUD QComboBox QAbstractItemView { "
+    f"background-color: {COLOR_INPUT_BG}; color: #FFFFFF; "
+    f"border: 1px solid {COLOR_INPUT_BORDER}; "
+    f"selection-background-color: {COLOR_STUDIO}; selection-color: #FFFFFF; "
     "}"
 )
 _HUD_BTN_PAINT_QSS = (
@@ -364,6 +390,7 @@ class CanvasPatchReviewHUD(QFrame):
         )
         self._syncing_ui: bool = False
         self._review_mode: bool = True
+        self._repositioning: bool = False
 
         self.setObjectName("CanvasPatchReviewHUD")
         self.setFrameShape(QFrame.StyledPanel)
@@ -543,21 +570,28 @@ class CanvasPatchReviewHUD(QFrame):
 
     def reposition(self) -> None:
         """Center the HUD cleanly near the top edge of its parent canvas widget."""
-        self.adjustSize()
-        if self._canvas_native is None:
+        if getattr(self, "_repositioning", False):
             return
+        self._repositioning = True
         try:
-            cw = max(1, int(self._canvas_native.width()))
-            ch = max(1, int(self._canvas_native.height()))
-        except RuntimeError:
-            return
-        hint = self.sizeHint()
-        w = min(max(hint.width(), 360), max(260, cw - 16))
-        h = min(max(hint.height(), 32), max(32, ch - 16))
-        x = max(8, (cw - w) // 2)
-        y = 8
-        self.setGeometry(x, y, w, h)
-        self.raise_()
+            if self._canvas_native is None:
+                hint = self.sizeHint()
+                self.resize(max(hint.width(), 360), max(hint.height(), 32))
+                return
+            try:
+                cw = max(1, int(self._canvas_native.width()))
+                ch = max(1, int(self._canvas_native.height()))
+            except RuntimeError:
+                return
+            hint = self.sizeHint()
+            w = min(max(hint.width(), 360), max(260, cw - 16))
+            h = min(max(hint.height(), 32), max(32, ch - 16))
+            x = max(8, (cw - w) // 2)
+            y = 8
+            self.setGeometry(x, y, w, h)
+            self.raise_()
+        finally:
+            self._repositioning = False
 
     def set_review_mode(self, review_mode: bool) -> None:
         """Show or hide Stage 4 adjudication controls in the second HUD row."""
@@ -3033,15 +3067,9 @@ class CanvasPatchGridController(QObject):
         ]
         tile_row = dict(self._tiles[idx].get("row") or {})
 
-        parent_w: Optional[QWidget] = None
-        if self.hud is not None:
-            try:
-                _ = self.hud.isVisible()
-                parent_w = self.hud
-            except RuntimeError:
-                parent_w = None
-
-        menu = QMenu(parent_w)
+        # Leave popup QMenu unparented so Qt does not polish or propagate popup
+        # layout events through the HUD or underlying QOpenGLWidget hierarchy.
+        menu = QMenu()
         menu.setStyleSheet(_CTX_MENU_QSS)
 
         act_accept = menu.addAction("Accept Tile(s)")
@@ -3148,7 +3176,11 @@ class CanvasPatchGridController(QObject):
             if idx is not None:
                 menu = self.build_tile_context_menu(idx)
                 if menu is not None:
-                    menu.exec(QCursor.pos())
+                    try:
+                        menu.exec(QCursor.pos())
+                    finally:
+                        menu.close()
+                        menu.deleteLater()
             return
         self._on_viewer_mouse_click(event, y_val, x_val)
 

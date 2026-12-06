@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import importlib
 import itertools
 import sys
 import time
@@ -78,6 +79,77 @@ SCORING = {
     "macro_f1": make_scorer(f1_score, average="macro", zero_division=0),
     "weighted_f1": make_scorer(f1_score, average="weighted", zero_division=0),
 }
+
+_MODEL_PACKAGE_MAP: Dict[str, str] = {
+    "xgboost": "xgboost",
+    "catboost": "catboost",
+    "lightgbm": "lightgbm",
+    "random_forest": "sklearn",
+}
+
+
+def _probe_model_backend(model_name: str) -> Tuple[Optional[Any], Optional[Exception]]:
+    """Attempt to import the library backing ``model_name``, returning ``(module, error)``.
+
+    Catches ``(ImportError, OSError, Exception)`` so missing native libraries such as
+    ``@rpath/libomp.dylib`` on macOS are handled without crashing core HITL workflows.
+    """
+    pkg = _MODEL_PACKAGE_MAP.get(model_name)
+    if pkg is None:
+        return None, ValueError(f"Unknown model_name: {model_name}")
+    try:
+        return importlib.import_module(pkg), None
+    except (ImportError, OSError, Exception) as exc:
+        return None, exc
+
+
+def is_model_backend_available(model_name: str) -> bool:
+    """Return True if the library backing ``model_name`` imports cleanly."""
+    mod, _ = _probe_model_backend(model_name)
+    return mod is not None
+
+
+def _require_model_backend(model_name: str) -> Any:
+    """Return the imported library for ``model_name`` or raise ``ImportError``."""
+    mod, err = _probe_model_backend(model_name)
+    if mod is None:
+        raise ImportError(
+            f"Optional model backend {model_name!r} is unavailable: {err}"
+        ) from err
+    return mod
+
+
+def _resolve_available_model_names(selected_models: Sequence[str]) -> List[str]:
+    """Filter ``selected_models`` to importable backends, falling back to ``random_forest``."""
+    available: List[str] = []
+    skipped: List[Tuple[str, str]] = []
+    for mname in selected_models:
+        mod, err = _probe_model_backend(mname)
+        if mod is not None:
+            available.append(mname)
+        else:
+            skipped.append((mname, str(err)))
+            warnings.warn(
+                f"Skipping optional Stage 2 model {mname!r}; backend failed to load ({err}).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+
+    if available:
+        return available
+
+    rf_mod, rf_err = _probe_model_backend("random_forest")
+    if rf_mod is None:
+        details = "; ".join(f"{m}: {e}" for m, e in skipped)
+        raise ImportError(
+            f"No Stage 2 model backends are available ({details}; random_forest: {rf_err})."
+        )
+    warnings.warn(
+        "No requested Stage 2 GBDT backends could be loaded; falling back to 'random_forest'.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return ["random_forest"]
 
 
 @dataclass
@@ -474,7 +546,10 @@ def apply_resampling(
         from imblearn.over_sampling import SMOTE
         from imblearn.pipeline import Pipeline as ImbPipeline
         from imblearn.under_sampling import RandomUnderSampler
+    except (ImportError, OSError, Exception):
+        return X_train, y_train
 
+    try:
         if strategy == "undersample":
             sampler = RandomUnderSampler(random_state=random_state)
             X_res, y_res = sampler.fit_resample(X_arr, y_train)
@@ -616,10 +691,9 @@ def fit_with_strategy(
         model.set_params(early_stopping_rounds=None)
         model.fit(X_fit, y_fit, sample_weight=sw_fit, verbose=False)
     elif family == "lightgbm":
-        import lightgbm as lgb
-
+        lgb, _ = _probe_model_backend("lightgbm")
         X_fit_lgb = X_fit.to_numpy(dtype=float) if isinstance(X_fit, pd.DataFrame) else X_fit
-        if use_es:
+        if use_es and lgb is not None:
             X_val_lgb = X_val.to_numpy(dtype=float) if isinstance(X_val, pd.DataFrame) else X_val
             model.fit(
                 X_fit_lgb,
@@ -641,22 +715,24 @@ def fit_with_strategy(
                 **({"sample_weight": sw_fit} if sw_fit is not None else {}),
             )
     elif family == "catboost":
-        import catboost as cb
-
-        train_pool = cb.Pool(X_fit, y_fit, weight=sw_fit)
-        if use_es:
-            val_pool = cb.Pool(X_val, y_val, weight=sw_val)
-            model.fit(
-                train_pool,
-                eval_set=val_pool,
-                early_stopping_rounds=early_stopping_rounds,
-                verbose=False,
-            )
-            bi = model.get_best_iteration()
-            if bi is not None and bi >= 0:
-                best_iter = int(bi) + 1
+        cb, _ = _probe_model_backend("catboost")
+        if cb is not None:
+            train_pool = cb.Pool(X_fit, y_fit, weight=sw_fit)
+            if use_es:
+                val_pool = cb.Pool(X_val, y_val, weight=sw_val)
+                model.fit(
+                    train_pool,
+                    eval_set=val_pool,
+                    early_stopping_rounds=early_stopping_rounds,
+                    verbose=False,
+                )
+                bi = model.get_best_iteration()
+                if bi is not None and bi >= 0:
+                    best_iter = int(bi) + 1
+            else:
+                model.fit(train_pool, verbose=False)
         else:
-            model.fit(train_pool, verbose=False)
+            model.fit(X_fit, y_fit, **({"sample_weight": sw_fit} if sw_fit is not None else {}))
     else:
         model.fit(X_fit, y_fit, **({"sample_weight": sw_fit} if sw_fit is not None else {}))
 
@@ -688,7 +764,7 @@ def build_model(
     """
     p = dict(params)
     if model_name == "xgboost":
-        import xgboost as xgb
+        xgb = _require_model_backend("xgboost")
 
         is_binary = int(n_classes) == 2
         p.update(
@@ -707,7 +783,7 @@ def build_model(
         return xgb.XGBClassifier(**p)
 
     if model_name == "catboost":
-        import catboost as cb
+        cb = _require_model_backend("catboost")
 
         p.update(
             {
@@ -724,7 +800,7 @@ def build_model(
         return cb.CatBoostClassifier(**p)
 
     if model_name == "lightgbm":
-        import lightgbm as lgb
+        lgb = _require_model_backend("lightgbm")
 
         if p.get("subsample", 1.0) < 1.0:
             p.setdefault("subsample_freq", 1)
@@ -740,25 +816,35 @@ def build_model(
         return lgb.LGBMClassifier(**p)
 
     if model_name == "random_forest":
-        from sklearn.ensemble import RandomForestClassifier
+        from sklearn.ensemble import BaggingClassifier, RandomForestClassifier
 
         if strategy == "balanced_bagging":
-            from imblearn.ensemble import BalancedBaggingClassifier
             from sklearn.tree import DecisionTreeClassifier
 
-            base_tree = DecisionTreeClassifier(
-                max_depth=p.get("max_depth", 16),
-                min_samples_split=p.get("min_samples_split", 4),
-                min_samples_leaf=p.get("min_samples_leaf", 2),
-                max_features=p.get("max_features", "sqrt"),
-                random_state=random_state,
-            )
-            return BalancedBaggingClassifier(
-                estimator=base_tree,
-                n_estimators=p.get("n_estimators", 150),
-                n_jobs=n_jobs,
-                random_state=random_state,
-            )
+            tree_kwargs: Dict[str, Any] = {
+                "max_depth": p.get("max_depth", 16),
+                "min_samples_split": p.get("min_samples_split", 4),
+                "min_samples_leaf": p.get("min_samples_leaf", 2),
+                "max_features": p.get("max_features", "sqrt"),
+                "random_state": random_state,
+            }
+            n_estimators = p.get("n_estimators", 150)
+            try:
+                from imblearn.ensemble import BalancedBaggingClassifier
+
+                return BalancedBaggingClassifier(
+                    estimator=DecisionTreeClassifier(**tree_kwargs),
+                    n_estimators=n_estimators,
+                    n_jobs=n_jobs,
+                    random_state=random_state,
+                )
+            except (ImportError, Exception):
+                return BaggingClassifier(
+                    estimator=DecisionTreeClassifier(class_weight="balanced", **tree_kwargs),
+                    n_estimators=n_estimators,
+                    n_jobs=n_jobs,
+                    random_state=random_state,
+                )
         if strategy == "balanced_subsample":
             p["class_weight"] = "balanced_subsample"
         p.update({"random_state": random_state, "n_jobs": n_jobs})
@@ -1861,6 +1947,7 @@ def train_stage2_models(
     for m in selected_models:
         if m not in BASE_DEFAULTS_MAP:
             raise ValueError(f"Unsupported model name {m!r}; expected subset of {MODEL_NAMES}.")
+    active_models = _resolve_available_model_names(selected_models)
 
     if prior is not None:
         class_order = [c for c in ORDERED_CELL_TYPES if c in prior.index] + [
@@ -1961,10 +2048,10 @@ def train_stage2_models(
     search_rows: List[Dict[str, Any]] = []
 
     prior_classes = list(prior.index) if prior is not None else list(class_names)
-    total_models = max(len(selected_models), 1)
+    total_models = max(len(active_models), 1)
     class_str_list = [str(c) for c in class_names]
 
-    for m_idx, mname in enumerate(selected_models):
+    for m_idx, mname in enumerate(active_models):
         base = m_idx / total_models
         span = 1.0 / total_models
         if progress_callback is not None:
@@ -2266,9 +2353,21 @@ def load_model_bundle(
 
     prev_mu = sys.modules.get("model_utils")
     sys.modules.setdefault("model_utils", sys.modules[__name__])
+    failed_optional: List[Tuple[str, Exception]] = []
     try:
         for mname in selected:
-            mdl = joblib.load(src_dir / f"{mname}_model.joblib")
+            try:
+                mdl = joblib.load(src_dir / f"{mname}_model.joblib")
+            except (ImportError, OSError, Exception) as exc:
+                if model_names is None and mname in ("xgboost", "catboost", "lightgbm"):
+                    failed_optional.append((mname, exc))
+                    warnings.warn(
+                        f"Skipping saved model {mname!r} in {src_dir}; failed to load ({exc}).",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                raise
             le = joblib.load(src_dir / f"{mname}_label_encoder.joblib")
             feats = list(joblib.load(src_dir / f"{mname}_feature_names.joblib"))
             bp_path = src_dir / f"{mname}_best_params.joblib"
@@ -2321,7 +2420,12 @@ def load_model_bundle(
         if prev_mu is None:
             sys.modules.pop("model_utils", None)
 
-    ref_name = selected[0]
+    if not models_out:
+        if failed_optional:
+            raise failed_optional[0][1]
+        raise FileNotFoundError(f"No loadable '*_model.joblib' checkpoints found in {src_dir}")
+
+    ref_name = next(iter(models_out))
     ref_classes = list(encoders_out[ref_name].classes_)
     ref_feats = list(feats_out[ref_name])
     morph_set = set(MORPHOLOGICAL_FEATURES)
@@ -2385,6 +2489,7 @@ __all__ = [
     "get_default_param_grid",
     "get_optuna_suggest_fn",
     "get_random_sample_fn",
+    "is_model_backend_available",
     "load_model_bundle",
     "prepare_features",
     "run_bayesian_search",

@@ -46,7 +46,7 @@ dependencies = [
 # Segmentation Extras
 cellpose     = ["cellpose>=3.1", "torch>=2.0"]
 stardist     = ["stardist>=0.9.2", "csbdeep>=0.8.2", "keras>=3.0", "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'"]
-instanseg    = ["instanseg-torch>=0.1.0", "torch>=2.0", "torchvision"]
+instanseg    = ["instanseg-torch>=0.1.0", "torch>=2.0", "torchvision", "requests", "tqdm"]
 segmentation = [
     "cellpose>=3.1",
     "instanseg-torch>=0.1.0",
@@ -56,6 +56,8 @@ segmentation = [
     "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "torch>=2.0",
     "torchvision",
+    "requests",
+    "tqdm",
 ]
 # cellSAM is not published cleanly on PyPI; install from git when needed:
 #   pip install git+https://github.com/vanvalenlab/cellSAM.git
@@ -87,6 +89,7 @@ all = [
     "opencv-python-headless",
     "huggingface-hub",
     "requests",
+    "tqdm",
 ]
 dev = [
     "pytest>=7.0",
@@ -94,6 +97,7 @@ dev = [
     "mypy>=1.0",
     "ruff>=0.4",
     "coverage[toml]>=7.0",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.urls]
@@ -118,6 +122,7 @@ dev = [
     "mypy>=1.0",
     "ruff>=0.4",
     "coverage[toml]>=7.0",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 # Tool config

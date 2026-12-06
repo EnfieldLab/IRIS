@@ -1,9 +1,11 @@
 """Shared pytest configuration, Qt application fixture, and portable data paths."""
 from __future__ import annotations
 
+import gc
 import importlib.util
 import os
 import sys
+import threading
 from pathlib import Path
 
 if "QT_API" not in os.environ:
@@ -24,10 +26,66 @@ if "QT_API" not in os.environ:
 if sys.platform in ("darwin", "win32"):
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
+if sys.platform == "win32":
+    try:
+        threading.stack_size(4 * 1024 * 1024)
+    except (ValueError, RuntimeError):
+        pass
 
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_ROOT = _REPO_ROOT / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from iris_common import install_umap_parametric_isolation_stub
+
+install_umap_parametric_isolation_stub()
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_qt_and_gc_between_tests():
+    """Close orphaned top-level Qt widgets, flush C++ DeferredDelete, and run GC."""
+    yield
+    if not any(
+        mod in sys.modules
+        for mod in (
+            "qtpy.QtWidgets",
+            "PyQt6.QtWidgets",
+            "PyQt5.QtWidgets",
+            "PySide6.QtWidgets",
+            "PySide2.QtWidgets",
+        )
+    ):
+        return
+    try:
+        from qtpy.QtCore import QCoreApplication, QEvent
+        from qtpy.QtWidgets import QApplication
+    except Exception:
+        return
+    app = QApplication.instance()
+    if app is None:
+        return
+    if "matplotlib.pyplot" in sys.modules:
+        try:
+            sys.modules["matplotlib.pyplot"].close("all")
+        except Exception:
+            pass
+    ev_type = getattr(QEvent, "DeferredDelete", None) or QEvent.Type.DeferredDelete
+    for _ in range(2):
+        for widget in list(app.topLevelWidgets()):
+            try:
+                widget.close()
+                widget.deleteLater()
+            except RuntimeError:
+                pass
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, ev_type)
+        app.processEvents()
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, ev_type)
+    app.processEvents()
 
 
 @pytest.fixture(scope="session")
