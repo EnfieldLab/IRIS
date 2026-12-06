@@ -23,6 +23,8 @@ from iris_phenotyper.astir import (
 )
 from iris_phenotyper.base import PhenotyperMethodBase, PhenotypingPredictionResult
 
+pytestmark = pytest.mark.external_phenotyper
+
 
 def _build_synthetic_dataset(
     n_per_type: int = 45,

@@ -329,6 +329,7 @@ def test_headless_imports_without_napari_or_qt():
         "import iris_analyzer.density, iris_analyzer.proportion; "
         "assert 'qtpy' not in sys.modules; "
         "assert 'PyQt5' not in sys.modules; "
+        "assert 'PyQt6' not in sys.modules; "
         "print('ANALYZER_HEADLESS_OK')"
     )
     proc = subprocess.run(

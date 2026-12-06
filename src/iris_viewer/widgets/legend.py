@@ -55,10 +55,6 @@ from iris_viewer.widgets.styles import (
     create_section_card,
 )
 
-_CHECKED_VAL = getattr(Qt.Checked, "value", Qt.Checked)
-_UNCHECKED_VAL = getattr(Qt.Unchecked, "value", Qt.Unchecked)
-_PARTIAL_VAL = getattr(Qt.PartiallyChecked, "value", Qt.PartiallyChecked)
-
 
 def _qt_flag_int(*flags: Any) -> int:
     """Combine Qt flags or enums into an integer across PyQt5, PyQt6, and PySide."""

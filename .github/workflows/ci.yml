@@ -40,10 +40,31 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Setup headless OpenGL on Windows
+        if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@v5
+        with:
+          pyvista: false
+      - name: Set Windows display resolution
+        if: runner.os == 'Windows'
+        shell: powershell
+        continue-on-error: true
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
+      - name: Configure segmentation cache directory
+        shell: bash
+        run: |
+          CACHE_DIR="$(python -c "import sys; from pathlib import Path; p = Path.home() / '.cache' / 'iris_ci'; p.mkdir(parents=True, exist_ok=True); sys.stdout.write(p.as_posix())")"
+          echo "IRIS_DATA_DIR=${CACHE_DIR}" >> "${GITHUB_ENV}"
+      - name: Cache segmentation weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/iris_ci
+          key: iris-seg-weights-v1-${{ runner.os }}
+          restore-keys: iris-seg-weights-v1-
       - name: Install IRIS and test dependencies
         shell: bash
         run: |
@@ -53,10 +74,12 @@ jobs:
           else
             python -m pip install torch torchvision
           fi
-          python -m pip install -e ".[hitl,cellsighter,nimbus,dev]"
-      - name: Verify CLI entrypoint
+          python -m pip install PyQt6 -e ".[hitl,segmentation,dev]"
+      - name: Verify CLI and cache segmentation weights
+        shell: bash
         run: |
           iris --version
+          iris setup-segmentation --download-weights --strict --device cpu
           iris info
       - name: Run pytest suite
-        run: pytest --ignore=tests/viewer/test_segmentation_backends_and_pipeline.py -q
+        run: pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper" -q

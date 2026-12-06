@@ -343,6 +343,7 @@ def test_headless_import_without_napari_or_qt():
         "import iris_analyzer.interactions as i; "
         "assert 'qtpy' not in sys.modules; "
         "assert 'PyQt5' not in sys.modules; "
+        "assert 'PyQt6' not in sys.modules; "
         "assert hasattr(g, 'build_spatial_graph'); "
         "assert hasattr(i, 'run_pairwise_interactions'); "
         "print('HEADLESS_GRAPH_INTERACTIONS_OK')"

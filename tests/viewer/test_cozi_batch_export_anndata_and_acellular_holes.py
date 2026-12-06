@@ -1245,14 +1245,14 @@ def test_batch_export_dialog_modes_and_headless_cli(qapp: Any, tmp_path: Path) -
     headless_out = tmp_path / "cli_headless_guard"
     guard_code = (
         "import sys\n"
-        "for mod in ('napari', 'qtpy', 'PyQt5', 'PySide2', 'PySide6'):\n"
+        "for mod in ('napari', 'qtpy', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6'):\n"
         "    sys.modules[mod] = None\n"
         "from iris_viewer.main import main\n"
         f"rc1 = main(['inspect', {str(h5ad_in)!r}])\n"
         "assert rc1 == 0\n"
         f"rc2 = main(['analyze', {str(h5ad_in)!r}, '-o', {str(headless_out)!r}, '--export-mode', 'results_only'])\n"
         "assert rc2 == 0\n"
-        "for mod in ('napari', 'qtpy', 'PyQt5', 'PySide2', 'PySide6'):\n"
+        "for mod in ('napari', 'qtpy', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6'):\n"
         "    assert sys.modules.get(mod) is None, f'GUI module leaked: {mod}'\n"
         "print('HEADLESS_CLI_OK')\n"
     )

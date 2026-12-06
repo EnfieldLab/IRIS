@@ -20,9 +20,7 @@ from iris_viewer.core.context import AppContext
 from iris_viewer.core.state import ViewerAppState
 from iris_viewer.core.types import CellTypePanel, CellTypeRule
 from iris_viewer.engine.feature_extraction import extract_cell_features
-from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
 from iris_viewer.engine.phenotyping.ensemble import PhenotypingEnsemble
-from iris_viewer.engine.phenotyping.maps_backend import MAPSBackend
 from iris_viewer.widgets.marker_expression import (
     IrisMarkerExpressionWidget,
     MarkerExpressionDialog,
@@ -120,10 +118,13 @@ class TestPhenotypingEnsemble:
             assert "MethodB" in breakdown
 
 
+@pytest.mark.external_phenotyper
 class TestASTIRBackend:
     """Tests for ASTIR backend integration."""
 
     def test_astir_backend_availability_reflects_import(self):
+        from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
+
         b = ASTIRBackend()
         try:
             import astir  # noqa: F401
@@ -132,6 +133,8 @@ class TestASTIRBackend:
             assert b.is_available() is False
 
     def test_astir_backend_predict_without_fit_raises_or_runs(self):
+        from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
+
         b = ASTIRBackend()
         if not b.is_available():
             pytest.skip("astir not installed")
@@ -148,6 +151,8 @@ class TestASTIRBackend:
         assert set(result.keys()) == {1, 2}
 
     def test_astir_backend_multiclass_inference(self):
+        from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
+
         b = ASTIRBackend()
         if not b.is_available():
             pytest.skip("astir not installed")
@@ -170,10 +175,13 @@ class TestASTIRBackend:
             assert sum(result[cid].values()) > 0.0
 
 
+@pytest.mark.external_phenotyper
 class TestMAPSFallback:
     """Tests for MAPS deep learning architecture."""
 
     def test_maps_backend_attributes(self):
+        from iris_viewer.engine.phenotyping.maps_backend import MAPSBackend
+
         b = MAPSBackend()
         assert b.name == "MAPS"
         assert b.requires_spatial is True
@@ -181,6 +189,8 @@ class TestMAPSFallback:
 
     def test_maps_backend_predict_fallback_without_torch(self):
         """When PyTorch or PyG is missing or basic run, predicts correctly or gracefully falls back."""
+        from iris_viewer.engine.phenotyping.maps_backend import MAPSBackend
+
         b = MAPSBackend()
         df = pd.DataFrame({
             "Cell_ID": [1, 2, 3],
@@ -601,6 +611,7 @@ def test_manual_gating_and_clustering_tabs(qapp):
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_astir_tab_yaml_load_and_vi_inference(qapp, tmp_path):
     """Verify ASTIR YAML loading (jackson-2020 format), VI bridge, and column propagation."""
     pytest.importorskip("torch")
@@ -648,6 +659,8 @@ hierarchy:
     assert ctx.control_widget.combo_ref.findText("ASTIR_CellType") >= 0
 
     # Also test direct ASTIRBackend fit/predict bridge & auto-refit
+    from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
+
     backend = ASTIRBackend()
     ct_panel = CellTypePanel(
         rules=[
@@ -667,6 +680,7 @@ hierarchy:
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_maps_tab_trained_checkpoint_and_fallback(qapp, tmp_path):
     """Verify true MAPS MLP UI controls plus Fallback, Trained, and Checkpoint modes."""
     pytest.importorskip("torch")
@@ -727,6 +741,8 @@ def test_maps_tab_trained_checkpoint_and_fallback(qapp, tmp_path):
     assert "MAPS_Ckpt_Confidence" in df.columns
 
     # Also test MAPSBackend direct fit/predict
+    from iris_viewer.engine.phenotyping.maps_backend import MAPSBackend
+
     mb = MAPSBackend()
     mb.fit(
         df,
@@ -745,6 +761,7 @@ def test_maps_tab_trained_checkpoint_and_fallback(qapp, tmp_path):
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_stellar_tab_transfer_and_novelty(qapp):
     """Verify STELLAR reference -> target transfer, IsNovel flag, and state propagation."""
     pytest.importorskip("torch")
@@ -778,6 +795,7 @@ def test_stellar_tab_transfer_and_novelty(qapp):
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_cellsighter_tab_train_and_predict_fast(qapp, tmp_path):
     """Verify CellSighter tab trains & predicts quickly on active image + mask."""
     pytest.importorskip("torch")
@@ -814,6 +832,7 @@ def test_cellsighter_tab_train_and_predict_fast(qapp, tmp_path):
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_nimbus_tab_positivity_columns_and_default_ckpt(
     qapp, monkeypatch, iris_benchmarks_dir: Path
 ):
@@ -1020,7 +1039,10 @@ def test_ensemble_results_to_dataframe_without_and_with_object_number():
     assert list(out_obj["cell_type"]) == ["Tumor", "Tumor", "T cell"]
     assert list(out_obj["ASTIR_cell_type"]) == ["Tumor", "Tumor", "T cell"]
 
+@pytest.mark.external_phenotyper
 def test_astir_backend_refits_when_dataframe_changes(monkeypatch):
+    from iris_viewer.engine.phenotyping.astir_backend import ASTIRBackend
+
     fit_calls = []
 
     class _FakeAstirModel:
@@ -1115,7 +1137,6 @@ def test_resolve_marker_col_and_transform_values():
     )
 
 def test_extracted_features_work_end_to_end_in_gating_phenotyper_expression(qapp):
-    pytest.importorskip("torch")
     from iris_viewer.widgets.marker_expression import (
         IrisMarkerExpressionWidget,
         MarkerExpressionDialog,
@@ -1151,18 +1172,12 @@ def test_extracted_features_work_end_to_end_in_gating_phenotyper_expression(qapp
     mg.popup_dialog._render_plot()
     mg.popup_dialog.close()
 
-    # Clustering, ASTIR fallback, MAPS fallback
+    # Clustering
     assert panel.list_cluster_markers.count() == 3
     panel.combo_cluster_method.setCurrentText("KMeans")
     panel.spin_kmeans_k.setValue(2)
     panel._run_clustering()
     assert "Cluster" in df.columns
-
-    panel._run_astir()
-    assert "ASTIR_CellType" in df.columns
-
-    panel._run_maps()
-    assert "MAPS_CellType" in df.columns
 
     # MarkerExpressionWidget & Dialog
     mw = IrisMarkerExpressionWidget()
@@ -1179,6 +1194,32 @@ def test_extracted_features_work_end_to_end_in_gating_phenotyper_expression(qapp
     dlg.close()
     mw.close()
     panel.close()
+
+
+@pytest.mark.external_phenotyper
+def test_extracted_features_in_external_astir_and_maps(qapp):
+    pytest.importorskip("torch")
+    from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget
+
+    df = _make_sample_features_df()
+    markers = ["DAPI", "CD3", "CD8"]
+
+    state = ViewerAppState()
+    state.features_df = df
+    state.markers = markers
+    ctx = AppContext(state=state)
+
+    panel = PhenotyperPanelWidget(ctx=ctx)
+    try:
+        panel.set_data(df=df, markers=markers)
+
+        panel._run_astir()
+        assert "ASTIR_CellType" in df.columns
+
+        panel._run_maps()
+        assert "MAPS_CellType" in df.columns
+    finally:
+        panel.close()
 
 def test_joint_nan_filtering_prevents_misalignment(qapp):
     from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
@@ -1331,37 +1372,8 @@ def test_sample_impact_dialog_sample_selected_wired(qapp):
 
 
 
-def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
-    pytest.importorskip("torch")
-    import napari.qt
-
-    from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget
-
-    df = _make_sample_features_df()
-    markers = ["DAPI", "CD3", "CD8"]
-
-    # 1. Synchronous fallback when ctx is None
-    panel_sync = PhenotyperPanelWidget(ctx=None)
-    panel_sync.manual_gating.set_data(df=df, markers=markers)
-    # Provide active df via monkeypatch on manual_gating
-    panel_sync.manual_gating.get_active_dataframe = lambda: df
-    panel_sync._sync_clustering_markers()
-    panel_sync.combo_cluster_method.setCurrentText("KMeans")
-    panel_sync.spin_kmeans_k.setValue(2)
-    panel_sync._run_clustering()
-    assert panel_sync.btn_run_cluster.isEnabled() is True
-    assert "Cluster" in df.columns
-
-    panel_sync._run_astir()
-    assert panel_sync.btn_run_astir.isEnabled() is True
-    assert "ASTIR_CellType" in df.columns
-
-    panel_sync._run_maps()
-    assert panel_sync.btn_run_maps.isEnabled() is True
-    assert "MAPS_CellType" in df.columns
-    panel_sync.close()
-
-    # 2. Async dispatch via thread_worker when ctx & track_worker are present
+def _make_fake_worker_harness():
+    """Return tracked worker list, fake thread_worker decorator, and tracker callback."""
     tracked = []
 
     class _Sig:
@@ -1401,6 +1413,32 @@ def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
             worker.errored.connect(on_error)
         return worker
 
+    return tracked, _fake_thread_worker, _track_worker
+
+
+def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
+    import napari.qt
+
+    from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget
+
+    df = _make_sample_features_df()
+    markers = ["DAPI", "CD3", "CD8"]
+
+    # 1. Synchronous fallback when ctx is None
+    panel_sync = PhenotyperPanelWidget(ctx=None)
+    panel_sync.manual_gating.set_data(df=df, markers=markers)
+    panel_sync.manual_gating.get_active_dataframe = lambda: df
+    panel_sync._sync_clustering_markers()
+    panel_sync.combo_cluster_method.setCurrentText("KMeans")
+    panel_sync.spin_kmeans_k.setValue(2)
+    panel_sync._run_clustering()
+    assert panel_sync.btn_run_cluster.isEnabled() is True
+    assert "Cluster" in df.columns
+    panel_sync.close()
+
+    # 2. Async dispatch via thread_worker when ctx & track_worker are present
+    tracked, _fake_thread_worker, _track_worker = _make_fake_worker_harness()
+
     df_async = _make_sample_features_df()
     state = ViewerAppState()
     state.features_df = df_async
@@ -1413,14 +1451,67 @@ def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
 
     monkeypatch.setattr(napari.qt, "thread_worker", _fake_thread_worker)
     panel_async._run_clustering()
+
+    assert len(tracked) == 1
+    assert "Cluster" in df_async.columns
+    assert panel_async.btn_run_cluster.isEnabled() is True
+
+    # 3. Verify error callback re-enables buttons on failure
+    def _failing_kmeans(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        "iris_phenotyper.clustering.run_minibatch_kmeans",
+        _failing_kmeans,
+    )
+    panel_async.combo_cluster_method.setCurrentText("KMeans")
+    panel_async._run_clustering()
+    assert panel_async.btn_run_cluster.isEnabled() is True
+    assert "failed" in panel_async.lbl_cluster_status.text().lower()
+    panel_async.close()
+
+
+@pytest.mark.external_phenotyper
+def test_phenotyper_panel_external_astir_maps_workers(qapp, monkeypatch):
+    pytest.importorskip("torch")
+    import napari.qt
+
+    from iris_viewer.widgets.phenotyping.panel import PhenotyperPanelWidget
+
+    df = _make_sample_features_df()
+    markers = ["DAPI", "CD3", "CD8"]
+
+    # 1. Synchronous fallback when ctx is None
+    panel_sync = PhenotyperPanelWidget(ctx=None)
+    panel_sync.manual_gating.set_data(df=df, markers=markers)
+    panel_sync.manual_gating.get_active_dataframe = lambda: df
+    panel_sync._run_astir()
+    assert panel_sync.btn_run_astir.isEnabled() is True
+    assert "ASTIR_CellType" in df.columns
+
+    panel_sync._run_maps()
+    assert panel_sync.btn_run_maps.isEnabled() is True
+    assert "MAPS_CellType" in df.columns
+    panel_sync.close()
+
+    # 2. Async dispatch via thread_worker when ctx & track_worker are present
+    tracked, _fake_thread_worker, _track_worker = _make_fake_worker_harness()
+
+    df_async = _make_sample_features_df()
+    state = ViewerAppState()
+    state.features_df = df_async
+    ctx = AppContext(state=state, track_worker=_track_worker)
+
+    panel_async = PhenotyperPanelWidget(ctx=ctx)
+    panel_async.set_data(df=df_async, markers=markers)
+
+    monkeypatch.setattr(napari.qt, "thread_worker", _fake_thread_worker)
     panel_async._run_astir()
     panel_async._run_maps()
 
-    assert len(tracked) == 3
-    assert "Cluster" in df_async.columns
+    assert len(tracked) == 2
     assert "ASTIR_CellType" in df_async.columns
     assert "MAPS_CellType" in df_async.columns
-    assert panel_async.btn_run_cluster.isEnabled() is True
     assert panel_async.btn_run_astir.isEnabled() is True
     assert panel_async.btn_run_maps.isEnabled() is True
 
@@ -1884,6 +1975,7 @@ def test_round22_gating_studio_3d_mutually_exclusive_subsets(qapp):
         qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_round22_astir_negative_markers_preserved_and_combo_removed(qapp, tmp_path):
     """Verify Phenotyper ASTIR prior loading preserves markers_negative and drops combo_astir_prior."""
     from iris_viewer.core.context import AppContext

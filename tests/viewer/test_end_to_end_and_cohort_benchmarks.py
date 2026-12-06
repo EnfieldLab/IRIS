@@ -568,6 +568,7 @@ def test_phase3_disagreement_roi_extraction_studio_and_controller(qapp, tmp_path
     qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_phase3_five_method_phenotyping_and_diagnostics_concordance(qapp, tmp_path, monkeypatch):
     """Run all 5 phenotyping methods (ASTIR, MAPS, STELLAR, CellSighter, Nimbus) + Concordance."""
     torch = pytest.importorskip("torch")
@@ -999,6 +1000,7 @@ def test_round22_analyzer_panel_neighborhoods_overlay_legend_and_studio_exports(
         qapp.processEvents()
 
 
+@pytest.mark.external_phenotyper
 def test_round19_iris_test_12class_deliverables_and_rankings(iris_test_dir: Path):
     """Verify IRIS_Test 12-class benchmark deliverables, schema, and #1 rankings."""
     if not iris_test_dir.is_dir():
@@ -1095,6 +1097,7 @@ def _assert_no_emojis(text: str, label: str) -> None:
     assert not _EMOJI_RE.search(text), f"Emoji detected in {label}"
 
 
+@pytest.mark.external_phenotyper
 def test_round20_real_iris_test_multiblock_workbooks_and_rankings(iris_test_dir: Path) -> None:
     multi_block_dir = iris_test_dir / "multi_block_abc"
     """Verify real IRIS_Test 41-col workbooks, 29-col backups, nulls, adapter, and ABC rankings."""

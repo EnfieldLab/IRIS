@@ -206,15 +206,10 @@ class TestEvaluationAndReporting:
             "assert 'torch' not in sys.modules, 'torch must not load eagerly on import iris_phenotyper'\n"
             "assert 'iris_phenotyper.clustering' not in sys.modules\n"
             "from iris_phenotyper import (\n"
-            "    MAPSPhenotyper, STELLARPhenotyper, CellSighterPhenotyper,\n"
-            "    ASTIRPhenotyper, NimbusPhenotyper, HITLEnsemblePhenotyper,\n"
+            "    HITLEnsemblePhenotyper,\n"
             "    build_knn_indices_and_distances, build_umap_connectivities,\n"
             "    build_jaccard_connectivities, run_leiden, run_phenograph, run_minibatch_kmeans)\n"
-            "names = [MAPSPhenotyper.__name__, STELLARPhenotyper.__name__,\n"
-            "    CellSighterPhenotyper.__name__, ASTIRPhenotyper.__name__,\n"
-            "    NimbusPhenotyper.__name__, HITLEnsemblePhenotyper.__name__]\n"
-            "assert names == ['MAPSPhenotyper', 'STELLARPhenotyper',\n"
-            "    'CellSighterPhenotyper', 'ASTIRPhenotyper', 'NimbusPhenotyper', 'HITLEnsemblePhenotyper']\n"
+            "assert HITLEnsemblePhenotyper.__name__ == 'HITLEnsemblePhenotyper'\n"
             "for fn in (build_knn_indices_and_distances, build_umap_connectivities,\n"
             "    build_jaccard_connectivities, run_leiden, run_phenograph, run_minibatch_kmeans):\n"
             "    assert callable(fn)\n"
@@ -227,3 +222,29 @@ class TestEvaluationAndReporting:
             check=True,
         )
         assert "LAZY_EXPORTS_OK" in proc.stdout
+
+
+@pytest.mark.external_phenotyper
+def test_external_phenotyper_lazy_adapter_imports_without_napari() -> None:
+    cmd = (
+        "import sys\n"
+        "sys.modules['napari'] = None\n"
+        "import iris_phenotyper\n"
+        "assert 'torch' not in sys.modules, 'torch must not load eagerly on import iris_phenotyper'\n"
+        "from iris_phenotyper import (\n"
+        "    MAPSPhenotyper, STELLARPhenotyper, CellSighterPhenotyper,\n"
+        "    ASTIRPhenotyper, NimbusPhenotyper)\n"
+        "names = [MAPSPhenotyper.__name__, STELLARPhenotyper.__name__,\n"
+        "    CellSighterPhenotyper.__name__, ASTIRPhenotyper.__name__,\n"
+        "    NimbusPhenotyper.__name__]\n"
+        "assert names == ['MAPSPhenotyper', 'STELLARPhenotyper',\n"
+        "    'CellSighterPhenotyper', 'ASTIRPhenotyper', 'NimbusPhenotyper']\n"
+        "print('EXTERNAL_LAZY_EXPORTS_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", cmd],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "EXTERNAL_LAZY_EXPORTS_OK" in proc.stdout

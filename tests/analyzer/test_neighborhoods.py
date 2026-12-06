@@ -129,6 +129,7 @@ def test_headless_import_without_napari_or_cvxpy() -> None:
         "import iris_analyzer.neighborhoods as nb; "
         "assert 'qtpy' not in sys.modules; "
         "assert 'PyQt5' not in sys.modules; "
+        "assert 'PyQt6' not in sys.modules; "
         "assert hasattr(nb, 'run_spatial_lda') and hasattr(nb, 'run_moving_window_cn'); "
         "print('HEADLESS_OK')"
     )

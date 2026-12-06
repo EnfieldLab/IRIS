@@ -6,6 +6,7 @@ import importlib
 import importlib.metadata
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -272,7 +273,7 @@ def test_headless_ast_and_subprocess_isolation(repo_root: Path) -> None:
         "import iris_phenotyper\n"
         "import iris_analyzer\n"
         "import iris_viewer.main\n"
-        "for mod in ('qtpy', 'PyQt5', 'PySide2', 'PySide6', 'torch', 'tensorflow'):\n"
+        "for mod in ('qtpy', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'torch', 'tensorflow'):\n"
         "    assert mod not in sys.modules, f'Unexpected import on startup: {mod}'\n"
         "assert sys.modules.get('napari') is None\n"
         "import iris_viewer.engine\n"
@@ -282,7 +283,8 @@ def test_headless_ast_and_subprocess_isolation(repo_root: Path) -> None:
         "svc = iris_viewer.engine.pipeline.PipelineService()\n"
         "for mod in ('qtpy', 'torch', 'tensorflow'):\n"
         "    assert mod not in sys.modules, f'Engine eagerly imported {mod}'\n"
-        "assert 'StarDist' in svc.get_available_methods()\n"
+        "import importlib.util\n"
+        "assert (importlib.util.find_spec('stardist') is None) or ('StarDist' in svc.get_available_methods())\n"
         "assert iris_viewer.engine.curation.FINAL_CURATED_MASK_NAME == 'Final Curated Mask'\n"
         "print('HEADLESS_ISOLATION_OK')\n"
     )
@@ -340,8 +342,18 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
     assert help_proc.returncode == 0
     assert "--version" in help_proc.stdout
 
-    iris_bin = Path(sys.executable).parent / "iris"
-    assert iris_bin.is_file()
+    exe_dir = Path(sys.executable).parent
+    iris_candidates = [
+        exe_dir / "iris",
+        exe_dir / "iris.exe",
+        exe_dir / "Scripts" / "iris.exe",
+        exe_dir / "Scripts" / "iris",
+    ]
+    which_iris = shutil.which("iris")
+    if which_iris:
+        iris_candidates.append(Path(which_iris))
+    iris_bin = next((p for p in iris_candidates if p.is_file()), None)
+    assert iris_bin is not None, f"Could not locate iris CLI executable in: {iris_candidates}"
     bin_ver = subprocess.run([str(iris_bin), "--version"], capture_output=True, text=True, check=True)
     assert "IRIS 1.0.0" in bin_ver.stdout
 

@@ -1245,7 +1245,7 @@ def _qpixmap_to_rgb_array(pixmap: Any) -> np.ndarray:
     qimg = pixmap.toImage().convertToFormat(QImage.Format_RGB888)
     w, h = int(qimg.width()), int(qimg.height())
     ptr = qimg.bits()
-    ptr.setsize(qimg.byteCount())
+    ptr.setsize(qimg.sizeInBytes())
     raw = np.frombuffer(ptr, dtype=np.uint8).reshape((h, qimg.bytesPerLine()))
     return raw[:, : w * 3].reshape((h, w, 3)).copy()
 

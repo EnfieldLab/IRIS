@@ -16,6 +16,8 @@ from iris_phenotyper.maps import (
     standardize_features,
 )
 
+pytestmark = pytest.mark.external_phenotyper
+
 
 def _make_synthetic_iris_df(
     n_per_class: int = 40,

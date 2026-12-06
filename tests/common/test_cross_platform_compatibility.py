@@ -342,4 +342,44 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     test_env = test_job["env"]
     assert test_env.get("QT_QPA_PLATFORM") != "offscreen"
     assert test_env.get("QT_API") in ("pyqt5", "pyqt6")
+    assert test_env.get("OMP_NUM_THREADS") == "1"
     assert test_env.get("PYTHONUTF8") == "1"
+
+    test_steps = test_job["steps"]
+    uses_steps = [step.get("uses", "") for step in test_steps]
+    assert any(u.startswith("pyvista/setup-headless-display-action") for u in uses_steps)
+
+    test_runs = "\n".join(step.get("run", "") for step in test_steps)
+    install_lines = [
+        line for line in test_runs.splitlines() if "pip install" in line and "-e" in line
+    ]
+    assert install_lines, "Expected editable pip install step in jobs.test"
+    install_cmd = "\n".join(install_lines)
+    assert "hitl" in install_cmd
+    assert "segmentation" in install_cmd
+    assert "cellsighter" not in install_cmd
+    assert "nimbus" not in install_cmd
+
+    assert "test_segmentation_backends_and_pipeline.py" not in test_runs
+    pytest_lines = [
+        line for line in test_runs.splitlines() if line.strip().startswith("pytest")
+    ]
+    assert pytest_lines, "Expected pytest run step in jobs.test"
+    pytest_cmd = "\n".join(pytest_lines)
+    assert "not external_phenotyper" in pytest_cmd
+    for pheno_test in (
+        "tests/phenotyper/test_astir.py",
+        "tests/phenotyper/test_maps.py",
+        "tests/phenotyper/test_stellar.py",
+        "tests/phenotyper/test_cellsighter.py",
+        "tests/phenotyper/test_nimbus.py",
+    ):
+        assert f"--ignore={pheno_test}" in pytest_cmd
+
+    pytest_markers = (
+        pyproject_data.get("tool", {})
+        .get("pytest", {})
+        .get("ini_options", {})
+        .get("markers", [])
+    )
+    assert any(str(m).startswith("external_phenotyper:") for m in pytest_markers)

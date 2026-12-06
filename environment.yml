@@ -18,8 +18,8 @@ dependencies:
       - torchvision
       - cellpose>=3.1
       - instanseg-torch>=0.1.0
-      - stardist>=0.9.1
-      - csbdeep>=0.8.1
+      - stardist>=0.9.2
+      - csbdeep>=0.8.2
       - keras>=3.0
       - "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'"
       # After creating the environment, install optional extras as needed:

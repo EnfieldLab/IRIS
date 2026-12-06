@@ -13,13 +13,10 @@ import pandas as pd
 import pytest
 from qtpy.QtWidgets import QComboBox
 
-from iris_phenotyper.astir.pipeline import normalize_marker_config
 from iris_phenotyper.hitl_ensemble.schema_bridge import (
     detect_available_markers,
     load_prior_marker_info,
 )
-from iris_phenotyper.maps import MAPSPhenotyper
-from iris_phenotyper.stellar import STELLARPhenotyper
 from iris_viewer.core.context import AppContext
 from iris_viewer.core.state import ViewerAppState
 from iris_viewer.io.data_adapter import IrisDataAdapter, IrisPhenotypeMapper
@@ -210,10 +207,9 @@ def _make_phenotyper_ctx(
 
 
 
-def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, iris_test_dir):
-    """Verify leak-column filtering across adapters/panel and Excel prior/ASTIR loading."""
-    # A. Schema leak filtering
-    df = pd.DataFrame(
+def _make_round18_leak_schema_df() -> pd.DataFrame:
+    """Create a synthetic DataFrame containing biological, technical, and leak columns."""
+    return pd.DataFrame(
         {
             "file": ["Core_01", "Core_01", "Core_02", "Core_02"],
             "voron_x": [10.0, 20.0, 30.0, 40.0],
@@ -236,39 +232,9 @@ def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, i
         }
     )
 
-    detected = detect_available_markers(df)
-    assert detected == ["CD3", "CD4", "CK"]
 
-    maps_feats = MAPSPhenotyper(include_cell_size=True)._detect_feature_columns(
-        df.drop(columns=["CK_mean", "DNA_Amount_mean"]).assign(CK=[0.1, 8.0, 0.2, 8.5])
-    )
-    assert set(maps_feats) == {"CD3", "CD4", "CK", "area"}
-
-    stellar_feats = STELLARPhenotyper()._resolve_feature_cols(
-        df.drop(columns=["CK_mean", "DNA_Amount_mean"]).assign(CK=[0.1, 8.0, 0.2, 8.5]),
-        target_df=df.drop(columns=["CK_mean", "DNA_Amount_mean"]).assign(CK=[0.1, 8.0, 0.2, 8.5]),
-    )
-    assert stellar_feats == ["CD3", "CD4", "CK"]
-
-    for leak_col in (
-        "dilated_area",
-        "annular_area",
-        "nuclear_area",
-        "cyto_area",
-        "DNA_Amount",
-        "integrated_dna",
-        "voron_x",
-        "voron_y",
-        "circularity",
-        "sphericity",
-        "elongation",
-        "roundness",
-    ):
-        assert PhenotyperPanelWidget._is_technical_channel(leak_col) is True
-    for bio_col in ("CD3", "CD4", "CK", "PD-L1", "FoxP3"):
-        assert PhenotyperPanelWidget._is_technical_channel(bio_col) is False
-
-    # B. Synthetic multi-sheet prior Excel ("functional" first, "lineage" second + duplicate index)
+def _make_round18_synth_prior_excel(tmp_path: Path) -> Path:
+    """Create a synthetic multi-sheet prior Excel workbook."""
     synth_xlsx = tmp_path / "synth_prior.xlsx"
     df_func = pd.DataFrame(
         {
@@ -290,6 +256,59 @@ def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, i
     with pd.ExcelWriter(synth_xlsx, engine="openpyxl") as writer:
         df_func.to_excel(writer, sheet_name="functional", index=False)
         df_lin.to_excel(writer, sheet_name="lineage", index=False)
+    return synth_xlsx
+
+
+def _make_round18_sparse_mask() -> Tuple[int, int, np.ndarray]:
+    """Build a (2, 120, 120) sparse-ID mask with a distractor ID=1 cell."""
+    h, w = 120, 120
+    msk_2ch = np.zeros((2, h, w), dtype=np.int32)
+    # Distractor cell with ID 1 at top-left (16, 16) to trigger regenerated cell_id collision
+    msk_2ch[0, 12:20, 12:20] = 1
+    msk_2ch[1, 9:23, 9:23] = 1
+    msk_2ch[1, 12:20, 12:20] = 0
+
+    # Three sparse-ID cells with nuclear core [ch0] + annular cyto ring [ch1] (0 inside nucleus)
+    sparse_cells = [
+        (7282, 40, 40),
+        (9105, 40, 82),
+        (15040, 84, 60),
+    ]
+    for cid, cy, cx in sparse_cells:
+        msk_2ch[0, cy - 4 : cy + 4, cx - 4 : cx + 4] = cid
+        msk_2ch[1, cy - 8 : cy + 8, cx - 8 : cx + 8] = cid
+        msk_2ch[1, cy - 4 : cy + 4, cx - 4 : cx + 4] = 0
+    return h, w, msk_2ch
+
+
+def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, iris_test_dir):
+    """Verify leak-column filtering across HITL/panel and Excel prior loading."""
+    # A. Schema leak filtering
+    df = _make_round18_leak_schema_df()
+
+    detected = detect_available_markers(df)
+    assert detected == ["CD3", "CD4", "CK"]
+
+    for leak_col in (
+        "dilated_area",
+        "annular_area",
+        "nuclear_area",
+        "cyto_area",
+        "DNA_Amount",
+        "integrated_dna",
+        "voron_x",
+        "voron_y",
+        "circularity",
+        "sphericity",
+        "elongation",
+        "roundness",
+    ):
+        assert PhenotyperPanelWidget._is_technical_channel(leak_col) is True
+    for bio_col in ("CD3", "CD4", "CK", "PD-L1", "FoxP3"):
+        assert PhenotyperPanelWidget._is_technical_channel(bio_col) is False
+
+    # B. Synthetic multi-sheet prior Excel ("functional" first, "lineage" second + duplicate index)
+    synth_xlsx = _make_round18_synth_prior_excel(tmp_path)
 
     synth_prior = load_prior_marker_info(synth_xlsx)
     assert not synth_prior.index.has_duplicates
@@ -297,13 +316,6 @@ def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, i
     assert "Other CD45+ cells" not in synth_prior.index
     # Duplicate kept last -> CD3 == 1.0
     assert float(synth_prior.loc["CD4+ T cells", "CD3"]) == 1.0
-
-    ct_synth, st_synth, hi_synth = normalize_marker_config(synth_xlsx)
-    assert st_synth is None and hi_synth is None
-    assert ct_synth == {"CD4+ T cells": ["CD45", "CD3", "CD4"], "B cells": ["CD45", "CD20"]}
-
-    ct_df_norm, _, _ = normalize_marker_config(synth_prior)
-    assert ct_df_norm == ct_synth
 
     # C. Real read-only IRIS_Test prior_marker_info.xlsx
     real_prior_xlsx = iris_test_dir / "prior_marker_info.xlsx"
@@ -316,11 +328,58 @@ def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, i
         assert "Other Immune cells" in real_prior.index
         assert "Epithelial cells" in real_prior.index
 
+    # D. Cluster marker check-state exclusion
+    ctx = _make_phenotyper_ctx(df, ["CD3", "CD4", "CK", "DNA_Amount", "dilated_area", "voron_x"])
+    panel = PhenotyperPanelWidget(ctx=ctx)
+    try:
+        panel.set_data(
+            df=df,
+            markers=["CD3", "CD4", "CK", "DNA_Amount", "dilated_area", "voron_x"],
+        )
+
+        # Technical/leak channels stay unchecked in clustering marker list
+        checked_m = set(panel._get_checked_clustering_markers())
+        assert "CD3" in checked_m and "CD4" in checked_m and "CK" in checked_m
+        assert "DNA_Amount" not in checked_m
+        assert "dilated_area" not in checked_m
+        assert "voron_x" not in checked_m
+    finally:
+        panel.close()
+        qapp.processEvents()
+
+
+@pytest.mark.external_phenotyper
+def test_round18_external_phenotyper_schema_and_prior_loading(qapp, tmp_path, iris_test_dir):
+    """Verify leak-column filtering and Excel prior loading across MAPS, STELLAR, and ASTIR."""
+    from iris_phenotyper.astir.pipeline import normalize_marker_config
+    from iris_phenotyper.maps import MAPSPhenotyper
+    from iris_phenotyper.stellar import STELLARPhenotyper
+
+    df = _make_round18_leak_schema_df()
+    clean_df = df.drop(columns=["CK_mean", "DNA_Amount_mean"]).assign(CK=[0.1, 8.0, 0.2, 8.5])
+
+    maps_feats = MAPSPhenotyper(include_cell_size=True)._detect_feature_columns(clean_df)
+    assert set(maps_feats) == {"CD3", "CD4", "CK", "area"}
+
+    stellar_feats = STELLARPhenotyper()._resolve_feature_cols(clean_df, target_df=clean_df)
+    assert stellar_feats == ["CD3", "CD4", "CK"]
+
+    synth_xlsx = _make_round18_synth_prior_excel(tmp_path)
+    synth_prior = load_prior_marker_info(synth_xlsx)
+
+    ct_synth, st_synth, hi_synth = normalize_marker_config(synth_xlsx)
+    assert st_synth is None and hi_synth is None
+    assert ct_synth == {"CD4+ T cells": ["CD45", "CD3", "CD4"], "B cells": ["CD45", "CD20"]}
+
+    ct_df_norm, _, _ = normalize_marker_config(synth_prior)
+    assert ct_df_norm == ct_synth
+
+    real_prior_xlsx = iris_test_dir / "prior_marker_info.xlsx"
+    if real_prior_xlsx.is_file():
         ct_real, _, _ = normalize_marker_config(real_prior_xlsx)
         assert ct_real is not None and len(ct_real) == 12
         assert set(["CD3", "CD8", "PD-1"]).issubset(set(ct_real["PD1+ CD8+ T cells"]))
 
-    # D. Panel load_astir_yaml with .xlsx + cluster marker check-state exclusion
     ctx = _make_phenotyper_ctx(df, ["CD3", "CD4", "CK", "DNA_Amount", "dilated_area", "voron_x"])
     panel = PhenotyperPanelWidget(ctx=ctx)
     try:
@@ -338,40 +397,14 @@ def test_round18_schema_leak_exclusion_and_prior_excel_loading(qapp, tmp_path, i
         assert panel.edit_astir_yaml.text() == str(target_xlsx)
         assert panel.edit_nimbus_rules.text() == str(target_xlsx)
         assert f"{expected_n} cell types" in panel.lbl_astir_yaml_summary.text()
-
-        # Technical/leak channels stay unchecked in clustering marker list
-        checked_m = set(panel._get_checked_clustering_markers())
-        assert "CD3" in checked_m and "CD4" in checked_m and "CK" in checked_m
-        assert "DNA_Amount" not in checked_m
-        assert "dilated_area" not in checked_m
-        assert "voron_x" not in checked_m
     finally:
         panel.close()
         qapp.processEvents()
 
 
-
-def test_round18_sparse_mask_id_resolution_and_patch_collision_guard(
-    qapp, monkeypatch
-):
+def test_round18_sparse_mask_id_resolution_and_patch_collision_guard():
     """Verify sparse-ID (2, H, W) mask resolution, alignment, and collision guard."""
-    h, w = 120, 120
-    msk_2ch = np.zeros((2, h, w), dtype=np.int32)
-    # Distractor cell with ID 1 at top-left (16, 16) to trigger regenerated cell_id collision
-    msk_2ch[0, 12:20, 12:20] = 1
-    msk_2ch[1, 9:23, 9:23] = 1
-    msk_2ch[1, 12:20, 12:20] = 0
-
-    # Three sparse-ID cells with nuclear core [ch0] + annular cyto ring [ch1] (0 inside nucleus)
-    sparse_cells = [
-        (7282, 40, 40, "T cells"),
-        (9105, 40, 82, "B cells"),
-        (15040, 84, 60, "Epithelial cells"),
-    ]
-    for cid, cy, cx, _ in sparse_cells:
-        msk_2ch[0, cy - 4 : cy + 4, cx - 4 : cx + 4] = cid
-        msk_2ch[1, cy - 8 : cy + 8, cx - 8 : cx + 8] = cid
-        msk_2ch[1, cy - 4 : cy + 4, cx - 4 : cx + 4] = 0
+    h, w, msk_2ch = _make_round18_sparse_mask()
 
     # 1. Direct _resolve_fov_mask_ids_for_rows on (2, H, W) with colliding cell_id=[1,2,3] & offset
     sub_df = pd.DataFrame(
@@ -429,7 +462,12 @@ def test_round18_sparse_mask_id_resolution_and_patch_collision_guard(
     )
     assert target_snap == 7282
 
-    # 4. End-to-end CellSighter & Nimbus sparse (2, H, W) pipeline alignment without ObjectNumber
+
+@pytest.mark.external_phenotyper
+def test_round18_external_cellsighter_and_nimbus_sparse_mask_alignment(qapp, monkeypatch):
+    """Verify end-to-end CellSighter & Nimbus sparse (2, H, W) pipeline alignment without ObjectNumber."""
+    h, w, msk_2ch = _make_round18_sparse_mask()
+
     rng = np.random.default_rng(1805)
     img = rng.uniform(0.1, 0.5, size=(3, h, w)).astype(np.float32)
     df_fov = pd.DataFrame(

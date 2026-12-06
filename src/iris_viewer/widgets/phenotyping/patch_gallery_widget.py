@@ -1488,8 +1488,8 @@ class _FlowLayout(QLayout):
             return self._items.pop(index)
         return None
 
-    def expandingDirections(self) -> Qt.Orientations:
-        return Qt.Orientations(0)
+    def expandingDirections(self) -> Any:
+        return Qt.Orientations() if hasattr(Qt, "Orientations") else Qt.Orientation(0)
 
     def hasHeightForWidth(self) -> bool:
         return True
@@ -2763,18 +2763,22 @@ class SpatialPatchGalleryWidget(QWidget):
         )
         self.btn_jump_canvas.setEnabled(px is not None and py is not None and has_host_or_viewer)
 
-    def _apply_global_selection(self, g_idx: int, modifiers: Any) -> None:
+    def _apply_global_selection(self, g_idx: int, modifiers: Any = None) -> None:
         if not (0 <= g_idx < len(self._df_cells)):
             return
+        if not modifiers:
+            modifiers = Qt.NoModifier
+        elif isinstance(modifiers, int) and hasattr(Qt, "KeyboardModifier"):
+            modifiers = Qt.KeyboardModifier(modifiers)
 
-        if modifiers & Qt.ControlModifier:
+        if bool(modifiers & Qt.ControlModifier):
             if g_idx in self._selected_global_indices:
                 self._selected_global_indices = [
                     i for i in self._selected_global_indices if i != g_idx
                 ]
             else:
                 self._selected_global_indices.append(g_idx)
-        elif modifiers & Qt.ShiftModifier and self._last_clicked_global is not None:
+        elif bool(modifiers & Qt.ShiftModifier) and self._last_clicked_global is not None:
             lo = min(self._last_clicked_global, g_idx)
             hi = max(self._last_clicked_global, g_idx)
             self._selected_global_indices = list(range(lo, hi + 1))

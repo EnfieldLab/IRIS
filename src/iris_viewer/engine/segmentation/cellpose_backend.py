@@ -72,6 +72,7 @@ def _maybe_raise_cpdino_error(exc: Exception, model_type: str) -> None:
 def _default_cellpose_model_type() -> str:
     """Return the default Cellpose model name for the installed v4 or v3 API."""
     try:
+        configure_segmentation_env()
         from cellpose import models
 
         sig = inspect.signature(models.CellposeModel.eval)

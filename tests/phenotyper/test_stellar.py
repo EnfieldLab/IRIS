@@ -20,6 +20,8 @@ from iris_phenotyper.stellar import (
 )
 from iris_phenotyper.stellar.pipeline import STELLARGraph, _build_model_classes
 
+pytestmark = pytest.mark.external_phenotyper
+
 
 def _make_spatial_codex_dataset(
     n_per_type: int = 45,

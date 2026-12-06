@@ -186,33 +186,15 @@ def test_round2_sample_scope_bar_and_analyzer(qapp):
         qapp.processEvents()
 
 
-def test_round2_phenotyper_and_marker_expression_sample_scope(qapp, monkeypatch):
-    """Verify Phenotyper (Clustering, MAPS, ASTIR, Nimbus, Gating) & Marker Expression scope."""
-    torch = pytest.importorskip("torch")
-
-    from iris_phenotyper.nimbus.pipeline import _get_unet_classes
-
+def test_round2_phenotyper_and_marker_expression_sample_scope(qapp):
+    """Verify Phenotyper (Clustering, Gating) & Marker Expression scope."""
     df = _make_sample_cohort_df()
-    img, mask_2ch = _make_2ch_tissue_and_mask(
-        (96, 96),
-        centers=[(22, 22), (22, 62), (62, 22), (62, 62), (42, 42)],
-    )
-    nuc_mask = mask_2ch[0].astype(np.uint32)
-    img_4ch = np.stack([img[0], img[1], img[0], img[1]], axis=0).astype(np.float32)
 
     state = ViewerAppState()
     state.master_df = df.copy()
     state.markers = ["CD3", "CD20", "PanCK", "DAPI"]
     state.current_sample_name = "SampleB"
-    state.multi_sample_images = {"SampleA": img_4ch, "SampleB": img_4ch, "SampleC": img_4ch}
-    state.masks_map = {"SampleA": nuc_mask, "SampleB": nuc_mask, "SampleC": nuc_mask}
     ctx = AppContext(viewer=None, state=state)
-
-    tiny_unet = _get_unet_classes()["NimbusUNet"](filters_root=8, padding="reflect").eval()
-    monkeypatch.setattr(
-        "iris_phenotyper.nimbus.pipeline.load_nimbus_model",
-        lambda **_kwargs: (tiny_unet, torch.device("cpu"), None),
-    )
 
     panel = PhenotyperPanelWidget(ctx=ctx)
     expr = IrisMarkerExpressionWidget()
@@ -231,29 +213,6 @@ def test_round2_phenotyper_and_marker_expression_sample_scope(qapp, monkeypatch)
         is_b = state.master_df["Image"] == "SampleB"
         assert (state.master_df.loc[is_b, "Cluster"] != "PreExisting").all()
         assert (state.master_df.loc[~is_b, "Cluster"] == "PreExisting").all()
-
-        # ASTIR scoped to SampleB
-        panel.spin_astir_epochs.setValue(2)
-        panel._run_astir()
-        assert (state.master_df.loc[is_b, "ASTIR_CellType"] != "Unassigned").all()
-        assert (state.master_df.loc[~is_b, "ASTIR_CellType"] == "Unassigned").all()
-
-        # MAPS scoped to SampleB
-        panel.combo_maps_mode.setCurrentText("Marker-Rule Fallback")
-        panel._run_maps()
-        assert (state.master_df.loc[is_b, "MAPS_CellType"] != "Unassigned").all()
-        assert (state.master_df.loc[~is_b, "MAPS_CellType"] == "Unassigned").all()
-
-        # Nimbus scoped to SampleB
-        panel.chk_nimbus_tta.setChecked(False)
-        panel.spin_nimbus_pos_thresh.setValue(0.05)
-        panel.combo_nimbus_mode.setCurrentText("Consensus Clustering")
-        panel.spin_nimbus_clusters.setValue(2)
-        panel._run_nimbus()
-        assert (state.master_df.loc[is_b, "Nimbus_CellType"] != "Unassigned").all()
-        assert (state.master_df.loc[~is_b, "Nimbus_CellType"] == "Unassigned").all()
-        assert state.master_df.loc[is_b, "CD3_nimbus_positivity"].notna().all()
-        assert state.master_df.loc[~is_b, "CD3_nimbus_positivity"].isna().all()
 
         # ManualGating scoped to SampleB
         state.master_df["ManualTest"] = "KeepOther"
@@ -309,6 +268,72 @@ def test_round2_phenotyper_and_marker_expression_sample_scope(qapp, monkeypatch)
         assert set(labels_all) == {"Tumor", "CD8_T", "B_Cell", "Stroma"}
     finally:
         expr.close()
+        panel.close()
+        qapp.processEvents()
+
+
+@pytest.mark.external_phenotyper
+def test_round2_external_phenotyper_sample_scope(qapp, monkeypatch):
+    """Verify ASTIR, MAPS, and Nimbus sample scope isolation."""
+    torch = pytest.importorskip("torch")
+
+    from iris_phenotyper.nimbus.pipeline import _get_unet_classes
+
+    df = _make_sample_cohort_df()
+    img, mask_2ch = _make_2ch_tissue_and_mask(
+        (96, 96),
+        centers=[(22, 22), (22, 62), (62, 22), (62, 62), (42, 42)],
+    )
+    nuc_mask = mask_2ch[0].astype(np.uint32)
+    img_4ch = np.stack([img[0], img[1], img[0], img[1]], axis=0).astype(np.float32)
+
+    state = ViewerAppState()
+    state.master_df = df.copy()
+    state.markers = ["CD3", "CD20", "PanCK", "DAPI"]
+    state.current_sample_name = "SampleB"
+    state.multi_sample_images = {"SampleA": img_4ch, "SampleB": img_4ch, "SampleC": img_4ch}
+    state.masks_map = {"SampleA": nuc_mask, "SampleB": nuc_mask, "SampleC": nuc_mask}
+    ctx = AppContext(viewer=None, state=state)
+
+    tiny_unet = _get_unet_classes()["NimbusUNet"](filters_root=8, padding="reflect").eval()
+    monkeypatch.setattr(
+        "iris_phenotyper.nimbus.pipeline.load_nimbus_model",
+        lambda **_kwargs: (tiny_unet, torch.device("cpu"), None),
+    )
+
+    panel = PhenotyperPanelWidget(ctx=ctx)
+    try:
+        panel.set_data(state.master_df, markers=state.markers)
+        # Scope strictly to SampleB (rows 5..9)
+        panel.sample_scope_bar.set_checked_samples(["SampleB"])
+        panel.sample_scope_bar.set_scope_mode(SCOPE_SELECTED)
+        qapp.processEvents()
+
+        is_b = state.master_df["Image"] == "SampleB"
+
+        # ASTIR scoped to SampleB
+        panel.spin_astir_epochs.setValue(2)
+        panel._run_astir()
+        assert (state.master_df.loc[is_b, "ASTIR_CellType"] != "Unassigned").all()
+        assert (state.master_df.loc[~is_b, "ASTIR_CellType"] == "Unassigned").all()
+
+        # MAPS scoped to SampleB
+        panel.combo_maps_mode.setCurrentText("Marker-Rule Fallback")
+        panel._run_maps()
+        assert (state.master_df.loc[is_b, "MAPS_CellType"] != "Unassigned").all()
+        assert (state.master_df.loc[~is_b, "MAPS_CellType"] == "Unassigned").all()
+
+        # Nimbus scoped to SampleB
+        panel.chk_nimbus_tta.setChecked(False)
+        panel.spin_nimbus_pos_thresh.setValue(0.05)
+        panel.combo_nimbus_mode.setCurrentText("Consensus Clustering")
+        panel.spin_nimbus_clusters.setValue(2)
+        panel._run_nimbus()
+        assert (state.master_df.loc[is_b, "Nimbus_CellType"] != "Unassigned").all()
+        assert (state.master_df.loc[~is_b, "Nimbus_CellType"] == "Unassigned").all()
+        assert state.master_df.loc[is_b, "CD3_nimbus_positivity"].notna().all()
+        assert state.master_df.loc[~is_b, "CD3_nimbus_positivity"].isna().all()
+    finally:
         panel.close()
         qapp.processEvents()
 

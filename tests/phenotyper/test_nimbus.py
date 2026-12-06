@@ -24,6 +24,8 @@ from iris_phenotyper.nimbus import (
     prepare_normalization_dict,
 )
 
+pytestmark = pytest.mark.external_phenotyper
+
 
 def _make_synthetic_fov(
     height: int = 96,

@@ -20,6 +20,8 @@ from iris_phenotyper.cellsighter import (
     prepare_fov_data,
 )
 
+pytestmark = pytest.mark.external_phenotyper
+
 
 def _make_synthetic_fov(
     *,

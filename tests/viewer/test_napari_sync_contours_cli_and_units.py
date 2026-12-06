@@ -1071,6 +1071,7 @@ def test_logging_verbosity_file_and_headless_cli_inspect_info(
         "sys.modules['napari'] = None; "
         "sys.modules['qtpy'] = None; "
         "sys.modules['PyQt5'] = None; "
+        "sys.modules['PyQt6'] = None; "
         "from iris_viewer.main import main; "
         "assert main(['info']) == 0; "
         "assert main(['--info']) == 0; "
@@ -1352,11 +1353,13 @@ def test_cli_info_segmentation_suite_and_tf_keras_headless(
         "sys.modules['napari'] = None; "
         "sys.modules['qtpy'] = None; "
         "sys.modules['PyQt5'] = None; "
+        "sys.modules['PyQt6'] = None; "
         "from iris_viewer.main import main; "
         "assert main(['info']) == 0; "
         "assert sys.modules['napari'] is None; "
         "assert sys.modules['qtpy'] is None; "
         "assert sys.modules['PyQt5'] is None; "
+        "assert sys.modules['PyQt6'] is None; "
         "print('HEADLESS_INFO_SUITE_OK')"
     )
     env = os.environ.copy()
@@ -1474,12 +1477,14 @@ def test_cli_setup_segmentation_check_only_and_invalid_models_headless(
         "sys.modules['napari'] = None; "
         "sys.modules['qtpy'] = None; "
         "sys.modules['PyQt5'] = None; "
+        "sys.modules['PyQt6'] = None; "
         "from iris_viewer.main import main; "
         "assert main(['setup-segmentation', '--check-only', '--models', 'cellpose,instanseg,stardist']) == 0; "
         "assert main(['setup-segmentation', '--models', 'unknown']) == 1; "
         "assert sys.modules['napari'] is None; "
         "assert sys.modules['qtpy'] is None; "
         "assert sys.modules['PyQt5'] is None; "
+        "assert sys.modules['PyQt6'] is None; "
         "print('HEADLESS_SETUP_SEG_OK')"
     )
     env = os.environ.copy()

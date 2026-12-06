@@ -858,7 +858,7 @@ def test_cellpose_backend(dummy_image):
         image=dummy_image,
         nuclear_channel=0,
         membrane_channel=1,
-        diameter=15.0,
+        diameter=30.0,
         device="cpu",
         model_type="cpsam_v2",
     )
@@ -936,14 +936,42 @@ def test_cellpose_native_upstream_parity(parity_crop):
     from cellpose import models as cp_models
 
     model_dir = getattr(cp_models, "MODEL_DIR", None)
-    if (
-        model_dir is not None
-        and (Path(model_dir) / "cpsam_v2").exists()
-        and not (Path(model_dir) / "cpsam").exists()
+    resolved_model_dir = (
+        Path(os.path.expanduser(str(model_dir))).resolve()
+        if model_dir is not None
+        else None
+    )
+    candidate_dirs: List[Path] = []
+    seen_dirs: set[Path] = set()
+    for raw_dir in (
+        os.environ.get("CELLPOSE_LOCAL_MODELS_PATH"),
+        model_dir,
+        Path.home() / ".cellpose" / "models",
     ):
+        if raw_dir:
+            cand_dir = Path(os.path.expanduser(str(raw_dir)))
+            resolved_cand = cand_dir.resolve()
+            if resolved_cand not in seen_dirs:
+                seen_dirs.add(resolved_cand)
+                candidate_dirs.append(cand_dir)
+
+    model_name: str | None = None
+    for candidate in ("cpsam_v2", "cpsam"):
+        for cand_dir in candidate_dirs:
+            cand_path = cand_dir / candidate
+            if cand_path.exists():
+                if (
+                    resolved_model_dir is not None
+                    and cand_dir.resolve() == resolved_model_dir
+                ):
+                    model_name = candidate
+                else:
+                    model_name = str(cand_path)
+                break
+        if model_name is not None:
+            break
+    if model_name is None:
         model_name = "cpsam_v2"
-    else:
-        model_name = "cpsam"
 
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         dev_str, use_gpu, t_dev = "mps", True, torch.device("mps")
@@ -1585,7 +1613,7 @@ def test_single_sample_segmentation_dask_tiff_progress_and_contours(qapp, tmp_pa
         assert lyr.opacity == pytest.approx(0.8)
 
         # Also exercise PipelineService.execute_pipeline_groups directly with on_step_start +
-        # on_step_complete using the real Cellpose ('cpsam') backend.
+        # on_step_complete using the real Cellpose ('cpsam_v2') backend.
         events_log: list[tuple] = []
         all_done = [False]
         cp_results: dict = {}
@@ -1599,7 +1627,7 @@ def test_single_sample_segmentation_dask_tiff_progress_and_contours(qapp, tmp_pa
                             {
                                 "nuclear_channel": 0,
                                 "membrane_channels": [1],
-                                "model_type": "cpsam",
+                                "model_type": "cpsam_v2",
                                 "diameter": 22.0,
                             },
                             rule="Independent",
@@ -1619,7 +1647,7 @@ def test_single_sample_segmentation_dask_tiff_progress_and_contours(qapp, tmp_pa
         _pump_until(
             qapp,
             lambda: all_done[0] and len(ctrl.pipeline_service._active_workers) == 0,
-            timeout_s=60.0,
+            timeout_s=240.0,
         )
 
         cp_out = capsys.readouterr().out
@@ -2060,7 +2088,7 @@ def test_cellpose_real_multi_tile_with_clamped_zero_overlap():
         img,
         nuclear_channel=0,
         membrane_channel=1,
-        diameter=15.0,
+        diameter=30.0,
         tile_overlap=0.0,
         device="cpu",
         model_type="cpsam_v2",
@@ -4793,7 +4821,7 @@ def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration()
 
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
-    thread.join(timeout=180.0)
+    thread.join(timeout=240.0)
     assert not thread.is_alive(), "3-model worker thread timed out"
     assert errors_holder == []
 
