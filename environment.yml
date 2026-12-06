@@ -1,17 +1,18 @@
 name: iris
 channels:
   - conda-forge
-  - pytorch
-  - defaults
 dependencies:
-  - python>=3.10,<3.13
+  - python=3.10
   - pip
   - shapely>=2.0
   - openpyxl>=3.1
-  - anndata>=0.10
+  - anndata>=0.10,<0.12
   - pyarrow>=12.0
   - imagecodecs
-  - zarr>=2.14
+  - zarr>=2.14,<3
+  - xgboost>=2.0
+  - lightgbm>=4.0
+  - imbalanced-learn>=0.11
   - pip:
       - -r requirements.txt
       - torch>=2.0
@@ -22,8 +23,8 @@ dependencies:
       - csbdeep>=0.8.2
       - keras>=3.0
       - "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'"
-      # After creating the environment, install optional extras as needed:
-      #   pip install -e ".[hitl]"
-      #   pip install -e ".[all]"
-      # Optional non-PyPI CellSAM backend:
-      #   pip install git+https://github.com/vanvalenlab/cellSAM.git
+      - catboost>=1.2
+      - optuna>=3.4
+      - opencv-python-headless
+      - requests
+      - tqdm

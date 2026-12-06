@@ -23,7 +23,7 @@ dependencies = [
     "matplotlib>=3.7",
     "tifffile>=2023.7",
     "imagecodecs",
-    "zarr>=2.14",
+    "zarr>=2.14,<3",
     "qtpy>=2.3",
     "dask[array]",
     "openpyxl>=3.1",
@@ -64,7 +64,7 @@ segmentation = [
 cellsam     = ["torch>=2.0"]
 
 # Phenotyping & Spatial Extras
-hitl        = ["xgboost>=2.0", "catboost>=1.2", "lightgbm>=4.0", "optuna>=3.4"]
+hitl        = ["xgboost>=2.0", "catboost>=1.2", "lightgbm>=4.0", "optuna>=3.4", "imbalanced-learn>=0.11"]
 astir       = ["torch>=2.0"]
 maps        = ["torch>=2.0"]
 stellar     = ["torch>=2.0"]
@@ -84,6 +84,7 @@ all = [
     "catboost>=1.2",
     "lightgbm>=4.0",
     "optuna>=3.4",
+    "imbalanced-learn>=0.11",
     "torch>=2.0",
     "torchvision",
     "opencv-python-headless",

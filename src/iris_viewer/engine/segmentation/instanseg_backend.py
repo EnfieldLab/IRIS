@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 import warnings
@@ -161,6 +162,8 @@ class InstanSegBackend(SegmentationBackend):
         - Reconciles paired outputs or expands nuclei by ``expand_radius`` if single-head
         """
         configure_segmentation_env()
+        if "matplotlib.pyplot" not in sys.modules:
+            os.environ.setdefault("MPLBACKEND", "Agg")
 
         import gc
 
@@ -368,13 +371,22 @@ class InstanSegBackend(SegmentationBackend):
                         torch.quantile = original_quantile
         finally:
             if device == "mps" and hasattr(torch, "mps"):
-                torch.mps.empty_cache()
+                mps_backends = getattr(getattr(torch, "backends", None), "mps", None)
+                if (
+                    callable(getattr(mps_backends, "is_available", None))
+                    and mps_backends.is_available()
+                ):
+                    torch.mps.empty_cache()
             elif device == "cuda" and hasattr(torch, "cuda"):
-                torch.cuda.empty_cache()
+                if (
+                    callable(getattr(torch.cuda, "is_available", None))
+                    and torch.cuda.is_available()
+                ):
+                    torch.cuda.empty_cache()
             gc.collect()
 
         if isinstance(labeled_output, torch.Tensor):
-            labeled_output = labeled_output.cpu().numpy()
+            labeled_output = labeled_output.detach().cpu().numpy()
 
         labeled_output = np.asarray(labeled_output)
         if np.issubdtype(labeled_output.dtype, np.floating):

@@ -32,14 +32,32 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python-version: ["3.10", "3.11"]
+        python-version: ["3.10"]
+    defaults:
+      run:
+        shell: bash -el {0}
     env:
       QT_API: pyqt6
+      MPLBACKEND: Agg
       KMP_DUPLICATE_LIB_OK: "TRUE"
       OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      NUMBA_THREADING_LAYER: workqueue
+      NUMBA_NUM_THREADS: "1"
       PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Create iris Python 3.10 environment from environment.yml
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          environment-name: iris
+          init-shell: bash powershell
+          cache-downloads: true
       - name: Setup headless OpenGL on Windows
         if: runner.os == 'Windows'
         uses: pyvista/setup-headless-display-action@v5
@@ -50,18 +68,26 @@ jobs:
         shell: powershell
         continue-on-error: true
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: "pip"
       - name: Increase Windows python.exe stack reserve to 8 MB
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $targets = @((Get-Command python).Source)
-          $sysPy = (python -c "import sys; print(sys.executable)").Trim()
-          if ($sysPy -and ($targets -notcontains $sysPy)) {
-            $targets += $sysPy
+          $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $targets = @()
+          if ($env:MAMBA_ROOT_PREFIX) {
+            $mambaPy = Join-Path $env:MAMBA_ROOT_PREFIX "envs\iris\python.exe"
+            if (Test-Path $mambaPy) {
+              $full = [System.IO.Path]::GetFullPath($mambaPy)
+              if ($seen.Add($full)) { $targets += $full }
+            }
+          }
+          $cmdPy = Get-Command python -ErrorAction SilentlyContinue
+          if ($cmdPy -and $cmdPy.Source -and (Test-Path $cmdPy.Source)) {
+            $full = [System.IO.Path]::GetFullPath($cmdPy.Source)
+            if ($seen.Add($full)) { $targets += $full }
+          }
+          if ($targets.Count -eq 0) {
+            throw "No Windows python.exe targets found to patch SizeOfStackReserve"
           }
           $targetStack = [uint64](8 * 1024 * 1024)
           foreach ($pyPath in $targets) {
@@ -91,12 +117,7 @@ jobs:
             }
             Write-Host "Patched SizeOfStackReserve on ${pyPath}: $before -> $after"
           }
-      - name: Install OpenMP runtime on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: brew list libomp >/dev/null 2>&1 || brew install libomp
       - name: Configure segmentation cache directory
-        shell: bash
         run: |
           CACHE_DIR="$(python -c "import sys; from pathlib import Path; p = Path.home() / '.cache' / 'iris_ci'; p.mkdir(parents=True, exist_ok=True); sys.stdout.write(p.as_posix())")"
           echo "IRIS_DATA_DIR=${CACHE_DIR}" >> "${GITHUB_ENV}"
@@ -104,20 +125,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/iris_ci
-          key: iris-seg-weights-v1-${{ runner.os }}
-          restore-keys: iris-seg-weights-v1-
-      - name: Install IRIS and test dependencies
-        shell: bash
+          key: iris-seg-weights-py310-v2-${{ runner.os }}
+          restore-keys: iris-seg-weights-py310-v2-
+      - name: Install dev test tools and verify Python 3.10 environment
         run: |
-          python -m pip install --upgrade pip
+          python -c "import sys; assert sys.version_info[:2] == (3, 10), f'Expected Python 3.10, got {sys.version}'"
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
-            python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          else
-            python -m pip install torch torchvision
+            python -c "import struct, sys; b = open(sys.executable, 'rb').read(1024); pe = struct.unpack_from('<I', b, 0x3C)[0]; sr = struct.unpack_from('<Q', b, pe + 24 + 72)[0]; assert sr == 8388608, f'Expected 8 MB stack on {sys.executable}, got {sr}'"
           fi
-          python -m pip install PyQt6 -e ".[hitl,segmentation,dev]"
-      - name: Verify CLI and cache segmentation weights
-        shell: bash
+          python -m pip install --no-build-isolation -e ".[hitl,segmentation,dev]"
+      - name: Verify CLI and segmentation models
         run: |
           iris --version
           iris setup-segmentation --download-weights --verify-inference --strict --device cpu

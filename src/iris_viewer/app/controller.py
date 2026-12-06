@@ -248,16 +248,19 @@ class ViewerController:
 
         # Adjust Main Window Size
         def enforce_window_size():
-            screen = qt.screen()
-            if screen:
-                geom = screen.availableGeometry()
-                qt.resize(int(geom.width() * 0.85), int(geom.height() * 0.85))
-                qt.move(geom.center() - qt.rect().center())
-            qt.showMaximized()
+            try:
+                screen = qt.screen()
+                if screen:
+                    geom = screen.availableGeometry()
+                    qt.resize(int(geom.width() * 0.85), int(geom.height() * 0.85))
+                    qt.move(geom.center() - qt.rect().center())
+                qt.showMaximized()
+            except RuntimeError:
+                return
             if leg_wrapper is not None:
-                if hasattr(leg_wrapper, "raise_"):
-                    leg_wrapper.raise_()
                 try:
+                    if hasattr(leg_wrapper, "raise_"):
+                        leg_wrapper.raise_()
                     if hasattr(leg_wrapper, "setMinimumWidth"):
                         leg_wrapper.setMinimumWidth(185)
                     qt.resizeDocks([leg_wrapper], [260], Qt.Horizontal)
@@ -266,7 +269,13 @@ class ViewerController:
             self._sync_iris_welcome_overlay()
 
         # Delay the resize slightly so it overrides napari's internal settings restoration
-        QTimer.singleShot(200, enforce_window_size)
+        try:
+            self._window_size_timer = QTimer(qt)
+            self._window_size_timer.setSingleShot(True)
+            self._window_size_timer.timeout.connect(enforce_window_size)
+            self._window_size_timer.start(200)
+        except TypeError:
+            QTimer.singleShot(200, enforce_window_size)
 
         # Shared Context namespace
         self._ctx = AppContext(
@@ -444,7 +453,10 @@ class ViewerController:
     def _sync_iris_welcome_overlay(self, *_args: Any) -> None:
         """Keep Napari's welcome screen hidden and show IRIS welcome when canvas is empty."""
         viewer = getattr(self, "viewer", None)
-        qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+        try:
+            qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+        except RuntimeError:
+            return
         if qt_viewer is not None:
             if getattr(qt_viewer, "show_welcome_screen", False):
                 try:

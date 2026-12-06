@@ -2,31 +2,71 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import io
+import json
 import os
+import platform
 import re
+import struct
+import subprocess
 import sys
-from pathlib import Path
-from typing import List
+from pathlib import Path, PureWindowsPath
+from typing import Any, List, Tuple
 
+import numpy as np
 import openpyxl
 import pandas as pd
+import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 try:
     import tomllib
 except ImportError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib
 
+from iris_analyzer import (
+    SpatialBatchExportConfig,
+    compute_cell_density,
+    compute_cell_proportions,
+    run_cozi_interactions,
+    run_moving_window_cn,
+    run_spatial_batch_export,
+)
+from iris_common import install_umap_parametric_isolation_stub
+from iris_common.anndata_io import read_spatial_anndata, write_spatial_anndata
 from iris_common.logging import iris_log
+from iris_common.schema import ensure_canonical_dataframe
+from iris_common.types import CellTypePanel, CellTypeRule, MarkerPanel
 from iris_common.widgets.publication_studio import (
     append_excel_sheets,
     export_source_data_excel,
 )
+from iris_phenotyper import (
+    HITLEnsemblePhenotyper,
+    PhenotypingPredictionResult,
+    build_knn_indices_and_distances,
+    build_umap_connectivities,
+    run_leiden,
+)
+from iris_phenotyper.hitl_ensemble import build_prior_from_rules
+from iris_phenotyper.hitl_ensemble.stage2_models import (
+    TemperatureCalibrator,
+    _clamp_estimator_omp_threads,
+    build_model,
+)
 from iris_viewer.app.services.multi_sample_service import get_sample_sub_df
+from iris_viewer.core.state import ViewerAppState
+from iris_viewer.engine.segmentation import (
+    _build_setup_subprocess_env,
+    configure_segmentation_env,
+    diagnose_segmentation_backends,
+)
+from iris_viewer.engine.segmentation.stardist_backend import _load_stardist_pretrained_safe
 from iris_viewer.io.loaders import discover_image_files
-from iris_viewer.main import _configure_runtime_env
+from iris_viewer.main import _configure_runtime_env, collect_runtime_info
 
 _POSIX_MODULES = frozenset(
     {"fcntl", "pwd", "grp", "resource", "termios", "pty", "posix", "posixpath"}
@@ -36,6 +76,33 @@ _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _DIVIDER_RE = re.compile(r"^\s*#\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
 _UNDERLINE_RE = re.compile(r"^\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
 _USER_HOME_RE = re.compile(r"/" + r"Users/[A-Za-z0-9_.-]+")
+
+_RUNTIME_ENV_KEYS: Tuple[str, ...] = (
+    "IRIS_DATA_DIR",
+    "KERAS_HOME",
+    "MPLBACKEND",
+    "KMP_DUPLICATE_LIB_OK",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_THREADING_LAYER",
+    "NUMBA_NUM_THREADS",
+    "CELLPOSE_LOCAL_MODELS_PATH",
+    "INSTANSEG_MODEL_PATH",
+    "INSTANSEG_BIOIMAGEIO_PATH",
+    "TORCH_HOME",
+    "HF_HOME",
+)
+_SINGLE_THREAD_ENV_KEYS: Tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+)
 
 
 def _is_binary_open_call(node: ast.Call) -> bool:
@@ -54,6 +121,155 @@ def _is_binary_open_call(node: ast.Call) -> bool:
 def _has_open_encoding(node: ast.Call) -> bool:
     """Return True when an ``open(...)`` call explicitly specifies ``encoding``."""
     return any(kw.arg == "encoding" for kw in node.keywords) or len(node.args) >= 4
+
+
+def _clear_runtime_env_vars(monkeypatch: pytest.MonkeyPatch, *, keep_mpl: bool = False) -> None:
+    """Remove runtime cache and threading env overrides for clean environment simulation."""
+    for var in _RUNTIME_ENV_KEYS:
+        if keep_mpl and var == "MPLBACKEND":
+            continue
+        monkeypatch.delenv(var, raising=False)
+
+
+def _make_synthetic_pe32plus_exe(exe_path: Path, initial_stack_reserve: int) -> Tuple[Path, int]:
+    """Create a minimal PE32+ executable header file for stack-reserve patch testing."""
+    pe_offset = 0x80
+    opt_offset = pe_offset + 24
+    stack_offset = opt_offset + 72
+    buf = bytearray(1024)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_offset)
+    buf[pe_offset : pe_offset + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, opt_offset, 0x020B)
+    struct.pack_into("<Q", buf, stack_offset, initial_stack_reserve)
+    exe_path.write_bytes(bytes(buf))
+    return exe_path, stack_offset
+
+
+def _patch_pe32plus_stack_reserve(
+    exe_path: Path,
+    target_stack: int = 8 * 1024 * 1024,
+) -> Tuple[int, int]:
+    """Validate PE32+ magic and patch ``SizeOfStackReserve`` at ``peOffset + 24 + 72``."""
+    data = bytearray(exe_path.read_bytes())
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        raise ValueError(f"Invalid PE signature in {exe_path}")
+    opt_offset = pe_offset + 24
+    magic = struct.unpack_from("<H", data, opt_offset)[0]
+    if magic != 0x020B:
+        raise ValueError(f"Expected PE32+ (0x020B), got 0x{magic:04X}")
+    stack_offset = opt_offset + 72
+    before = struct.unpack_from("<Q", data, stack_offset)[0]
+    struct.pack_into("<Q", data, stack_offset, target_stack)
+    exe_path.write_bytes(bytes(data))
+    after = struct.unpack_from("<Q", exe_path.read_bytes(), stack_offset)[0]
+    if after != target_stack:
+        raise AssertionError(f"Failed to verify SizeOfStackReserve update: {after} != {target_stack}")
+    return before, after
+
+
+def _make_readiness_cohort(
+    n_per_core: int = 60,
+    n_cores: int = 4,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    """Build deterministic multi-sample single-cell cohort data with 4 lineage phenotypes."""
+    rng = np.random.default_rng(seed)
+    markers = ["CD3", "CD4", "CD8", "CD20", "CK"]
+    cell_types = ["CD4+ T cells", "CD8+ T cells", "B cells", "Epithelial cells"]
+    profiles = {
+        "CD4+ T cells": (24.0, 22.0, 0.5, 0.5, 0.5),
+        "CD8+ T cells": (24.0, 0.5, 22.0, 0.5, 0.5),
+        "B cells": (0.5, 0.5, 0.5, 26.0, 0.5),
+        "Epithelial cells": (0.5, 0.5, 0.5, 0.5, 28.0),
+    }
+
+    rows: List[dict[str, Any]] = []
+    for c_idx in range(n_cores):
+        sample_name = f"Core_{c_idx + 1}"
+        for obj_id in range(1, n_per_core + 1):
+            ct = cell_types[(obj_id - 1) % len(cell_types)]
+            sig = profiles[ct]
+            rows.append(
+                {
+                    "Image": sample_name,
+                    "ObjectNumber": obj_id,
+                    "Pos_X": float(15.0 + (obj_id % 10) * 18.0 + rng.normal(0.0, 1.0)),
+                    "Pos_Y": float(15.0 + (obj_id // 10) * 18.0 + rng.normal(0.0, 1.0)),
+                    "area": float(rng.uniform(70.0, 140.0)),
+                    "perimeter": float(rng.uniform(32.0, 44.0)),
+                    "major_axis_length": float(rng.uniform(11.0, 16.0)),
+                    "minor_axis_length": float(rng.uniform(7.5, 10.5)),
+                    "eccentricity": float(rng.uniform(0.3, 0.75)),
+                    "DAPI_mean": float(rng.normal(30.0, 3.0)),
+                    "CD3_mean": max(0.05, float(rng.normal(sig[0], 2.0))),
+                    "CD4_mean": max(0.05, float(rng.normal(sig[1], 2.0))),
+                    "CD8_mean": max(0.05, float(rng.normal(sig[2], 2.0))),
+                    "CD20_mean": max(0.05, float(rng.normal(sig[3], 2.0))),
+                    "CK_mean": max(0.05, float(rng.normal(sig[4], 2.0))),
+                }
+            )
+    return pd.DataFrame(rows), markers, cell_types
+
+
+def _run_gating_clustering_hitl_pipeline(
+    raw_df: pd.DataFrame,
+    markers: List[str],
+    cell_types: List[str],
+) -> Tuple[pd.DataFrame, CellTypePanel, PhenotypingPredictionResult]:
+    """Run canonicalization, Manual Gating panel setup, kNN/UMAP/Leiden, and HITL Ensemble."""
+    canon_df = ensure_canonical_dataframe(raw_df, include_markers=True)
+    assert {"Image", "ObjectNumber", "Pos_X", "Pos_Y"}.issubset(canon_df.columns)
+    assert len(canon_df) == len(raw_df)
+
+    marker_panel = MarkerPanel(markers=markers, nuclear_channel=0)
+    panel = CellTypePanel(
+        rules=[
+            CellTypeRule("CD4+ T cells", markers_positive=["CD3", "CD4"]),
+            CellTypeRule("CD8+ T cells", markers_positive=["CD3", "CD8"]),
+            CellTypeRule("B cells", markers_positive=["CD20"]),
+            CellTypeRule("Epithelial cells", markers_positive=["CK"]),
+        ]
+    )
+    assert panel.cell_types == cell_types
+    astir_dict = panel.to_astir_dict(marker_panel)
+    assert set(astir_dict["cell_types"].keys()) == set(cell_types)
+    anchor_df = panel.to_celesta_anchor_matrix(marker_panel)
+    assert anchor_df.loc["CD4+ T cells", "CD3"] == 1
+
+    prior = build_prior_from_rules(panel, markers)
+    assert list(prior.index) == cell_types
+
+    feat_mat = canon_df[[f"{m}_mean" for m in markers]].to_numpy(dtype=np.float32)
+    knn_idx, knn_dist = build_knn_indices_and_distances(feat_mat, n_neighbors=10)
+    assert knn_idx.shape == (len(canon_df), 10)
+    assert knn_dist.shape == (len(canon_df), 10)
+    umap_conn = build_umap_connectivities(knn_idx, knn_dist)
+    assert umap_conn.shape == (len(canon_df), len(canon_df))
+    assert float((umap_conn - umap_conn.T).power(2).sum()) < 1e-8
+    leiden_labels = run_leiden(feat_mat, n_neighbors=10, resolution=0.6, random_state=42)
+    assert leiden_labels.shape == (len(canon_df),)
+    assert len(np.unique(leiden_labels)) >= 2
+
+    adapter = HITLEnsemblePhenotyper(
+        prior=prior,
+        mode="fast_preset",
+        model_names=("xgboost", "lightgbm", "catboost"),
+        min_cells_per_type=20,
+        imbalance_strategy="smote",
+    )
+    assert adapter.is_available() is True
+    adapter.fit(raw_df, prior=prior)
+    pred = adapter.predict(raw_df)
+    pred.validate()
+    assert len(pred.labels) == len(canon_df)
+    assert set(cell_types).issubset(set(pred.labels.astype(str).unique()))
+
+    canon_df = canon_df.copy()
+    canon_df["cell_type"] = pred.labels.to_numpy()
+    canon_df["leiden_cluster"] = leiden_labels
+    return canon_df, panel, pred
 
 
 def test_static_cross_platform_ast_and_hygiene_audit(repo_root: Path) -> None:
@@ -193,17 +409,7 @@ def test_configure_runtime_env_simulated_windows(monkeypatch, tmp_path: Path) ->
     local_app = tmp_path / "LocalAppData"
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(local_app))
-    for var in (
-        "IRIS_DATA_DIR",
-        "KMP_DUPLICATE_LIB_OK",
-        "OMP_NUM_THREADS",
-        "CELLPOSE_LOCAL_MODELS_PATH",
-        "INSTANSEG_MODEL_PATH",
-        "INSTANSEG_BIOIMAGEIO_PATH",
-        "TORCH_HOME",
-        "HF_HOME",
-    ):
-        monkeypatch.delenv(var, raising=False)
+    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
 
     _configure_runtime_env()
 
@@ -293,12 +499,30 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
 
     core_reqs = [Requirement(spec) for spec in project["dependencies"]]
     assert any(r.name.lower() == "napari" for r in core_reqs)
+    zarr_core = [r for r in core_reqs if r.name.lower() == "zarr"]
+    assert len(zarr_core) == 1
+    assert zarr_core[0].specifier.contains(Version("2.14"))
+    assert zarr_core[0].specifier.contains(Version("2.18.3"))
+    assert not zarr_core[0].specifier.contains(Version("3.0.0"))
 
     extras = project["optional-dependencies"]
+    hitl_names = {Requirement(spec).name.lower() for spec in extras["hitl"]}
+    assert {
+        "xgboost",
+        "catboost",
+        "lightgbm",
+        "optuna",
+        "imbalanced-learn",
+    }.issubset(hitl_names)
+
     all_reqs = [Requirement(spec) for spec in extras["all"]]
     all_names = {r.name.lower() for r in all_reqs}
-    assert "opencv-python-headless" in all_names
-    assert "tqdm" in all_names
+    assert {
+        "opencv-python-headless",
+        "tqdm",
+        "requests",
+        "imbalanced-learn",
+    }.issubset(all_names)
     assert "astir" not in all_names
     assert "squidpy" not in all_names
     assert "cellsam" not in all_names
@@ -323,38 +547,94 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
             Requirement(spec)
 
     req_lines = (repo_root / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    parsed_req_lines = 0
+    parsed_reqs: List[Requirement] = []
     for raw in req_lines:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#") or stripped == "-e .":
             continue
-        Requirement(stripped)
-        parsed_req_lines += 1
-    assert parsed_req_lines >= 15
+        parsed_reqs.append(Requirement(stripped))
+    assert len(parsed_reqs) >= 15
+    req_zarr = [r for r in parsed_reqs if r.name.lower() == "zarr"]
+    assert len(req_zarr) == 1
+    assert req_zarr[0].specifier.contains(Version("2.14"))
+    assert not req_zarr[0].specifier.contains(Version("3.0.0"))
 
-    env_cfg = yaml.safe_load((repo_root / "environment.yml").read_text(encoding="utf-8"))
+    env_text = (repo_root / "environment.yml").read_text(encoding="utf-8")
+    assert not any(line.strip() == "---" for line in env_text.splitlines())
+    env_cfg = yaml.safe_load(env_text)
     assert env_cfg["name"] == "iris"
-    assert "dependencies" in env_cfg
+    assert env_cfg["channels"] == ["conda-forge"]
+    conda_deps = env_cfg["dependencies"]
+    str_deps = [d for d in conda_deps if isinstance(d, str)]
+    for expected_dep in (
+        "python=3.10",
+        "pip",
+        "shapely>=2.0",
+        "openpyxl>=3.1",
+        "anndata>=0.10,<0.12",
+        "pyarrow>=12.0",
+        "imagecodecs",
+        "zarr>=2.14,<3",
+        "xgboost>=2.0",
+        "lightgbm>=4.0",
+        "imbalanced-learn>=0.11",
+    ):
+        assert expected_dep in str_deps
 
-    ci_cfg = yaml.safe_load(
-        (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    )
+    pip_blocks = [d["pip"] for d in conda_deps if isinstance(d, dict) and "pip" in d]
+    assert len(pip_blocks) == 1
+    pip_specs = pip_blocks[0]
+    assert "-r requirements.txt" in pip_specs
+    pip_reqs = [Requirement(s) for s in pip_specs if s != "-r requirements.txt"]
+    pip_names = {r.name.lower() for r in pip_reqs}
+    assert {
+        "torch",
+        "torchvision",
+        "cellpose",
+        "instanseg-torch",
+        "stardist",
+        "csbdeep",
+        "keras",
+        "tensorflow",
+        "catboost",
+        "optuna",
+        "opencv-python-headless",
+        "requests",
+        "tqdm",
+    }.issubset(pip_names)
+
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert not any(line.strip() == "---" for line in ci_text.splitlines())
+    ci_cfg = yaml.safe_load(ci_text)
     jobs = ci_cfg["jobs"]
     lint_steps = "\n".join(step.get("run", "") for step in jobs["lint"]["steps"])
     assert "ruff check src tests scripts" in lint_steps
 
     test_job = jobs["test"]
-    matrix_os = test_job["strategy"]["matrix"]["os"]
-    assert "macos-latest" in matrix_os
-    assert "windows-latest" in matrix_os
+    matrix = test_job["strategy"]["matrix"]
+    assert matrix["os"] == ["macos-latest", "windows-latest"]
+    assert matrix["python-version"] == ["3.10"]
+    assert test_job.get("defaults", {}).get("run", {}).get("shell") == "bash -el {0}"
+
     test_env = test_job["env"]
     assert test_env.get("QT_QPA_PLATFORM") != "offscreen"
-    assert test_env.get("QT_API") in ("pyqt5", "pyqt6")
-    assert test_env.get("OMP_NUM_THREADS") == "1"
+    assert test_env.get("QT_API") == "pyqt6"
+    assert test_env.get("MPLBACKEND") == "Agg"
+    assert test_env.get("KMP_DUPLICATE_LIB_OK") == "TRUE"
+    assert test_env.get("NUMBA_THREADING_LAYER") == "workqueue"
+    for thread_var in _SINGLE_THREAD_ENV_KEYS:
+        assert test_env.get(thread_var) == "1"
     assert test_env.get("PYTHONUTF8") == "1"
+    assert test_env.get("PYTHONFAULTHANDLER") == "1"
 
     test_steps = test_job["steps"]
     uses_steps = [step.get("uses", "") for step in test_steps]
+    mamba_steps = [
+        step for step in test_steps if step.get("uses", "").startswith("mamba-org/setup-micromamba")
+    ]
+    assert len(mamba_steps) == 1
+    assert mamba_steps[0]["with"]["environment-file"] == "environment.yml"
+    assert mamba_steps[0]["with"]["environment-name"] == "iris"
     assert any(u.startswith("pyvista/setup-headless-display-action") for u in uses_steps)
 
     test_runs = "\n".join(step.get("run", "") for step in test_steps)
@@ -365,10 +645,10 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     install_cmd = "\n".join(install_lines)
     assert "hitl" in install_cmd
     assert "segmentation" in install_cmd
+    assert "dev" in install_cmd
     assert "cellsighter" not in install_cmd
     assert "nimbus" not in install_cmd
 
-    assert "libomp" in test_runs
     assert "--verify-inference" in test_runs
     assert "SizeOfStackReserve" in test_runs
     assert "test_segmentation_backends_and_pipeline.py" not in test_runs
@@ -378,6 +658,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     ]
     assert pytest_lines, "Expected pytest run step in jobs.test"
     pytest_cmd = "\n".join(pytest_lines)
+    assert "python -m pytest" in pytest_cmd
     assert "not external_phenotyper" in pytest_cmd
     for pheno_test in (
         "tests/phenotyper/test_astir.py",
@@ -395,3 +676,413 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         .get("markers", [])
     )
     assert any(str(m).startswith("external_phenotyper:") for m in pytest_markers)
+
+
+def _verify_numba_and_hitl_omp_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    repo_root: Path,
+    platform_name: str,
+) -> None:
+    """Verify Numba, BLAS/OMP, and HITL N_JOBS / eff_omp_jobs guards for *platform_name*."""
+    if platform.system() in ("Darwin", "Windows"):
+        sub_env = dict(os.environ)
+        for var in _RUNTIME_ENV_KEYS:
+            sub_env.pop(var, None)
+        sub_env.pop("QT_QPA_PLATFORM", None)
+        sub_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + sub_env.get("PYTHONPATH", "")
+
+        conftest_path = str(repo_root / "tests" / "conftest.py")
+        probes: Tuple[Tuple[str, str], ...] = (
+            (
+                "iris_common",
+                "\n".join(
+                    [
+                        "import os, iris_common",
+                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                        "print('OK')",
+                    ]
+                ),
+            ),
+            (
+                "segmentation_base",
+                "\n".join(
+                    [
+                        "import os, iris_viewer.engine.segmentation.base",
+                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                        "assert os.environ['MPLBACKEND'] == 'Agg'",
+                        "print('OK')",
+                    ]
+                ),
+            ),
+            (
+                "conftest",
+                "\n".join(
+                    [
+                        "import importlib.util, os, sys",
+                        (
+                            "spec = importlib.util.spec_from_file_location("
+                            "'_iris_conftest_probe', sys.argv[1])"
+                        ),
+                        "mod = importlib.util.module_from_spec(spec)",
+                        "spec.loader.exec_module(mod)",
+                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                        "assert os.environ.get('QT_QPA_PLATFORM') != 'offscreen'",
+                        "print('OK')",
+                    ]
+                ),
+            ),
+            (
+                "runtime_and_hitl_config",
+                "\n".join(
+                    [
+                        "import os",
+                        "from iris_viewer.main import _configure_runtime_env",
+                        "from iris_viewer.engine.segmentation import configure_segmentation_env",
+                        "_configure_runtime_env()",
+                        "configure_segmentation_env()",
+                        "assert os.environ['MPLBACKEND'] == 'Agg'",
+                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                        f"for k in {_SINGLE_THREAD_ENV_KEYS!r}:",
+                        "    assert os.environ[k] == '1', (k, os.environ.get(k))",
+                        "import iris_phenotyper.hitl_ensemble.config as cfg",
+                        "assert cfg.N_JOBS == 1, cfg.N_JOBS",
+                        "print('OK')",
+                    ]
+                ),
+            ),
+        )
+        for label, code in probes:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, conftest_path],
+                capture_output=True,
+                text=True,
+                env=sub_env,
+                check=True,
+            )
+            assert "OK" in proc.stdout, f"Subprocess probe {label} failed: {proc.stderr}"
+
+    import iris_common
+    import iris_phenotyper.hitl_ensemble.config as hitl_cfg
+    from iris_viewer.engine.segmentation.base import _apply_headless_segmentation_env_defaults
+
+    orig_cfg_cls = hitl_cfg.HITLEnsembleConfig
+    try:
+        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+        monkeypatch.setattr(sys, "platform", "linux")
+        iris_common._configure_iris_common_env()
+        _apply_headless_segmentation_env_defaults()
+        assert "OMP_NUM_THREADS" not in os.environ
+        assert "NUMBA_THREADING_LAYER" not in os.environ
+        assert importlib.reload(hitl_cfg).N_JOBS == 3
+
+        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+        monkeypatch.setattr(sys, "platform", platform_name)
+        iris_common._configure_iris_common_env()
+        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+        assert os.environ["NUMBA_NUM_THREADS"] == "1"
+
+        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+        _apply_headless_segmentation_env_defaults()
+        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+        for thread_var in _SINGLE_THREAD_ENV_KEYS:
+            assert os.environ[thread_var] == "1"
+        assert importlib.reload(hitl_cfg).N_JOBS == 1
+    finally:
+        hitl_cfg.HITLEnsembleConfig = orig_cfg_cls
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.delenv("NUMBA_THREADING_LAYER", raising=False)
+    monkeypatch.delenv("NUMBA_NUM_THREADS", raising=False)
+    child_env = _build_setup_subprocess_env()
+    assert child_env["NUMBA_THREADING_LAYER"] == "workqueue"
+    assert child_env["NUMBA_NUM_THREADS"] == "1"
+    for thread_var in _SINGLE_THREAD_ENV_KEYS:
+        assert child_env[thread_var] == "1"
+
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    for fam in ("xgboost", "lightgbm"):
+        mdl_guarded = build_model(fam, {}, n_classes=4, n_jobs=3)
+        assert mdl_guarded.get_params()["n_jobs"] == 1
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    for fam in ("xgboost", "lightgbm"):
+        mdl_multi = build_model(fam, {}, n_classes=4, n_jobs=3)
+        assert mdl_multi.get_params()["n_jobs"] == 3
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    for fam in ("xgboost", "lightgbm"):
+        mdl_linux = build_model(fam, {}, n_classes=4, n_jobs=3)
+        assert mdl_linux.get_params()["n_jobs"] == 3
+
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    xgb_mdl = build_model("xgboost", {}, n_classes=4, n_jobs=1)
+    xgb_mdl.n_jobs = 3
+    cal_xgb = TemperatureCalibrator(xgb_mdl)
+    _clamp_estimator_omp_threads(cal_xgb)
+    assert xgb_mdl.n_jobs == 1
+
+    rng_lgb = np.random.default_rng(0)
+    X_tiny = rng_lgb.normal(size=(12, 3)).astype(np.float32)
+    y_tiny = np.array([0, 1] * 6, dtype=int)
+    lgb_mdl = build_model(
+        "lightgbm",
+        {"n_estimators": 2, "max_depth": 2, "min_child_samples": 2},
+        n_classes=2,
+        n_jobs=1,
+    )
+    lgb_mdl.fit(X_tiny, y_tiny)
+    lgb_mdl.n_jobs = 3
+    lgb_mdl._other_params["num_threads"] = 3
+    lgb_mdl._Booster.params["num_threads"] = 3
+    cal_lgb = TemperatureCalibrator(lgb_mdl)
+    _clamp_estimator_omp_threads(cal_lgb)
+    assert lgb_mdl.n_jobs == 1
+    assert lgb_mdl._other_params["num_threads"] == 1
+    assert lgb_mdl._Booster.params["num_threads"] == 1
+
+    lgb_mdl.n_jobs = 3
+    lgb_mdl._other_params["num_threads"] = 3
+    lgb_mdl._Booster.params["num_threads"] = 3
+    probs = cal_lgb._smoothed_log_probs(X_tiny[:4])
+    assert probs.shape == (4, 2)
+    assert lgb_mdl.n_jobs == 1
+    assert lgb_mdl._other_params["num_threads"] == 1
+    assert lgb_mdl._Booster.params["num_threads"] == 1
+
+
+def test_macos_py310_environment_and_iris_functional_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    repo_root: Path,
+) -> None:
+    """Verify Python 3.10 macOS env guards, diagnostics, TF isolation, and headless IRIS workflow."""
+    assert sys.version_info[:2] == (3, 10)
+
+    fake_home = tmp_path / "mac_home"
+    fake_home.mkdir()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    plt_loaded = "matplotlib.pyplot" in sys.modules
+    _clear_runtime_env_vars(monkeypatch, keep_mpl=plt_loaded)
+
+    _configure_runtime_env()
+    seg_env = configure_segmentation_env()
+
+    assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+    assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+    for var in _SINGLE_THREAD_ENV_KEYS:
+        assert os.environ[var] == "1"
+    if not plt_loaded:
+        assert os.environ["MPLBACKEND"] == "Agg"
+
+    expected_cache = fake_home / ".cache" / "iris"
+    assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == expected_cache / "cellpose"
+    assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == expected_cache / "instanseg_models"
+    assert Path(seg_env["TORCH_HOME"]) == expected_cache / "torch"
+    assert Path(seg_env["HF_HOME"]) == expected_cache / "huggingface"
+
+    custom_iris_dir = tmp_path / "custom_iris_cache"
+    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+    monkeypatch.setenv("IRIS_DATA_DIR", str(custom_iris_dir))
+    seg_env_custom = configure_segmentation_env()
+    assert Path(seg_env_custom["KERAS_HOME"]) == custom_iris_dir / "keras"
+    assert (custom_iris_dir / "keras").is_dir()
+
+    _verify_numba_and_hitl_omp_guards(monkeypatch, repo_root, "darwin")
+
+    runtime_info = collect_runtime_info()
+    assert runtime_info["os_name"] == "macOS"
+    assert runtime_info["python_version"].startswith("3.10.")
+    assert {"cellpose", "instanseg", "stardist"}.issubset(
+        runtime_info["segmentation_backends"].keys()
+    )
+    assert "KERAS_HOME" in runtime_info["cache_dirs"]
+    diag = diagnose_segmentation_backends()
+    assert {"cellpose", "instanseg", "stardist"}.issubset(diag.keys())
+    assert "tensorflow" not in sys.modules
+
+    install_umap_parametric_isolation_stub()
+    import anndata as ad
+    import scanpy as sc
+    import umap
+
+    rng = np.random.default_rng(7)
+    assert callable(umap.UMAP)
+    tiny_adata = ad.AnnData(rng.normal(size=(40, 5)).astype(np.float32))
+    sc.pp.neighbors(tiny_adata, n_neighbors=8, use_rep="X")
+    assert "connectivities" in tiny_adata.obsp
+    assert "tensorflow" not in sys.modules
+
+    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=60, n_cores=4, seed=42)
+    pheno_df, _panel, _pred = _run_gating_clustering_hitl_pipeline(raw_df, markers, cell_types)
+
+    h5_path = write_spatial_anndata(pheno_df, tmp_path / "macos_cohort.h5ad")
+    adata_roundtrip = read_spatial_anndata(h5_path)
+    assert adata_roundtrip.n_obs == len(pheno_df)
+
+    dens_res = compute_cell_density(adata_roundtrip, scale_factor=0.5)
+    assert not dens_res.summary_df.empty
+    prop_res = compute_cell_proportions(adata_roundtrip, scale_factor=0.5)
+    assert not prop_res.summary_df.empty
+    cozi_res = run_cozi_interactions(adata_roundtrip, n_permutations=20, microns_per_pixel=0.5)
+    assert not cozi_res.pairwise_df.empty
+    cn_res = run_moving_window_cn(
+        adata_roundtrip,
+        k_neighbors=8,
+        n_niches=3,
+        n_permutations=10,
+        microns_per_pixel=0.5,
+    )
+    assert cn_res.centers.shape[0] >= 2
+    assert "Cellular_Neighborhood" in cn_res.updated_df.columns
+    assert "tensorflow" not in sys.modules
+
+
+def test_windows_py310_environment_and_iris_functional_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    repo_root: Path,
+) -> None:
+    """Verify Python 3.10 Windows env, PE stack patch, StarDist fallback, and IRIS workflow."""
+    assert sys.version_info[:2] == (3, 10)
+
+    local_app = tmp_path / "LocalAppData"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+
+    _configure_runtime_env()
+    seg_env = configure_segmentation_env()
+
+    assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+    assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+    for var in _SINGLE_THREAD_ENV_KEYS:
+        assert os.environ[var] == "1"
+    assert os.environ["TF_FORCE_GPU_ALLOW_GROWTH"] == "true"
+    assert os.environ["TF_CPP_MIN_LOG_LEVEL"] == "2"
+    win_root = local_app / "iris"
+    assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == win_root / "cellpose"
+    assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == win_root / "instanseg_models"
+    assert Path(seg_env["TORCH_HOME"]) == win_root / "torch"
+    assert Path(seg_env["HF_HOME"]) == win_root / "huggingface"
+
+    custom_win_dir = tmp_path / "win_iris_data"
+    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
+    monkeypatch.setenv("IRIS_DATA_DIR", str(custom_win_dir))
+    seg_env_custom = configure_segmentation_env()
+    assert Path(seg_env_custom["KERAS_HOME"]) == custom_win_dir / "keras"
+
+    _verify_numba_and_hitl_omp_guards(monkeypatch, repo_root, "win32")
+
+    pe_path, stack_offset = _make_synthetic_pe32plus_exe(
+        tmp_path / "python_sim.exe", initial_stack_reserve=2 * 1024 * 1024
+    )
+    before_stack, after_stack = _patch_pe32plus_stack_reserve(pe_path, target_stack=8 * 1024 * 1024)
+    assert before_stack == 2 * 1024 * 1024
+    assert after_stack == 8 * 1024 * 1024
+    assert struct.unpack_from("<Q", pe_path.read_bytes(), stack_offset)[0] == 8388608
+
+    bad_pe = tmp_path / "bad_sig.exe"
+    bad_pe.write_bytes(b"\x00" * 512)
+    with pytest.raises(ValueError, match="Invalid PE signature"):
+        _patch_pe32plus_stack_reserve(bad_pe)
+
+    raw_buf = io.BytesIO()
+    cp_stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict", write_through=True)
+    iris_log("IRIS-Viewer", "Session", "Windows 0.325 \u00b5m/px \u2014 OK", file=cp_stream)
+    assert "[IRIS-Viewer] [Session]" in raw_buf.getvalue().decode("cp1252", errors="strict")
+
+    win_state = ViewerAppState()
+    win_state.image_dir = PureWindowsPath(r"C:\IRIS\Cohort\images")  # type: ignore[assignment]
+    win_state.saved_masks_dir = PureWindowsPath(r"C:\IRIS\Cohort\masks")  # type: ignore[assignment]
+    win_state.annotation_path = PureWindowsPath(r"C:\IRIS\Cohort\cells.h5ad")  # type: ignore[assignment]
+    win_state.markers = ["DAPI", "CD3", "CK"]
+    session_dict = win_state.to_session_dict()
+    assert session_dict["image_dir"] == r"C:\IRIS\Cohort\images"
+    assert session_dict["saved_masks_dir"] == r"C:\IRIS\Cohort\masks"
+    assert session_dict["annotation_path"] == r"C:\IRIS\Cohort\cells.h5ad"
+    encoded_session = json.dumps(session_dict)
+    restored_state = ViewerAppState.from_session_dict(json.loads(encoded_session))
+    assert restored_state.markers == ["DAPI", "CD3", "CK"]
+    assert restored_state.image_dir is not None
+
+    win_keras = tmp_path / "win_keras_home"
+    monkeypatch.setenv("KERAS_HOME", str(win_keras))
+    sd_base = win_keras / "models" / "StarDist2D" / "2D_versatile_fluo"
+    sd_extracted = sd_base / "2D_versatile_fluo_extracted"
+    sd_extracted.mkdir(parents=True)
+    (sd_extracted / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+    (sd_extracted / "weights_best.h5").write_bytes(b"win_sd_weights")
+
+    class _FakeStarDist2D:
+        def __init__(self, config: Any, name: Any = None, basedir: Any = None) -> None:
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, _name: str) -> Any:
+            raise OSError("WinError 1314: A required privilege is not held by the client")
+
+    recovered = _load_stardist_pretrained_safe(_FakeStarDist2D, "2D_versatile_fluo")
+    assert (sd_base / "2D_versatile_fluo" / "config.json").is_file()
+    assert recovered.init_args == (None, "2D_versatile_fluo", str(sd_base))
+
+    win_ws = tmp_path / "win_workspace"
+    win_ws.mkdir()
+    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=60, n_cores=4, seed=99)
+    pheno_df, _panel, _pred = _run_gating_clustering_hitl_pipeline(raw_df, markers, cell_types)
+
+    h5_path = write_spatial_anndata(pheno_df, win_ws / "win_cohort.h5ad")
+    adata_win = read_spatial_anndata(h5_path)
+    assert adata_win.n_obs == len(pheno_df)
+
+    xlsx_path = export_source_data_excel(
+        win_ws / "win_source.xlsx",
+        summary_df=pd.DataFrame({"Sample": ["Core_1"], "Cells": [len(pheno_df)]}),
+    )
+    append_excel_sheets(xlsx_path, {"Extra": pd.DataFrame({"Status": ["OK"]})})
+    moved_xlsx = win_ws / "win_source_moved.xlsx"
+    os.replace(xlsx_path, moved_xlsx)
+    assert moved_xlsx.is_file()
+    moved_xlsx.unlink()
+    assert not moved_xlsx.exists()
+
+    batch_out = win_ws / "spatial_batch_results"
+    batch_res = run_spatial_batch_export(
+        adata_win,
+        SpatialBatchExportConfig(
+            output_dir=batch_out,
+            export_mode="results_only",
+            scale_factor=0.5,
+            scale_calibrated=True,
+            n_permutations=20,
+            cn_k=8,
+            cn_n_niches=3,
+        ),
+    )
+    assert batch_res.errors == {}
+    assert batch_res.report_xlsx_path is not None and batch_res.report_xlsx_path.is_file()
+    assert batch_res.manifest_path is not None and batch_res.manifest_path.is_file()
+    assert batch_res.written_figures == []
+
+    replaced_report = win_ws / "replaced_report.xlsx"
+    os.replace(batch_res.report_xlsx_path, replaced_report)
+    assert replaced_report.is_file()
+    replaced_report.unlink()
+    assert not replaced_report.exists()
+    assert "tensorflow" not in sys.modules

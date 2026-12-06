@@ -5,6 +5,7 @@ the 4-stage semi-automated Human-in-the-Loop (HITL) ensemble phenotyper.
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Dict, Mapping, Tuple
 
@@ -104,7 +105,7 @@ EB_MAX_BG_SHIFT_Z: float = 1.60
 RANDOM_STATE: int = 42
 TEST_SIZE: float = 0.2
 N_CV_FOLDS: int = 5
-N_JOBS: int = 3
+N_JOBS: int = 1 if sys.platform in ("darwin", "win32") else 3
 IMBALANCE_STRATEGY: str = "class_weight"
 CLASS_WEIGHT_POWER: float = 0.25
 MAX_CLASS_WEIGHT: float = 5.0

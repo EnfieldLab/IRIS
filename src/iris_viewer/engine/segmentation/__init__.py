@@ -5,8 +5,19 @@ import os
 import sys
 
 if sys.platform in ("darwin", "win32"):
-    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    for _env_key, _env_val in (
+        ("KMP_DUPLICATE_LIB_OK", "TRUE"),
+        ("OMP_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("VECLIB_MAXIMUM_THREADS", "1"),
+        ("NUMEXPR_NUM_THREADS", "1"),
+        ("NUMBA_THREADING_LAYER", "workqueue"),
+        ("NUMBA_NUM_THREADS", "1"),
+    ):
+        os.environ.setdefault(_env_key, _env_val)
+if "matplotlib.pyplot" not in sys.modules:
+    os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
@@ -16,6 +27,7 @@ import importlib.util
 import json
 import platform
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -303,9 +315,14 @@ def _cleanup_inference_memory() -> None:
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
         mps_mod = getattr(torch_mod, "mps", None)
+        mps_backends = getattr(getattr(torch_mod, "backends", None), "mps", None)
         if mps_mod is not None and callable(getattr(mps_mod, "empty_cache", None)):
             try:
-                mps_mod.empty_cache()
+                if (
+                    callable(getattr(mps_backends, "is_available", None))
+                    and mps_backends.is_available()
+                ):
+                    mps_mod.empty_cache()
             except Exception:
                 pass
         cuda_mod = getattr(torch_mod, "cuda", None)
@@ -325,19 +342,20 @@ import sys
 import traceback
 from pathlib import Path
 
-_orig_py_stdout = sys.stdout
-try:
-    _orig_py_stdout.flush()
-except Exception:
-    pass
-orig_stdout = _orig_py_stdout
-try:
-    _orig_fd = os.dup(1)
-    os.dup2(2, 1)
-    orig_stdout = os.fdopen(_orig_fd, "w", encoding="utf-8")
-except OSError:
-    pass
-sys.stdout = sys.stderr
+os.environ["MPLBACKEND"] = "Agg"
+for _thread_var, _thread_val in (
+    ("OMP_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("VECLIB_MAXIMUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("NUMBA_THREADING_LAYER", "workqueue"),
+    ("NUMBA_NUM_THREADS", "1"),
+):
+    if not os.environ.get(_thread_var, "").strip():
+        os.environ[_thread_var] = _thread_val
+if sys.platform in ("darwin", "win32") and not os.environ.get("KMP_DUPLICATE_LIB_OK", "").strip():
+    os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 try:
     import tqdm.std as _tqdm_std
@@ -389,6 +407,18 @@ def _main() -> int:
     }
 
     try:
+        if backend_key in ("cellpose", "instanseg"):
+            try:
+                import torch
+
+                torch.set_num_threads(1)
+                try:
+                    torch.set_num_interop_threads(1)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
         from iris_viewer.engine.segmentation import (
             CellposeBackend,
             InstanSegBackend,
@@ -400,6 +430,9 @@ def _main() -> int:
         from iris_viewer.engine.segmentation.base import (
             configure_segmentation_env,
             resolve_segmentation_device,
+        )
+        from iris_viewer.engine.segmentation.instanseg_backend import (
+            _load_instanseg_model,
         )
 
         configure_segmentation_env()
@@ -425,6 +458,8 @@ def _main() -> int:
             eff_device = "cpu" if norm_req in ("cpu", "mps") else req_device
         result["device"] = eff_device
 
+        ins_backend = InstanSegBackend() if backend_key == "instanseg" else None
+
         if download_weights:
             try:
                 if backend_key == "cellpose":
@@ -449,24 +484,31 @@ def _main() -> int:
                     )
                     del cp_model
                 elif backend_key == "instanseg":
+                    import torch
                     from instanseg import InstanSeg
 
                     try:
-                        ins_model = InstanSeg(
+                        ins_model = _load_instanseg_model(
+                            InstanSeg,
+                            torch,
                             "fluorescence_nuclei_and_cells",
-                            device=eff_device,
-                            verbosity=0,
+                            eff_device,
                         )
                     except Exception:
                         if eff_device == "mps":
-                            ins_model = InstanSeg(
+                            eff_device = "cpu"
+                            ins_model = _load_instanseg_model(
+                                InstanSeg,
+                                torch,
                                 "fluorescence_nuclei_and_cells",
-                                device="cpu",
-                                verbosity=0,
+                                eff_device,
                             )
-                            result["device"] = "cpu"
                         else:
                             raise
+                    ins_backend._cached_model = ins_model
+                    ins_backend._cached_model_name = "fluorescence_nuclei_and_cells"
+                    ins_backend._cached_device = eff_device
+                    result["device"] = eff_device
                     del ins_model
                 elif backend_key == "stardist":
                     from iris_viewer.engine.segmentation.stardist_backend import (
@@ -505,7 +547,11 @@ def _main() -> int:
                 result["error"] = str(exc)
                 result["traceback"] = traceback.format_exc()
             finally:
-                _cleanup_inference_memory()
+                if backend_key != "instanseg" or not verify_inference:
+                    if ins_backend is not None:
+                        ins_backend._cached_model = None
+                        ins_backend = None
+                    _cleanup_inference_memory()
 
         if verify_inference:
             backend = None
@@ -527,7 +573,7 @@ def _main() -> int:
                         getattr(backend, "_cached_device", None) or eff_device
                     )
                 elif backend_key == "instanseg":
-                    backend = InstanSegBackend()
+                    backend = ins_backend if ins_backend is not None else InstanSegBackend()
                     res = backend.segment(
                         synth_img,
                         nuclear_channel=0,
@@ -591,6 +637,9 @@ def _main() -> int:
                 result["traceback"] = traceback.format_exc()
             finally:
                 del res
+                if ins_backend is not None:
+                    ins_backend._cached_model = None
+                    ins_backend = None
                 del backend
                 _cleanup_inference_memory()
 
@@ -608,8 +657,7 @@ def _main() -> int:
         result["error"] = str(exc)
         result["traceback"] = traceback.format_exc()
     finally:
-        orig_stdout.write(json.dumps(result) + "\\n")
-        orig_stdout.flush()
+        Path(sys.argv[2]).write_text(json.dumps(result), encoding="utf-8")
     return 0
 
 
@@ -624,7 +672,18 @@ def _build_setup_subprocess_env() -> Dict[str, str]:
     child_env["KMP_DUPLICATE_LIB_OK"] = (
         os.environ.get("KMP_DUPLICATE_LIB_OK", "").strip() or "TRUE"
     )
-    child_env["OMP_NUM_THREADS"] = os.environ.get("OMP_NUM_THREADS", "").strip() or "1"
+    for env_key, env_default in (
+        ("OMP_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("VECLIB_MAXIMUM_THREADS", "1"),
+        ("NUMEXPR_NUM_THREADS", "1"),
+        ("NUMBA_THREADING_LAYER", "workqueue"),
+        ("NUMBA_NUM_THREADS", "1"),
+    ):
+        child_env[env_key] = os.environ.get(env_key, "").strip() or env_default
+    child_env["MPLBACKEND"] = os.environ.get("MPLBACKEND", "").strip() or "Agg"
+    child_env["PYTHONFAULTHANDLER"] = "1"
     child_env["TF_CPP_MIN_LOG_LEVEL"] = (
         os.environ.get("TF_CPP_MIN_LOG_LEVEL", "").strip() or "2"
     )
@@ -668,6 +727,14 @@ def _apply_setup_error(
     return entry
 
 
+def _refresh_setup_entry_weights(key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Refresh cached-weights metadata on *entry* from current diagnostics."""
+    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
+    entry["weights_cached"] = bool(refreshed["weights_cached"])
+    entry["weights_path"] = refreshed["weights_path"]
+    return refreshed
+
+
 def _run_setup_backend_subprocess(
     key: str,
     entry: Dict[str, Any],
@@ -684,47 +751,63 @@ def _run_setup_backend_subprocess(
         "device": str(device or "auto"),
         "src_root": str(Path(__file__).resolve().parents[3]),
     }
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _SETUP_CHILD_SCRIPT, json.dumps(payload)],
-            env=_build_setup_subprocess_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=600,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return _apply_setup_error(
-            entry,
-            f"{entry['name']} setup subprocess timed out after {exc.timeout}s.",
-            download_weights=download_weights,
-            verify_inference=verify_inference,
-            device=device,
-        )
-    except OSError as exc:
-        return _apply_setup_error(
-            entry,
-            f"{entry['name']} setup subprocess failed to launch: {exc}",
-            download_weights=download_weights,
-            verify_inference=verify_inference,
-            device=device,
-        )
-
-    raw_stdout = (proc.stdout or "").strip()
     child_res: Optional[Dict[str, Any]] = None
-    if raw_stdout:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_json = Path(tmp_dir) / f"{key}_setup.json"
         try:
-            parsed = json.loads(raw_stdout)
-            if isinstance(parsed, dict):
-                child_res = parsed
-        except (ValueError, TypeError):
-            child_res = None
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "faulthandler",
+                    "-c",
+                    _SETUP_CHILD_SCRIPT,
+                    json.dumps(payload),
+                    str(out_json),
+                ],
+                env=_build_setup_subprocess_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=600,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _refresh_setup_entry_weights(key, entry)
+            return _apply_setup_error(
+                entry,
+                f"{entry['name']} setup subprocess timed out after {exc.timeout}s.",
+                download_weights=download_weights,
+                verify_inference=verify_inference,
+                device=device,
+            )
+        except OSError as exc:
+            _refresh_setup_entry_weights(key, entry)
+            return _apply_setup_error(
+                entry,
+                f"{entry['name']} setup subprocess failed to launch: {exc}",
+                download_weights=download_weights,
+                verify_inference=verify_inference,
+                device=device,
+            )
+
+        if out_json.is_file():
+            try:
+                raw_json = out_json.read_text(encoding="utf-8").strip()
+                if raw_json:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        child_res = parsed
+            except (OSError, UnicodeDecodeError, ValueError, TypeError):
+                child_res = None
+
+    refreshed = _refresh_setup_entry_weights(key, entry)
+    output_text = (proc.stderr or proc.stdout or "").strip()
+    output_tail = output_text[-600:] if output_text else ""
 
     if child_res is None:
-        stderr_tail = (proc.stderr or "").strip()[-400:]
-        detail = f": {stderr_tail}" if stderr_tail else ""
+        detail = f": {output_tail}" if output_tail else ""
         if proc.returncode != 0:
             err_msg = f"{entry['name']} setup subprocess exited with code {proc.returncode}{detail}"
         else:
@@ -735,10 +818,9 @@ def _run_setup_backend_subprocess(
             download_weights=download_weights,
             verify_inference=verify_inference,
             device=device,
-            tb_text=(proc.stderr or "").strip() or None,
+            tb_text=output_text or None,
         )
 
-    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
     entry["weights_cached"] = bool(
         child_res.get("weights_cached", refreshed["weights_cached"])
     )
@@ -770,19 +852,21 @@ def _run_setup_backend_subprocess(
         entry["traceback"] = child_res["traceback"]
 
     if proc.returncode != 0:
-        stderr_tail = (proc.stderr or "").strip()[-400:]
-        fallback_err = (
-            entry.get("error")
-            or f"{entry['name']} setup subprocess exited with code {proc.returncode}"
-            + (f": {stderr_tail}" if stderr_tail else "")
-        )
+        if entry.get("error"):
+            if output_tail and output_tail not in str(entry["error"]):
+                fallback_err = f"{entry['error']} (exit {proc.returncode}: {output_tail})"
+            else:
+                fallback_err = str(entry["error"])
+        else:
+            detail = f": {output_tail}" if output_tail else ""
+            fallback_err = f"{entry['name']} setup subprocess exited with code {proc.returncode}{detail}"
         return _apply_setup_error(
             entry,
             str(fallback_err),
             download_weights=download_weights,
             verify_inference=verify_inference,
             device=device,
-            tb_text=entry.get("traceback") or (proc.stderr or "").strip() or None,
+            tb_text=entry.get("traceback") or output_text or None,
         )
 
     return entry

@@ -68,8 +68,20 @@ def _configure_runtime_env() -> None:
                 pass
 
     if sys.platform in ("darwin", "win32"):
-        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        for env_key, env_val in (
+            ("KMP_DUPLICATE_LIB_OK", "TRUE"),
+            ("OMP_NUM_THREADS", "1"),
+            ("MKL_NUM_THREADS", "1"),
+            ("OPENBLAS_NUM_THREADS", "1"),
+            ("VECLIB_MAXIMUM_THREADS", "1"),
+            ("NUMEXPR_NUM_THREADS", "1"),
+            ("NUMBA_THREADING_LAYER", "workqueue"),
+            ("NUMBA_NUM_THREADS", "1"),
+        ):
+            os.environ.setdefault(env_key, env_val)
+
+    if "matplotlib.pyplot" not in sys.modules:
+        os.environ.setdefault("MPLBACKEND", "Agg")
 
     os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")

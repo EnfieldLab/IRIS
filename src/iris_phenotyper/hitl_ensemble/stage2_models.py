@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import itertools
+import os
 import sys
 import time
 import warnings
@@ -739,6 +740,80 @@ def fit_with_strategy(
     return model, best_iter
 
 
+def _should_clamp_omp_threads() -> bool:
+    """Return True on macOS/Windows when OpenMP is pinned to a single thread."""
+    return (
+        sys.platform in ("darwin", "win32")
+        and os.environ.get("OMP_NUM_THREADS", "").strip() == "1"
+    )
+
+
+def _clamp_estimator_omp_threads(estimator: Any) -> Any:
+    """Clamp OpenMP thread counts on fitted or unpickled estimators to 1 when required."""
+    if estimator is None or not _should_clamp_omp_threads():
+        return estimator
+
+    visited: set[int] = set()
+    stack: List[Any] = [estimator]
+    while stack:
+        est = stack.pop()
+        if est is None:
+            continue
+        obj_id = id(est)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        mod_name = type(est).__module__ or ""
+        if mod_name.startswith("lightgbm"):
+            try:
+                est.n_jobs = 1
+            except Exception:
+                pass
+            other_params = getattr(est, "_other_params", None)
+            if isinstance(other_params, dict):
+                for key in ("num_threads", "nthread", "n_jobs"):
+                    if key in other_params:
+                        other_params[key] = 1
+            booster = getattr(est, "_Booster", None)
+            if booster is not None and isinstance(getattr(booster, "params", None), dict):
+                booster.params["num_threads"] = 1
+        elif mod_name.startswith("xgboost"):
+            try:
+                est.n_jobs = 1
+            except Exception:
+                pass
+            get_booster = getattr(est, "get_booster", None)
+            if callable(get_booster):
+                try:
+                    get_booster().set_param({"nthread": 1})
+                except Exception:
+                    pass
+
+        base_model = getattr(est, "base_model", None)
+        if base_model is not None:
+            stack.append(base_model)
+        steps = getattr(est, "steps", None)
+        if isinstance(steps, (list, tuple)):
+            for _, step in steps:
+                if step is not None:
+                    stack.append(step)
+        inner_est = getattr(est, "estimator", None)
+        if inner_est is not None:
+            stack.append(inner_est)
+        estimators_list = getattr(est, "estimators_", None)
+        if isinstance(estimators_list, (list, tuple)):
+            stack.extend(estimators_list)
+        cal_clfs = getattr(est, "calibrated_classifiers_", None)
+        if isinstance(cal_clfs, (list, tuple)):
+            for cc in cal_clfs:
+                cc_est = getattr(cc, "estimator", None)
+                if cc_est is not None:
+                    stack.append(cc_est)
+
+    return estimator
+
+
 def build_model(
     model_name: str,
     params: Mapping[str, Any],
@@ -763,6 +838,7 @@ def build_model(
         Unfitted classifier instance ready for ``fit()``.
     """
     p = dict(params)
+    eff_omp_jobs = 1 if _should_clamp_omp_threads() else n_jobs
     if model_name == "xgboost":
         xgb = _require_model_backend("xgboost")
 
@@ -774,7 +850,7 @@ def build_model(
                 "tree_method": "hist",
                 "max_delta_step": 1,
                 "random_state": random_state,
-                "n_jobs": n_jobs,
+                "n_jobs": eff_omp_jobs,
                 "verbosity": 0,
             }
         )
@@ -809,7 +885,7 @@ def build_model(
                 "objective": "multiclass",
                 "num_class": max(int(n_classes), 2),
                 "random_state": random_state,
-                "n_jobs": n_jobs,
+                "n_jobs": eff_omp_jobs,
                 "verbose": -1,
             }
         )
@@ -1382,6 +1458,7 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
         self.smoothing = smoothing
 
     def _smoothed_log_probs(self, X: Any) -> np.ndarray:
+        _clamp_estimator_omp_threads(self.base_model)
         raw = np.asarray(self.base_model.predict_proba(X), dtype=float)
         n_classes = raw.shape[1]
         p_smooth = (1.0 - self.smoothing) * raw + (self.smoothing / max(n_classes, 1))
@@ -2358,6 +2435,7 @@ def load_model_bundle(
         for mname in selected:
             try:
                 mdl = joblib.load(src_dir / f"{mname}_model.joblib")
+                _clamp_estimator_omp_threads(mdl)
             except (ImportError, OSError, Exception) as exc:
                 if model_names is None and mname in ("xgboost", "catboost", "lightgbm"):
                     failed_optional.append((mname, exc))
@@ -2473,6 +2551,7 @@ __all__ = [
     "Stage2Result",
     "TemperatureCalibrator",
     "VectorPlattCalibrator",
+    "_clamp_estimator_omp_threads",
     "apply_resampling",
     "benchmark_feature_sets",
     "build_model",

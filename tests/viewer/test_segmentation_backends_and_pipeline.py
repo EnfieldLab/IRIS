@@ -4408,6 +4408,9 @@ def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
         def unsqueeze(self, dim: int):
             return _FakeTensor(np.expand_dims(self._arr, axis=dim))
 
+        def detach(self):
+            return self
+
         def cpu(self):
             return self
 
@@ -4995,7 +4998,9 @@ def test_round32_segmentation_subprocess_isolation_and_keras_env(
     seen_backends: List[str] = []
 
     def _fake_subproc_run(cmd, **_kwargs):
-        cfg = json.loads(cmd[3])
+        assert cmd[1:4] == ["-X", "faulthandler", "-c"]
+        cfg = json.loads(cmd[5])
+        out_json_path = Path(cmd[6])
         bkey = cfg["backend"]
         seen_backends.append(bkey)
         if bkey == "cellpose":
@@ -5012,8 +5017,9 @@ def test_round32_segmentation_subprocess_isolation_and_keras_env(
                 "error": None,
                 "traceback": None,
             }
+            out_json_path.write_text(json.dumps(payload), encoding="utf-8")
             return subprocess.CompletedProcess(
-                cmd, 0, stdout=json.dumps(payload) + "\n", stderr=""
+                cmd, 0, stdout="noisy cellpose stdout\n", stderr=""
             )
         if bkey == "instanseg":
             return subprocess.CompletedProcess(
@@ -5125,3 +5131,315 @@ def test_round32_segmentation_subprocess_isolation_and_keras_env(
         assert sd_mod._WORKER_PROC is None
     finally:
         sd_mod.shutdown_stardist_worker()
+
+
+def test_round33_instanseg_headless_agg_mps_guard_and_temp_json_setup(
+    monkeypatch, tmp_path: Path
+):
+    """Verify Round 33 MPS empty_cache guards, headless Agg/BLAS env, detach, and temp JSON setup."""
+    import iris_viewer.engine.segmentation as seg_mod
+    from iris_viewer.main import _configure_runtime_env
+
+    # a. _cleanup_inference_memory() respects torch.backends.mps.is_available()
+    mps_calls: List[str] = []
+    mps_avail = {"flag": False}
+    fake_torch_mem = types.ModuleType("torch")
+    fake_torch_mem.backends = SimpleNamespace(
+        mps=SimpleNamespace(is_available=lambda: mps_avail["flag"])
+    )
+    fake_torch_mem.mps = SimpleNamespace(empty_cache=lambda: mps_calls.append("mps"))
+    fake_torch_mem.cuda = SimpleNamespace(
+        is_available=lambda: False, empty_cache=lambda: mps_calls.append("cuda")
+    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "torch", fake_torch_mem)
+        seg_mod._cleanup_inference_memory()
+        assert mps_calls == []
+        mps_avail["flag"] = True
+        seg_mod._cleanup_inference_memory()
+        assert mps_calls == ["mps"]
+
+    # b. _build_setup_subprocess_env(), configure_segmentation_env(), and _configure_runtime_env()
+    thread_keys = (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    )
+    for var in ("MPLBACKEND", "PYTHONFAULTHANDLER", "KMP_DUPLICATE_LIB_OK", *thread_keys):
+        monkeypatch.delenv(var, raising=False)
+
+    sub_env = seg_mod._build_setup_subprocess_env()
+    assert sub_env["MPLBACKEND"] == "Agg"
+    assert sub_env["PYTHONFAULTHANDLER"] == "1"
+    assert sub_env["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+    for key in thread_keys:
+        assert sub_env[key] == "1"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "darwin")
+        mp.setenv("IRIS_DATA_DIR", str(tmp_path / "iris_data_env"))
+        mp.delitem(sys.modules, "matplotlib.pyplot", raising=False)
+        for var in ("MPLBACKEND", "KMP_DUPLICATE_LIB_OK", *thread_keys):
+            mp.delenv(var, raising=False)
+        configure_segmentation_env()
+        assert os.environ["MPLBACKEND"] == "Agg"
+        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+        for key in thread_keys:
+            assert os.environ[key] == "1"
+
+        for var in ("MPLBACKEND", "KMP_DUPLICATE_LIB_OK", *thread_keys):
+            mp.delenv(var, raising=False)
+        _configure_runtime_env()
+        assert os.environ["MPLBACKEND"] == "Agg"
+        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+        for key in thread_keys:
+            assert os.environ[key] == "1"
+
+        mp.setitem(sys.modules, "matplotlib.pyplot", types.ModuleType("matplotlib.pyplot"))
+        mp.delenv("MPLBACKEND", raising=False)
+        configure_segmentation_env()
+        _configure_runtime_env()
+        assert "MPLBACKEND" not in os.environ
+
+    # c1. InstanSegBackend.segment() sets MPLBACKEND=Agg, imports torch before instanseg,
+    #     guards mps.empty_cache(), and detaches requires_grad=True torch.Tensor outputs.
+    class _FakeGradTensor:
+        def __init__(self, arr: np.ndarray, requires_grad: bool = False) -> None:
+            self._arr = np.asarray(arr)
+            self.requires_grad = requires_grad
+
+        def unsqueeze(self, dim: int):
+            return _FakeGradTensor(np.expand_dims(self._arr, axis=dim), self.requires_grad)
+
+        def detach(self):
+            return _FakeGradTensor(self._arr, requires_grad=False)
+
+        def cpu(self):
+            return self
+
+        def numpy(self) -> np.ndarray:
+            if self.requires_grad:
+                raise RuntimeError("Can't call numpy() on Tensor that requires grad.")
+            return self._arr
+
+    def _run_segment_with_tensor(torch_mod: Any, make_tensor: Any) -> None:
+        observed_env: List[str | None] = []
+        observed_torch_loaded: List[bool] = []
+
+        class _FakeInstanSeg012:
+            def __init__(self, model_name, device="cpu", verbosity=0):
+                observed_env.append(os.environ.get("MPLBACKEND"))
+                observed_torch_loaded.append("torch" in sys.modules)
+
+            def eval_medium_image(self, inp, **_kw):
+                h, w = inp.shape[-2:] if hasattr(inp, "shape") else inp._arr.shape[-2:]
+                out_arr = np.zeros((1, 2, h, w), dtype=np.float32)
+                out_arr[0, 0, 6:16, 6:16] = 1.0
+                out_arr[0, 1, 4:18, 4:18] = 1.0
+                return (make_tensor(out_arr),)
+
+        fake_is_mod = types.ModuleType("instanseg")
+        fake_is_mod.InstanSeg = _FakeInstanSeg012
+
+        with monkeypatch.context() as mp:
+            mp.delenv("MPLBACKEND", raising=False)
+            mp.delitem(sys.modules, "matplotlib.pyplot", raising=False)
+            mp.setitem(sys.modules, "torch", torch_mod)
+            mp.setitem(sys.modules, "instanseg", fake_is_mod)
+            backend = InstanSegBackend()
+            img = np.ones((2, 32, 32), dtype=np.uint16) * 50
+            res = backend.segment(img, nuclear_channel=0, membrane_channel=1, device="mps")
+
+        assert observed_env == ["Agg"]
+        assert observed_torch_loaded == [True]
+        assert set(np.unique(res["nuclear"]).tolist()) == {0, 1}
+        assert set(np.unique(res["cytoplasm"]).tolist()) == {0, 1}
+
+    mps_avail_seq = iter([True, False])
+    mps_empty_calls: List[str] = []
+    fake_torch_grad = types.ModuleType("torch")
+    fake_torch_grad.float32 = "float32"
+    fake_torch_grad.float64 = "float64"
+    fake_torch_grad.Tensor = _FakeGradTensor
+    fake_torch_grad.from_numpy = lambda arr: _FakeGradTensor(arr)
+    fake_torch_grad.quantile = lambda inp, q, **_kw: inp
+    fake_torch_grad.backends = SimpleNamespace(
+        mps=SimpleNamespace(is_available=lambda: next(mps_avail_seq, False))
+    )
+    fake_torch_grad.mps = SimpleNamespace(empty_cache=lambda: mps_empty_calls.append("mps"))
+    fake_torch_grad.cuda = SimpleNamespace(is_available=lambda: False)
+    _run_segment_with_tensor(
+        fake_torch_grad, lambda arr: _FakeGradTensor(arr, requires_grad=True)
+    )
+    assert mps_empty_calls == []
+
+    if "torch" in sys.modules and sys.modules["torch"] is not None:
+        real_torch = sys.modules["torch"]
+    else:
+        try:
+            import torch as real_torch  # type: ignore[no-redef]
+        except Exception:
+            real_torch = None
+    if real_torch is not None and hasattr(real_torch, "tensor"):
+        _run_segment_with_tensor(
+            real_torch,
+            lambda arr: real_torch.tensor(arr, dtype=real_torch.float32, requires_grad=True),
+        )
+
+    # c2. setup_segmentation_models uses temp-file JSON without dup2 and executes _SETUP_CHILD_SCRIPT
+    assert "os.dup(" not in seg_mod._SETUP_CHILD_SCRIPT
+    assert "os.dup2(" not in seg_mod._SETUP_CHILD_SCRIPT
+
+    fake_pkg_root = tmp_path / "fake_site"
+    (fake_pkg_root / "torch").mkdir(parents=True)
+    (fake_pkg_root / "instanseg").mkdir(parents=True)
+    (fake_pkg_root / "torch" / "__init__.py").write_text(
+        "\n".join(
+            [
+                "import types",
+                "import numpy as np",
+                "float32 = 'float32'",
+                "float64 = 'float64'",
+                "THREAD_CALLS = []",
+                "INTEROP_CALLS = []",
+                "def set_num_threads(n):",
+                "    THREAD_CALLS.append(n)",
+                "def set_num_interop_threads(n):",
+                "    INTEROP_CALLS.append(n)",
+                "class Tensor:",
+                "    def __init__(self, arr, requires_grad=False):",
+                "        self._arr = np.asarray(arr)",
+                "        self.requires_grad = requires_grad",
+                "    def unsqueeze(self, dim):",
+                "        return Tensor(np.expand_dims(self._arr, axis=dim), self.requires_grad)",
+                "    def detach(self):",
+                "        return Tensor(self._arr, requires_grad=False)",
+                "    def cpu(self):",
+                "        return self",
+                "    def numpy(self):",
+                "        if self.requires_grad:",
+                "            raise RuntimeError('non-detached tensor')",
+                "        return self._arr",
+                "def from_numpy(arr):",
+                "    return Tensor(arr)",
+                "def quantile(inp, q, **_kw):",
+                "    return inp",
+                "backends = types.SimpleNamespace(",
+                "    mps=types.SimpleNamespace(is_available=lambda: False)",
+                ")",
+                "cuda = types.SimpleNamespace(is_available=lambda: False)",
+                "jit = types.SimpleNamespace(load=lambda p, map_location='cpu': p)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (fake_pkg_root / "instanseg" / "__init__.py").write_text(
+        "\n".join(
+            [
+                "import os, sys",
+                "import numpy as np",
+                "import torch",
+                "assert os.environ.get('MPLBACKEND') == 'Agg'",
+                "for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',",
+                "          'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS'):",
+                "    assert os.environ.get(k) == '1', (k, os.environ.get(k))",
+                "assert torch.THREAD_CALLS == [1], torch.THREAD_CALLS",
+                "INIT_COUNT = 0",
+                "class InstanSeg:",
+                "    def __init__(self, model_name, device='cpu', verbosity=0):",
+                "        global INIT_COUNT",
+                "        INIT_COUNT += 1",
+                "        assert INIT_COUNT == 1, f'Expected single InstanSeg load, got {INIT_COUNT}'",
+                "        sys.stdout.write('noisy instanseg init stdout\\n')",
+                "    def eval_medium_image(self, inp, **_kw):",
+                "        h, w = inp._arr.shape[-2:]",
+                "        out = np.zeros((1, 2, h, w), dtype=np.float32)",
+                "        out[0, 0, 10:25, 10:25] = 1.0",
+                "        out[0, 1, 8:28, 8:28] = 1.0",
+                "        return (torch.Tensor(out, requires_grad=True),)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    repo_src = str(Path(__file__).resolve().parents[2] / "src")
+    child_env = seg_mod._build_setup_subprocess_env()
+    child_env["PYTHONPATH"] = os.pathsep.join([str(fake_pkg_root), repo_src])
+    child_env["IRIS_DATA_DIR"] = str(tmp_path / "child_iris_data")
+    child_env["INSTANSEG_BIOIMAGEIO_PATH"] = str(tmp_path / "child_bioimageio")
+    out_json = tmp_path / "real_child_out.json"
+    child_payload = {
+        "backend": "instanseg",
+        "download_weights": True,
+        "verify_inference": True,
+        "device": "cpu",
+        "src_root": repo_src,
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "faulthandler",
+            "-c",
+            seg_mod._SETUP_CHILD_SCRIPT,
+            json.dumps(child_payload),
+            str(out_json),
+        ],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert out_json.is_file()
+    parsed_child = json.loads(out_json.read_text(encoding="utf-8"))
+    assert parsed_child["status"] == "ok"
+    assert parsed_child["downloaded"] is True
+    assert parsed_child["verified"] is True
+    assert parsed_child["detected_nuclei"] == 1
+    assert parsed_child["device"] == "cpu"
+
+    cached_pt = tmp_path / "diag_bio" / "fluorescence_nuclei_and_cells" / "instanseg.pt"
+    cached_pt.parent.mkdir(parents=True, exist_ok=True)
+    cached_pt.write_bytes(b"jit")
+    diag_call_count = {"n": 0}
+
+    def _fake_diagnose(include_cellsam: bool = False):
+        diag_call_count["n"] += 1
+        return {
+            "instanseg": {
+                "name": "InstanSeg",
+                "available": True,
+                "version": "0.1.2",
+                "default_model": "fluorescence_nuclei_and_cells",
+                "weights_cached": diag_call_count["n"] >= 2,
+                "weights_path": str(cached_pt) if diag_call_count["n"] >= 2 else None,
+                "install_hint": "",
+                "notes": [],
+            }
+        }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(seg_mod, "diagnose_segmentation_backends", _fake_diagnose)
+        mp.setattr(
+            seg_mod.subprocess,
+            "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 1, stdout="stdout crash context line", stderr=""
+            ),
+        )
+        fail_res = seg_mod.setup_segmentation_models(
+            models=["instanseg"],
+            download_weights=True,
+            verify_inference=True,
+            device="cpu",
+        )
+    ins_fail = fail_res["instanseg"]
+    assert ins_fail["status"] == "error"
+    assert "stdout crash context line" in ins_fail["error"]
+    assert ins_fail["weights_cached"] is True
+    assert ins_fail["weights_path"] == str(cached_pt)

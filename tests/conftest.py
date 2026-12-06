@@ -23,9 +23,16 @@ if "QT_API" not in os.environ:
         except Exception:
             continue
     os.environ["QT_API"] = _detected_qt
-if sys.platform in ("darwin", "win32"):
-    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
+def _configure_test_omp_numba_env() -> None:
+    """Set single-thread OpenMP and Numba workqueue defaults on macOS and Windows."""
+    if sys.platform in ("darwin", "win32"):
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+        os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+
+
+_configure_test_omp_numba_env()
 if sys.platform == "win32":
     try:
         threading.stack_size(4 * 1024 * 1024)

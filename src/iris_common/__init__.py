@@ -9,8 +9,21 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 import types as _types
+
+
+def _configure_iris_common_env() -> None:
+    """Set single-thread OpenMP and Numba workqueue defaults on macOS and Windows."""
+    if sys.platform in ("darwin", "win32"):
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+        os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+
+
+_configure_iris_common_env()
 
 from .anndata_io import (
     anndata_to_dataframe,

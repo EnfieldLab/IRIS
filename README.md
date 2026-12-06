@@ -89,7 +89,7 @@ IRIS/
 ## Installation (macOS, Linux & Windows)
 
 ### Prerequisites
-- Python >= 3.10 (< 3.13 recommended)
+- Python `3.10` recommended (`>=3.10, <3.13`)
 - Conda (`environment.yml`) or `venv` + `pip`
 - Acceleration: Apple Silicon (`mps`, macOS), NVIDIA GPU (`cuda`, Linux/Windows), or multi-core CPU
 
@@ -103,23 +103,24 @@ conda activate iris
 pip install -e . --no-deps
 ```
 
-`environment.yml` creates a single unified environment containing core IRIS together with **Cellpose**, **InstanSeg**, and **StarDist** out of the box. Install optional HITL/phenotyping extras (`pip install -e ".[hitl]"` or `pip install -e ".[all]"`) or optional non-PyPI **CellSAM** separately as needed.
+`environment.yml` creates a single turnkey Python `3.10` `conda-forge` environment containing the full verified IRIS stack out of the box: **Cellpose**, **InstanSeg**, **StarDist**, **Manual Gating**, **Clustering** (Leiden / PhenoGraph / MiniBatchKMeans), **HITL Ensemble** (`XGBoost`, `LightGBM`, `CatBoost`, `Optuna`, `imbalanced-learn`), and **Spatial Analyzer**, with native OpenMP (`llvm-openmp` on macOS) included. Install optional test/dev tools (`pip install -e ".[dev]"`) or optional non-PyPI **CellSAM** (`pip install git+https://github.com/vanvalenlab/cellSAM.git`) separately as needed.
 
 ### Option B: Virtual Environment + Pip (`macOS` / `Windows`)
 ```bash
 git clone https://github.com/EnfieldLab/IRIS.git
 cd IRIS
-python -m venv .venv
 ```
 
 ```bash
-# macOS / Linux
+# macOS / Linux (Python 3.10 recommended)
+python3.10 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[all]"
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell, Python 3.10 recommended)
+py -3.10 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[all]"
 ```
@@ -131,14 +132,14 @@ pip install -e ".[all]"
 ### Optional Dependency Extras
 | Extra | Command | Included Packages |
 | :--- | :--- | :--- |
-| **Core** | `pip install -e .` | napari, numpy, scipy, pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr, qtpy, dask, openpyxl, pyarrow, shapely, anndata, scanpy, umap-learn, python-igraph, leidenalg |
-| **Segmentation** | `pip install -e ".[segmentation]"` | Unified suite: `cellpose>=3.1`, `instanseg-torch>=0.1.0`, `stardist>=0.9.1`, `csbdeep>=0.8.1`, `keras>=3.0`, `tensorflow>=2.16` (excluded on Windows ARM64), `torch>=2.0`, `torchvision` |
+| **Core** | `pip install -e .` | napari, numpy, scipy, pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr (`<3`), qtpy, dask, openpyxl, pyarrow, shapely, anndata, scanpy, umap-learn, python-igraph, leidenalg |
+| **Segmentation** | `pip install -e ".[segmentation]"` | Unified suite: `cellpose>=3.1`, `instanseg-torch>=0.1.0`, `stardist>=0.9.2`, `csbdeep>=0.8.2`, `keras>=3.0`, `tensorflow>=2.16` (excluded on Windows ARM64), `torch>=2.0`, `torchvision`, `requests`, `tqdm` |
 | **Segmentation (Individual)** | `pip install -e ".[cellpose]"`, `".[instanseg]"`, `".[stardist]"` | Install individual backends separately; optional non-PyPI **CellSAM** remains separate (`pip install git+https://github.com/vanvalenlab/cellSAM.git` + `.[cellsam]`) |
-| **HITL Ensemble** | `pip install -e ".[hitl]"` | xgboost, catboost, lightgbm, optuna |
+| **HITL Ensemble** | `pip install -e ".[hitl]"` | xgboost, catboost, lightgbm, optuna, imbalanced-learn |
 | **Phenotyping** | `pip install -e ".[astir,maps,stellar,cellsighter,nimbus]"` | astir, torch, torchvision, opencv-python-headless, huggingface-hub, requests |
 | **Spatial** | `pip install -e ".[spatial]"` | squidpy, scipy, scikit-learn |
-| **All Features** | `pip install -e ".[all]"` | Full Cellpose/InstanSeg/StarDist segmentation, phenotyping, HITL, and spatial stack (CellSAM kept separate/optional) |
-| **Development** | `pip install -e ".[dev]"` | pytest, pytest-qt, mypy, ruff, coverage |
+| **All Features** | `pip install -e ".[all]"` | Full Cellpose/InstanSeg/StarDist segmentation, phenotyping, HITL (`imbalanced-learn` included), and spatial stack (CellSAM kept separate/optional) |
+| **Development** | `pip install -e ".[dev]"` | pytest, pytest-qt, mypy, ruff, coverage, tomli (Python `<3.11`) |
 
 ### Segmentation Suite Setup & Platform Notes (Cellpose, InstanSeg, StarDist)
 - **Unified Single Environment**: `conda env create -f environment.yml` or `pip install -e ".[segmentation]"` installs **Cellpose**, **InstanSeg**, and **StarDist** together in one environment. **CellSAM** remains optional and separate (`pip install git+https://github.com/vanvalenlab/cellSAM.git`).
