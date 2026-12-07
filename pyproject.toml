@@ -110,6 +110,9 @@ Issues = "https://github.com/EnfieldLab/IRIS/issues"
 iris = "iris_viewer.main:main"
 iris-viewer = "iris_viewer.main:main"
 
+[project.entry-points.pytest11]
+iris_win32_qt_guard = "iris_common._win32_qt_dll_guard"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["iris_common*", "iris_viewer*", "iris_phenotyper*", "iris_analyzer*"]
@@ -128,6 +131,7 @@ dev = [
 
 # Tool config
 [tool.pytest.ini_options]
+qt_api = "pyqt6"
 testpaths = ["tests"]
 markers = [
     "external_phenotyper: External phenotyping methods excluded from CI (ASTIR, MAPS, STELLAR, CellSighter, Nimbus)",

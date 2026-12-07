@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import importlib
+import importlib.metadata
 import io
 import json
 import os
@@ -496,6 +498,11 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject_data["project"]
     assert project["version"] == "1.0.0"
+    assert (
+        project["entry-points"]["pytest11"]["iris_win32_qt_guard"]
+        == "iris_common._win32_qt_dll_guard"
+    )
+    assert pyproject_data["tool"]["pytest"]["ini_options"]["qt_api"] == "pyqt6"
 
     core_reqs = [Requirement(spec) for spec in project["dependencies"]]
     assert any(r.name.lower() == "napari" for r in core_reqs)
@@ -563,7 +570,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert not any(line.strip() == "---" for line in env_text.splitlines())
     env_cfg = yaml.safe_load(env_text)
     assert env_cfg["name"] == "iris"
-    assert env_cfg["channels"] == ["conda-forge"]
+    assert env_cfg["channels"] == ["conda-forge", "nodefaults"]
     conda_deps = env_cfg["dependencies"]
     str_deps = [d for d in conda_deps if isinstance(d, str)]
     for expected_dep in (
@@ -619,6 +626,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     test_env = test_job["env"]
     assert test_env.get("QT_QPA_PLATFORM") != "offscreen"
     assert test_env.get("QT_API") == "pyqt6"
+    assert test_env.get("PYTEST_QT_API") == "pyqt6"
     assert test_env.get("MPLBACKEND") == "Agg"
     assert test_env.get("KMP_DUPLICATE_LIB_OK") == "TRUE"
     assert test_env.get("NUMBA_THREADING_LAYER") == "workqueue"
@@ -651,6 +659,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
 
     assert "--verify-inference" in test_runs
     assert "SizeOfStackReserve" in test_runs
+    assert "PyQt6.QtCore" in test_runs
     assert "test_segmentation_backends_and_pipeline.py" not in test_runs
     pytest_line_re = re.compile(r"^\s*(?:python(?:3)?\s+-m\s+)?pytest(?:\s|$)")
     pytest_lines = [
@@ -989,6 +998,88 @@ def test_windows_py310_environment_and_iris_functional_readiness(
     assert Path(seg_env_custom["KERAS_HOME"]) == custom_win_dir / "keras"
 
     _verify_numba_and_hitl_omp_guards(monkeypatch, repo_root, "win32")
+
+    from iris_common._win32_qt_dll_guard import (
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+        preload_windows_system32_icu,
+        sync_pytest_qt_api_env,
+    )
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    unmocked_icu = preload_windows_system32_icu()
+    assert isinstance(unmocked_icu, list)
+
+    win_dll_calls: List[Tuple[str, bool]] = []
+    load_lib_calls: List[Tuple[str, Any, int]] = []
+
+    class _FakeLoadLibraryExW:
+        def __init__(self) -> None:
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, dll_name: str, file_handle: Any, flags: int) -> int:
+            load_lib_calls.append((dll_name, file_handle, flags))
+            return 0x1000 + len(load_lib_calls)
+
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.LoadLibraryExW = _FakeLoadLibraryExW()
+
+    fake_kernel32 = _FakeKernel32()
+
+    def _fake_win_dll_factory(name: str, use_last_error: bool = False) -> _FakeKernel32:
+        win_dll_calls.append((name, use_last_error))
+        return fake_kernel32
+
+    preloaded_icu = preload_windows_system32_icu(win_dll_factory=_fake_win_dll_factory)
+    assert win_dll_calls == [("kernel32", True)]
+    assert fake_kernel32.LoadLibraryExW.argtypes == [
+        ctypes.c_wchar_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    assert fake_kernel32.LoadLibraryExW.restype == ctypes.c_void_p
+    assert LOAD_LIBRARY_SEARCH_SYSTEM32 == 0x00000800
+    assert load_lib_calls == [
+        ("icu.dll", None, 0x00000800),
+        ("icuuc.dll", None, 0x00000800),
+        ("icuin.dll", None, 0x00000800),
+    ]
+    assert preloaded_icu == ["icu.dll", "icuuc.dll", "icuin.dll"]
+
+    for qt_api_val in ("pyqt5", "pyqt6"):
+        monkeypatch.delenv("PYTEST_QT_API", raising=False)
+        monkeypatch.setenv("QT_API", qt_api_val)
+        assert sync_pytest_qt_api_env() == qt_api_val
+        assert os.environ.get("PYTEST_QT_API") == qt_api_val
+
+    pytest11_eps = {
+        ep.name: ep.value for ep in importlib.metadata.entry_points(group="pytest11")
+    }
+    assert pytest11_eps.get("iris_win32_qt_guard") == "iris_common._win32_qt_dll_guard"
+
+    if "PyQt5" in sys.modules:
+        pyqt6_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import iris_common, PyQt6.QtCore, PyQt6.QtWidgets; "
+                    "assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.'); "
+                    "assert hasattr(PyQt6.QtWidgets, 'QApplication')"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert pyqt6_probe.returncode == 0
+    else:
+        import PyQt6.QtCore
+        import PyQt6.QtWidgets
+
+        assert PyQt6.QtCore.QT_VERSION_STR.startswith("6.")
+        assert hasattr(PyQt6.QtWidgets, "QApplication")
 
     pe_path, stack_offset = _make_synthetic_pe32plus_exe(
         tmp_path / "python_sim.exe", initial_stack_reserve=2 * 1024 * 1024

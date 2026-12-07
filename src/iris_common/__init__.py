@@ -13,14 +13,20 @@ import os
 import sys
 import types as _types
 
+from ._win32_qt_dll_guard import (
+    preload_windows_system32_icu,
+    sync_pytest_qt_api_env,
+)
+
 
 def _configure_iris_common_env() -> None:
-    """Set single-thread OpenMP and Numba workqueue defaults on macOS and Windows."""
+    """Set single-thread OpenMP, Numba workqueue, and Win32 System32 ICU defaults."""
     if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
         os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
         os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+    preload_windows_system32_icu()
 
 
 _configure_iris_common_env()
@@ -91,6 +97,8 @@ __version__ = "1.0.0"
 __all__ = [
     "__version__",
     "install_umap_parametric_isolation_stub",
+    "preload_windows_system32_icu",
+    "sync_pytest_qt_api_env",
     "ALLOWED_MODULES",
     "VALID_VERBOSITY_LEVELS",
     "resolve_iris_module",

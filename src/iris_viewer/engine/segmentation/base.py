@@ -28,6 +28,13 @@ def _apply_headless_segmentation_env_defaults() -> None:
         os.environ.setdefault("MPLBACKEND", "Agg")
     os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    if sys.platform == "win32":
+        try:
+            from iris_common._win32_qt_dll_guard import preload_windows_system32_icu
+        except ImportError:
+            pass
+        else:
+            preload_windows_system32_icu()
 
 
 _apply_headless_segmentation_env_defaults()

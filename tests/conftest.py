@@ -23,13 +23,27 @@ if "QT_API" not in os.environ:
         except Exception:
             continue
     os.environ["QT_API"] = _detected_qt
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_ROOT = _REPO_ROOT / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+
 def _configure_test_omp_numba_env() -> None:
-    """Set single-thread OpenMP and Numba workqueue defaults on macOS and Windows."""
+    """Set OpenMP/Numba defaults, preload Win32 System32 ICU, and sync PYTEST_QT_API."""
     if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
         os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
         os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+    from iris_common._win32_qt_dll_guard import (
+        preload_windows_system32_icu,
+        sync_pytest_qt_api_env,
+    )
+
+    preload_windows_system32_icu()
+    sync_pytest_qt_api_env()
 
 
 _configure_test_omp_numba_env()
@@ -40,11 +54,6 @@ if sys.platform == "win32":
         pass
 
 import pytest
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_SRC_ROOT = _REPO_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from iris_common import install_umap_parametric_isolation_stub
 

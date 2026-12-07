@@ -38,6 +38,7 @@ jobs:
         shell: bash -el {0}
     env:
       QT_API: pyqt6
+      PYTEST_QT_API: pyqt6
       MPLBACKEND: Agg
       KMP_DUPLICATE_LIB_OK: "TRUE"
       OMP_NUM_THREADS: "1"
@@ -137,6 +138,7 @@ jobs:
       - name: Verify CLI and segmentation models
         run: |
           iris --version
+          python -c "import iris_common, PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets; assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.')"
           iris setup-segmentation --download-weights --verify-inference --strict --device cpu
           iris info
       - name: Run pytest suite

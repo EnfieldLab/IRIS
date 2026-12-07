@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
 
+from iris_common import preload_windows_system32_icu
 from iris_common.logging import (
     VALID_VERBOSITY_LEVELS,
     get_log_file,
@@ -85,6 +86,8 @@ def _configure_runtime_env() -> None:
 
     os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+    preload_windows_system32_icu()
 
     if "QT_API" not in os.environ:
         detected_qt = "pyqt5"
