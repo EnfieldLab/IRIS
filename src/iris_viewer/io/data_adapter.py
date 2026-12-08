@@ -184,7 +184,7 @@ _NULL_STRINGS = {"", "nan", "none", "<na>"}
 
 def _clean_sample_series(series: pd.Series) -> pd.Series:
     """Clean sample identifiers by stripping image suffixes without creating 'nan' strings."""
-    cleaned = series.where(series.notna(), "").astype(str).str.strip()
+    cleaned = series.astype(object).where(series.notna(), "").astype(str).str.strip()
     cleaned = cleaned.where(~cleaned.str.lower().isin(_NULL_STRINGS), "")
     return cleaned.str.replace(
         r"(?:_image)?(?:\.ome)?\.tiff?$|_image$",
@@ -488,7 +488,7 @@ class IrisDataAdapter:
             else (self._raw[self.celltype_col_original] if self.celltype_col_original else None)
         )
         if ct_src is not None:
-            ct_clean = ct_src.where(ct_src.notna(), "").astype(str).str.strip()
+            ct_clean = ct_src.astype(object).where(ct_src.notna(), "").astype(str).str.strip()
             is_missing = ct_clean.str.lower().isin(_NULL_STRINGS)
             out["cell_type"] = ct_clean.where(~is_missing, "Unassigned")
 
@@ -649,12 +649,65 @@ class IrisPhenotypeMapper:
         mask: np.ndarray,
         df: pd.DataFrame,
         target_col: str = "cell_type",
+        max_id_bound: Optional[int] = None,
     ) -> None:
         if mask.ndim > 2:
             mask = mask[0] if mask.shape[0] < mask.shape[-1] else mask[..., 0]
         self.mask = mask
         self.df = df.copy()
         self.target_col = target_col if target_col in df.columns else self._fallback_col(df)
+        self._max_id_bound: Optional[int] = (
+            int(max_id_bound) if max_id_bound is not None else None
+        )
+
+    def _get_max_id_bound(self) -> int:
+        """Return and cache the maximum integer label ID present in the mask."""
+        if self._max_id_bound is not None:
+            return self._max_id_bound
+        if self.mask.size == 0:
+            self._max_id_bound = 0
+            return 0
+        raw_max = self.mask.max()
+        if hasattr(raw_max, "compute"):
+            raw_max = raw_max.compute()
+        self._max_id_bound = int(raw_max)
+        return self._max_id_bound
+
+    def _sample_mask_coords(self, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+        """Sample mask values at vectorized integer pixel coordinates."""
+        if ys.size == 0:
+            return np.empty(0, dtype=np.int64)
+        if hasattr(self.mask, "vindex"):
+            return np.asarray(self.mask.vindex[ys, xs].compute(), dtype=np.int64)
+        return np.asarray(self.mask[ys, xs], dtype=np.int64)
+
+    def _lookup_3x3_neighbors(self, ys: np.ndarray, xs: np.ndarray, h: int, w: int) -> np.ndarray:
+        """Sample the 8 immediate neighbors only at miss coordinates (O(N_zero))."""
+        if ys.size == 0 or h <= 0 or w <= 0:
+            return np.zeros(ys.size, dtype=np.int64)
+        offsets = (
+            (-1, -1), (-1, 0), (-1, 1),
+            (0, -1), (0, 1),
+            (1, -1), (1, 0), (1, 1),
+        )
+        fallback = np.zeros(ys.size, dtype=np.int64)
+        if hasattr(self.mask, "vindex"):
+            import dask
+
+            tasks = [
+                self.mask.vindex[np.clip(ys + dy, 0, h - 1), np.clip(xs + dx, 0, w - 1)]
+                for dy, dx in offsets
+            ]
+            for nbr in dask.compute(*tasks):
+                np.maximum(fallback, np.asarray(nbr, dtype=np.int64), out=fallback)
+            return fallback
+
+        for dy, dx in offsets:
+            ny = np.clip(ys + dy, 0, h - 1)
+            nx = np.clip(xs + dx, 0, w - 1)
+            nbr = np.asarray(self.mask[ny, nx], dtype=np.int64)
+            np.maximum(fallback, nbr, out=fallback)
+        return fallback
 
     def _fallback_col(self, df: pd.DataFrame) -> str:
         for c in ("cell_type", "Verified_CellType", "CellType", "GROUP", "Phenotype", "Label"):
@@ -669,7 +722,7 @@ class IrisPhenotypeMapper:
         return df.columns[0] if len(df.columns) > 0 else "cell_type"
 
     def resolve_ids(self) -> pd.DataFrame:
-        """Resolve ``ObjectNumber`` by trusting valid mask IDs or 3x3 spatial lookup."""
+        """Resolve ``ObjectNumber`` in O(N_cells) via bound validation and 3x3 miss lookup."""
         df = self.df.copy()
         h, w = self.mask.shape[-2], self.mask.shape[-1]
 
@@ -685,16 +738,10 @@ class IrisPhenotypeMapper:
 
         pos_mask = existing_ids > 0
         has_valid_obj = bool(pos_mask.any())
-        trust_existing = False
-        if has_valid_obj and self.mask.size > 0:
-            pos_vals = existing_ids.to_numpy()[pos_mask.to_numpy()]
-            mask_unique = np.unique(self.mask)
-            mask_unique = mask_unique[mask_unique > 0]
-            if mask_unique.size > 0:
-                match_frac = float(np.isin(pos_vals, mask_unique).mean())
-                trust_existing = match_frac >= 0.5
+        existing_arr = existing_ids.to_numpy()
+        lookup_ids: Optional[np.ndarray] = None
 
-        if {"Pos_X", "Pos_Y"}.issubset(df.columns):
+        if {"Pos_X", "Pos_Y"}.issubset(df.columns) and h > 0 and w > 0:
             x_num = pd.to_numeric(df["Pos_X"], errors="coerce")
             y_num = pd.to_numeric(df["Pos_Y"], errors="coerce")
             valid = x_num.notna() & y_num.notna()
@@ -706,23 +753,37 @@ class IrisPhenotypeMapper:
             lookup_ids = np.zeros(len(df), dtype=np.int64)
 
             if in_bounds.any():
-                v_idx = np.where(in_bounds)[0]
+                v_idx = np.flatnonzero(in_bounds)
                 v_xs = xs[v_idx]
                 v_ys = ys[v_idx]
 
-                direct_vals = self.mask[v_ys, v_xs].astype(np.int64)
+                direct_vals = self._sample_mask_coords(v_ys, v_xs)
                 lookup_ids[v_idx] = direct_vals
 
-                # Centroid may be slightly outside the boundary of the mask; search a 3x3 local window
-                zero_mask = direct_vals == 0
-                if zero_mask.any():
-                    from scipy.ndimage import maximum_filter
+                zero_idx = np.flatnonzero(direct_vals == 0)
+                if zero_idx.size > 0:
+                    fallback_vals = self._lookup_3x3_neighbors(
+                        v_ys[zero_idx], v_xs[zero_idx], h, w
+                    )
+                    lookup_ids[v_idx[zero_idx]] = fallback_vals
 
-                    dilated = maximum_filter(self.mask, size=3)
-                    fallback_vals = dilated[v_ys[zero_mask], v_xs[zero_mask]].astype(np.int64)
-                    lookup_ids[v_idx[zero_mask]] = fallback_vals
+        trust_existing = False
+        if has_valid_obj and self.mask.size > 0:
+            pos_vals = existing_arr[pos_mask.to_numpy()]
+            max_id_bound = self._get_max_id_bound()
+            if max_id_bound > 0:
+                bound_ok = (pos_vals > 0) & (pos_vals <= max_id_bound)
+                trust_existing = float(bound_ok.mean()) >= 0.5
+                if trust_existing and lookup_ids is not None:
+                    paired = (existing_arr > 0) & (lookup_ids > 0)
+                    if paired.any():
+                        spatial_agree = float(
+                            (existing_arr[paired] == lookup_ids[paired]).mean()
+                        )
+                        if spatial_agree < 0.5:
+                            trust_existing = False
 
-            existing_arr = existing_ids.to_numpy()
+        if lookup_ids is not None:
             if has_valid_obj and trust_existing:
                 df["ObjectNumber"] = np.where(existing_arr > 0, existing_arr, lookup_ids)
             elif has_valid_obj:
@@ -759,7 +820,7 @@ class IrisPhenotypeMapper:
         result: Dict[str, Tuple[np.ndarray, str]] = {}
         h, w = self.mask.shape[-2], self.mask.shape[-1]
 
-        max_id = int(self.mask.max()) if self.mask.size > 0 else 0
+        max_id = self._get_max_id_bound()
         # Fast path: Vectorized categorical LUT indexing (single pass over the image array)
         if 0 < max_id < 2_000_000 and len(valid_df) > 0:
             lut = np.zeros(max_id + 1, dtype=np.uint16)

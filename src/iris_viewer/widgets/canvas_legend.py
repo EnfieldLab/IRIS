@@ -4,7 +4,7 @@ from __future__ import annotations
 import matplotlib.colors as mcolors
 import napari
 import numpy as np
-from qtpy.QtCore import QEvent, Qt
+from qtpy.QtCore import QEvent, Qt, QTimer
 from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from iris_viewer.widgets.styles import COLOR_MUTED
@@ -281,12 +281,21 @@ class CanvasLegendOverlay(QWidget):
             self.parent().installEventFilter(self)
 
         # Connect to viewer events
-        self.viewer.layers.events.inserted.connect(self._on_layers_changed)
-        self.viewer.layers.events.removed.connect(self._on_layers_changed)
-        self.viewer.layers.events.reordered.connect(self._on_layers_changed)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self._update_legend)
+        self._layer_connections = {}
+
+        self.viewer.layers.events.inserted.connect(self._on_layer_inserted)
+        self.viewer.layers.events.removed.connect(self._on_layer_removed)
+        self.viewer.layers.events.reordered.connect(self._schedule_refresh)
+
+        for existing_layer in list(self.viewer.layers):
+            self._bind_layer_events(existing_layer)
 
         self.hide() # Hidden by default
-        self._on_layers_changed(None)
+        self._update_legend()
 
     def eventFilter(self, obj, event):
         if obj == self.parent() and event.type() in (QEvent.Resize, QEvent.Move):
@@ -321,6 +330,8 @@ class CanvasLegendOverlay(QWidget):
 
     def set_font_size(self, size: int):
         self._font_size = size
+        if self._refresh_timer.isActive():
+            self._refresh_timer.stop()
         self._update_legend()
 
     def set_opacity(self, opacity: float):
@@ -331,33 +342,93 @@ class CanvasLegendOverlay(QWidget):
         self.setVisible(visible)
         if visible:
             self.raise_()
+            if self._refresh_timer.isActive():
+                self._refresh_timer.stop()
+            self._update_legend()
+        elif self._refresh_timer.isActive():
+            self._refresh_timer.stop()
+
+    def _schedule_refresh(self, *args):
+        """Schedule a coalesced single-shot redraw on the next Qt event-loop tick."""
+        if self.isHidden():
+            return
+        if not self._refresh_timer.isActive():
+            self._refresh_timer.start(0)
+
+    def flush_pending_refresh(self):
+        """Execute any queued single-shot legend redraw immediately."""
+        if self._refresh_timer.isActive():
+            self._refresh_timer.stop()
             self._update_legend()
 
-    def _on_layers_changed(self, event):
-        # We need to bind to visibility/colormap/data/color changes for new layers
-        for layer in self.viewer.layers:
-            if not hasattr(layer, "_legend_bound"):
-                layer.events.visible.connect(self._update_legend)
-                events = getattr(layer, "events", None)
-                if events is not None:
-                    for ev_name in (
-                        "colormap",
-                        "color",
-                        "name",
-                        "data",
-                        "face_color",
-                        "edge_color",
-                        "current_face_color",
-                        "current_edge_color",
-                    ):
-                        ev = getattr(events, ev_name, None)
-                        if ev is not None and hasattr(ev, "connect"):
-                            ev.connect(self._update_legend)
-                layer._legend_bound = True
-        self._update_legend()
+    def _bind_layer_events(self, layer):
+        """Bind legend update listeners once per layer in O(1)."""
+        if layer is None or hasattr(layer, "_legend_bound"):
+            return
+        events = getattr(layer, "events", None)
+        if events is None:
+            return
+        bound_pairs = []
+        for ev_name in (
+            "visible",
+            "colormap",
+            "color",
+            "name",
+            "data",
+            "face_color",
+            "edge_color",
+            "current_face_color",
+            "current_edge_color",
+        ):
+            ev = getattr(events, ev_name, None)
+            if ev is not None and hasattr(ev, "connect"):
+                try:
+                    ev.connect(self._schedule_refresh)
+                    bound_pairs.append((ev, self._schedule_refresh))
+                except Exception:
+                    pass
+        self._layer_connections[id(layer)] = bound_pairs
+        layer._legend_bound = True
+
+    def _unbind_layer_events(self, layer):
+        """Disconnect legend listeners when *layer* is removed."""
+        if layer is None:
+            return
+        pairs = self._layer_connections.pop(id(layer), ())
+        for ev, cb in pairs:
+            try:
+                ev.disconnect(cb)
+            except Exception:
+                pass
+
+    def _on_layer_inserted(self, event=None):
+        """Handle Napari layer insertion in O(1) without rescanning existing layers."""
+        layer = getattr(event, "value", None)
+        if layer is not None:
+            self._bind_layer_events(layer)
+        self._schedule_refresh()
+
+    def _on_layer_removed(self, event=None):
+        """Handle Napari layer removal and schedule a coalesced redraw."""
+        layer = getattr(event, "value", None)
+        if layer is not None:
+            self._unbind_layer_events(layer)
+        self._schedule_refresh()
+
+    def _on_layers_changed(self, event=None):
+        """Compatibility shim for callers invoking _on_layers_changed directly."""
+        layer = getattr(event, "value", None)
+        if layer is not None:
+            self._bind_layer_events(layer)
+        else:
+            for lyr in list(self.viewer.layers):
+                self._bind_layer_events(lyr)
+        self._schedule_refresh()
 
     def refresh(self):
         """Force immediate redraw of on-canvas legend entries."""
+        if self._refresh_timer.isActive():
+            self._refresh_timer.stop()
         self._update_legend()
 
     def _update_legend(self, *args):
@@ -423,7 +494,17 @@ class CanvasLegendOverlay(QWidget):
 
         has_visible_phenotypes = any(
             bool(getattr(lyr, "visible", False))
-            and (layer_info_cache.get(id(lyr), {}).get("layer_type") == "phenotype")
+            and (
+                (
+                    isinstance(getattr(lyr, "metadata", None), dict)
+                    and lyr.metadata.get("layer_kind") == "phenotype_labels"
+                    and any(
+                        bool((lyr.metadata.get("phenotype_visible") or {}).get(ct, True))
+                        for ct in (lyr.metadata.get("type_to_rgba") or {})
+                    )
+                )
+                or (layer_info_cache.get(id(lyr), {}).get("layer_type") == "phenotype")
+            )
             for lyr in self.viewer.layers
         )
         processed_groups = set()
@@ -469,6 +550,28 @@ class CanvasLegendOverlay(QWidget):
             if isinstance(niche_colors, dict) or is_discrete_cn_overlay:
                 for cn_name, cn_hex in (niche_colors or {}).items():
                     _append_legend_row(str(cn_name), str(cn_hex))
+                continue
+
+            if isinstance(meta, dict) and meta.get("layer_kind") == "phenotype_labels":
+                t_rgba = meta.get("type_to_rgba") or {}
+                vis_map = meta.get("phenotype_visible") or {}
+                for ct_name, raw_rgba in t_rgba.items():
+                    if not vis_map.get(ct_name, True):
+                        continue
+                    if isinstance(raw_rgba, str):
+                        ct_hex = (
+                            raw_rgba
+                            if raw_rgba.startswith("#")
+                            else mcolors.to_hex(raw_rgba, keep_alpha=False)
+                        )
+                    else:
+                        try:
+                            ct_hex = mcolors.to_hex(
+                                tuple(float(v) for v in raw_rgba[:3]), keep_alpha=False
+                            )
+                        except Exception:
+                            ct_hex = "#FFFFFF"
+                    _append_legend_row(str(ct_name), ct_hex)
                 continue
 
             if info["is_consolidatable"]:
