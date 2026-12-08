@@ -25,7 +25,12 @@ from matplotlib.figure import Figure
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from iris_analyzer.density import DensityResult, ROISpec, compute_cell_density
+from iris_analyzer.density import (
+    DensityResult,
+    ROISpec,
+    aggregate_sample_densities_by_type,
+    compute_cell_density,
+)
 from iris_analyzer.graph import (
     _assign_obs_column_safe,
     _coerce_analyzer_df,
@@ -51,9 +56,11 @@ from iris_analyzer.neighborhoods import (
 )
 from iris_analyzer.proportion import (
     ProportionResult,
+    aggregate_sample_proportion_rows,
     compute_cell_proportions,
     compute_local_shannon_diversity,
 )
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe, find_sample_column
 
 EXPORT_MODES: Tuple[str, ...] = ("results_only", "figures_only", "both")
@@ -141,17 +148,23 @@ class SpatialBatchExportConfig:
     p_adjust: str = "fdr_bh"
 
     density_unit: str = "mm2"
+    alpha_ratio: float = 0.3
+    area_mode: str = "auto_concave_hull"
     rois: Optional[Sequence[ROISpec]] = None
     image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
 
     proportion_mode: str = "total"
     parent_subset: Optional[Sequence[str]] = None
+    pseudocount: float = 1e-4
+    include_unassigned: bool = False
     local_shannon_k: int = 15
 
     interaction_method: str = "cozi"
     graph_mode: str = "delaunay"
     graph_hop: int = 1
+    graph_exact_ring: bool = True
     graph_k: int = 10
+    k_neighbors: Optional[int] = None
     radius_um: float = 50.0
     max_edge_um: Optional[float] = None
     n_permutations: int = 200
@@ -184,6 +197,10 @@ class SpatialBatchExportConfig:
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
+        if self.k_neighbors is not None:
+            self.graph_k = int(self.k_neighbors)
+        else:
+            self.k_neighbors = int(self.graph_k)
         mode_norm = str(self.export_mode).strip().lower()
         if mode_norm not in EXPORT_MODES:
             raise ValueError(
@@ -543,9 +560,19 @@ def _render_density_figures(
         config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
     )
     rep = res.replicates_df
+    unit_key = str((res.metadata or {}).get("unit", "") or "").strip() or None
+    agg_rep = (
+        aggregate_sample_densities_by_type(rep, unit_key=unit_key)
+        if not rep.empty and "Area_um2" in rep.columns and "Count" in rep.columns
+        else rep
+    )
     fig1 = Figure()
     ax1 = fig1.add_subplot(111)
-    sub_all = rep[rep["cell_type"] == "All Cells"].copy() if not rep.empty else pd.DataFrame()
+    sub_all = (
+        agg_rep[agg_rep["cell_type"] == "All Cells"].copy()
+        if not agg_rep.empty and "cell_type" in agg_rep.columns
+        else pd.DataFrame()
+    )
     if not sub_all.empty:
         sub_all["Density"] = pd.to_numeric(sub_all["Density"], errors="coerce")
         sub_all = sub_all[np.isfinite(sub_all["Density"].to_numpy(dtype=float))]
@@ -574,8 +601,8 @@ def _render_density_figures(
     _save_headless_figure(fig1, fig_dir / "density_overview", config, written_paths)
 
     ctypes = list(res.cell_types)
-    if not rep.empty and ctypes:
-        sub = rep[rep["cell_type"].isin(ctypes)].copy()
+    if not agg_rep.empty and ctypes and "cell_type" in agg_rep.columns:
+        sub = agg_rep[agg_rep["cell_type"].isin(ctypes)].copy()
         sub["Density"] = pd.to_numeric(sub["Density"], errors="coerce")
         samples = list(dict.fromkeys(sub[COL_SAMPLE].astype(str).tolist()))
         pivot = (
@@ -623,7 +650,15 @@ def _render_proportion_figures(
         ax1.set_xticks([])
         ax1.set_yticks([])
     else:
-        work = rep.copy()
+        work = (
+            aggregate_sample_proportion_rows(
+                rep,
+                pseudocount=float(config.pseudocount),
+                cell_types=ctypes,
+            )
+            if "count" in rep.columns and "denominator_count" in rep.columns
+            else rep.copy()
+        )
         work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce").fillna(0.0)
         samples = list(dict.fromkeys(work[COL_SAMPLE].astype(str).tolist()))
         pivot = (
@@ -990,6 +1025,18 @@ def run_spatial_batch_export(
         else (find_sample_column(enriched_df) or COL_SAMPLE)
     )
     n_samples = int(enriched_df[s_col_resolved].nunique()) if not enriched_df.empty and s_col_resolved in enriched_df.columns else 0
+    eff_group_map = (
+        config.group_map
+        if config.group_map is not None
+        else infer_sample_group_map(
+            enriched_df,
+            sample_col=s_col_resolved,
+            cell_type_col=config.cell_type_col,
+        )
+    )
+    eff_k_neighbors = (
+        int(config.k_neighbors) if config.k_neighbors is not None else int(config.graph_k)
+    )
 
     selected = config.selected_modules
     total_steps = max(1, len(selected) + 1)
@@ -1005,10 +1052,12 @@ def run_spatial_batch_export(
             scale_factor=eff_scale,
             rois=config.rois,
             image_shapes=config.image_shapes,
-            group_map=config.group_map,
+            group_map=eff_group_map,
             unit=eff_density_unit,
             stat_test=config.stat_test,
             p_adjust=config.p_adjust,
+            alpha_ratio=float(config.alpha_ratio),
+            area_mode=str(config.area_mode),
         )
         result.density_result = dens_res
         dens_res.write_to_anndata(adata_out)
@@ -1040,15 +1089,18 @@ def run_spatial_batch_export(
             parent_subset=config.parent_subset,
             rois=config.rois,
             scale_factor=eff_scale,
-            group_map=config.group_map,
+            group_map=eff_group_map,
             stat_test=config.stat_test,
             p_adjust=config.p_adjust,
+            pseudocount=float(config.pseudocount),
+            include_unassigned=bool(config.include_unassigned),
         )
         local_shannon = compute_local_shannon_diversity(
             enriched_df,
             cell_type_col=config.cell_type_col,
             sample_col=config.sample_col,
             k_neighbors=config.local_shannon_k,
+            include_unassigned=bool(config.include_unassigned),
         )
         prop_res.metadata["local_shannon"] = local_shannon.to_numpy(dtype=np.float64)
         enriched_df["Local_Shannon_Diversity"] = local_shannon.to_numpy(dtype=np.float64)
@@ -1082,7 +1134,8 @@ def run_spatial_batch_export(
             sample_col=config.sample_col,
             mode=config.graph_mode,
             hop=config.graph_hop,
-            k=config.graph_k,
+            exact_ring=bool(config.graph_exact_ring),
+            k=eff_k_neighbors,
             radius_um=config.radius_um,
             max_edge_um=config.max_edge_um,
             microns_per_pixel=eff_scale,
@@ -1090,7 +1143,7 @@ def run_spatial_batch_export(
             p_adjust=config.p_adjust,
             fdr_threshold=config.fdr_threshold,
             z_threshold=config.z_threshold,
-            group_map=config.group_map,
+            group_map=eff_group_map,
             stat_test=config.stat_test,
             random_state=config.random_state,
             method=config.interaction_method,
@@ -1186,6 +1239,16 @@ def run_spatial_batch_export(
                 random_state=config.random_state,
                 max_edge_um=config.max_edge_um,
             )
+            if eff_group_map is not None and isinstance(getattr(nb_res, "metadata", None), dict):
+                lda_rep = nb_res.metadata.get("replicates_df")
+                if isinstance(lda_rep, pd.DataFrame) and not lda_rep.empty:
+                    nb_res.metadata["cohort_stats_df"] = compute_cn_cohort_stats(
+                        lda_rep,
+                        eff_group_map,
+                        cn_names=nb_res.metadata.get("cn_names"),
+                        stat_test=config.stat_test,
+                        p_adjust=config.p_adjust,
+                    )
         elif cn_key in ("cozi", "cozi_neighborhood", "cozi_cn"):
             nb_res = run_cozi_neighborhood_cn(
                 enriched_df,
@@ -1200,7 +1263,7 @@ def run_spatial_batch_export(
                 n_permutations=config.n_permutations,
                 coordination_method=config.cn_coordination_method,
                 microns_per_pixel=eff_scale,
-                group_map=config.group_map,
+                group_map=eff_group_map,
                 stat_test=config.stat_test,
                 p_adjust=config.p_adjust,
                 max_edge_um=config.max_edge_um,
@@ -1222,6 +1285,9 @@ def run_spatial_batch_export(
                 random_state=config.random_state,
                 max_edge_um=config.max_edge_um,
                 coordination_method=config.cn_coordination_method,
+                group_map=eff_group_map,
+                stat_test=config.stat_test,
+                p_adjust=config.p_adjust,
             )
 
         result.neighborhood_result = nb_res

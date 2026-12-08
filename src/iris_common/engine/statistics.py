@@ -712,6 +712,113 @@ def run_group_comparison(
     )
 
 
+_GROUP_COLUMN_CANDIDATES: Tuple[str, ...] = (
+    "Group",
+    "group",
+    "Condition",
+    "condition",
+    "Cohort",
+    "cohort",
+    "Treatment",
+    "treatment",
+    "Arm",
+    "arm",
+    "Clinical_Group",
+    "clinical_group",
+    "Patient_Group",
+    "patient_group",
+    "Response",
+    "response",
+    "Subtype",
+    "subtype",
+    "Group_ID",
+    "group_id",
+)
+
+_MISSING_GROUP_STRINGS = {"", "nan", "none", "<na>", "nat"}
+
+
+def infer_sample_group_map(
+    df: Optional[Any],
+    sample_col: Optional[str] = None,
+    group_col: Optional[str] = None,
+    cell_type_col: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Infer a sample-to-group mapping when a consistent sample-level group column exists.
+
+    Scans *group_col* (or standard cohort group column aliases such as ``Group``,
+    ``condition``, ``cohort``, ``treatment``, ``arm``) and returns a mapping when
+    every valid sample maps consistently to one non-empty label and at least two
+    distinct groups are represented. Returns ``None`` otherwise.
+    """
+    if df is None:
+        return None
+    work = df if isinstance(df, pd.DataFrame) else getattr(df, "obs", None)
+    if work is None or not isinstance(work, pd.DataFrame) or work.empty:
+        return None
+
+    s_col = sample_col if (sample_col is not None and sample_col in work.columns) else None
+    if s_col is None:
+        s_col = find_sample_column(work)
+    if s_col is None or s_col not in work.columns:
+        return None
+
+    cols = list(work.columns)
+    candidates: List[str] = []
+    if group_col is not None:
+        if group_col in work.columns:
+            candidates.append(group_col)
+        else:
+            lower_col = {str(c).strip().lower(): str(c) for c in cols}
+            matched = lower_col.get(str(group_col).strip().lower())
+            if matched is not None:
+                candidates.append(matched)
+    else:
+        for cand in _GROUP_COLUMN_CANDIDATES:
+            if cand in cols and cand not in candidates:
+                candidates.append(cand)
+        lower_col = {str(c).strip().lower(): str(c) for c in cols}
+        for cand in _GROUP_COLUMN_CANDIDATES:
+            matched = lower_col.get(cand.lower())
+            if matched is not None and matched not in candidates:
+                candidates.append(matched)
+
+    if not candidates:
+        return None
+
+    s_raw = work[s_col]
+    s_clean = s_raw.where(s_raw.notna(), "").astype(str).str.strip()
+    s_valid = ~s_clean.str.lower().isin(_MISSING_GROUP_STRINGS)
+
+    for cand in candidates:
+        if cand == s_col:
+            continue
+        if cell_type_col is not None and cand == cell_type_col:
+            continue
+
+        g_raw = work[cand]
+        g_clean = g_raw.where(g_raw.notna(), "").astype(str).str.strip()
+        g_valid = ~g_clean.str.lower().isin(_MISSING_GROUP_STRINGS)
+        both_valid = s_valid & g_valid
+        if not bool(both_valid.any()):
+            continue
+
+        pair_df = pd.DataFrame({"sample": s_clean[both_valid], "group": g_clean[both_valid]})
+        per_sample_n = pair_df.groupby("sample", observed=True, sort=False)["group"].nunique()
+        if per_sample_n.empty or int(per_sample_n.max()) > 1:
+            continue
+
+        mapping: Dict[str, str] = {}
+        for s_val, grp_val in zip(pair_df["sample"].tolist(), pair_df["group"].tolist()):
+            if s_val not in mapping:
+                mapping[s_val] = grp_val
+
+        if len(set(mapping.values())) >= 2:
+            return mapping
+
+    return None
+
+
 __all__ = [
     "StatTestResult",
     "ComparisonResultList",
@@ -719,6 +826,7 @@ __all__ = [
     "VALID_CORRECTIONS",
     "adjust_p_values",
     "format_significance",
+    "infer_sample_group_map",
     "results_to_dataframe",
     "run_group_comparison",
 ]

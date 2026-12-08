@@ -84,6 +84,7 @@ from iris_analyzer.widgets.density_widget import (
     resolve_spatial_canvas_context,
     select_best_available_geometry,
 )
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import (
     CANONICAL_CELLTYPE_PALETTE,
@@ -99,6 +100,7 @@ from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
     TabbedPublicationStudioDialog,
+    draw_significance_brackets,
     format_significance_label,
     resolve_category_colors,
 )
@@ -533,6 +535,7 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         self.pairwise_table.setEditTriggers(QTableWidget.NoEditTriggers)
         t3_layout.addWidget(self.pairwise_table, 1)
         self.add_table_tab("Pairwise Table", tab3_widget)
+        self._cohort_group_tab_idx: Optional[int] = None
 
         self.update_result(result)
 
@@ -596,6 +599,17 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             if isinstance(cohort_stats, pd.DataFrame) and not cohort_stats.empty
             else None
         )
+        if stats_df is not None:
+            if self._cohort_group_tab_idx is None:
+                self._cohort_group_tab_idx = self.add_plot_tab(
+                    "Cohort Group Comparison",
+                    self._render_cohort_group_tab,
+                )
+            elif hasattr(self.tabs, "setTabVisible"):
+                self.tabs.setTabVisible(self._cohort_group_tab_idx, True)
+        elif self._cohort_group_tab_idx is not None and hasattr(self.tabs, "setTabVisible"):
+            self.tabs.setTabVisible(self._cohort_group_tab_idx, False)
+
         self.set_export_payload(
             summary_df=result.pairwise_df,
             replicates_df=replicates,
@@ -679,14 +693,15 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         fdr_thr = float(self.result.metadata.get("fdr_threshold", 0.05))
         z_thr = float(self.result.metadata.get("z_threshold", 1.96))
-        if self.chk_heatmap_stars.isChecked():
+        if self.chk_heatmap_stars.isChecked() and getattr(config, "show_stats_brackets", True):
+            star_mode = "stars_p" if config.p_display_mode == "stars_p" else "stars"
             z_ordered = self.result.z_matrix.loc[row_order, col_order].to_numpy(dtype=np.float64)
             for r_i in range(n_r):
                 for c_j in range(n_c):
                     qv = float(q_vals[r_i, c_j])
                     zv = float(z_ordered[r_i, c_j])
                     if np.isfinite(qv) and qv < fdr_thr and abs(zv) >= z_thr:
-                        stars = format_significance_label(qv, qv, mode="stars")
+                        stars = format_significance_label(qv, qv, mode=star_mode)
                         if stars != "ns":
                             v_cell = float(vals[r_i, c_j])
                             txt_c = _contrast_text_color(v_cell, cmap_obj, norm)
@@ -1124,17 +1139,19 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         g_res = self.result.graph_result
         if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
+            s_col_shell = find_sample_column(df_use)
             g_res = build_spatial_graph(
                 df_use,
                 mode="delaunay",
                 hop=1,
+                sample_col=s_col_shell,
                 max_edge_um=g_res.params.get("max_edge_um"),
                 microns_per_pixel=float(g_res.params.get("microns_per_pixel", 1.0) or 1.0),
             )
 
         shell_res = compute_concentric_neighbor_layers(
             g_res,
-            df_use[ct_col].fillna("").astype(str).str.strip().tolist(),
+            df_use[ct_col].where(df_use[ct_col].notna(), "").astype(str).str.strip().tolist(),
             [anchor],
             max_layers=3,
         )
@@ -1637,6 +1654,163 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             frameon=True,
             ncol=n_col,
         )
+        return [ax]
+
+    def _render_cohort_group_tab(
+        self,
+        fig: Figure,
+        config: PlotStyleConfig,
+    ) -> List[Any]:
+        ax = fig.add_subplot(111)
+        rep = self.result.replicates_df
+        cohort_stats = getattr(self.result, "cohort_stats_df", None)
+        if (
+            rep.empty
+            or cohort_stats is None
+            or cohort_stats.empty
+            or "group" not in rep.columns
+        ):
+            ax.text(
+                0.5,
+                0.5,
+                "No cohort group comparison statistics available.",
+                ha="center",
+                va="center",
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        work = rep.copy()
+        if "eligible" in work.columns:
+            work = work[work["eligible"].fillna(False).astype(bool)]
+        work["z_score"] = pd.to_numeric(work["z_score"], errors="coerce")
+        work = work[np.isfinite(work["z_score"].to_numpy(dtype=np.float64))]
+        work["group"] = work["group"].where(work["group"].notna(), "").astype(str).str.strip()
+        work = work[~work["group"].isin(["", "All", "Unassigned"])]
+        if work.empty:
+            ax.text(0.5, 0.5, "No finite group replicate data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        groups = list(dict.fromkeys(work["group"].tolist()))
+        if len(groups) < 2:
+            ax.text(0.5, 0.5, "At least two groups required for comparison.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        stats_sorted = cohort_stats.sort_values("q_value", na_position="last")
+        ordered_pairs = list(dict.fromkeys(stats_sorted["pair"].astype(str).tolist()))[:12]
+        if not ordered_pairs:
+            ax.text(0.5, 0.5, "No tested cell-type pairs in cohort stats.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
+        cat_cfg = config.copy()
+        if cat_cfg.palette_name in ("RdBu_r", "coolwarm", "Viridis", "viridis"):
+            cat_cfg.palette_name = "Okabe-Ito"
+        grp_colors = resolve_category_colors(groups, cat_cfg)
+        preset = THEME_PRESETS.get(config.theme, THEME_PRESETS["IRIS Dark"])
+        edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+
+        x_base = np.arange(len(ordered_pairs), dtype=float)
+        n_grps = len(groups)
+        bar_w = 0.76 / float(n_grps)
+        rng = np.random.default_rng(29)
+        x_map: Dict[Tuple[str, str], float] = {}
+        y_map: Dict[Tuple[str, str], float] = {}
+        drawn_labels: set[str] = set()
+        y_low = 0.0
+        y_high = 0.5
+
+        for p_idx, pair_lbl in enumerate(ordered_pairs):
+            for g_idx, grp in enumerate(groups):
+                offset = (g_idx - (n_grps - 1) / 2.0) * bar_w
+                x_pos = float(x_base[p_idx]) + offset
+                vals = work.loc[
+                    (work["pair"].astype(str) == pair_lbl) & (work["group"] == grp),
+                    "z_score",
+                ].to_numpy(dtype=np.float64)
+                vals = vals[np.isfinite(vals)]
+                mean_v = float(np.mean(vals)) if vals.size else 0.0
+                sem_v = (
+                    float(np.std(vals, ddof=1) / np.sqrt(vals.size))
+                    if vals.size > 1
+                    else 0.0
+                )
+                lbl = grp if grp not in drawn_labels else None
+                if lbl is not None:
+                    drawn_labels.add(grp)
+                col = grp_colors[grp]
+                ax.bar(
+                    [x_pos],
+                    [mean_v],
+                    width=bar_w * 0.90,
+                    yerr=[sem_v],
+                    capsize=2.5,
+                    color=col,
+                    edgecolor=edge_col,
+                    linewidth=0.7,
+                    alpha=0.85,
+                    label=lbl,
+                    error_kw={"ecolor": edge_col, "elinewidth": 1.0},
+                    zorder=2,
+                )
+                top_y = max(0.0, mean_v + sem_v)
+                bot_y = min(0.0, mean_v - sem_v)
+                if vals.size:
+                    jitter = (
+                        rng.uniform(-bar_w * 0.24, bar_w * 0.24, size=vals.size)
+                        if vals.size > 1
+                        else np.zeros(1)
+                    )
+                    ax.scatter(
+                        np.full(vals.size, x_pos) + jitter,
+                        vals,
+                        color=col,
+                        edgecolor=edge_col,
+                        linewidth=0.75,
+                        s=22,
+                        zorder=4,
+                    )
+                    top_y = max(top_y, float(np.max(vals)))
+                    bot_y = min(bot_y, float(np.min(vals)))
+                x_map[(pair_lbl, grp)] = x_pos
+                y_map[(pair_lbl, grp)] = top_y
+                y_high = max(y_high, top_y)
+                y_low = min(y_low, bot_y)
+
+        ax.axhline(0.0, color=preset["spine_color"], linewidth=0.8, alpha=0.6)
+        rot = config.tick_rotation if config.tick_rotation is not None else 35
+        ha = "right" if rot and 0 < int(rot) < 90 else "center"
+        ax.set_xticks(x_base)
+        ax.set_xticklabels(ordered_pairs, rotation=int(rot), ha=ha)
+        ax.set_ylim(min(y_low * 1.15, -0.5) if y_low < 0.0 else 0.0, max(y_high * 1.18, 0.5))
+
+        if getattr(config, "show_stats_brackets", True):
+            for pair_lbl in ordered_pairs:
+                sub_stats = cohort_stats[cohort_stats["pair"].astype(str) == pair_lbl]
+                if sub_stats.empty:
+                    continue
+                p_xs = {g: x_map[(pair_lbl, g)] for g in groups if (pair_lbl, g) in x_map}
+                p_ys = {g: y_map[(pair_lbl, g)] for g in groups if (pair_lbl, g) in y_map}
+                valid_rows = sub_stats[
+                    sub_stats["group1"].astype(str).isin(p_xs)
+                    & sub_stats["group2"].astype(str).isin(p_xs)
+                ]
+                if not valid_rows.empty:
+                    draw_significance_brackets(ax, valid_rows, p_xs, p_ys, config=config)
+
+        if not config.title:
+            ax.set_title("Pairwise Interaction Z-Score by Cohort Group")
+        if not config.xlabel:
+            ax.set_xlabel("Cell-Type Pair")
+        if not config.ylabel:
+            ax.set_ylabel("Interaction Z-Score (Mean +- SEM)")
+        ax.legend(loc="upper right", frameon=True)
         return [ax]
 
     def _populate_pairwise_table(self) -> None:
@@ -2178,6 +2352,11 @@ class PairwiseInteractionsWidget(QWidget):
             "classical" if "classical" in method_label.lower() else "cozi",
         )
 
+        inferred_group_map = infer_sample_group_map(
+            df_snap,
+            cell_type_col=ct_col,
+        )
+
         def _run() -> InteractionResult:
             if method_code == "cozi":
                 return run_cozi_interactions(
@@ -2185,7 +2364,7 @@ class PairwiseInteractionsWidget(QWidget):
                     cell_type_col=ct_col,
                     n_permutations=n_perm,
                     fdr_threshold=fdr_thr,
-                    group_map=None,
+                    group_map=inferred_group_map,
                     **kwargs,
                 )
             return run_pairwise_interactions(
@@ -2193,7 +2372,7 @@ class PairwiseInteractionsWidget(QWidget):
                 cell_type_col=ct_col,
                 n_permutations=n_perm,
                 fdr_threshold=fdr_thr,
-                group_map=None,
+                group_map=inferred_group_map,
                 method="classical",
                 **kwargs,
             )
@@ -2445,7 +2624,7 @@ class PairwiseInteractionsWidget(QWidget):
         if s_col and s_col in df_in.columns:
             if not active:
                 return df_in, s_col
-            s_vals = df_in[s_col].fillna("").astype(str)
+            s_vals = df_in[s_col].where(df_in[s_col].notna(), "").astype(str)
             exact = set(active)
             norm = {
                 normalize_sample_key(s)
@@ -2688,7 +2867,7 @@ class PairwiseInteractionsWidget(QWidget):
             g_res = self._get_or_build_graph(force_1hop_delaunay=True)
 
         vor = None
-        labels = self.df[self.celltype_col].fillna("").astype(str).str.strip().tolist()
+        labels = self.df[self.celltype_col].where(self.df[self.celltype_col].notna(), "").astype(str).str.strip().tolist()
         coords_yx = g_res.coords_yx
         if coords_yx is None:
             return np.empty((0, 2, 2), dtype=np.float64)
@@ -2991,7 +3170,7 @@ class PairwiseInteractionsWidget(QWidget):
 
         sample_slices: Dict[str, np.ndarray] = {}
         if has_slices and s_col is not None:
-            s_vals = work_df[s_col].fillna("Sample").astype(str).to_numpy()
+            s_vals = work_df[s_col].where(work_df[s_col].notna(), "Sample").astype(str).to_numpy()
             seen_samples: set[str] = set()
             for sv in s_vals:
                 if sv not in seen_samples:

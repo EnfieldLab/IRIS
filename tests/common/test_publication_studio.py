@@ -171,7 +171,46 @@ def test_draw_significance_brackets_stacking_and_modes():
 
     assert len(drawn) == 3
     labels = [d["label"] for d in drawn]
-    assert labels == ["*", "***", "****"]
+    assert labels == ["*", "**", "***"]
+
+    # Explicit raw p_value stars mode preserves raw p_value thresholds
+    fig_p = Figure(figsize=(5, 4))
+    ax_p = fig_p.add_subplot(111)
+    ax_p.bar(x_pos, y_maxes)
+    ax_p.set_ylim(0, 24.0)
+    drawn_p = draw_significance_brackets(
+        ax_p,
+        comparisons,
+        x_pos,
+        y_maxes,
+        config=PlotStyleConfig(theme="Classic White", hide_ns=True, p_display_mode="stars_p"),
+    )
+    assert [d["label"] for d in drawn_p] == ["*", "***", "****"]
+
+    # Raw p < 0.05 yet FDR q >= 0.05 is treated as ns in default FDR 'stars' mode
+    fig_fdr = Figure(figsize=(4, 3))
+    ax_fdr = fig_fdr.add_subplot(111)
+    ax_fdr.bar([0.0, 1.0], [5.0, 7.0])
+    ax_fdr.set_ylim(0, 9.0)
+    fdr_comps = [(0, 1, 0.012, 0.08)]
+    assert (
+        draw_significance_brackets(
+            ax_fdr,
+            fdr_comps,
+            [0.0, 1.0],
+            [5.0, 7.0],
+            config=PlotStyleConfig(hide_ns=True, p_display_mode="stars"),
+        )
+        == []
+    )
+    drawn_fdr_all = draw_significance_brackets(
+        ax_fdr,
+        fdr_comps,
+        [0.0, 1.0],
+        [5.0, 7.0],
+        config=PlotStyleConfig(hide_ns=False, p_display_mode="stars"),
+    )
+    assert [d["label"] for d in drawn_fdr_all] == ["ns"]
 
     # Overlapping pairs must occupy distinct vertical levels and clear intermediate peak 22.0
     ys = [d["y"] for d in drawn]

@@ -1335,6 +1335,33 @@ def _aggregate_sample_density_rows(
     return pd.DataFrame(rows)
 
 
+def aggregate_sample_densities_by_type(
+    replicates_df: pd.DataFrame,
+    unit_key: Optional[str] = None,
+) -> pd.DataFrame:
+    """Aggregate multi-ROI density replicates to area-weighted sample rows per cell type."""
+    if replicates_df is None or replicates_df.empty:
+        return pd.DataFrame(
+            columns=[COL_SAMPLE, "Group", "cell_type", "Count", "Area_um2", "Density"]
+        )
+    if "cell_type" not in replicates_df.columns:
+        agg = _aggregate_sample_density_rows(replicates_df, unit_key=unit_key)
+        return agg
+
+    frames: List[pd.DataFrame] = []
+    for ct, sub_rep in replicates_df.groupby("cell_type", observed=True, sort=False):
+        agg = _aggregate_sample_density_rows(sub_rep, unit_key=unit_key)
+        if agg.empty:
+            continue
+        agg["cell_type"] = str(ct)
+        frames.append(agg)
+    if not frames:
+        return pd.DataFrame(
+            columns=[COL_SAMPLE, "Group", "cell_type", "Count", "Area_um2", "Density"]
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
 def _build_normalized_sample_lookup(
     mapping: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
@@ -1383,7 +1410,7 @@ def _resolve_sample_and_type_columns(
     if s_col is None:
         s_col = find_sample_column(work) or COL_SAMPLE
     if s_col != COL_SAMPLE:
-        work[COL_SAMPLE] = work[s_col].astype(str)
+        work[COL_SAMPLE] = work[s_col].astype(object).fillna("Sample_1").astype(str)
 
     if cell_type_col in work.columns:
         ct_col = cell_type_col
@@ -1392,8 +1419,14 @@ def _resolve_sample_and_type_columns(
     else:
         raise KeyError(f"Cell type column {cell_type_col!r} not found in DataFrame.")
 
-    work[ct_col] = work[ct_col].fillna("Unassigned").astype(str)
-    work[COL_SAMPLE] = work[COL_SAMPLE].fillna("Sample_1").astype(str)
+    if isinstance(work[ct_col].dtype, pd.CategoricalDtype):
+        work[ct_col] = work[ct_col].astype(object).fillna("Unassigned").astype(str)
+    else:
+        work[ct_col] = work[ct_col].fillna("Unassigned").astype(str)
+    if isinstance(work[COL_SAMPLE].dtype, pd.CategoricalDtype):
+        work[COL_SAMPLE] = work[COL_SAMPLE].astype(object).fillna("Sample_1").astype(str)
+    else:
+        work[COL_SAMPLE] = work[COL_SAMPLE].fillna("Sample_1").astype(str)
     return work, COL_SAMPLE, ct_col
 
 
@@ -1470,15 +1503,45 @@ def _compute_group_stats_table(
     return stats_df[ordered_cols + extra_cols]
 
 
-def _auto_sample_area_px(sub_df: pd.DataFrame) -> Tuple[float, str]:
+def _auto_sample_area_px(
+    sub_df: pd.DataFrame,
+    alpha_ratio: float = 0.3,
+) -> Tuple[float, str]:
     """Estimate tissue area in px² via multi-island concave hull, returning NaN for <3 non-collinear cells."""
     if COL_X in sub_df.columns and COL_Y in sub_df.columns and len(sub_df) >= 3:
-        incl_polys, excl_polys = generate_concave_hull_region(sub_df)
+        incl_polys, excl_polys = generate_concave_hull_region(sub_df, alpha_ratio=alpha_ratio)
         if incl_polys:
             _, px_area = build_shapely_region(incl_polys, excl_polys)
             if px_area > 0.0:
                 return float(px_area), "concave_hull"
     return float(np.nan), "insufficient_cells"
+
+
+def _extract_preserved_categorical_types(
+    df_raw: pd.DataFrame,
+    cell_type_col: str,
+) -> List[str]:
+    """Extract unused categorical phenotype levels before stringification drops them."""
+    col_name = (
+        cell_type_col
+        if cell_type_col in df_raw.columns
+        else (COL_CELL_TYPE if COL_CELL_TYPE in df_raw.columns else None)
+    )
+    if col_name is None:
+        return []
+    series = df_raw[col_name]
+    if not isinstance(series.dtype, pd.CategoricalDtype):
+        return []
+    cats = [
+        str(c).strip()
+        for c in series.cat.categories
+        if c is not None
+        and str(c).strip()
+        and str(c).strip().lower() not in {"nan", "none", "<na>", "nat"}
+    ]
+    if bool(series.isna().any()) and "Unassigned" not in cats:
+        cats.append("Unassigned")
+    return cats
 
 
 def compute_cell_density(
@@ -1492,34 +1555,48 @@ def compute_cell_density(
     unit: str = "mm2",
     stat_test: str = "mann_whitney",
     p_adjust: str = "fdr_bh",
+    alpha_ratio: float = 0.3,
+    area_mode: str = "auto_concave_hull",
 ) -> DensityResult:
     """Compute calibrated cell densities per ROI/sample, summaries, and cohort statistics.
 
     Args:
         scale_factor: Micrometers per pixel (``um/px``).
         unit: Output density unit (``mm2``, ``1e4_um2``, ``um2``, ``1e6_px2``, ``1e4_px2``, ``px2``).
+        alpha_ratio: Concave-hull alpha ratio used for tissue footprint estimation.
+        area_mode: Tissue area policy when *rois* is omitted (``"auto_concave_hull"``
+            prioritizes concave hull over ``image_shapes``; ``"image_bounds"`` prioritizes
+            ``image_shapes`` over concave hull).
     """
     unit_label, _ = _resolve_density_unit(unit)
     scale = float(scale_factor)
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be positive and finite, got {scale_factor!r}.")
 
+    norm_area_mode = str(area_mode or "auto_concave_hull").strip().lower()
+    use_image_bounds = norm_area_mode in {"image_bounds", "image_shape", "bounds"}
+    eff_area_mode = "image_bounds" if use_image_bounds else "auto_concave_hull"
+    eff_alpha = float(np.clip(float(alpha_ratio), 0.0, 1.0))
+
     norm_group_map, group_norm_unique = _build_normalized_sample_lookup(group_map)
     exact_shapes_map, shapes_norm_unique = _build_normalized_sample_lookup(image_shapes)
 
     work_input = _coerce_analyzer_df(df)
-    if work_input.empty:
+    preserved_cats = _extract_preserved_categorical_types(work_input, cell_type_col)
+    if work_input.empty and not rois:
         return DensityResult(
             summary_df=pd.DataFrame(),
             replicates_df=pd.DataFrame(),
             roi_areas_df=pd.DataFrame(),
             stats_df=pd.DataFrame(columns=_STATS_COLUMNS),
-            cell_types=[],
+            cell_types=preserved_cats,
             unit_label=unit_label,
             metadata={
                 "scale_factor": scale,
                 "unit": unit,
                 "unit_label": unit_label,
+                "alpha_ratio": eff_alpha,
+                "area_mode": eff_area_mode,
                 "n_samples": 0,
                 "n_rois": 0,
                 "n_cells": 0,
@@ -1527,7 +1604,8 @@ def compute_cell_density(
         )
 
     work, s_col, ct_col = _resolve_sample_and_type_columns(work_input, cell_type_col, sample_col)
-    cell_types = sorted(work[ct_col].unique().tolist())
+    observed_types = [str(c) for c in work[ct_col].unique().tolist() if str(c).strip()]
+    cell_types = sorted(set(observed_types) | set(preserved_cats))
     samples = list(dict.fromkeys(work[s_col].tolist()))
 
     def _resolve_group(sample_name: str) -> str:
@@ -1574,17 +1652,43 @@ def compute_cell_density(
                 )
             )
     else:
+        raw_samples: List[Tuple[str, pd.DataFrame, float, str]] = []
+        valid_cohort_px: List[float] = []
         for sample_name in samples:
             sub = work[work[s_col] == sample_name]
             found_shape, shape_val = _resolve_sample_lookup_value(
                 sample_name, exact_shapes_map, shapes_norm_unique
             )
-            if found_shape and shape_val is not None:
-                h, w = shape_val[:2]
-                pixel_area = float(h) * float(w)
-                area_source = "image_shape"
+            has_shape = bool(
+                found_shape
+                and shape_val is not None
+                and len(shape_val) >= 2
+                and float(shape_val[0]) > 0.0
+                and float(shape_val[1]) > 0.0
+            )
+            shape_px = float(shape_val[0]) * float(shape_val[1]) if has_shape and shape_val is not None else float(np.nan)
+
+            if eff_area_mode == "image_bounds":
+                if has_shape:
+                    pixel_area = shape_px
+                    area_source = "image_shape"
+                else:
+                    pixel_area, area_source = _auto_sample_area_px(sub, alpha_ratio=eff_alpha)
             else:
-                pixel_area, area_source = _auto_sample_area_px(sub)
+                pixel_area, area_source = _auto_sample_area_px(sub, alpha_ratio=eff_alpha)
+                if (not np.isfinite(pixel_area) or pixel_area <= 0.0) and has_shape:
+                    pixel_area = shape_px
+                    area_source = "image_shape_fallback"
+
+            if np.isfinite(pixel_area) and pixel_area > 0.0:
+                valid_cohort_px.append(float(pixel_area))
+            raw_samples.append((sample_name, sub, float(pixel_area), area_source))
+
+        cohort_median_px = float(np.median(valid_cohort_px)) if valid_cohort_px else float(np.nan)
+        for sample_name, sub, pixel_area, area_source in raw_samples:
+            if (not np.isfinite(pixel_area) or pixel_area <= 0.0) and np.isfinite(cohort_median_px):
+                pixel_area = cohort_median_px
+                area_source = "cohort_median_fallback"
             area_um2 = float(pixel_area) * (scale ** 2)
             area_mm2 = area_um2 / 1_000_000.0
             roi_units.append(
@@ -1689,7 +1793,7 @@ def compute_cell_density(
                         "N_Samples": n_samples,
                         "N_ROIs": int(len(finite_rep)),
                         "Total_Cells": int(finite_rep["Count"].sum()),
-                        "Mean_Count": float(finite_rep["Count"].mean()),
+                        "Mean_Count": float(sample_agg["Count"].mean()),
                         "Mean_Density": float(np.mean(vals)),
                         "SD_Density": sd_val,
                         "SEM_Density": sem_val,
@@ -1723,6 +1827,8 @@ def compute_cell_density(
             "scale_factor": scale,
             "unit": unit,
             "unit_label": unit_label,
+            "alpha_ratio": eff_alpha,
+            "area_mode": eff_area_mode,
             "stat_test": stat_test,
             "p_adjust": p_adjust,
             "n_samples": int(roi_areas_df[COL_SAMPLE].nunique()) if not roi_areas_df.empty else 0,
@@ -1738,6 +1844,7 @@ def compute_cell_density(
 __all__ = [
     "ROISpec",
     "DensityResult",
+    "aggregate_sample_densities_by_type",
     "build_shapely_region",
     "compute_polygon_area_and_filter",
     "generate_concave_hull_polygon",
