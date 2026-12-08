@@ -330,7 +330,7 @@ def test_pillar_a_cn_legend_double_click_napari_controls_and_two_way_sync(
         assert ctrl.viewer.layers.selection.active in cn_lbl_layers
         assert ctrl.viewer.layers.selection.active.selected_label == 2
 
-        # Segmentation Masks Outline/Filled & Nuc Opacity must NOT alter CN Labels
+        # Segmentation Masks Outline/Filled & Nuc Opacity must NOT alter CN or Phenotype Labels
         orig_cn_s1_contour = int(cn_s1.contour)
         orig_cn_s2_contour = int(cn_s2.contour)
         orig_cn_s1_opacity = float(cn_s1.opacity)
@@ -339,15 +339,28 @@ def test_pillar_a_cn_legend_double_click_napari_controls_and_two_way_sync(
         ctrl.legend_widget.set_mask_render_mode("outline")
         ctrl.legend_widget.spin_nuc_opacity.setValue(0.35)
         qapp.processEvents()
-        seg_layers = [
-            lyr
+        label_layers = [
+            (lyr, lyr.metadata if isinstance(getattr(lyr, "metadata", None), dict) else {})
             for lyr in ctrl.viewer.layers
             if lyr.__class__.__name__ == "Labels"
-            and not (isinstance(getattr(lyr, "metadata", None), dict) and lyr.metadata.get("iris_neighborhood_overlay"))
+        ]
+        seg_layers = [
+            lyr
+            for lyr, meta in label_layers
+            if not meta.get("iris_neighborhood_overlay")
+            and meta.get("layer_kind") != "phenotype_labels"
+            and meta.get("layer_type") != "phenotype"
+        ]
+        pheno_label_layers = [
+            lyr
+            for lyr, meta in label_layers
+            if meta.get("layer_kind") == "phenotype_labels"
+            or meta.get("layer_type") == "phenotype"
         ]
         assert seg_layers
         assert all(int(lyr.contour) == 2 for lyr in seg_layers)
         assert all(float(lyr.opacity) == pytest.approx(0.35, abs=0.02) for lyr in seg_layers)
+        assert all(int(plyr.contour) == 0 for plyr in pheno_label_layers)
         assert int(cn_s1.contour) == orig_cn_s1_contour
         assert int(cn_s2.contour) == orig_cn_s2_contour
         assert float(cn_s1.opacity) == pytest.approx(orig_cn_s1_opacity)
@@ -356,6 +369,7 @@ def test_pillar_a_cn_legend_double_click_napari_controls_and_two_way_sync(
         ctrl.legend_widget.set_mask_render_mode("filled")
         qapp.processEvents()
         assert all(int(lyr.contour) == 0 for lyr in seg_layers)
+        assert all(int(plyr.contour) == 0 for plyr in pheno_label_layers)
 
         # Changing CN Labels opacity, contour, blending, and colormap updates metadata, legend, sibling, and Active Legend
         cn_s1.opacity = 0.55
