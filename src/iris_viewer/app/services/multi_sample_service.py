@@ -576,9 +576,11 @@ class MultiSampleService:
             ctx.state.celltype_colors[t_low] = hex_color
         self.CELLTYPE_COLORS[t_clean] = hex_color
         self.CELLTYPE_COLORS[t_low] = hex_color
-        if hasattr(ctx, "color_svc") and ctx.color_svc is not None:
-            ctx.color_svc.celltype_colors[t_clean] = hex_color
-            ctx.color_svc.celltype_colors[t_low] = hex_color
+        for attr in ("color_svc", "color_service"):
+            svc = getattr(ctx, attr, None)
+            if svc is not None and hasattr(svc, "celltype_colors"):
+                svc.celltype_colors[t_clean] = hex_color
+                svc.celltype_colors[t_low] = hex_color
         return hex_color
 
     @staticmethod
@@ -1380,12 +1382,11 @@ class MultiSampleService:
         if not slots:
             return
 
-        cw = getattr(ctx, "control_widget", None)
         ref_col = (
-            cw.combo_ref.currentText().strip()
-            if cw is not None and hasattr(cw, "combo_ref")
-            else ""
-        ) or getattr(ctx.state, "selected_phenotype_col", "cell_type") or "cell_type"
+            self._get_combo_ref_text("").strip()
+            or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+            or "cell_type"
+        )
         scale_val = self._get_effective_scale()
 
         # Remove old phenotype layers in viewer
@@ -1486,12 +1487,11 @@ class MultiSampleService:
             self._update_mosaic_phenotypes_on_canvas()
             return
 
-        cw = getattr(ctx, "control_widget", None)
         ref_col = (
-            cw.combo_ref.currentText().strip()
-            if cw is not None and hasattr(cw, "combo_ref")
-            else ""
-        ) or getattr(ctx.state, "selected_phenotype_col", "cell_type") or "cell_type"
+            self._get_combo_ref_text("").strip()
+            or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+            or "cell_type"
+        )
         scale_val = self._get_effective_scale()
         removed_pheno_names: set[str] = set()
         removed_any_centroids = False
@@ -1651,13 +1651,15 @@ class MultiSampleService:
                         )
                     elif get_layer_type(l) == "phenotype":
                         active_phenotypes.add(get_layer_base_name(l))
+            lw = getattr(ctx, "legend_widget", None)
+            added = getattr(ctx, "added_legend_entries", None)
             for obs_name in sorted(removed_pheno_names - active_phenotypes):
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
-                    ctx.legend_widget.remove_row(obs_name)
+                if lw is not None and hasattr(lw, "remove_row"):
+                    lw.remove_row(obs_name)
                 if hasattr(self, "_added_master_legends"):
                     self._added_master_legends.discard(obs_name)
-                if hasattr(ctx, "added_legend_entries"):
-                    ctx.added_legend_entries.discard(obs_name)
+                if added is not None and hasattr(added, "discard"):
+                    added.discard(obs_name)
 
         if removed_any_centroids:
             still_has_centroids = any(
@@ -1666,8 +1668,9 @@ class MultiSampleService:
                 for l in layers
             )
             if not still_has_centroids:
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
-                    ctx.legend_widget.remove_row("Centroids")
+                lw = getattr(ctx, "legend_widget", None)
+                if lw is not None and hasattr(lw, "remove_row"):
+                    lw.remove_row("Centroids")
                 self._added_master_legends.discard("Centroids")
 
         self._sync_centroid_legend_mode()
@@ -1735,8 +1738,7 @@ class MultiSampleService:
         """
         ctx = self.ctx
         if not sample_names:
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
+            self._finish_comparison_loading()
             return
 
         transitioning_from_single = (
@@ -1749,8 +1751,7 @@ class MultiSampleService:
             # Skip samples that are already loaded on canvas
             pending_names = [sn for sn in sample_names if sn not in ctx.state.sample_layers_map]
             if not pending_names:
-                if hasattr(ctx, "comparison_widget"):
-                    ctx.comparison_widget.set_loading_done()
+                self._finish_comparison_loading()
                 return
             names_to_check = list(ctx.state.sample_layers_map.keys()) + pending_names
 
@@ -1772,18 +1773,14 @@ class MultiSampleService:
         if sources_to_check:
             conflict = validate_directory_sample_sources(sources_to_check)
             if conflict is not None:
-                if hasattr(ctx, "comparison_widget"):
-                    ctx.comparison_widget.set_loading_done()
+                self._finish_comparison_loading()
                 _show_source_conflict_warning(ctx, conflict)
                 return
 
         # Transition cleanly from Single-Sample browse mode into Multi-Sample TMA mode
         if transitioning_from_single:
             ctx.viewer.layers.clear()
-            ctx.legend_widget.clear()
-            if hasattr(ctx, "added_legend_entries"):
-                ctx.added_legend_entries.clear()
-            self._added_master_legends.clear()
+            self._clear_legend_entries()
             ctx.state.sample_layers_map.clear()
             ctx.state.masks_map.clear()
             ctx.state.segmentation_results.clear()
@@ -1811,8 +1808,7 @@ class MultiSampleService:
         # Snapshot everything the worker needs to avoid Qt calls in the thread
         master_df_snap = ctx.state.master_df.copy() if ctx.state.master_df is not None else None
         markers_snap   = list(ctx.state.markers)
-        ref_col = getattr(ctx.control_widget, "combo_ref", None)
-        ref_col_text = ref_col.currentText() if ref_col else "cell_type"
+        ref_col_text = self._get_combo_ref_text()
         saved_mask_index_snap = {
             str(k): dict(v)
             for k, v in (getattr(ctx.state, "saved_mask_index", {}) or {}).items()
@@ -1953,18 +1949,17 @@ class MultiSampleService:
 
         def _on_loaded(results):
             self._on_samples_loaded(results, sample_names, scale_val)
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
+            self._finish_comparison_loading()
 
         def _on_error(exc: Exception):
             log_error("IRIS-Viewer", "TMA", f"Failed to load multi-sample canvas: {exc}")
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
-            if hasattr(ctx, "control_widget"):
+            self._finish_comparison_loading()
+            cw = getattr(ctx, "control_widget", None)
+            if cw is not None:
                 QMessageBox.critical(
-                    ctx.control_widget,
+                    cw,
                     "Multi-Sample Load Error",
-                    f"Failed to load multi-sample canvas:\n{exc}"
+                    f"Failed to load multi-sample canvas:\n{exc}",
                 )
 
         worker = _load_all()
@@ -1978,8 +1973,9 @@ class MultiSampleService:
             )
         else:
             worker.errored.connect(_on_error)
-            if hasattr(ctx, "active_workers"):
-                ctx.active_workers.append(worker)
+            active_workers = getattr(ctx, "active_workers", None)
+            if active_workers is not None:
+                active_workers.append(worker)
         worker.start()
 
     @staticmethod
@@ -2558,12 +2554,13 @@ class MultiSampleService:
             if callable(sync_seg_fn):
                 sync_seg_fn()
 
-        if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
+        seg_panel = getattr(ctx, "segmentation_panel", None)
+        if seg_panel is not None and hasattr(seg_panel, "sync_sample_scope"):
             all_s = sorted(
                 set(ctx.state.file_map.keys()) | set(ctx.state.sample_layers_map.keys())
             )
             active_s = list(ctx.state.sample_layers_map.keys())
-            ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=active_s)
+            seg_panel.sync_sample_scope(all_s, active_samples=active_s)
 
     def _on_samples_loaded_virtual_mosaic(
         self,
@@ -2650,18 +2647,10 @@ class MultiSampleService:
         # Clear canvas before building unified mosaic layers
         ctx.viewer.layers.clear()
         lw = getattr(ctx, "legend_widget", None)
-        if lw is not None and hasattr(lw, "clear"):
-            lw.clear()
-        self._added_master_legends.clear()
-        if hasattr(ctx, "added_legend_entries"):
-            ctx.added_legend_entries.clear()
+        self._clear_legend_entries()
         ctx.state.sample_layers_map.clear()
 
-        gap = (
-            ctx.comparison_widget.get_gap()
-            if hasattr(ctx, "comparison_widget")
-            else 50
-        )
+        gap = self._get_comparison_gap()
 
         # Determine unified multiscale pyramid depth & power-of-2 cell alignment
         avail_pyrs = [len(c["img_pyr"]) for c in core_list if c["img_pyr"]]
@@ -3159,11 +3148,7 @@ class MultiSampleService:
                         sh, sw = int(nuc_a.shape[-2]), int(nuc_a.shape[-1])
                 max_dim = max(max_dim, sh, sw)
                 core_dims.append({"name": sn, "h": sh, "w": sw})
-            gap = (
-                ctx.comparison_widget.get_gap()
-                if hasattr(ctx, "comparison_widget")
-                else 50
-            )
+            gap = self._get_comparison_gap()
             pre_slots, *_rest = self._compute_grid_slots_from_dims(core_dims, gap=gap, align_step=1)
         else:
             for it in unpacked_items:
@@ -3783,11 +3768,7 @@ class MultiSampleService:
         """Translate samples onto a proportionally spaced TMA ``_rxcx_`` grid."""
         ctx = self.ctx
         if gap is None:
-            gap = (
-                ctx.comparison_widget.get_gap()
-                if hasattr(ctx, "comparison_widget")
-                else 50
-            )
+            gap = self._get_comparison_gap()
 
         parsed = []
         unmatched = 0
@@ -3873,25 +3854,23 @@ class MultiSampleService:
         """Remove all layers and legend entries, then reset per-sample state."""
         ctx = self.ctx
         ctx.viewer.layers.clear()
-        ctx.legend_widget.clear()
-        self._added_master_legends.clear()
+        self._clear_legend_entries()
         self._mosaic_row_tops.clear()
         self._mosaic_col_lefts.clear()
         self._mosaic_slot_grid.clear()
         self._mosaic_slot_count = 0
         if hasattr(self, "_mosaic_cached_cores"):
             self._mosaic_cached_cores.clear()
-        if hasattr(ctx, "added_legend_entries"):
-            ctx.added_legend_entries.clear()
         ctx.state.sample_layers_map.clear()
         if hasattr(ctx.state, "multi_sample_images"):
             ctx.state.multi_sample_images.clear()
         ctx.state.reset_sample_state()
         ctx.state.areas_map.clear()
         ctx.state.current_mapped_df = None
-        if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
+        seg_panel = getattr(ctx, "segmentation_panel", None)
+        if seg_panel is not None and hasattr(seg_panel, "sync_sample_scope"):
             all_s = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else []
-            ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=[])
+            seg_panel.sync_sample_scope(all_s, active_samples=[])
         sync_fn = getattr(ctx, "sync_welcome_overlay", None)
         if callable(sync_fn):
             sync_fn()
@@ -3920,36 +3899,34 @@ class MultiSampleService:
         if all_dfs:
             ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
 
-        if hasattr(ctx, "expression_widget"):
-            ref_col = ctx.control_widget.combo_ref.currentText() if hasattr(ctx, "control_widget") and hasattr(ctx.control_widget, "combo_ref") else "cell_type"
-            active_df = (
-                ctx.state.master_df
-                if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
-                else ctx.state.current_mapped_df
-            )
-            selected_s = (
-                list(ctx.state.sample_layers_map.keys())
-                or ([ctx.state.current_sample_name] if ctx.state.current_sample_name else [])
-            )
-            if active_df is not None and not active_df.empty:
-                ctx.expression_widget.set_data(
+        active_df = (
+            ctx.state.master_df
+            if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
+            else ctx.state.current_mapped_df
+        )
+        if active_df is not None and not active_df.empty:
+            ref_col = self._get_combo_ref_text()
+            expr_w = getattr(ctx, "expression_widget", None)
+            if expr_w is not None and hasattr(expr_w, "set_data"):
+                selected_s = (
+                    list(ctx.state.sample_layers_map.keys())
+                    or ([ctx.state.current_sample_name] if ctx.state.current_sample_name else [])
+                )
+                expr_w.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                     celltype_col=ref_col,
                     selected_samples=selected_s,
                 )
-            if hasattr(ctx, "phenotyper_panel") and active_df is not None and not active_df.empty:
-                ctx.phenotyper_panel.set_data(
+            pheno_p = getattr(ctx, "phenotyper_panel", None)
+            if pheno_p is not None and hasattr(pheno_p, "set_data"):
+                pheno_p.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                 )
-            if (
-                getattr(ctx, "analyzer_panel", None) is not None
-                and hasattr(ctx.analyzer_panel, "set_data")
-                and active_df is not None
-                and not active_df.empty
-            ):
-                ctx.analyzer_panel.set_data(
+            analyzer_p = getattr(ctx, "analyzer_panel", None)
+            if analyzer_p is not None and hasattr(analyzer_p, "set_data"):
+                analyzer_p.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                     celltype_col=ref_col,
@@ -3987,7 +3964,9 @@ class MultiSampleService:
             )
             if bounds_lyr is not None:
                 t_lyr.translate = bounds_lyr.translate
-            ctx.legend_widget.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
+            lw = getattr(ctx, "legend_widget", None)
+            if lw is not None and hasattr(lw, "add_ref_row"):
+                lw.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
             self._register_layer(t_lyr, "Tissue Boundaries")
             if t_lyr not in sample_layers:
                 sample_layers.append(t_lyr)
@@ -4216,6 +4195,38 @@ class MultiSampleService:
         if cl is not None and hasattr(cl, "refresh"):
             cl.refresh()
 
+    def _clear_legend_entries(self) -> None:
+        """Clear legend widget rows and tracked legend entry sets if attached."""
+        ctx = self.ctx
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None and hasattr(lw, "clear"):
+            lw.clear()
+        self._added_master_legends.clear()
+        added = getattr(ctx, "added_legend_entries", None)
+        if added is not None and hasattr(added, "clear"):
+            added.clear()
+
+    def _finish_comparison_loading(self) -> None:
+        """Notify comparison widget that canvas loading has finished if attached."""
+        comp_w = getattr(self.ctx, "comparison_widget", None)
+        if comp_w is not None and hasattr(comp_w, "set_loading_done"):
+            comp_w.set_loading_done()
+
+    def _get_comparison_gap(self, default: int = 50) -> int:
+        """Return tile gap from comparison widget if attached, else *default*."""
+        comp_w = getattr(self.ctx, "comparison_widget", None)
+        if comp_w is not None and hasattr(comp_w, "get_gap"):
+            return comp_w.get_gap()
+        return default
+
+    def _get_combo_ref_text(self, default: str = "cell_type") -> str:
+        """Return selected reference column from control_widget.combo_ref if attached."""
+        cw = getattr(self.ctx, "control_widget", None)
+        combo_ref = getattr(cw, "combo_ref", None) if cw is not None else None
+        if combo_ref is not None and hasattr(combo_ref, "currentText"):
+            return combo_ref.currentText()
+        return default
+
     def _iter_sibling_layers(self, base_name: str, exclude_layer: Any = None) -> List[Any]:
         """Return viewer layers sharing *base_name* in O(1) via ViewerLayerIndex."""
         viewer = getattr(self.ctx, "viewer", None)
@@ -4439,7 +4450,9 @@ class MultiSampleService:
                     self._syncing_blending = False
 
     def _sync_legend_checkbox(self, base_name: str, is_vis: bool) -> None:
-        lw = self.ctx.legend_widget
+        lw = getattr(self.ctx, "legend_widget", None)
+        if lw is None:
+            return
         for r_list in [
             getattr(lw, "seg_rows", []),
             getattr(lw, "ref_rows", []),
