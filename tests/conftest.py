@@ -37,6 +37,16 @@ def _configure_test_omp_numba_env() -> None:
         os.environ.setdefault("OMP_NUM_THREADS", "1")
         os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
         os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+        nb_cfg = sys.modules.get("numba.core.config")
+        if nb_cfg is not None:
+            nb_par = sys.modules.get("numba.np.ufunc.parallel")
+            if not bool(getattr(nb_par, "_is_initialized", False)):
+                reload_fn = getattr(nb_cfg, "reload_config", None)
+                if callable(reload_fn):
+                    try:
+                        reload_fn()
+                    except RuntimeError:
+                        pass
     from iris_common._win32_qt_dll_guard import (
         preload_windows_system32_icu,
         sync_pytest_qt_api_env,

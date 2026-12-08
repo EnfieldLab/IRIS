@@ -1,6 +1,8 @@
 """Helpers for attaching and querying structured metadata and polymorphic layer types."""
 from __future__ import annotations
 
+import os
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import matplotlib.colors as mcolors
@@ -653,10 +655,31 @@ def _prepopulate_small_label_cache(
         pass
 
 
+def _sync_numba_env_before_direct_colormap() -> None:
+    """Sync Numba thread config with os.environ before DirectLabelColormap uses numba.typed."""
+    nb_cfg = sys.modules.get("numba.core.config")
+    if nb_cfg is None:
+        return
+    nb_par = sys.modules.get("numba.np.ufunc.parallel")
+    if bool(getattr(nb_par, "_is_initialized", False)):
+        raw_threads = getattr(nb_cfg, "NUMBA_NUM_THREADS", 1)
+        os.environ["NUMBA_NUM_THREADS"] = str(
+            int(1 if raw_threads is None else raw_threads)
+        )
+        return
+    reload_fn = getattr(nb_cfg, "reload_config", None)
+    if callable(reload_fn):
+        try:
+            reload_fn()
+        except RuntimeError:
+            pass
+
+
 def build_phenotype_direct_colormap(
     meta: Dict[str, Any], *, data_dtype: Any = None
 ) -> Any:
     """Build a zero-copy DirectLabelColormap from consolidated phenotype metadata."""
+    _sync_numba_env_before_direct_colormap()
     transparent = (0.0, 0.0, 0.0, 0.0)
     color_dict: Dict[Optional[int], Tuple[float, float, float, float]] = {
         0: transparent,
