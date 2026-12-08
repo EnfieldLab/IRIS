@@ -1596,28 +1596,51 @@ def _iter_tiled_level_chunks(
 
 
 def write_standardized_image_tiff(
-    source: Union[SampleImageSource, Path, str, Sequence[Union[Path, str]]],
+    source: Union[
+        SampleImageSource,
+        Path,
+        str,
+        Sequence[Union[Path, str]],
+        np.ndarray,
+        da.Array,
+    ],
     out_path: Union[Path, str],
     selected_indices: Optional[Sequence[int]] = None,
     channel_names: Optional[Sequence[str]] = None,
 ) -> Path:
     """Stream *source* into a compressed ``(C, H, W)`` OME-TIFF without overwriting raw files."""
     target = Path(out_path)
-    protected_inputs = _collect_source_input_paths(source)
-    if target.resolve() in protected_inputs:
-        raw_stem = (
-            source.sample_name
-            if isinstance(source, SampleImageSource)
-            else _strip_image_suffix(target.name)
-        )
-        base_stem = strip_subset_suffix(raw_stem) or raw_stem
-        target = target.with_name(f"{base_stem}_subset_image.tiff")
-        copy_idx = 2
-        while target.resolve() in protected_inputs:
-            target = target.with_name(f"{base_stem}_subset_{copy_idx}_image.tiff")
-            copy_idx += 1
+    is_in_memory = isinstance(source, (np.ndarray, da.Array))
+    if is_in_memory:
+        protected_inputs: set[Path] = set()
+        if source.ndim == 2:
+            lazy_arr = da.asarray(source[np.newaxis, ...])
+        elif source.ndim == 3:
+            lazy_arr = da.asarray(source)
+        else:
+            raise ValueError(
+                f"Expected 2-D (H, W) or 3-D (C, H, W) array, got shape {source.shape}."
+            )
+        total_ch = int(lazy_arr.shape[0])
+        if total_ch <= 0:
+            raise ValueError("Cannot write OME-TIFF from empty channel dimension.")
+    else:
+        protected_inputs = _collect_source_input_paths(source)
+        if target.resolve() in protected_inputs:
+            raw_stem = (
+                source.sample_name
+                if isinstance(source, SampleImageSource)
+                else _strip_image_suffix(target.name)
+            )
+            base_stem = strip_subset_suffix(raw_stem) or raw_stem
+            target = target.with_name(f"{base_stem}_subset_image.tiff")
+            copy_idx = 2
+            while target.resolve() in protected_inputs:
+                target = target.with_name(f"{base_stem}_subset_{copy_idx}_image.tiff")
+                copy_idx += 1
 
-    lazy_arr, total_ch = load_multichannel_tiff(source)
+        lazy_arr, total_ch = load_multichannel_tiff(source)
+
     if selected_indices is None:
         indices = list(range(total_ch))
     else:
@@ -1630,7 +1653,14 @@ def write_standardized_image_tiff(
                     f"Channel index {ch_idx} out of range for {total_ch} channels."
                 )
 
-    meta_probe = probe_panel_metadata(source)
+    if is_in_memory:
+        meta_probe: Dict[str, Any] = {
+            "num_channels": total_ch,
+            "channel_names": [],
+            "pixel_size_um": None,
+        }
+    else:
+        meta_probe = probe_panel_metadata(source)
     if channel_names is not None:
         provided = list(channel_names)
         if len(provided) == total_ch and len(indices) != total_ch:

@@ -137,6 +137,13 @@ except ImportError:  # pragma: no cover - fallback for older napari
     DirectLabelColormap = None
 
 
+def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return ``(nuclear, cytoplasm)`` masks from a pipeline dict or raw mask array."""
+    if isinstance(entry, dict):
+        return entry.get("nuclear"), entry.get("cytoplasm")
+    return entry, None
+
+
 class ViewerController:
     """Thin MVC coordinator wiring viewer docks, context, and domain services.
 
@@ -357,8 +364,10 @@ class ViewerController:
         orig_finalize_canvas = getattr(self.multi_sample_svc, "_finalize_canvas", None)
         if callable(orig_finalize_canvas):
 
-            def _wrapped_finalize_canvas(sample_names: List[str]) -> None:
-                orig_finalize_canvas(sample_names)
+            def _wrapped_finalize_canvas(
+                sample_names: List[str], *args: Any, **kwargs: Any
+            ) -> None:
+                orig_finalize_canvas(sample_names, *args, **kwargs)
                 self._sync_artifact_qc_canvas_multi()
 
             self.multi_sample_svc._finalize_canvas = _wrapped_finalize_canvas
@@ -3208,18 +3217,20 @@ class ViewerController:
             and FINAL_CURATED_MASK_NAME
             not in getattr(self.state, "saved_mask_index", {}).get(cur_sample, {})
         ):
-            c_entry = self.state.segmentation_results[FINAL_CURATED_MASK_NAME]
+            c_nuc, c_cyto = _unpack_mask_entry(
+                self.state.segmentation_results[FINAL_CURATED_MASK_NAME]
+            )
             self._persist_pipeline_mask_to_disk(
                 cur_sample,
                 FINAL_CURATED_MASK_NAME,
-                c_entry.get("nuclear"),
-                c_entry.get("cytoplasm"),
+                c_nuc,
+                c_cyto,
             )
 
         methods = [
             m
             for m, r in self.state.segmentation_results.items()
-            if r.get("nuclear") is not None or r.get("cytoplasm") is not None
+            if any(arr is not None for arr in _unpack_mask_entry(r))
         ]
         saved_methods: List[str] = []
         saved_seen = set(methods)
@@ -3247,14 +3258,12 @@ class ViewerController:
                 self._refresh_outer_contour_layers()
             return
 
-        cell_counts = {
-            m: _count_labels(
-                self.state.segmentation_results[m].get("nuclear")
-                if _has_positive_labels(self.state.segmentation_results[m].get("nuclear"))
-                else self.state.segmentation_results[m].get("cytoplasm")
+        cell_counts = {}
+        for m in methods:
+            m_nuc, m_cyto = _unpack_mask_entry(self.state.segmentation_results[m])
+            cell_counts[m] = _count_labels(
+                m_nuc if _has_positive_labels(m_nuc) else m_cyto
             )
-            for m in methods
-        }
 
         active = self.state.active_segmentation_method
         if not active or active not in methods:
@@ -4319,7 +4328,7 @@ class ViewerController:
         methods = [
             m
             for m, r in self.state.segmentation_results.items()
-            if r.get("nuclear") is not None or r.get("cytoplasm") is not None
+            if any(arr is not None for arr in _unpack_mask_entry(r))
         ]
         if hasattr(self, "feature_panel") and self.feature_panel is not None:
             self.feature_panel.update_mask_sources(methods, active=method)
@@ -4372,15 +4381,16 @@ class ViewerController:
                 continue
             if selected_methods is not None and m not in selected_methods:
                 continue
+            r_nuc, r_cyto = _unpack_mask_entry(res)
             if compare_mode == "Nuclear Masks":
-                if res.get("nuclear") is not None:
-                    seg_results[m] = {"nuclear": res["nuclear"], "cytoplasm": None}
+                if r_nuc is not None:
+                    seg_results[m] = {"nuclear": r_nuc, "cytoplasm": None}
             elif compare_mode == "Cytoplasm Masks":
-                if res.get("cytoplasm") is not None:
-                    seg_results[m] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
+                if r_cyto is not None:
+                    seg_results[m] = {"nuclear": None, "cytoplasm": r_cyto}
             else:
-                if res.get("nuclear") is not None or res.get("cytoplasm") is not None:
-                    seg_results[m] = res
+                if r_nuc is not None or r_cyto is not None:
+                    seg_results[m] = {"nuclear": r_nuc, "cytoplasm": r_cyto}
 
         if not seg_results:
             QMessageBox.warning(
@@ -4496,9 +4506,9 @@ class ViewerController:
                 img_dir_single = Path(self.state.file_map[sample_tag]).parent
             mask_root_single = getattr(self.state, "saved_masks_dir", None)
             if active_method and active_method in self.state.segmentation_results:
-                entry = self.state.segmentation_results[active_method]
-                nuc_mask = entry.get("nuclear")
-                cyto_mask = entry.get("cytoplasm")
+                nuc_mask, cyto_mask = _unpack_mask_entry(
+                    self.state.segmentation_results[active_method]
+                )
             elif active_method and sample_tag in getattr(self.state, "saved_mask_index", {}):
                 sn_saved = self.state.saved_mask_index.get(sample_tag, {})
                 if active_method in sn_saved:
@@ -4615,17 +4625,14 @@ class ViewerController:
             cyto_src: Any = None
             # (a) batch_results (in-memory or lightweight saved_path)
             b_entry = self.state.batch_results.get(sn)
-            if (
-                isinstance(b_entry, dict)
-                and active_method
-                and isinstance(b_entry.get(active_method), dict)
-            ):
-                nuc_src = b_entry[active_method].get("nuclear")
-                cyto_src = b_entry[active_method].get("cytoplasm")
+            if isinstance(b_entry, dict) and active_method and active_method in b_entry:
+                b_pipe = b_entry[active_method]
+                nuc_src, cyto_src = _unpack_mask_entry(b_pipe)
                 if (
                     nuc_src is None
                     and cyto_src is None
-                    and b_entry[active_method].get("saved_path")
+                    and isinstance(b_pipe, dict)
+                    and b_pipe.get("saved_path")
                 ):
                     img_dir = (
                         getattr(self.state, "image_dir", None)
@@ -4637,7 +4644,7 @@ class ViewerController:
                     )
                     nuc_src = (
                         "__saved_pipeline__",
-                        Path(b_entry[active_method]["saved_path"]),
+                        Path(b_pipe["saved_path"]),
                         active_method,
                         img_dir,
                         getattr(self.state, "saved_masks_dir", None),
@@ -4650,9 +4657,9 @@ class ViewerController:
                 and active_method
                 and active_method in self.state.segmentation_results
             ):
-                s_entry = self.state.segmentation_results[active_method]
-                nuc_src = s_entry.get("nuclear")
-                cyto_src = s_entry.get("cytoplasm")
+                nuc_src, cyto_src = _unpack_mask_entry(
+                    self.state.segmentation_results[active_method]
+                )
             # (c) masks_map
             if nuc_src is None and cyto_src is None and sn in self.state.masks_map:
                 m_entry = self.state.masks_map[sn]
