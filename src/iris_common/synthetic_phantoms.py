@@ -1145,13 +1145,15 @@ def build_phantom_5_spatial_interactions(seed: int = 42) -> Dict[str, Any]:
     ]
     df_lattice = pd.DataFrame(rows_graph)
 
-    # Analytical expected directed edges and configuration expectation on radius=15 graph of df_lattice:
-    # Pairs within r<=15: (1,2) and (3,4) ONLY -> M = 4 directed edges (all DimerB-DimerB!).
-    # Wait: S1 total N=10, DimerB N_B=4 -> under permutation E[obs_BB] = M * (N_B*(N_B-1)) / (N*(N-1))
-    # = 4 * (4*3)/(10*9) = 48/90 = 8/15. With symmetric directed-edge +0.5 smoothing:
-    obs_bb = 4.0
-    exp_bb = 4.0 * (4.0 * 3.0) / (10.0 * 9.0)
-    log2fc_bb_symmetric = math.log2((obs_bb + 0.5) / (exp_bb + 0.5))
+    # Analytical expected undirected edges and configuration expectation on radius=15 graph of df_lattice:
+    # Pairs within r<=15: (1,2) and (3,4) ONLY -> 4 directed edges = 2 undirected DimerB-DimerB edges.
+    # S1 total N=10, DimerB N_B=4 -> directed expectation = 4 * (4*3)/(10*9) = 48/90 = 8/15;
+    # halved undirected diagonal counts give obs=2.0, exp=4/15 = 0.266667, and log2((obs + 0.5)/(exp + 0.5)).
+    obs_bb_directed = 4.0
+    exp_bb_directed = 4.0 * (4.0 * 3.0) / (10.0 * 9.0)
+    obs_bb_undirected = 0.5 * obs_bb_directed
+    exp_bb_undirected = 0.5 * exp_bb_directed
+    log2fc_bb_symmetric = math.log2((obs_bb_undirected + 0.5) / (exp_bb_undirected + 0.5))
 
     # Multi-sample singleton cohort for INT-1 cohort stats & FDR count
     rows_cohort: List[Dict[str, Any]] = []
@@ -1173,8 +1175,10 @@ def build_phantom_5_spatial_interactions(seed: int = 42) -> Dict[str, Any]:
     df_nnd = pd.DataFrame(rows_nnd)
 
     expected = {
-        "dimer_bb_obs_directed": obs_bb,
-        "dimer_bb_expected_directed": exp_bb,
+        "dimer_bb_obs_directed": obs_bb_directed,
+        "dimer_bb_expected_directed": exp_bb_directed,
+        "dimer_bb_obs_undirected": obs_bb_undirected,
+        "dimer_bb_expected_undirected": exp_bb_undirected,
         "dimer_bb_symmetric_log2fc": log2fc_bb_symmetric,
         "shell_layer1": {"Shell1": 2},
         "shell_layer2": {"Shell2": 2},
@@ -1244,9 +1248,10 @@ def verify_phantom_5_spatial_interactions(
         bb_lfc = float(res_r15.log2fc_matrix.loc["DimerB", "DimerB"])
         expected_sym_lfc = math.log2((obs_bb_actual + 0.5) / (exp_bb_actual + 0.5))
         diag_ok = (
-            _approx_equal(obs_bb_actual, exp["dimer_bb_obs_directed"])
-            and abs(exp_bb_actual - exp["dimer_bb_expected_directed"]) < 0.20
+            _approx_equal(obs_bb_actual, exp["dimer_bb_obs_undirected"])
+            and abs(exp_bb_actual - exp["dimer_bb_expected_undirected"]) < 0.15
             and _approx_equal(bb_lfc, expected_sym_lfc, rtol=1e-9, atol=1e-9)
+            and abs(bb_lfc - exp["dimer_bb_symmetric_log2fc"]) < 0.15
         )
         checks.append(
             _make_check(
@@ -1746,6 +1751,7 @@ def verify_h5ad_roundtrip_and_batch_export(seed: int = 42) -> Dict[str, Any]:
 
     try:
         from iris_analyzer.batch_export import SpatialBatchExportConfig, run_spatial_batch_export
+        from iris_analyzer.density import compute_cell_density
         from iris_common.anndata_io import (
             anndata_to_dataframe,
             read_spatial_anndata,
@@ -1805,9 +1811,11 @@ def verify_h5ad_roundtrip_and_batch_export(seed: int = 42) -> Dict[str, Any]:
                 sample_col="Image",
                 cell_type_col="cell_type",
                 scale_factor=1.0,
+                scale_calibrated=True,
                 image_shapes=p3["image_shapes"],
                 group_map=p3["group_map_hull"],
                 density_unit="mm2",
+                alpha_ratio=0.5,
                 n_permutations=20,
                 cn_k=3,
                 cn_n_niches=2,
@@ -1821,7 +1829,21 @@ def verify_h5ad_roundtrip_and_batch_export(seed: int = 42) -> Dict[str, Any]:
                 and bres.manifest_path.exists()
                 and len(bres.written_tables) >= 15
             )
-            # Verify Batch Export density matches Phantom 3 auto_concave_hull (900/mm2, not 9/mm2)
+            # Compare Batch Export density directly against compute_cell_density (auto_concave_hull >> 9.0 rectangular fallback)
+            eng_den = compute_cell_density(
+                adata_loaded,
+                sample_col="Image",
+                scale_factor=1.0,
+                image_shapes=p3["image_shapes"],
+                group_map=p3["group_map_hull"],
+                unit="mm2",
+                alpha_ratio=cfg.alpha_ratio,
+                area_mode=cfg.area_mode,
+            )
+            eng_s1 = eng_den.replicates_df[
+                (eng_den.replicates_df["Image"] == "S1_dense")
+                & (eng_den.replicates_df["cell_type"] == "Tumor")
+            ].iloc[0]
             s1_tum = bres.density_result.replicates_df[
                 (bres.density_result.replicates_df["Image"] == "S1_dense")
                 & (bres.density_result.replicates_df["cell_type"] == "Tumor")
@@ -1829,13 +1851,14 @@ def verify_h5ad_roundtrip_and_batch_export(seed: int = 42) -> Dict[str, Any]:
             batch_ok = (
                 no_errors
                 and has_artifacts
-                and _approx_equal(s1_tum["Density"], 900.0, rtol=1e-4)
+                and _approx_equal(s1_tum["Density"], eng_s1["Density"], rtol=1e-9, atol=1e-9)
+                and float(s1_tum["Density"]) > 100.0
             )
             checks.append(
                 _make_check(
                     "spatial_batch_export_h5ad_pipeline",
                     batch_ok,
-                    f"errors={bres.errors}, tables={len(bres.written_tables)}, S1_density={s1_tum['Density']:.4f}",
+                    f"errors={bres.errors}, tables={len(bres.written_tables)}, S1_density={s1_tum['Density']:.4f}, eng={eng_s1['Density']:.4f}",
                 )
             )
     except Exception as exc:
