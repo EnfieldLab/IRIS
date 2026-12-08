@@ -483,6 +483,13 @@ def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 5) -> List[Any]
     return levels
 
 
+def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return ``(nuclear, cytoplasm)`` masks from a pipeline dict or raw mask array."""
+    if isinstance(entry, dict):
+        return entry.get("nuclear"), entry.get("cytoplasm")
+    return entry, None
+
+
 class MultiSampleService:
     """Orchestrates multi-sample canvas loading, grid layout, and phenotype overlays.
 
@@ -505,7 +512,11 @@ class MultiSampleService:
         self._mosaic_slot_grid: Dict[Tuple[int, int], str] = {}
         self._mosaic_slot_count: int = 0
         self._annotation_svc = getattr(ctx, "annotation_svc", None) or AnnotationService(ctx)
-        self._color_svc = getattr(ctx, "color_svc", None) or ColorService(ctx)
+        self._color_svc = (
+            getattr(ctx, "color_svc", None)
+            or getattr(ctx, "color_service", None)
+            or ColorService(ctx)
+        )
         # Colour maps — shared references with centralized ColorService
         self.CELLTYPE_COLORS: Dict[str, str] = self._color_svc.celltype_colors
         self.DEFAULT_COLORS: Dict[str, str] = self._color_svc.default_colors
@@ -1665,7 +1676,11 @@ class MultiSampleService:
         ):
             ctx.refresh_outer_contours()
 
-        color_svc = getattr(ctx, "color_svc", None) or self._color_svc
+        color_svc = (
+            getattr(ctx, "color_svc", None)
+            or getattr(ctx, "color_service", None)
+            or self._color_svc
+        )
         if color_svc is not None and hasattr(color_svc, "refresh_phenotype_linked_layers"):
             color_svc.refresh_phenotype_linked_layers()
 
@@ -2063,8 +2078,13 @@ class MultiSampleService:
 
             store_saved_mask = loaded_seg.pop("Saved Mask", None)
             for p_name, p_res in loaded_seg.items():
-                if p_res.get("nuclear") is not None or p_res.get("cytoplasm") is not None:
-                    named_pipelines[p_name] = p_res
+                nuc_res, cyto_res = _unpack_mask_entry(p_res)
+                if nuc_res is not None or cyto_res is not None:
+                    named_pipelines[p_name] = (
+                        p_res
+                        if isinstance(p_res, dict)
+                        else {"nuclear": nuc_res, "cytoplasm": cyto_res}
+                    )
 
             excl_mask, cls_map = load_exclusion_mask_for_sample(
                 base_dir, sample_name, mask_root=mask_root
@@ -2159,31 +2179,33 @@ class MultiSampleService:
 
         merged_pipelines: Dict[str, Dict[str, Optional[np.ndarray]]] = dict(named_pipelines)
         if companion_entry is not None:
-            comp_nuc = companion_entry.get("nuclear")
-            comp_cyto = companion_entry.get("cytoplasm")
+            comp_nuc, comp_cyto = _unpack_mask_entry(companion_entry)
             if comp_nuc is not None or comp_cyto is not None:
                 is_dup = False
                 if comp_nuc is not None:
                     for p_entry in merged_pipelines.values():
-                        p_nuc = p_entry.get("nuclear")
+                        p_nuc, _ = _unpack_mask_entry(p_entry)
                         if p_nuc is not None and np.array_equal(p_nuc, comp_nuc):
                             is_dup = True
                             break
                 elif comp_cyto is not None:
                     for p_entry in merged_pipelines.values():
-                        p_cyto = p_entry.get("cytoplasm")
+                        _, p_cyto = _unpack_mask_entry(p_entry)
                         if p_cyto is not None and np.array_equal(p_cyto, comp_cyto):
                             is_dup = True
                             break
                 if not is_dup:
-                    merged_pipelines["Saved Mask"] = companion_entry
+                    merged_pipelines["Saved Mask"] = (
+                        companion_entry
+                        if isinstance(companion_entry, dict)
+                        else {"nuclear": comp_nuc, "cytoplasm": comp_cyto}
+                    )
 
         mask_channels: list = []
         chosen_name = self._select_active_pipeline_name(merged_pipelines, active_method)
         if chosen_name is not None:
             chosen = merged_pipelines[chosen_name]
-            nuc_c = chosen.get("nuclear")
-            cyto_c = chosen.get("cytoplasm")
+            nuc_c, cyto_c = _unpack_mask_entry(chosen)
             has_nuc = _has_positive_labels(nuc_c)
             has_cyto = _has_positive_labels(cyto_c)
             if has_nuc:
@@ -2289,8 +2311,7 @@ class MultiSampleService:
 
         chosen = loaded_seg[chosen_name]
         mask_channels: list = []
-        nuc_c = chosen.get("nuclear")
-        cyto_c = chosen.get("cytoplasm")
+        nuc_c, cyto_c = _unpack_mask_entry(chosen)
         has_nuc = _has_positive_labels(nuc_c)
         has_cyto = _has_positive_labels(cyto_c)
         if has_nuc:
@@ -2352,6 +2373,41 @@ class MultiSampleService:
             saved_seg_dict = {}
             excl_mask = None
             cls_map = None
+
+        if isinstance(img_data, (np.ndarray, da.Array)) or (
+            not isinstance(img_data, (list, tuple))
+            and hasattr(img_data, "ndim")
+            and hasattr(img_data, "shape")
+        ):
+            raw_arr = img_data
+            if int(getattr(raw_arr, "ndim", 0)) == 2:
+                raw_arr = raw_arr[None, ...]
+            if raw is None:
+                raw = raw_arr
+            if (
+                isinstance(mask_channels, (list, tuple))
+                and mask_channels
+                and all(isinstance(ch, str) for ch in mask_channels)
+            ):
+                ch_names = [str(ch) for ch in mask_channels]
+                mask_channels = []
+            else:
+                ch_names = [f"Ch_{idx + 1}" for idx in range(int(raw_arr.shape[0]))]
+            converted_img_data = []
+            h_img, w_img = int(raw_arr.shape[-2]), int(raw_arr.shape[-1])
+            step_h = max(1, h_img // 500)
+            step_w = max(1, w_img // 500)
+            for ch_idx in range(int(raw_arr.shape[0])):
+                ch_name = ch_names[ch_idx] if ch_idx < len(ch_names) else f"Ch_{ch_idx + 1}"
+                ch_2d = raw_arr[ch_idx]
+                sample_2d = ch_2d[::step_h, ::step_w]
+                if hasattr(sample_2d, "compute"):
+                    sample_2d = sample_2d.compute()
+                converted_img_data.append(
+                    (ch_name, ch_2d, compute_channel_contrast_limits(sample_2d))
+                )
+            img_data = converted_img_data
+
         return (
             sample_name,
             img_data,
@@ -2378,8 +2434,7 @@ class MultiSampleService:
             )
             if chosen_name is not None:
                 entry = saved_seg_dict[chosen_name]
-                raw_nuc = entry.get("nuclear")
-                raw_cyto = entry.get("cytoplasm")
+                raw_nuc, raw_cyto = _unpack_mask_entry(entry)
                 has_nuc = _has_positive_labels(raw_nuc)
                 has_cyto = _has_positive_labels(raw_cyto)
                 active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
@@ -2410,7 +2465,14 @@ class MultiSampleService:
         ctx.state.resolved_dfs[sample_name] = sub_df
         ctx.state.multi_sample_images[sample_name] = raw
         if saved_seg_dict:
-            ctx.state.batch_results[sample_name] = dict(saved_seg_dict)
+            ctx.state.batch_results[sample_name] = {
+                p_name: (
+                    p_val
+                    if isinstance(p_val, dict)
+                    else {"nuclear": p_val, "cytoplasm": None}
+                )
+                for p_name, p_val in saved_seg_dict.items()
+            }
             loaded_pipeline_samples.append(sample_name)
 
         loaded_qc_classes = qc_bundle.get("region_classes") if qc_bundle else None
@@ -2482,8 +2544,7 @@ class MultiSampleService:
             methods = [
                 m
                 for m, r in ctx.state.segmentation_results.items()
-                if isinstance(r, dict)
-                and (r.get("nuclear") is not None or r.get("cytoplasm") is not None)
+                if any(arr is not None for arr in _unpack_mask_entry(r))
             ]
             dp = getattr(ctx, "disagreement_panel", None)
             if dp is not None:
@@ -3195,8 +3256,7 @@ class MultiSampleService:
                     )
                     assert active_pipeline is not None
                     active_entry = saved_seg_dict[active_pipeline]
-                    raw_nuc = active_entry.get("nuclear")
-                    raw_cyto = active_entry.get("cytoplasm")
+                    raw_nuc, raw_cyto = _unpack_mask_entry(active_entry)
                     has_nuc = _has_positive_labels(raw_nuc)
                     has_cyto = _has_positive_labels(raw_cyto)
                     active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
@@ -3213,12 +3273,15 @@ class MultiSampleService:
                             )
                         ctx.state.current_mask = active_nuc
 
+                    saved_mask_nuc, saved_mask_cyto = _unpack_mask_entry(
+                        saved_seg_dict.get("Saved Mask")
+                    )
                     is_legacy_saved_only = (
                         list(saved_seg_dict.keys()) == ["Saved Mask"]
-                        and saved_seg_dict["Saved Mask"].get("cytoplasm") is None
+                        and saved_mask_cyto is None
                     )
                     if is_legacy_saved_only:
-                        nuc_arr = saved_seg_dict["Saved Mask"].get("nuclear")
+                        nuc_arr = saved_mask_nuc
                         if nuc_arr is not None:
                             nuc_pyr = _build_label_pyramid_levels(nuc_arr)
                             is_ms_n = len(nuc_pyr) > 1
@@ -3265,8 +3328,7 @@ class MultiSampleService:
                             is_active = p_name == active_pipeline
                             if lazy_inactive and not is_active:
                                 continue
-                            nuc_arr = entry.get("nuclear")
-                            cyto_arr = entry.get("cytoplasm")
+                            nuc_arr, cyto_arr = _unpack_mask_entry(entry)
                             if nuc_arr is not None:
                                 nuc_base = f"{p_name} Nuclear Mask"
                                 nuc_pyr = _build_label_pyramid_levels(nuc_arr)
