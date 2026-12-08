@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -40,6 +41,10 @@ from iris_viewer.core.layers import (
     get_layer_base_name,
     get_layer_metadata,
     get_layer_type,
+    get_viewer_layer_index,
+    hex_to_rgba_tuple,
+    is_phenotype_labels_layer,
+    update_phenotype_labels_colormap,
 )
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
@@ -730,6 +735,50 @@ class _ChannelGroupSection(QFrame):
         self.checkbox.blockSignals(False)
 
 
+class _LazyChildRowDict(dict):
+    """Dictionary wrapper materializing collapsed child rows only when accessed."""
+
+    def __init__(self, owner: "_SampleMaskGroupWidget") -> None:
+        super().__init__()
+        self._owner = owner
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) or key in self._owner._pending_specs
+
+    def __len__(self) -> int:
+        return super().__len__() + len(self._owner._pending_specs)
+
+    def __bool__(self) -> bool:
+        return bool(super().__len__() or self._owner._pending_specs)
+
+    def __getitem__(self, key: str) -> ViewerLegendRow:
+        if not super().__contains__(key) and key in self._owner._pending_specs:
+            self._owner._materialize_child_row(key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if not super().__contains__(key) and key in self._owner._pending_specs:
+            self._owner._materialize_child_row(key)
+        return super().get(key, default)
+
+    def keys(self):  # type: ignore[override]
+        return list(super().keys()) + [
+            k for k in self._owner._pending_specs if not super().__contains__(k)
+        ]
+
+    def items(self):  # type: ignore[override]
+        self._owner._materialize_all_pending()
+        return super().items()
+
+    def values(self):  # type: ignore[override]
+        self._owner._materialize_all_pending()
+        return super().values()
+
+    def pop(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        self._owner._pending_specs.pop(key, None)
+        return super().pop(key, default)
+
+
 class _SampleMaskGroupWidget(QFrame):
     """Collapsible per-sample segmentation/reference accordion group (collapsed by default)."""
 
@@ -744,7 +793,8 @@ class _SampleMaskGroupWidget(QFrame):
         self.sample_name = sample_name
         self.expanded = False
         self._on_master_toggle = on_master_toggle
-        self.child_rows: Dict[str, ViewerLegendRow] = {}
+        self._pending_specs: Dict[str, Dict[str, Any]] = {}
+        self.child_rows: Dict[str, ViewerLegendRow] = _LazyChildRowDict(self)
         self.child_layers: Dict[str, List[Any]] = {}
 
         self.setObjectName("LegendSubGroup")
@@ -796,9 +846,86 @@ class _SampleMaskGroupWidget(QFrame):
         self.body_widget.setVisible(False)
         outer.addWidget(self.body_widget)
 
+    def set_pending_child_spec(
+        self,
+        display_name: str,
+        *,
+        color: str,
+        initial_vis: bool,
+        layer_type: str,
+        layer: Any,
+        row_factory: Callable[[str, str, bool, str, Any], ViewerLegendRow],
+    ) -> None:
+        """Record or update a deferred child row spec without creating Qt widgets yet."""
+        if dict.__contains__(self.child_rows, display_name):
+            child_row = dict.__getitem__(self.child_rows, display_name)
+            child_row._layer_type = layer_type
+            if layer is not None:
+                child_row._bound_layer = layer
+            if color:
+                child_row.update_swatch_display(color)
+            if layer is not None and hasattr(layer, "visible"):
+                child_row.set_checked_silent(initial_vis)
+            return
+        self._pending_specs[display_name] = {
+            "color": color,
+            "initial_vis": bool(initial_vis),
+            "layer_type": layer_type,
+            "layer": layer,
+            "row_factory": row_factory,
+        }
+
+    def _materialize_child_row(self, display_name: str) -> Optional[ViewerLegendRow]:
+        spec = self._pending_specs.pop(display_name, None)
+        if spec is None:
+            return dict.get(self.child_rows, display_name)
+        child_row = spec["row_factory"](
+            display_name,
+            spec["color"],
+            spec["initial_vis"],
+            spec["layer_type"],
+            spec["layer"],
+        )
+        self.body_layout.addWidget(child_row)
+        dict.__setitem__(self.child_rows, display_name, child_row)
+        return child_row
+
+    def _materialize_all_pending(self) -> None:
+        if not self._pending_specs:
+            return
+        for disp_name in list(self._pending_specs.keys()):
+            self._materialize_child_row(disp_name)
+
+    def iter_child_keys(self) -> List[str]:
+        """Return all child display names without forcing widget creation."""
+        return list(dict.keys(self.child_rows)) + [
+            k for k in self._pending_specs if not dict.__contains__(self.child_rows, k)
+        ]
+
+    def set_child_checked_silent(self, display_name: str, checked: bool) -> None:
+        """Update child check state cleanly whether materialized or deferred."""
+        if dict.__contains__(self.child_rows, display_name):
+            dict.__getitem__(self.child_rows, display_name).set_checked_silent(checked)
+        elif display_name in self._pending_specs:
+            self._pending_specs[display_name]["initial_vis"] = bool(checked)
+
+    def set_child_color_display(self, display_name: str, hex_c: str) -> None:
+        """Update child swatch color cleanly whether materialized or deferred."""
+        if dict.__contains__(self.child_rows, display_name):
+            dict.__getitem__(self.child_rows, display_name).update_swatch_display(hex_c)
+        elif display_name in self._pending_specs:
+            self._pending_specs[display_name]["color"] = hex_c
+
+    def remove_child_entry(self, display_name: str) -> Optional[ViewerLegendRow]:
+        """Remove a child entry cleanly from either pending specs or materialized rows."""
+        self._pending_specs.pop(display_name, None)
+        return dict.pop(self.child_rows, display_name, None)
+
     def set_expanded(self, expanded: bool) -> None:
         """Show or hide per-sample child layer toggles."""
         self.expanded = bool(expanded)
+        if self.expanded:
+            self._materialize_all_pending()
         self.btn_expand.setText(_CHEVRON_EXPANDED if self.expanded else _CHEVRON_COLLAPSED)
         self.body_widget.setVisible(self.expanded)
 
@@ -817,8 +944,14 @@ class _SampleMaskGroupWidget(QFrame):
             state = Qt.Unchecked
         else:
             vis_flags = [
-                r.checkbox.checkState() != Qt.Unchecked for r in self.child_rows.values()
+                r.checkbox.checkState() != Qt.Unchecked
+                for r in dict.values(self.child_rows)
             ]
+            vis_flags.extend(
+                bool(spec["initial_vis"])
+                for k, spec in self._pending_specs.items()
+                if not dict.__contains__(self.child_rows, k)
+            )
             if all(vis_flags):
                 state = Qt.Checked
             elif any(vis_flags):
@@ -876,6 +1009,9 @@ class ViewerLegendWidget(QWidget):
         self._bound_seg_layers: List[Tuple[Any, Callable]] = []
         self.sample_group_widgets: Dict[str, _SampleMaskGroupWidget] = {}
         self._syncing_seg_vis = False
+        self._suspend_refresh_depth: int = 0
+        self._canvas_legend_dirty: bool = False
+        self._dirty_phenotype_layers: List[Any] = []
 
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(6, 8, 6, 8)
@@ -1370,15 +1506,45 @@ class ViewerLegendWidget(QWidget):
             self.set_centroid_size_px(float(size), emit=False)
         self.centroid_size_container.setVisible(self._centroid_mode_active)
 
+    @contextmanager
+    def suspend_refresh(self) -> Iterator[None]:
+        """Batch high-frequency legend/colormap updates until the outermost block exits."""
+        self._suspend_refresh_depth += 1
+        was_updates_enabled = self.updatesEnabled()
+        if self._suspend_refresh_depth == 1:
+            self.setUpdatesEnabled(False)
+        try:
+            yield
+        finally:
+            self._suspend_refresh_depth = max(0, self._suspend_refresh_depth - 1)
+            if self._suspend_refresh_depth == 0:
+                if self._dirty_phenotype_layers:
+                    from iris_viewer.core.layers import update_phenotype_labels_colormap
+
+                    pending = list(self._dirty_phenotype_layers)
+                    self._dirty_phenotype_layers.clear()
+                    seen_ids: set[int] = set()
+                    for p_lyr in pending:
+                        if id(p_lyr) in seen_ids:
+                            continue
+                        seen_ids.add(id(p_lyr))
+                        update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
+                if was_updates_enabled:
+                    self.setUpdatesEnabled(True)
+                if self._canvas_legend_dirty:
+                    self._canvas_legend_dirty = False
+                    self._refresh_canvas_legend_if_present()
+
     def _toggle_group(self, row_list: list, state: bool) -> None:
         target = Qt.Checked if state else Qt.Unchecked
-        for row in list(row_list):
-            if row.checkbox.checkState() != target:
-                row.checkbox.setCheckState(target)
-        if row_list is self.disagreement_rows:
-            for row in list(self.disagreement_method_rows):
+        with self.suspend_refresh():
+            for row in list(row_list):
                 if row.checkbox.checkState() != target:
                     row.checkbox.setCheckState(target)
+            if row_list is self.disagreement_rows:
+                for row in list(self.disagreement_method_rows):
+                    if row.checkbox.checkState() != target:
+                        row.checkbox.setCheckState(target)
 
     # Layer event helpers
 
@@ -1444,6 +1610,11 @@ class ViewerLegendWidget(QWidget):
                         return
                     if hasattr(target_lyr, "visible"):
                         vis = bool(target_lyr.visible)
+                        if is_phenotype_labels_layer(target_lyr):
+                            vis_map = (getattr(target_lyr, "metadata", None) or {}).get(
+                                "phenotype_visible"
+                            ) or {}
+                            vis = vis and bool(vis_map.get(target_row.name, True))
                         if target_row.checkbox.isChecked() != vis:
                             target_row.set_checked_silent(vis)
 
@@ -1463,11 +1634,17 @@ class ViewerLegendWidget(QWidget):
             ) -> None:
                 if getattr(target_row, "_syncing_multi_vis", False):
                     return
-                vis_vals = [
-                    bool(lyr.visible)
-                    for lyr in bound_seq
-                    if hasattr(lyr, "visible")
-                ]
+                vis_vals = []
+                for lyr in bound_seq:
+                    if not hasattr(lyr, "visible"):
+                        continue
+                    v = bool(lyr.visible)
+                    if is_phenotype_labels_layer(lyr):
+                        vis_map = (getattr(lyr, "metadata", None) or {}).get(
+                            "phenotype_visible"
+                        ) or {}
+                        v = v and bool(vis_map.get(target_row.name, True))
+                    vis_vals.append(v)
                 if not vis_vals:
                     return
                 vis = any(vis_vals)
@@ -2390,6 +2567,9 @@ class ViewerLegendWidget(QWidget):
 
     def _refresh_canvas_legend_if_present(self) -> None:
         """Refresh the attached on-canvas legend overlay when present."""
+        if getattr(self, "_suspend_refresh_depth", 0) > 0:
+            self._canvas_legend_dirty = True
+            return
         cw = getattr(getattr(self, "ctx", None), "control_widget", None)
         if cw is None:
             return
@@ -2409,20 +2589,25 @@ class ViewerLegendWidget(QWidget):
             return
         self._syncing_seg_vis = True
         try:
-            vis = bool(is_vis)
-            matched = self._find_matching_global_layers(global_name)
-            for lyr in matched:
-                self._set_layer_selection_scope(lyr, "global")
-            for lyr in matched:
-                if hasattr(lyr, "visible"):
-                    lyr.visible = vis
-            for sg in self.sample_group_widgets.values():
-                for disp_name, child_row in sg.child_rows.items():
-                    if _resolve_seg_global_name(child_row._bound_layer, disp_name) == global_name:
-                        child_row.set_checked_silent(vis)
-                sg.refresh_master_state()
-            self._refresh_tier1_seg_checkboxes(only_name=global_name)
-            self._refresh_canvas_legend_if_present()
+            with self.suspend_refresh():
+                vis = bool(is_vis)
+                matched = self._find_matching_global_layers(global_name)
+                for lyr in matched:
+                    self._set_layer_selection_scope(lyr, "global")
+                for lyr in matched:
+                    if hasattr(lyr, "visible"):
+                        lyr.visible = vis
+                for sg in self.sample_group_widgets.values():
+                    for disp_name in sg.iter_child_keys():
+                        sample_lyrs = sg.child_layers.get(disp_name, ())
+                        rep = sample_lyrs[0] if sample_lyrs else None
+                        if rep is None and dict.__contains__(sg.child_rows, disp_name):
+                            rep = getattr(dict.__getitem__(sg.child_rows, disp_name), "_bound_layer", None)
+                        if _resolve_seg_global_name(rep, disp_name) == global_name:
+                            sg.set_child_checked_silent(disp_name, vis)
+                    sg.refresh_master_state()
+                self._refresh_tier1_seg_checkboxes(only_name=global_name)
+                self._refresh_canvas_legend_if_present()
         finally:
             self._syncing_seg_vis = False
 
@@ -2489,39 +2674,52 @@ class ViewerLegendWidget(QWidget):
                 seen_ids.add(id(lyr))
                 layers_to_toggle.append(lyr)
 
-            for sample_name in targets:
-                sg = self.sample_group_widgets[sample_name]
-                for disp_name, child_row in sg.child_rows.items():
-                    for lyr in sg.child_layers.get(disp_name, []):
-                        _queue_layer(lyr)
-                    _queue_layer(getattr(child_row, "_bound_layer", None))
-                    child_row.set_checked_silent(vis)
-                sg.refresh_master_state()
+            with self.suspend_refresh():
+                for sample_name in targets:
+                    sg = self.sample_group_widgets[sample_name]
+                    for disp_name in sg.iter_child_keys():
+                        for lyr in sg.child_layers.get(disp_name, []):
+                            _queue_layer(lyr)
+                        if dict.__contains__(sg.child_rows, disp_name):
+                            _queue_layer(getattr(dict.__getitem__(sg.child_rows, disp_name), "_bound_layer", None))
+                        sg.set_child_checked_silent(disp_name, vis)
+                    sg.refresh_master_state()
 
-            # Also catch any sample-tagged mask/bounds/boundary layers in viewer
-            if self.viewer is not None:
-                for lyr in getattr(self.viewer, "layers", []):
-                    l_type = get_layer_type(lyr)
-                    if l_type in ("channel", "phenotype"):
-                        continue
-                    l_sn, _ = _resolve_seg_sample_info(lyr, getattr(lyr, "name", ""))
-                    if l_sn in target_set:
-                        _queue_layer(lyr)
+                # Also catch any sample-tagged mask/bounds/boundary layers in viewer
+                if self.viewer is not None:
+                    layer_idx = get_viewer_layer_index(self.viewer)
+                    candidate_layers = []
+                    if layer_idx is not None and len(targets) <= 8:
+                        seen_cand: set[int] = set()
+                        for sn in targets:
+                            for lyr in layer_idx.get_by_sample(sn):
+                                if id(lyr) not in seen_cand:
+                                    seen_cand.add(id(lyr))
+                                    candidate_layers.append(lyr)
+                    else:
+                        candidate_layers = list(getattr(self.viewer, "layers", []))
+                    for lyr in candidate_layers:
+                        l_type = get_layer_type(lyr)
+                        if l_type in ("channel", "phenotype"):
+                            continue
+                        l_sn, _ = _resolve_seg_sample_info(lyr, getattr(lyr, "name", ""))
+                        if l_sn in target_set:
+                            _queue_layer(lyr)
 
-            if selection_scope == "global":
-                for lyr in self._iter_all_seg_layers():
-                    if get_layer_type(lyr) not in ("channel", "phenotype"):
-                        self._set_layer_selection_scope(lyr, "global")
-            elif selection_scope:
+                if selection_scope == "global":
+                    for lyr in self._iter_all_seg_layers():
+                        if get_layer_type(lyr) not in ("channel", "phenotype"):
+                            self._set_layer_selection_scope(lyr, "global")
+                elif selection_scope:
+                    for lyr in layers_to_toggle:
+                        self._set_layer_selection_scope(lyr, selection_scope)
+
                 for lyr in layers_to_toggle:
-                    self._set_layer_selection_scope(lyr, selection_scope)
+                    if hasattr(lyr, "visible"):
+                        lyr.visible = vis
 
-            for lyr in layers_to_toggle:
-                if hasattr(lyr, "visible"):
-                    lyr.visible = vis
-
-            self._refresh_tier1_seg_checkboxes()
-            self._refresh_canvas_legend_if_present()
+                self._refresh_tier1_seg_checkboxes()
+                self._refresh_canvas_legend_if_present()
         finally:
             if ms is not None:
                 ms._suppress_global_vis_sync = prev_suppress
@@ -2549,9 +2747,13 @@ class ViewerLegendWidget(QWidget):
             if row.name == global_name:
                 row.update_swatch_display(hex_c)
         for sg in self.sample_group_widgets.values():
-            for disp_name, child_row in sg.child_rows.items():
-                if _resolve_seg_global_name(child_row._bound_layer, disp_name) == global_name:
-                    child_row.update_swatch_display(hex_c)
+            for disp_name in sg.iter_child_keys():
+                s_lyrs = sg.child_layers.get(disp_name, ())
+                rep = s_lyrs[0] if s_lyrs else None
+                if rep is None and dict.__contains__(sg.child_rows, disp_name):
+                    rep = getattr(dict.__getitem__(sg.child_rows, disp_name), "_bound_layer", None)
+                if _resolve_seg_global_name(rep, disp_name) == global_name:
+                    sg.set_child_color_display(disp_name, hex_c)
         self._refresh_canvas_legend_if_present()
 
     @staticmethod
@@ -2870,50 +3072,93 @@ class ViewerLegendWidget(QWidget):
         initial_vis = (
             bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
         )
-        if display_name in sg.child_rows:
-            child_row = sg.child_rows[display_name]
-            child_row._layer_type = layer_type
-            if layer is not None:
-                child_row._bound_layer = layer
-            if color:
-                child_row.update_swatch_display(color)
-            elif not child_row.hex_color:
-                child_row.update_swatch_display(resolved_color)
-            if layer is not None and hasattr(layer, "visible"):
-                child_row.set_checked_silent(initial_vis)
-        else:
-            child_row = ViewerLegendRow(
-                display_name, resolved_color, initial_visible=initial_vis
+
+        def _build_child_row(
+            dn: str,
+            col: str,
+            vis_flag: bool,
+            ltype: str,
+            lyr_obj: Any,
+        ) -> ViewerLegendRow:
+            c_row = ViewerLegendRow(dn, col, initial_visible=vis_flag)
+            c_row._layer_type = ltype
+            c_row._bound_layer = lyr_obj
+            c_row._bound_layers = list(sg.child_layers.get(dn, ()))
+            c_row.layerDoubleClicked.connect(
+                lambda _n, r=c_row: self._emit_row_layer_controls(r)
             )
-            child_row._layer_type = layer_type
-            child_row._bound_layer = layer
-            child_row._bound_layers = list(sg.child_layers.get(display_name, ()))
-            child_row.layerDoubleClicked.connect(
-                lambda _n, r=child_row: self._emit_row_layer_controls(r)
-            )
-            child_row.visibilityChanged.connect(
-                lambda _n, is_vis, sn=clean_sample, dn=display_name: self._on_sample_child_toggled(
-                    sn, dn, is_vis
+            c_row.visibilityChanged.connect(
+                lambda _n, is_vis, sn=clean_sample, dname=dn: self._on_sample_child_toggled(
+                    sn, dname, is_vis
                 )
             )
+
             def _on_child_color(
                 _n: str,
                 hex_c: str,
                 sn: str = clean_sample,
-                dn: str = display_name,
-                r: ViewerLegendRow = child_row,
+                dname: str = dn,
+                r: ViewerLegendRow = c_row,
             ) -> None:
-                c_type = getattr(r, "_layer_type", layer_type)
-                for lyr in self._find_sample_layers_for_display(sn, dn):
-                    self._apply_seg_layer_color(lyr, hex_c, c_type)
+                c_type = getattr(r, "_layer_type", ltype)
+                for match_lyr in self._find_sample_layers_for_display(sn, dname):
+                    self._apply_seg_layer_color(match_lyr, hex_c, c_type)
                 self._refresh_canvas_legend_if_present()
 
-            child_row.colorChanged.connect(_on_child_color)
-            sg.body_layout.addWidget(child_row)
-            sg.child_rows[display_name] = child_row
+            c_row.colorChanged.connect(_on_child_color)
+            return c_row
+
+        if sg.expanded or dict.__contains__(sg.child_rows, display_name):
+            if dict.__contains__(sg.child_rows, display_name):
+                child_row = dict.__getitem__(sg.child_rows, display_name)
+                child_row._layer_type = layer_type
+                if layer is not None:
+                    child_row._bound_layer = layer
+                if color:
+                    child_row.update_swatch_display(color)
+                elif not child_row.hex_color:
+                    child_row.update_swatch_display(resolved_color)
+                if layer is not None and hasattr(layer, "visible"):
+                    child_row.set_checked_silent(initial_vis)
+            else:
+                child_row = _build_child_row(
+                    display_name, resolved_color, initial_vis, layer_type, layer
+                )
+                sg.body_layout.addWidget(child_row)
+                dict.__setitem__(sg.child_rows, display_name, child_row)
+        else:
+            sg.set_pending_child_spec(
+                display_name,
+                color=color or resolved_color,
+                initial_vis=initial_vis,
+                layer_type=layer_type,
+                layer=layer,
+                row_factory=_build_child_row,
+            )
 
         sg.refresh_master_state()
         self._refresh_tier1_seg_checkboxes(only_name=global_name)
+
+    def register_mosaic_sample(self, sample_name: str) -> None:
+        """Add a lightweight zoom-capable sample header for Virtual Mosaic TMA cores."""
+        clean_sample = str(sample_name or "").strip()
+        if not clean_sample:
+            return
+        self.seg_group.show()
+        self.sample_masks_section.show()
+        if clean_sample not in self.sample_group_widgets:
+            sg = _SampleMaskGroupWidget(
+                clean_sample,
+                on_zoom=self.sampleZoomRequested.emit,
+                on_master_toggle=self._on_sample_master_toggled,
+            )
+            sg.master_checkbox.setEnabled(False)
+            sg.master_checkbox.setCheckState(Qt.Checked)
+            sg.btn_expand.setVisible(False)
+            self.sample_group_widgets[clean_sample] = sg
+            self.sample_accordion_layout.addWidget(sg)
+            self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
+            self._filter_sample_groups(self.txt_sample_search.text())
 
     def _collapse_all_samples(self) -> None:
         for sg in self.sample_group_widgets.values():
@@ -3015,7 +3260,9 @@ class ViewerLegendWidget(QWidget):
         if row in self.seg_rows:
             candidates.extend(self._global_seg_layers.get(row_name, ()))
         for sg in self.sample_group_widgets.values():
-            if sg.child_rows.get(row_name) is row:
+            if dict.__contains__(sg.child_rows, row_name) and (
+                dict.__getitem__(sg.child_rows, row_name) is row
+            ):
                 candidates.extend(sg.child_layers.get(row_name, ()))
 
         resolved: List[Any] = []
@@ -3107,11 +3354,18 @@ class ViewerLegendWidget(QWidget):
                     existing._cn_id = int(cn_id)
                 if initial_color:
                     existing.update_swatch_display(initial_color)
-                vis_vals = [
-                    bool(lyr.visible)
-                    for lyr in merged_layers
-                    if hasattr(lyr, "visible")
-                ]
+                vis_vals = []
+                for lyr in merged_layers:
+                    if not hasattr(lyr, "visible"):
+                        continue
+                    v = bool(lyr.visible)
+                    if is_phenotype_labels_layer(lyr):
+                        v = v and bool(
+                            ((getattr(lyr, "metadata", None) or {}).get("phenotype_visible") or {}).get(
+                                name, True
+                            )
+                        )
+                    vis_vals.append(v)
                 if vis_vals and getattr(existing, "_cn_id", None) is None:
                     existing.set_checked_silent(any(vis_vals))
                 elif (
@@ -3131,9 +3385,18 @@ class ViewerLegendWidget(QWidget):
         primary_layer = (
             layer if layer is not None else (bound_layers[0] if bound_layers else None)
         )
-        vis_vals = [
-            bool(lyr.visible) for lyr in bound_layers if hasattr(lyr, "visible")
-        ]
+        vis_vals = []
+        for lyr in bound_layers:
+            if not hasattr(lyr, "visible"):
+                continue
+            v = bool(lyr.visible)
+            if is_phenotype_labels_layer(lyr):
+                v = v and bool(
+                    ((getattr(lyr, "metadata", None) or {}).get("phenotype_visible") or {}).get(
+                        name, True
+                    )
+                )
+            vis_vals.append(v)
         initial_vis = (
             any(vis_vals)
             if vis_vals
@@ -3155,6 +3418,16 @@ class ViewerLegendWidget(QWidget):
         if layer_type == "shapes":
             self._wire_shapes_click(row)
 
+        def _apply_phenotype_vis_change(p_lyr: Any, pheno_name: str, vis_flag: bool) -> None:
+            meta = getattr(p_lyr, "metadata", None)
+            if not isinstance(meta, dict):
+                return
+            meta.setdefault("phenotype_visible", {})[pheno_name] = vis_flag
+            if getattr(self, "_suspend_refresh_depth", 0) > 0:
+                self._dirty_phenotype_layers.append(p_lyr)
+            else:
+                update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
+
         def on_ui_vis_change(n: str, is_vis: bool) -> None:
             if getattr(row, "_cn_id", None) is not None:
                 return
@@ -3166,6 +3439,10 @@ class ViewerLegendWidget(QWidget):
             try:
                 for lyr in cur_bound:
                     if lyr is None or not hasattr(lyr, "visible"):
+                        continue
+                    if is_phenotype_labels_layer(lyr):
+                        _apply_phenotype_vis_change(lyr, n, vis)
+                        toggled_ids.add(id(lyr))
                         continue
                     meta = getattr(lyr, "metadata", None)
                     is_shared_discrete_cn = (
@@ -3188,8 +3465,24 @@ class ViewerLegendWidget(QWidget):
                         lyr.visible = vis
                         toggled_ids.add(id(lyr))
                 if self.viewer:
-                    for lyr in self.viewer.layers:
+                    layer_idx = get_viewer_layer_index(self.viewer)
+                    extra_candidates: List[Any] = []
+                    if layer_idx is not None:
+                        extra_candidates.extend(layer_idx.get_by_base_name(n))
+                        if target_list is self.ref_ct_rows:
+                            extra_candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+                    else:
+                        extra_candidates = list(self.viewer.layers)
+                    for lyr in extra_candidates:
                         if id(lyr) in toggled_ids:
+                            continue
+                        if is_phenotype_labels_layer(lyr) and target_list is self.ref_ct_rows:
+                            p_meta = getattr(lyr, "metadata", None) or {}
+                            if n in (p_meta.get("type_to_rgba") or {}) or n in (
+                                p_meta.get("phenotype_visible") or {}
+                            ):
+                                _apply_phenotype_vis_change(lyr, n, vis)
+                                toggled_ids.add(id(lyr))
                             continue
                         meta = getattr(lyr, "metadata", None)
                         is_shared_discrete_cn = (
@@ -3209,6 +3502,9 @@ class ViewerLegendWidget(QWidget):
                             or getattr(lyr, "name", "") == n
                         ):
                             lyr.visible = vis
+                            toggled_ids.add(id(lyr))
+                    if layer_idx is None:
+                        pass
                 self._refresh_canvas_legend_if_present()
             finally:
                 row._syncing_multi_vis = False
@@ -3222,6 +3518,14 @@ class ViewerLegendWidget(QWidget):
             seen_targets: set[int] = set()
 
             def _apply_to_target(target_layer: Any) -> None:
+                if is_phenotype_labels_layer(target_layer) and target_list is self.ref_ct_rows:
+                    p_meta = getattr(target_layer, "metadata", None)
+                    if isinstance(p_meta, dict):
+                        p_meta.setdefault("type_to_rgba", {})[n] = hex_to_rgba_tuple(hex_c)
+                        update_phenotype_labels_colormap(
+                            target_layer, sync_visibility=True
+                        )
+                    return
                 eff_type = (
                     "points"
                     if _is_points_layer(target_layer)
@@ -3242,6 +3546,10 @@ class ViewerLegendWidget(QWidget):
 
             for target_layer in cur_bound:
                 if target_layer is None:
+                    continue
+                if is_phenotype_labels_layer(target_layer) and target_list is self.ref_ct_rows:
+                    seen_targets.add(id(target_layer))
+                    _apply_to_target(target_layer)
                     continue
                 meta = getattr(target_layer, "metadata", None)
                 is_shared_discrete_cn = (
@@ -3265,8 +3573,24 @@ class ViewerLegendWidget(QWidget):
                     _apply_to_target(target_layer)
 
             if self.viewer:
-                for target_layer in self.viewer.layers:
+                layer_idx = get_viewer_layer_index(self.viewer)
+                extra_col_targets: List[Any] = []
+                if layer_idx is not None:
+                    extra_col_targets.extend(layer_idx.get_by_base_name(n))
+                    if target_list is self.ref_ct_rows:
+                        extra_col_targets.extend(layer_idx.get_by_base_name("Phenotypes"))
+                else:
+                    extra_col_targets = list(self.viewer.layers)
+                for target_layer in extra_col_targets:
                     if id(target_layer) in seen_targets:
+                        continue
+                    if is_phenotype_labels_layer(target_layer) and target_list is self.ref_ct_rows:
+                        p_meta = getattr(target_layer, "metadata", None) or {}
+                        if n in (p_meta.get("type_to_rgba") or {}) or n in (
+                            p_meta.get("phenotype_visible") or {}
+                        ):
+                            seen_targets.add(id(target_layer))
+                            _apply_to_target(target_layer)
                         continue
                     meta = getattr(target_layer, "metadata", None)
                     is_shared_discrete_cn = (
@@ -3285,6 +3609,7 @@ class ViewerLegendWidget(QWidget):
                         get_layer_base_name(target_layer) == n
                         or getattr(target_layer, "name", "") == n
                     ):
+                        seen_targets.add(id(target_layer))
                         _apply_to_target(target_layer)
             persist_type = "phenotype" if target_list is self.ref_ct_rows else cur_type
             self._persist_color_to_ctx(n, hex_c, persist_type)
@@ -3395,15 +3720,45 @@ class ViewerLegendWidget(QWidget):
             cn_id=cn_id,
         )
 
-    def add_ref_ct_row(self, layer: Any, name: str, initial_color: str) -> None:
+    def add_ref_ct_row(
+        self,
+        layer: Any,
+        name: str,
+        initial_color: str,
+        layers: Optional[Sequence[Any]] = None,
+    ) -> None:
         """Add or update a phenotype/cell-type row in the Phenotypes section."""
-        if layer is None and self.viewer:
-            for lyr in self.viewer.layers:
+        resolved_layers = list(layers or ())
+        if layer is None and not resolved_layers and self.viewer:
+            layer_idx = get_viewer_layer_index(self.viewer)
+            candidates: List[Any] = []
+            if layer_idx is not None:
+                candidates.extend(layer_idx.get_by_base_name(name))
+                candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+            else:
+                candidates = list(self.viewer.layers)
+            for lyr in candidates:
+                if is_phenotype_labels_layer(lyr):
+                    p_meta = getattr(lyr, "metadata", None) or {}
+                    if name in (p_meta.get("type_to_rgba") or {}) or name in (
+                        p_meta.get("phenotype_visible") or {}
+                    ):
+                        resolved_layers.append(lyr)
+                        if layer is None:
+                            layer = lyr
+                    continue
                 l_base = get_layer_base_name(lyr)
-                if l_base == name or lyr.name == name:
+                if l_base == name or getattr(lyr, "name", "") == name:
                     layer = lyr
                     break
-        layer_type = "points" if _is_points_layer(layer) else "image"
+        if layer is None and resolved_layers:
+            layer = resolved_layers[0]
+        if is_phenotype_labels_layer(layer):
+            layer_type = "phenotype_labels"
+        elif _is_points_layer(layer):
+            layer_type = "points"
+        else:
+            layer_type = "image"
         self._add_layer_row(
             layer,
             name,
@@ -3412,6 +3767,7 @@ class ViewerLegendWidget(QWidget):
             self.ref_ct_layout,
             self.ref_ct_rows,
             layer_type=layer_type,
+            layers=resolved_layers or None,
         )
 
     def populate_celltypes(
@@ -3459,8 +3815,31 @@ class ViewerLegendWidget(QWidget):
             if row.name == name:
                 row.update_swatch_display(hex_color)
                 if self.viewer:
-                    for lyr in self.viewer.layers:
-                        if get_layer_base_name(lyr) == name:
+                    layer_idx = get_viewer_layer_index(self.viewer)
+                    candidates = []
+                    if layer_idx is not None:
+                        candidates.extend(layer_idx.get_by_base_name(name))
+                        candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+                    else:
+                        candidates = list(self.viewer.layers)
+                    seen_u: set[int] = set()
+                    for lyr in candidates:
+                        if id(lyr) in seen_u:
+                            continue
+                        seen_u.add(id(lyr))
+                        if is_phenotype_labels_layer(lyr):
+                            p_meta = getattr(lyr, "metadata", None)
+                            if isinstance(p_meta, dict) and (
+                                name in (p_meta.get("type_to_rgba") or {})
+                                or name in (p_meta.get("phenotype_visible") or {})
+                            ):
+                                p_meta.setdefault("type_to_rgba", {})[name] = (
+                                    hex_to_rgba_tuple(hex_color)
+                                )
+                                update_phenotype_labels_colormap(
+                                    lyr, sync_visibility=True
+                                )
+                        elif get_layer_base_name(lyr) == name:
                             if _is_points_layer(lyr):
                                 self._apply_seg_layer_color(lyr, hex_color, "points")
                             else:
@@ -3500,7 +3879,7 @@ class ViewerLegendWidget(QWidget):
         global_seg_name = _resolve_seg_global_name(None, layer_name)
         if sample_sn and sample_sn in self.sample_group_widgets:
             sg = self.sample_group_widgets[sample_sn]
-            child_row = sg.child_rows.pop(sample_disp, None)
+            child_row = sg.remove_child_entry(sample_disp)
             if child_row is not None:
                 sg.body_layout.removeWidget(child_row)
                 child_row.hide()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import gc
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -56,7 +57,11 @@ from iris_viewer.core import (
 )
 from iris_viewer.core.layers import (
     bind_napari_layer_property_sync,
+    get_viewer_layer_index,
+    hex_to_rgba_tuple,
+    is_phenotype_labels_layer,
     layer_prop_differs,
+    update_phenotype_labels_colormap,
 )
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
@@ -156,6 +161,7 @@ class ViewerController:
         self._bound_artifact_shapes_layers: set[int] = set()
         self._last_propagated_scale_cal: Optional[Tuple[float, bool]] = None
         self._syncing_napari_style: bool = False
+        self._welcome_hidden: bool = False
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
@@ -453,6 +459,17 @@ class ViewerController:
     def _sync_iris_welcome_overlay(self, *_args: Any) -> None:
         """Keep Napari's welcome screen hidden and show IRIS welcome when canvas is empty."""
         viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return
+        try:
+            n_layers = len(viewer.layers)
+        except Exception:
+            return
+        if n_layers == 0:
+            self._welcome_hidden = False
+        elif getattr(self, "_welcome_hidden", False):
+            return
+
         try:
             qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
         except RuntimeError:
@@ -486,11 +503,7 @@ class ViewerController:
                     pass
 
         iris_welcome = getattr(self, "iris_welcome", None)
-        if iris_welcome is None or viewer is None:
-            return
-        try:
-            n_layers = len(viewer.layers)
-        except Exception:
+        if iris_welcome is None:
             return
 
         try:
@@ -504,8 +517,10 @@ class ViewerController:
                         movie.start()
                 iris_welcome.show()
                 iris_welcome.raise_()
+                self._welcome_hidden = False
             else:
                 iris_welcome.hide()
+                self._welcome_hidden = True
         except Exception:
             pass
 
@@ -594,6 +609,23 @@ class ViewerController:
         if hasattr(self, "multi_sample_svc") and self.multi_sample_svc is not None:
             self.multi_sample_svc.CELLTYPE_COLORS[ct] = hex_color
             self.multi_sample_svc.CELLTYPE_COLORS[ct_low] = hex_color
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None:
+            layer_idx = get_viewer_layer_index(viewer)
+            p_cands = (
+                layer_idx.get_by_base_name("Phenotypes")
+                if layer_idx is not None
+                else list(getattr(viewer, "layers", []))
+            )
+            rgba = hex_to_rgba_tuple(hex_color)
+            for p_lyr in p_cands:
+                if not is_phenotype_labels_layer(p_lyr):
+                    continue
+                p_meta = getattr(p_lyr, "metadata", None)
+                if isinstance(p_meta, dict) and ct in (p_meta.get("type_to_rgba") or {}):
+                    if p_meta["type_to_rgba"].get(ct) != rgba:
+                        p_meta["type_to_rgba"][ct] = rgba
+                        update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
         self._refresh_canvas_legend()
 
     @staticmethod
@@ -1664,6 +1696,67 @@ class ViewerController:
         )
         default_scale = self._get_scale_val()
 
+        mosaic_slots = getattr(state, "mosaic_core_slots", None) or {}
+        if mosaic_slots:
+            nuc_mosaic = next(
+                (
+                    l
+                    for l in getattr(viewer, "layers", [])
+                    if (getattr(l, "metadata", None) or {}).get("mosaic")
+                    and get_layer_type(l) == "segmentation"
+                ),
+                None,
+            )
+            if nuc_mosaic is not None:
+                import dask.array as da
+
+                raw_data = getattr(nuc_mosaic, "data", None)
+                lvl0 = raw_data[0] if isinstance(raw_data, (list, tuple)) else raw_data
+                if lvl0 is not None:
+                    d_mask = (
+                        lvl0
+                        if hasattr(lvl0, "compute") and hasattr(lvl0, "chunks")
+                        else da.from_array(np.asarray(lvl0), chunks=(1024, 1024))
+                    )
+
+                    def _contour_block(block: np.ndarray) -> np.ndarray:
+                        arr = np.asarray(block)
+                        if not np.any(arr > 0):
+                            return np.zeros(arr.shape, dtype=np.uint8)
+                        b_mask = find_boundaries(arr, connectivity=1, mode="outer")
+                        if width > 1:
+                            from skimage.morphology import binary_dilation
+
+                            b_mask = binary_dilation(
+                                b_mask, footprint=np.ones((width, width), dtype=bool)
+                            )
+                        return b_mask.astype(np.uint8)
+
+                    c_da = d_mask.map_overlap(
+                        _contour_block,
+                        depth=width,
+                        boundary=0,
+                        dtype=np.uint8,
+                        meta=np.empty((0, 0), dtype=np.uint8),
+                    )
+                    m_scale = tuple(getattr(nuc_mosaic, "scale", (default_scale, default_scale)))
+                    viewer.add_image(
+                        c_da,
+                        name="Cell Outer Contour",
+                        blending="translucent",
+                        colormap=cmap,
+                        contrast_limits=[0, 1],
+                        opacity=1.0,
+                        visible=True,
+                        scale=m_scale,
+                        metadata={
+                            "base_name": "Cell Outer Contour",
+                            "layer_type": "outer_mask_contour",
+                            "mosaic": True,
+                        },
+                    )
+            return
+
         for sample_name in active_samples:
             mask_2d = self._resolve_outer_contour_mask_2d(
                 sample_name, len(active_samples)
@@ -2087,11 +2180,22 @@ class ViewerController:
     def _select_layer(self, layer_name: str) -> None:
         """Set active layer selection in napari's layer list by name or legend row."""
         matched: List[Any] = []
-        for layer in self.viewer.layers:
-            base = get_layer_base_name(layer)
-            if base == layer_name or getattr(layer, "name", "") == layer_name:
-                matched.append(layer)
-                break
+        layer_idx = get_viewer_layer_index(self.viewer)
+        if layer_idx is not None:
+            matched.extend(layer_idx.get_by_base_name(layer_name))
+            if not matched:
+                for p_lyr in layer_idx.get_by_base_name("Phenotypes"):
+                    if is_phenotype_labels_layer(p_lyr):
+                        p_meta = getattr(p_lyr, "metadata", None) or {}
+                        if layer_name in (p_meta.get("type_to_rgba") or {}):
+                            matched.append(p_lyr)
+                            break
+        if not matched:
+            for layer in self.viewer.layers:
+                base = get_layer_base_name(layer)
+                if base == layer_name or getattr(layer, "name", "") == layer_name:
+                    matched.append(layer)
+                    break
 
         if not matched:
             matched, _ = self._resolve_legend_row_targets(layer_name)
@@ -4648,8 +4752,8 @@ class ViewerController:
 
         @thread_worker
         def _extract_multi():
-            dfs: List[pd.DataFrame] = []
-            for sn, img_src, nuc_src, cyto_src in jobs:
+            def _extract_one(job):
+                sn, img_src, nuc_src, cyto_src = job
                 raw_arr = None
                 nuc_arr = None
                 cyto_arr = None
@@ -4685,7 +4789,7 @@ class ViewerController:
                     elif isinstance(nuc_src, Path):
                         loaded = load_existing_mask(nuc_src)
                         if loaded is None:
-                            continue
+                            return None
                         if loaded.ndim == 3:
                             nuc_arr = loaded[0]
                             cyto_arr = loaded[1] if loaded.shape[0] > 1 else None
@@ -4701,7 +4805,7 @@ class ViewerController:
                     primary = nuc_arr if has_nuc else cyto_arr
                     cyto_arg = cyto_arr if (has_nuc and has_cyto) else None
                     if not _has_positive_labels(primary):
-                        continue
+                        return None
 
                     sn_ann_mask = ann_masks_snap.get(sn)
                     sn_id_to_name = dict(region_id_to_name)
@@ -4747,18 +4851,26 @@ class ViewerController:
                     )
                     if sub_df is not None and not sub_df.empty:
                         sub_df["Image"] = sn
-                        dfs.append(sub_df)
                         iris_log(
                             "IRIS-Viewer",
                             "Features",
                             f"Extracted {len(sub_df):,} cells from '{sn}'.",
                         )
+                        return sub_df
+                    return None
                 finally:
                     raw_arr = None
                     nuc_arr = None
                     cyto_arr = None
-                    gc.collect()
 
+            max_workers = min(4, max(1, len(jobs)))
+            if max_workers <= 1:
+                raw_dfs = [_extract_one(jobs[0])] if jobs else []
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    raw_dfs = list(pool.map(_extract_one, jobs))
+
+            dfs = [d for d in raw_dfs if d is not None and not d.empty]
             if not dfs:
                 return pd.DataFrame()
             return pd.concat(dfs, ignore_index=True)
@@ -7562,7 +7674,6 @@ class ViewerController:
                 finally:
                     if loaded_from_disk:
                         img = None
-                        gc.collect()
 
         def _on_yield(item: tuple) -> None:
             sn, res, is_disp = item

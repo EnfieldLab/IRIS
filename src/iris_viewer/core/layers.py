@@ -1,7 +1,7 @@
 """Helpers for attaching and querying structured metadata and polymorphic layer types."""
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -128,6 +128,26 @@ def layer_prop_differs(layer: Any, prop_name: str, target_val: Any) -> bool:
         if prop_name == "contrast_limits":
             return tuple(float(x) for x in cur) != tuple(float(x) for x in target_val)
         if prop_name == "colormap":
+            cur_cd = getattr(cur, "color_dict", None)
+            tgt_cd = getattr(target_val, "color_dict", None)
+            if isinstance(cur_cd, dict) or isinstance(tgt_cd, dict):
+                if not (isinstance(cur_cd, dict) and isinstance(tgt_cd, dict)):
+                    return True
+                if cur_cd.keys() != tgt_cd.keys():
+                    return True
+                for k, cv in cur_cd.items():
+                    tv = tgt_cd.get(k)
+                    if tv is None and cv is None:
+                        continue
+                    if tv is None or cv is None:
+                        return True
+                    if not np.allclose(
+                        np.asarray(cv, dtype=float),
+                        np.asarray(tv, dtype=float),
+                        atol=1e-4,
+                    ):
+                        return True
+                return False
             if getattr(cur, "name", None) != getattr(target_val, "name", None):
                 return True
             cur_cols = getattr(cur, "colors", None)
@@ -538,3 +558,309 @@ def bind_napari_layer_property_sync(
     elif hasattr(layer, "contrast_limits") and hasattr(layer, "colormap"):
         _bind_image_property_sync(layer, events)
         layer._iris_prop_sync_bound = True
+
+
+_DIRECT_LABEL_CMAP_CLS: Any = None
+_DIRECT_LABEL_CMAP_SEARCHED: bool = False
+
+
+def get_direct_label_colormap_cls() -> Any:
+    """Resolve Napari DirectLabelColormap across supported versions."""
+    global _DIRECT_LABEL_CMAP_CLS, _DIRECT_LABEL_CMAP_SEARCHED
+    if _DIRECT_LABEL_CMAP_SEARCHED:
+        return _DIRECT_LABEL_CMAP_CLS
+    _DIRECT_LABEL_CMAP_SEARCHED = True
+    for mod_path in (
+        "napari.utils.colormaps",
+        "napari.utils.colormaps.colormap",
+        "napari.utils",
+    ):
+        try:
+            mod = __import__(mod_path, fromlist=["DirectLabelColormap"])
+            cls = getattr(mod, "DirectLabelColormap", None)
+            if cls is not None:
+                _DIRECT_LABEL_CMAP_CLS = cls
+                return cls
+        except Exception:
+            continue
+    return None
+
+
+def is_phenotype_labels_layer(layer: Any) -> bool:
+    """Return True when *layer* is a consolidated phenotype Labels overlay."""
+    meta = getattr(layer, "metadata", None)
+    return isinstance(meta, dict) and meta.get("layer_kind") == "phenotype_labels"
+
+
+def hex_to_rgba_tuple(
+    color_val: Any, alpha: float = 1.0
+) -> Tuple[float, float, float, float]:
+    """Convert a hex color string or RGBA sequence to a clamped 4-float tuple."""
+    if isinstance(color_val, (tuple, list, np.ndarray)) and len(color_val) >= 3:
+        arr = [float(x) for x in color_val[:4]]
+        if len(arr) == 3:
+            arr.append(float(alpha))
+        return (arr[0], arr[1], arr[2], arr[3])
+    try:
+        rgba = mcolors.to_rgba(str(color_val), alpha=float(alpha))
+        return (float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3]))
+    except Exception:
+        return (0.8, 0.8, 0.8, float(alpha))
+
+
+def _resolve_layer_data_dtype(layer_data: Any) -> Any:
+    """Extract numpy dtype cleanly from single-scale or multiscale layer data."""
+    if layer_data is None:
+        return None
+    if isinstance(layer_data, (list, tuple)) and len(layer_data) > 0:
+        layer_data = layer_data[0]
+    return getattr(layer_data, "dtype", None)
+
+
+def _prepopulate_small_label_cache(
+    cmap: Any,
+    color_dict: Dict[Optional[int], Tuple[float, float, float, float]],
+    data_dtype: Any,
+) -> None:
+    """Pre-fill uint8/uint16 DirectLabelColormap cache in vectorized C instead of ndindex."""
+    if cmap is None or data_dtype is None:
+        return
+    try:
+        np_dt = np.dtype(data_dtype)
+        if np_dt not in (np.dtype(np.uint8), np.dtype(np.uint16)):
+            return
+        cache_dict = getattr(cmap, "_cache_mapping", None)
+        if not isinstance(cache_dict, dict):
+            return
+        from napari.utils.colormaps import colormap_utils
+
+        tex_fn = getattr(colormap_utils, "_texture_dtype", None)
+        if not callable(tex_fn):
+            return
+        n_uniq = int(getattr(cmap, "_num_unique_colors", len(color_dict)))
+        target_dt = tex_fn(n_uniq, np_dt)
+        if target_dt != np_dt:
+            return
+        n_slots = int(np.iinfo(target_dt).max) + 1
+        none_rgba = color_dict.get(None, (0.0, 0.0, 0.0, 0.0))
+        lut = np.empty((n_slots, 4), dtype=np.float32)
+        lut[:] = np.asarray(none_rgba, dtype=np.float32)
+        for k, val in color_dict.items():
+            if k is not None and 0 <= int(k) < n_slots:
+                lut[int(k)] = np.asarray(val, dtype=np.float32)
+        cache_dict[(np_dt, target_dt)] = lut
+    except Exception:
+        pass
+
+
+def build_phenotype_direct_colormap(
+    meta: Dict[str, Any], *, data_dtype: Any = None
+) -> Any:
+    """Build a zero-copy DirectLabelColormap from consolidated phenotype metadata."""
+    transparent = (0.0, 0.0, 0.0, 0.0)
+    color_dict: Dict[Optional[int], Tuple[float, float, float, float]] = {
+        0: transparent,
+        None: transparent,
+    }
+    id_mode = str(meta.get("id_mode", "direct"))
+    type_to_rgba = meta.get("type_to_rgba") or {}
+    vis_map = meta.get("phenotype_visible") or {}
+
+    resolved_type_rgba: Dict[str, Tuple[float, float, float, float]] = {}
+    for ct, raw_rgba in type_to_rgba.items():
+        if vis_map.get(ct, True):
+            resolved_type_rgba[ct] = hex_to_rgba_tuple(raw_rgba)
+        else:
+            resolved_type_rgba[ct] = transparent
+
+    if id_mode == "lut":
+        type_to_code = meta.get("type_to_code") or {}
+        for ct, code in type_to_code.items():
+            c_int = int(code)
+            if c_int > 0:
+                color_dict[c_int] = resolved_type_rgba.get(ct, transparent)
+    else:
+        cell_to_type = meta.get("cell_to_type") or {}
+        for cid, ct in cell_to_type.items():
+            c_int = int(cid)
+            if c_int > 0:
+                color_dict[c_int] = resolved_type_rgba.get(ct, transparent)
+
+    # Napari treats {0: transparent, None: transparent} as default and resets to random AUTO
+    if len(color_dict) <= 2:
+        color_dict[1] = transparent
+
+    cmap_cls = get_direct_label_colormap_cls()
+    if cmap_cls is None:
+        return color_dict
+    cmap = cmap_cls(color_dict=color_dict)
+    _prepopulate_small_label_cache(cmap, color_dict, data_dtype)
+    return cmap
+
+
+def update_phenotype_labels_colormap(
+    layer: Any, *, sync_visibility: bool = True
+) -> None:
+    """Rebuild and assign the DirectLabelColormap on a phenotype Labels layer."""
+    if not is_phenotype_labels_layer(layer):
+        return
+    meta = getattr(layer, "metadata", None)
+    if not isinstance(meta, dict):
+        return
+    data_dtype = _resolve_layer_data_dtype(getattr(layer, "data", None))
+    cmap = build_phenotype_direct_colormap(meta, data_dtype=data_dtype)
+    was_syncing = getattr(layer, "_iris_prop_syncing", False)
+    layer._iris_prop_syncing = True
+    try:
+        if hasattr(layer, "colormap"):
+            layer.colormap = cmap
+        if sync_visibility and hasattr(layer, "visible"):
+            vis_map = meta.get("phenotype_visible") or {}
+            if vis_map:
+                layer.visible = any(bool(v) for v in vis_map.values())
+            else:
+                layer.visible = False
+        refresh_fn = getattr(layer, "refresh", None)
+        if callable(refresh_fn):
+            try:
+                refresh_fn()
+            except Exception:
+                pass
+    finally:
+        layer._iris_prop_syncing = was_syncing
+
+
+class ViewerLayerIndex:
+    """Incremental O(1) index of viewer layers keyed by base name and sample name."""
+
+    def __init__(self, viewer: Any) -> None:
+        self.viewer = viewer
+        self._layers_by_base_name: Dict[str, List[Any]] = {}
+        self._layers_by_sample: Dict[str, List[Any]] = {}
+        self._layer_keys: Dict[int, Tuple[Any, str, Optional[str]]] = {}
+        self._bound_layer_ids: set[int] = set()
+        self._has_events: bool = False
+        self._connect_viewer_events()
+        self.rebuild()
+
+    def _connect_viewer_events(self) -> None:
+        layers = getattr(self.viewer, "layers", None)
+        events = getattr(layers, "events", None)
+        if events is None:
+            return
+        inserted_ev = getattr(events, "inserted", None)
+        removed_ev = getattr(events, "removed", None)
+        if inserted_ev is not None and hasattr(inserted_ev, "connect"):
+            inserted_ev.connect(self._on_layer_inserted)
+            self._has_events = True
+        if removed_ev is not None and hasattr(removed_ev, "connect"):
+            removed_ev.connect(self._on_layer_removed)
+
+    def _on_layer_inserted(self, event: Any = None) -> None:
+        layer = getattr(event, "value", None)
+        if layer is not None:
+            self.add_layer(layer)
+
+    def _on_layer_removed(self, event: Any = None) -> None:
+        layer = getattr(event, "value", None)
+        if layer is not None:
+            self.remove_layer(layer)
+
+    def _on_layer_renamed(self, event: Any = None) -> None:
+        layer = getattr(event, "source", None)
+        if layer is not None:
+            self.refresh_layer(layer)
+
+    def rebuild(self) -> None:
+        """Scan viewer.layers once to populate O(1) lookup buckets."""
+        self._layers_by_base_name.clear()
+        self._layers_by_sample.clear()
+        self._layer_keys.clear()
+        for lyr in list(getattr(self.viewer, "layers", []) or []):
+            self.add_layer(lyr)
+
+    def add_layer(self, layer: Any) -> None:
+        """Index *layer* by its resolved base name and sample name."""
+        if layer is None:
+            return
+        lid = id(layer)
+        if lid in self._layer_keys:
+            self.remove_layer(layer)
+        bname = get_layer_base_name(layer)
+        sname = get_layer_sample_name(layer)
+        self._layers_by_base_name.setdefault(bname, []).append(layer)
+        if sname:
+            self._layers_by_sample.setdefault(sname, []).append(layer)
+        self._layer_keys[lid] = (layer, bname, sname)
+        if lid not in self._bound_layer_ids:
+            events = getattr(layer, "events", None)
+            name_ev = getattr(events, "name", None)
+            if name_ev is not None and hasattr(name_ev, "connect"):
+                try:
+                    name_ev.connect(self._on_layer_renamed)
+                    self._bound_layer_ids.add(lid)
+                except Exception:
+                    pass
+
+    def remove_layer(self, layer: Any) -> None:
+        """Remove *layer* from all O(1) lookup buckets."""
+        if layer is None:
+            return
+        lid = id(layer)
+        self._bound_layer_ids.discard(lid)
+        entry = self._layer_keys.pop(lid, None)
+        if entry is None:
+            return
+        _, bname, sname = entry
+        bucket = self._layers_by_base_name.get(bname)
+        if bucket is not None:
+            try:
+                bucket.remove(layer)
+            except ValueError:
+                pass
+            if not bucket:
+                self._layers_by_base_name.pop(bname, None)
+        if sname:
+            sbucket = self._layers_by_sample.get(sname)
+            if sbucket is not None:
+                try:
+                    sbucket.remove(layer)
+                except ValueError:
+                    pass
+                if not sbucket:
+                    self._layers_by_sample.pop(sname, None)
+
+    def refresh_layer(self, layer: Any) -> None:
+        """Re-index *layer* after its name or metadata changed."""
+        if layer is None:
+            return
+        self.remove_layer(layer)
+        self.add_layer(layer)
+
+    def get_by_base_name(self, base_name: str) -> List[Any]:
+        """Return layers matching *base_name* in O(1)."""
+        if not self._has_events:
+            self.rebuild()
+        return list(self._layers_by_base_name.get(base_name, ()))
+
+    def get_by_sample(self, sample_name: str) -> List[Any]:
+        """Return layers belonging to *sample_name* in O(1)."""
+        if not self._has_events:
+            self.rebuild()
+        return list(self._layers_by_sample.get(sample_name, ()))
+
+
+def get_viewer_layer_index(viewer: Any) -> Optional[ViewerLayerIndex]:
+    """Return the cached ViewerLayerIndex attached to *viewer*, creating it lazily."""
+    if viewer is None:
+        return None
+    idx = getattr(viewer, "_iris_layer_index", None)
+    if isinstance(idx, ViewerLayerIndex):
+        return idx
+    idx = ViewerLayerIndex(viewer)
+    try:
+        viewer._iris_layer_index = idx
+    except Exception:
+        pass
+    return idx
+
