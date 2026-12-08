@@ -737,12 +737,24 @@ class PhenotyperDiagnosticDialog(QDialog):
         if col_a not in self.df.columns or col_b not in self.df.columns:
             raise ValueError(f"Columns ({col_a!r}, {col_b!r}) not found in DataFrame.")
 
-        sub = self.df[[col_a, col_b]].dropna()
-        if sub.empty:
-            raise ValueError("No non-null rows shared between selected columns.")
+        raw_a = self.df[col_a]
+        str_a = raw_a.where(raw_a.notna(), "").astype(str).str.strip()
+        invalid_tokens = {"", "nan", "none", "<na>", "nat"}
+        valid_a_mask = (
+            raw_a.notna().to_numpy()
+            & (~str_a.str.lower().isin(invalid_tokens).to_numpy())
+        )
+        if not np.any(valid_a_mask):
+            raise ValueError("No annotated rows found in reference column.")
 
-        y_a = sub[col_a].astype(str).to_numpy()
-        y_b = sub[col_b].astype(str).to_numpy()
+        raw_b = self.df[col_b].iloc[valid_a_mask]
+        str_b = raw_b.where(raw_b.notna(), "").astype(str).str.strip()
+        b_missing = (
+            raw_b.isna().to_numpy()
+            | str_b.str.lower().isin(invalid_tokens).to_numpy()
+        )
+        y_a = str_a.iloc[valid_a_mask].to_numpy(dtype=object)
+        y_b = np.where(b_missing, "Unassigned", str_b.to_numpy(dtype=object))
         labels = sorted(set(y_a.tolist()) | set(y_b.tolist()))
 
         acc = float(accuracy_score(y_a, y_b))
@@ -764,7 +776,7 @@ class PhenotyperDiagnosticDialog(QDialog):
         cm_norm_df = pd.DataFrame(cm_norm * 100.0, index=labels, columns=labels)
 
         return {
-            "n_cells": int(len(sub)),
+            "n_cells": int(len(y_a)),
             "accuracy": acc,
             "agreement_rate": acc,
             "cohens_kappa": kappa,
@@ -1063,6 +1075,11 @@ class PhenotyperDiagnosticDialog(QDialog):
             categories=categories,
             config=cfg,
             title=title,
+            extra_sheets=(
+                {"Normalized_Percent": res["confusion_norm"].copy()}
+                if self.tabs.currentIndex() not in (0, 1)
+                else None
+            ),
             parent=self,
         )
         iris_log("IRIS-Phenotyper", "Diagnostics", f"Opened Figure Studio: {title}.")

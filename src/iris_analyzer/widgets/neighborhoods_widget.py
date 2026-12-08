@@ -39,12 +39,15 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import iris_analyzer.graph as _graph_mod
 from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_analyzer.neighborhoods import (
     MovingWindowCNResult,
     SpatialLDAResult,
+    compute_cn_cohort_stats,
     compute_cn_replicates_df,
     compute_inter_cn_coordination,
+    rename_cellular_neighborhood_result,
     run_cozi_neighborhood_cn,
     run_moving_window_cn,
     run_spatial_lda,
@@ -73,6 +76,7 @@ from iris_analyzer.widgets.density_widget import (
     resolve_spatial_canvas_context,
     select_best_available_geometry,
 )
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import (
     CELL_TYPE_ALIASES,
@@ -86,6 +90,7 @@ from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
     PlotStyleConfig,
     TabbedPublicationStudioDialog,
+    draw_significance_brackets,
     resolve_category_colors,
 )
 from iris_common.widgets.sample_scope import SCOPE_ALL
@@ -992,6 +997,130 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
             ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0, ncol=n_col)
             return [ax]
 
+        groups = (
+            [
+                g
+                for g in dict.fromkeys(rep_df["Group"].astype(str).tolist())
+                if g not in ("", "All", "Unassigned")
+            ]
+            if "Group" in rep_df.columns
+            else []
+        )
+        raw_stats = (
+            self._stats_df
+            if isinstance(getattr(self, "_stats_df", None), pd.DataFrame) and not self._stats_df.empty
+            else (getattr(self.result, "metadata", None) or {}).get("cohort_stats_df")
+        )
+        has_group_stats = (
+            len(groups) >= 2 and isinstance(raw_stats, pd.DataFrame) and not raw_stats.empty
+        )
+
+        if has_group_stats:
+            stats_df = raw_stats.copy()
+            is_lda = isinstance(self.result, SpatialLDAResult)
+            prefix = "Topic" if is_lda else "CN"
+            def_to_custom = {
+                f"{prefix} {cid}": info.get("name", f"{prefix} {cid}")
+                for cid, info in self.niche_metadata.items()
+            }
+            if "Cellular_Neighborhood" in stats_df.columns:
+                stats_df["Cellular_Neighborhood"] = stats_df["Cellular_Neighborhood"].apply(
+                    lambda n: def_to_custom.get(str(n), str(n))
+                )
+            grp_colors = resolve_category_colors(groups, cfg)
+            n_grps = len(groups)
+            bar_w = 0.76 / float(n_grps)
+            x_map_cn: Dict[Tuple[str, str], float] = {}
+            y_map_cn: Dict[Tuple[str, str], float] = {}
+            drawn_labels: set[str] = set()
+            rng = np.random.default_rng(19)
+            x_base = np.arange(n_cns, dtype=np.float64)
+            y_top = 0.0
+
+            for idx, cn in enumerate(cn_order):
+                for g_idx, grp in enumerate(groups):
+                    offset = (g_idx - (n_grps - 1) / 2.0) * bar_w
+                    x_pos = float(x_base[idx]) + offset
+                    vals = pd.to_numeric(
+                        rep_df.loc[
+                            (rep_df["Cellular_Neighborhood"] == cn)
+                            & (rep_df["Group"].astype(str) == grp),
+                            "percentage",
+                        ],
+                        errors="coerce",
+                    ).to_numpy(dtype=np.float64)
+                    vals = vals[np.isfinite(vals)]
+                    mean_v = float(np.mean(vals)) if vals.size else 0.0
+                    sem_v = (
+                        float(np.std(vals, ddof=1) / np.sqrt(vals.size))
+                        if vals.size > 1
+                        else 0.0
+                    )
+                    lbl = grp if grp not in drawn_labels else None
+                    if lbl is not None:
+                        drawn_labels.add(grp)
+                    col = grp_colors[grp]
+                    ax.bar(
+                        [x_pos],
+                        [mean_v],
+                        width=bar_w * 0.90,
+                        yerr=[sem_v],
+                        capsize=2.5,
+                        color=col,
+                        edgecolor=edge_col,
+                        linewidth=0.7,
+                        alpha=0.85,
+                        label=lbl,
+                        error_kw={"ecolor": edge_col, "elinewidth": 1.0},
+                        zorder=2,
+                    )
+                    top_y = mean_v + sem_v
+                    if vals.size:
+                        jitter = (
+                            rng.uniform(-bar_w * 0.24, bar_w * 0.24, size=vals.size)
+                            if vals.size > 1
+                            else np.zeros(1)
+                        )
+                        ax.scatter(
+                            np.full(vals.size, x_pos) + jitter,
+                            vals,
+                            color=col,
+                            edgecolor=edge_col,
+                            linewidth=0.75,
+                            s=22,
+                            zorder=4,
+                        )
+                        top_y = max(top_y, float(np.max(vals)))
+                    x_map_cn[(cn, grp)] = x_pos
+                    y_map_cn[(cn, grp)] = top_y
+                    y_top = max(y_top, top_y)
+
+            _apply_auto_xtick_thinning(ax, cn_order, cfg, max_ticks=25, target_ticks=20)
+            ax.set_ylim(0.0, max(y_top * 1.18, 1e-6))
+
+            if getattr(cfg, "show_stats_brackets", True) and "Cellular_Neighborhood" in stats_df.columns:
+                for cn in cn_order:
+                    sub_stats = stats_df[stats_df["Cellular_Neighborhood"].astype(str) == str(cn)]
+                    if sub_stats.empty:
+                        continue
+                    cn_xs = {g: x_map_cn[(cn, g)] for g in groups if (cn, g) in x_map_cn}
+                    cn_ys = {g: y_map_cn[(cn, g)] for g in groups if (cn, g) in y_map_cn}
+                    valid_rows = sub_stats[
+                        sub_stats["group1"].astype(str).isin(cn_xs)
+                        & sub_stats["group2"].astype(str).isin(cn_xs)
+                    ]
+                    if not valid_rows.empty:
+                        draw_significance_brackets(ax, valid_rows, cn_xs, cn_ys, config=cfg)
+
+            if not cfg.title:
+                ax.set_title("Per-Sample CN Abundance by Group (Mean +- SEM)")
+            if not cfg.xlabel:
+                ax.set_xlabel("Cellular Neighborhood / Topic")
+            if not cfg.ylabel:
+                ax.set_ylabel("CN Abundance (% of Sample Cells)")
+            ax.legend(loc="upper right", frameon=True)
+            return [ax]
+
         x_base = np.arange(n_cns, dtype=np.float64)
         means: List[float] = []
         sems: List[float] = []
@@ -1584,6 +1713,11 @@ class CellularNeighborhoodsWidget(QWidget):
         scale_calibrated: Optional[bool] = None,
     ) -> None:
         """Bind active single-cell DataFrame or AnnData, markers, scale factor, and viewer context."""
+        self._source_adata = (
+            df
+            if (df is not None and not isinstance(df, pd.DataFrame) and hasattr(df, "obs") and hasattr(df, "uns"))
+            else None
+        )
         self.df = _coerce_df_input(df)
         if markers is not None:
             self.markers = list(markers)
@@ -1697,6 +1831,7 @@ class CellularNeighborhoodsWidget(QWidget):
             method if method is not None else self.combo_method.currentText()
         )
         coord_method = self._current_coord_method()
+        inferred_group_map = infer_sample_group_map(df_snap, cell_type_col=ct_col)
 
         if canonical_method == METHOD_SPATIAL_LDA:
             n_topics = int(self.spin_lda_topics.value())
@@ -1720,6 +1855,14 @@ class CellularNeighborhoodsWidget(QWidget):
                 )
                 if isinstance(getattr(res, "metadata", None), dict):
                     res.metadata["coordination_method"] = coord_method
+                    if inferred_group_map is not None:
+                        lda_rep = res.metadata.get("replicates_df")
+                        if isinstance(lda_rep, pd.DataFrame) and not lda_rep.empty:
+                            res.metadata["cohort_stats_df"] = compute_cn_cohort_stats(
+                                lda_rep,
+                                inferred_group_map,
+                                cn_names=res.metadata.get("cn_names"),
+                            )
                 return res
 
             return _run
@@ -1768,6 +1911,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     leiden_resolution=cozi_res,
                     coordination_method=coord_method,
                     microns_per_pixel=scale,
+                    group_map=inferred_group_map,
                 )
 
             return _run_cozi
@@ -1796,6 +1940,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 compute_coordination=do_coord,
                 coordination_method=coord_method,
                 compute_spatial_contexts=False,
+                group_map=inferred_group_map,
             )
 
         return _run_mw
@@ -2033,6 +2178,22 @@ class CellularNeighborhoodsWidget(QWidget):
                     for col in new_cols:
                         sdf[col] = sub[col].to_numpy()
 
+        write_fn = getattr(result, "write_to_anndata", None)
+        if callable(write_fn):
+            for adata_attr in ("master_adata", "features_adata", "adata"):
+                ad_obj = getattr(state, adata_attr, None)
+                if ad_obj is not None and hasattr(ad_obj, "n_obs") and int(ad_obj.n_obs) == len(updated_df):
+                    try:
+                        write_fn(ad_obj)
+                    except Exception:
+                        pass
+            src_ad = getattr(self, "_source_adata", None)
+            if src_ad is not None and hasattr(src_ad, "n_obs") and int(src_ad.n_obs) == len(updated_df):
+                try:
+                    write_fn(src_ad)
+                except Exception:
+                    pass
+
     def _populate_metadata_table(self, result: NeighborhoodResult) -> None:
         comp, _, _, _ = _extract_result_matrices(result, {})
         n_cns = comp.shape[0]
@@ -2120,11 +2281,8 @@ class CellularNeighborhoodsWidget(QWidget):
         finally:
             self._table_updating = False
         self.niche_metadata[cid]["name"] = clean
-        if self.last_result is not None and "Cellular_Neighborhood_ID" in self.last_result.updated_df.columns:
-            ids = self.last_result.updated_df["Cellular_Neighborhood_ID"].to_numpy()
-            mask = ids == cid
-            if np.any(mask):
-                self.last_result.updated_df.loc[mask, "Cellular_Neighborhood"] = clean
+        if self.last_result is not None:
+            rename_cellular_neighborhood_result(self.last_result, {int(cid): clean})
         self._after_metadata_edited()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
@@ -2134,13 +2292,8 @@ class CellularNeighborhoodsWidget(QWidget):
         new_name = item.text().strip()
         if new_name and cid in self.niche_metadata:
             self.niche_metadata[cid]["name"] = new_name
-            if (
-                self.last_result is not None
-                and "Cellular_Neighborhood_ID" in self.last_result.updated_df.columns
-            ):
-                mask = self.last_result.updated_df["Cellular_Neighborhood_ID"].to_numpy() == cid
-                if np.any(mask):
-                    self.last_result.updated_df.loc[mask, "Cellular_Neighborhood"] = new_name
+            if self.last_result is not None:
+                rename_cellular_neighborhood_result(self.last_result, {int(cid): new_name})
             self._after_metadata_edited()
 
     def _after_metadata_edited(self) -> None:
@@ -2888,7 +3041,7 @@ class CellularNeighborhoodsWidget(QWidget):
 
         def _slice_sample_df(sname: str, total_candidates: int) -> pd.DataFrame:
             if sample_col is not None and sample_col in df.columns:
-                s_series = df[sample_col].fillna("").astype(str)
+                s_series = df[sample_col].where(df[sample_col].notna(), "").astype(str)
                 if sname in set(s_series):
                     return df[s_series == sname]
                 norm_s = normalize_sample_key(sname)
@@ -3179,7 +3332,7 @@ class CellularNeighborhoodsWidget(QWidget):
 
         def _default_slice(sname: str, total_candidates: int) -> pd.DataFrame:
             if has_sample_col and sample_col is not None:
-                s_series = df[sample_col].fillna("").astype(str)
+                s_series = df[sample_col].where(df[sample_col].notna(), "").astype(str)
                 if sname in set(s_series):
                     return df[s_series == sname]
                 norm_s = normalize_sample_key(sname)
@@ -3359,14 +3512,19 @@ class CellularNeighborhoodsWidget(QWidget):
         mode: str,
         canvas_ctx: Any,
     ) -> List[Any]:
-        """Compute clipped Voronoi cells and paint CN or Spatial-LDA colors onto Napari."""
+        """Compute clipped Voronoi cells (or EDT raster above 15k cells) and paint CN/LDA onto Napari."""
         has_sample_col = bool(sample_col is not None and sample_col in df.columns)
         if has_sample_col and sample_col is not None:
             target_exact = set(voronoi_samples)
             target_norm = {
                 normalize_sample_key(s) for s in voronoi_samples if normalize_sample_key(s)
             }
-            s_series = df[sample_col].fillna("").astype(str).str.strip()
+            s_series = (
+                df[sample_col]
+                .where(df[sample_col].notna(), "")
+                .astype(str)
+                .str.strip()
+            )
             mask = s_series.isin(target_exact) | s_series.map(normalize_sample_key).isin(target_norm)
             vor_df = df.loc[mask].reset_index(drop=True)
         elif len(voronoi_samples) <= 1:
@@ -3383,6 +3541,171 @@ class CellularNeighborhoodsWidget(QWidget):
         vor_radius_arg = (
             radius_px * eff_scale if canvas_ctx.calibrated else radius_px
         )
+
+        raster_fn = getattr(_graph_mod, "build_bounded_voronoi_raster", None)
+        raster_threshold = int(getattr(_graph_mod, "VORONOI_RASTER_THRESHOLD", 15_000))
+        if (
+            callable(raster_fn)
+            and len(vor_df) > raster_threshold
+            and hasattr(viewer, "add_labels")
+        ):
+            from iris_analyzer.density import rasterize_roi_polygons_to_mask
+
+            try:
+                from napari.utils.colormaps import DirectLabelColormap as _DirectLabelColormap
+            except ImportError:
+                _DirectLabelColormap = None
+
+            if s_col in vor_df.columns:
+                s_vals = vor_df[s_col].where(vor_df[s_col].notna(), "Sample_0").astype(str)
+                s_slices: Dict[str, np.ndarray] = {
+                    sn: np.flatnonzero(s_vals.to_numpy() == sn)
+                    for sn in dict.fromkeys(s_vals.tolist())
+                }
+            else:
+                s_slices = {
+                    (voronoi_samples[0] if voronoi_samples else "Sample_0"): np.arange(
+                        len(vor_df), dtype=np.int64
+                    )
+                }
+
+            niche_colors = self._build_visible_niche_colors()
+            created_raster: List[Any] = []
+            multi = len(s_slices) > 1
+            for s_name, idx_arr in s_slices.items():
+                sub_df = vor_df.iloc[idx_arr]
+                if sub_df.empty:
+                    continue
+                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+                fin = np.isfinite(xs) & np.isfinite(ys)
+                if not np.any(fin):
+                    continue
+                coords_yx = np.column_stack([ys[fin], xs[fin]])
+                seed_ids = np.arange(1, len(coords_yx) + 1, dtype=np.int32)
+                reg_sample = (
+                    s_name
+                    if has_sample_col
+                    else (voronoi_samples[0] if len(voronoi_samples) == 1 else None)
+                )
+                shape_hw = canvas_ctx.image_shape_for(reg_sample or s_name)
+                if shape_hw is None:
+                    shape_hw = (
+                        max(64, int(np.ceil(float(np.max(coords_yx[:, 0])) + radius_px + 4.0))),
+                        max(64, int(np.ceil(float(np.max(coords_yx[:, 1])) + radius_px + 4.0))),
+                    )
+
+                clip_ctx = canvas_ctx.clip_polygons_for(reg_sample or s_name)
+                roi_mask = None
+                if clip_ctx and int(shape_hw[0]) * int(shape_hw[1]) <= 64_000_000:
+                    incl_list = [np.asarray(p, dtype=np.float64) for p in clip_ctx]
+                    roi_mask = rasterize_roi_polygons_to_mask(shape_hw, incl_list, None) > 0
+
+                labels_grid, r_scale_yx, r_trans_yx = raster_fn(
+                    coords_yx,
+                    seed_ids,
+                    shape_hw,
+                    float(radius_px),
+                    roi_mask=roi_mask,
+                )
+
+                if mode == OVERLAY_DISCRETE:
+                    cn_fin = (
+                        pd.to_numeric(sub_df["Cellular_Neighborhood_ID"], errors="coerce")
+                        .fillna(-1)
+                        .to_numpy(dtype=np.int64)[fin]
+                    )
+                    rgba = self._build_discrete_voronoi_rgba(cn_fin.tolist())
+                    base_name = "CN Voronoi"
+                    layer_name = f"CN Voronoi - {s_name}" if multi else "CN Voronoi"
+                    leg_hex = next(iter(niche_colors.values()), None)
+                    extra_meta: Dict[str, Any] = {
+                        "iris_neighborhood_overlay": True,
+                        "iris_neighborhood_voronoi_raster": True,
+                        "overlay_mode": mode,
+                        "niche_colors": dict(niche_colors),
+                    }
+                else:
+                    if mode == OVERLAY_TOPIC_PROB:
+                        t_idx = max(0, self.combo_overlay_topic.currentIndex())
+                        col_name = f"Topic_{t_idx}_Prob"
+                        cmap_name = "viridis"
+                        base_name = f"Topic {t_idx} Probability [0-1]"
+                        layer_name = f"Topic {t_idx} Voronoi - {s_name}" if multi else base_name
+                        leg_hex = self._continuous_legend_hex(mode, t_idx)
+                    else:
+                        col_name = "SpatialLDA_Entropy"
+                        cmap_name = "magma"
+                        base_name = "Transition Zone Entropy [0-1]"
+                        layer_name = (
+                            f"Transition Entropy Voronoi - {s_name}" if multi else base_name
+                        )
+                        leg_hex = self._continuous_legend_hex(mode)
+                    if col_name not in sub_df.columns:
+                        continue
+                    scores_fin = np.clip(
+                        pd.to_numeric(sub_df[col_name], errors="coerce")
+                        .fillna(0.0)
+                        .to_numpy(dtype=np.float64)[fin],
+                        0.0,
+                        1.0,
+                    )
+                    rgba = map_values_to_rgba(
+                        scores_fin,
+                        cmap_name=cmap_name,
+                        vmin=0.0,
+                        vmax=1.0,
+                        alpha=0.75,
+                    )
+                    extra_meta = {
+                        "iris_neighborhood_overlay": True,
+                        "iris_neighborhood_voronoi_raster": True,
+                        "overlay_mode": mode,
+                        "vmin": 0.0,
+                        "vmax": 1.0,
+                        "cmap_name": cmap_name,
+                    }
+
+                color_dict: Dict[Any, Any] = {
+                    0: (0.0, 0.0, 0.0, 0.0),
+                    None: (0.0, 0.0, 0.0, 0.0),
+                }
+                for sid, col_rgba in zip(seed_ids.tolist(), rgba):
+                    color_dict[int(sid)] = tuple(float(x) for x in col_rgba)
+
+                trans = canvas_ctx.translation_for(reg_sample or s_name)
+                total_scale = (eff_scale * float(r_scale_yx[0]), eff_scale * float(r_scale_yx[1]))
+                total_trans = (
+                    trans[0] + eff_scale * float(r_trans_yx[0]),
+                    trans[1] + eff_scale * float(r_trans_yx[1]),
+                )
+                lbl_kwargs: Dict[str, Any] = {
+                    "name": layer_name,
+                    "opacity": 0.78,
+                    "scale": total_scale,
+                    "translate": total_trans,
+                }
+                if _DirectLabelColormap is not None:
+                    lbl_kwargs["colormap"] = _DirectLabelColormap(color_dict=color_dict)
+                else:
+                    lbl_kwargs["color"] = color_dict
+                lyr = viewer.add_labels(labels_grid, **lbl_kwargs)
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=reg_sample,
+                    tab_key="neighborhoods",
+                    base_name=base_name,
+                    legend_color=leg_hex,
+                    layer_type="labels",
+                    extra_metadata=extra_meta,
+                )
+                self._register_overlay_layer(lyr, reg_sample, base_name)
+                self._bind_cn_layer_property_sync(lyr)
+                created_raster.append(lyr)
+
+            return created_raster
+
         vor = compute_clipped_voronoi_cells(
             vor_df,
             sample_col=s_col,

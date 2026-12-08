@@ -683,7 +683,7 @@ class ManualGatingWidget(QWidget):
 
         exact = {str(t).strip() for t in targets}
         norms = {_normalize_sample_name(t) for t in targets if _normalize_sample_name(t)}
-        vals = df[scol].astype(str).str.strip()
+        vals = df[scol].where(df[scol].notna(), "").astype(str).str.strip()
         return (vals.isin(exact) | vals.map(_normalize_sample_name).isin(norms)).to_numpy()
 
     def _get_filtered_parent_data(self) -> Optional[pd.DataFrame]:
@@ -1119,14 +1119,16 @@ class ManualGatingWidget(QWidget):
             return
 
         vx, vy = self._get_cached_full_vectors(raw_df, col_x, col_y)
+        scope_mask = self._scope_row_mask(raw_df)
         parent_mask, p_node = self._parent_row_mask(raw_df)
         has_child_parent = (
             p_node is not None
             and p_node.parent is not None
             and len(parent_mask) == len(raw_df)
         )
+        eff_parent_mask = (parent_mask & scope_mask) if has_child_parent else scope_mask
         tx = self.spin_tx.value()
-        vx_eval = vx[parent_mask] if (has_child_parent and np.any(parent_mask)) else vx
+        vx_eval = vx[eff_parent_mask] if np.any(eff_parent_mask) else vx[scope_mask]
         lbl_q, color_hex, score = assess_gating_quality(vx_eval, tx)
         self.lbl_sep_quality.setText(f"{lbl_q} (Score: {score:.1f})")
         self.lbl_sep_quality.setStyleSheet(
@@ -1136,10 +1138,10 @@ class ManualGatingWidget(QWidget):
         ty = self.spin_ty.value()
         target_pop = self.combo_target_pop.currentText()
         raw_mask = self._compute_dock_gate_mask(vx, vy, tx, ty, target_pop)
-        mask = raw_mask & parent_mask if has_child_parent else raw_mask
+        mask = raw_mask & eff_parent_mask
 
         pos_cnt = int(np.count_nonzero(mask))
-        tot_cnt = int(np.count_nonzero(parent_mask)) if has_child_parent else len(raw_df)
+        tot_cnt = int(np.count_nonzero(eff_parent_mask))
         pct = (pos_cnt / tot_cnt) * 100.0 if tot_cnt > 0 else 0.0
         self.lbl_cohort_summary.setText(
             f"Cohort Impact: {pos_cnt:,} / {tot_cnt:,} cells ({pct:.1f}%)"
@@ -1149,16 +1151,13 @@ class ManualGatingWidget(QWidget):
         if sample_col:
             sample_info = self._get_cached_sample_codes(raw_df, sample_col)
             if sample_info is not None:
-                codes, n_samples, sample_totals, valid_sample_mask = sample_info
-                if has_child_parent:
-                    w_parent = (
-                        parent_mask[valid_sample_mask]
-                        if valid_sample_mask is not None
-                        else parent_mask
-                    )
-                    eff_totals = np.bincount(codes, weights=w_parent, minlength=n_samples)
-                else:
-                    eff_totals = sample_totals
+                codes, n_samples, _sample_totals, valid_sample_mask = sample_info
+                w_parent = (
+                    eff_parent_mask[valid_sample_mask]
+                    if valid_sample_mask is not None
+                    else eff_parent_mask
+                )
+                eff_totals = np.bincount(codes, weights=w_parent, minlength=n_samples)
                 w_mask = mask[valid_sample_mask] if valid_sample_mask is not None else mask
                 pos_counts = np.bincount(codes, weights=w_mask, minlength=n_samples)
                 nonzero = eff_totals > 0
@@ -1167,7 +1166,7 @@ class ManualGatingWidget(QWidget):
                     mn_p = float(np.min(core_pcts))
                     mx_p = float(np.max(core_pcts))
                     mean_p = float(np.mean(core_pcts))
-                    std_p = float(np.std(core_pcts))
+                    std_p = float(np.std(core_pcts, ddof=1)) if core_pcts.size > 1 else 0.0
                     outliers = int(
                         np.count_nonzero(np.abs(core_pcts - mean_p) > 2.0 * max(std_p, 1e-4))
                     )
@@ -1409,19 +1408,19 @@ class ManualGatingWidget(QWidget):
                 and p_node.parent is not None
                 and len(parent_mask) == len(raw_df)
             )
-            df_impact = raw_df.loc[parent_mask] if has_child_parent else raw_df
-            mask_impact = mask[parent_mask] if has_child_parent else mask
+            mask_impact = mask & parent_mask if has_child_parent else mask
             parent_lbl = p_node.get_path_string() if has_child_parent else None
 
             lbl = self.txt_phenotype_name.text().strip() or target_pop
             self.impact_dialog.update_distribution(
-                df=df_impact,
+                df=raw_df,
                 positive_mask=mask_impact,
                 gate_label=lbl,
                 mx=mx,
                 my=my,
                 selected_samples=self._get_selected_samples(),
                 active_sample=self._get_active_sample(),
+                parent_mask=parent_mask if has_child_parent else None,
                 parent_label=parent_lbl,
             )
 

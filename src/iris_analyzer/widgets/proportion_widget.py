@@ -19,6 +19,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -39,6 +40,7 @@ from iris_analyzer.density import ROISpec
 from iris_analyzer.graph import compute_clipped_voronoi_cells
 from iris_analyzer.proportion import (
     ProportionResult,
+    aggregate_sample_proportion_rows,
     compute_cell_proportions,
     compute_local_shannon_diversity,
 )
@@ -68,6 +70,7 @@ from iris_analyzer.widgets.density_widget import (
     resolve_spatial_canvas_context,
     select_best_available_geometry,
 )
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import (
     COL_SAMPLE,
@@ -80,6 +83,7 @@ from iris_common.widgets.publication_studio import (
     PlotStyleConfig,
     TabbedPublicationStudioDialog,
     apply_plot_style,
+    draw_significance_brackets,
     populate_table_widget,
     resolve_category_colors,
 )
@@ -464,25 +468,86 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        work = rep.copy()
-        work["percentage"] = pd.to_numeric(work["percentage"], errors="coerce")
-        work = work[np.isfinite(work["percentage"].to_numpy(dtype=float))]
-        if work.empty:
+        eps = float((self.result.metadata or {}).get("pseudocount", 1e-4) or 1e-4)
+        sample_df = aggregate_sample_proportion_rows(
+            rep,
+            pseudocount=eps,
+            cell_types=ctypes,
+        )
+        if sample_df.empty:
             ax.text(0.5, 0.5, "No finite proportion data available.", ha="center", va="center")
             ax.set_xticks([])
             ax.set_yticks([])
             return [ax]
 
-        sample_df = (
-            work.groupby([COL_SAMPLE, "cell_type"], observed=True, as_index=False)[
-                "percentage"
-            ]
-            .mean()
-        )
-        colors = resolve_category_colors(ctypes, cfg)
         focus = self.combo_box_focus.currentText() or "All Cell Types"
+        groups = (
+            [
+                g
+                for g in dict.fromkeys(sample_df["Group"].astype(str).tolist())
+                if g not in ("", "All", "Unassigned")
+            ]
+            if "Group" in sample_df.columns
+            else []
+        )
+        stats_df = getattr(self.result, "stats_df", None)
+        has_group_stats = (
+            len(groups) >= 2 and isinstance(stats_df, pd.DataFrame) and not stats_df.empty
+        )
 
         if focus != "All Cell Types":
+            if has_group_stats:
+                grp_colors = resolve_category_colors(groups, cfg)
+                grp_items = [
+                    (
+                        grp,
+                        sample_df.loc[
+                            (sample_df["cell_type"] == focus)
+                            & (sample_df["Group"].astype(str) == grp),
+                            "percentage",
+                        ].to_numpy(dtype=float),
+                    )
+                    for grp in groups
+                ]
+                _draw_box_with_replicates(
+                    ax,
+                    grp_items,
+                    grp_colors,
+                    cfg,
+                    ylabel="Cell Percentage (%)",
+                    title=f"{focus} Proportion by Group ({self.result.denominator_mode})",
+                    ylim_zero=True,
+                )
+                if getattr(cfg, "show_stats_brackets", True) and "cell_type" in stats_df.columns:
+                    sub_stats = stats_df[stats_df["cell_type"].astype(str) == focus]
+                    clean_names = [
+                        g
+                        for g, arr in grp_items
+                        if arr[np.isfinite(arr)].size > 0
+                    ]
+                    if not sub_stats.empty and clean_names:
+                        x_map = {g: float(idx) for idx, g in enumerate(clean_names)}
+                        y_map = {
+                            g: float(
+                                np.max(
+                                    sample_df.loc[
+                                        (sample_df["cell_type"] == focus)
+                                        & (sample_df["Group"].astype(str) == g),
+                                        "percentage",
+                                    ].to_numpy(dtype=float)
+                                )
+                            )
+                            for g in clean_names
+                        }
+                        valid_rows = sub_stats[
+                            sub_stats["group1"].astype(str).isin(x_map)
+                            & sub_stats["group2"].astype(str).isin(x_map)
+                        ]
+                        if not valid_rows.empty:
+                            draw_significance_brackets(ax, valid_rows, x_map, y_map, config=cfg)
+                return [ax]
+
+            colors = resolve_category_colors(ctypes, cfg)
             vals = sample_df.loc[sample_df["cell_type"] == focus, "percentage"].to_numpy(
                 dtype=float
             )
@@ -497,6 +562,97 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
             )
             return [ax]
 
+        if has_group_stats:
+            preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
+            edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
+            grp_colors = resolve_category_colors(groups, cfg)
+            n_grps = len(groups)
+            total_w = 0.74
+            slot_w = total_w / float(n_grps)
+            rng = np.random.default_rng(31)
+            x_map_ct: Dict[Tuple[str, str], float] = {}
+            y_map_ct: Dict[Tuple[str, str], float] = {}
+            y_global_max = 1.0
+
+            from matplotlib.patches import Patch
+
+            for c_idx, ct in enumerate(ctypes):
+                for g_idx, grp in enumerate(groups):
+                    offset = (g_idx - (n_grps - 1) / 2.0) * slot_w
+                    x_pos = float(c_idx) + offset
+                    arr = sample_df.loc[
+                        (sample_df["cell_type"] == ct)
+                        & (sample_df["Group"].astype(str) == grp),
+                        "percentage",
+                    ].to_numpy(dtype=float)
+                    arr = arr[np.isfinite(arr)]
+                    if arr.size == 0:
+                        continue
+                    col = grp_colors[grp]
+                    bp = ax.boxplot(
+                        [arr],
+                        positions=[x_pos],
+                        widths=slot_w * 0.76,
+                        patch_artist=True,
+                        showfliers=False,
+                        manage_ticks=False,
+                        medianprops={"color": edge_col, "linewidth": 1.3},
+                        whiskerprops={"color": edge_col, "linewidth": 0.9},
+                        capprops={"color": edge_col, "linewidth": 0.9},
+                        boxprops={"linewidth": 0.9},
+                    )
+                    for box_patch in bp["boxes"]:
+                        box_patch.set_facecolor(col)
+                        box_patch.set_alpha(0.55)
+                        box_patch.set_edgecolor(edge_col)
+                    jitter = (
+                        rng.uniform(-slot_w * 0.22, slot_w * 0.22, size=arr.size)
+                        if arr.size > 1
+                        else np.zeros(1)
+                    )
+                    ax.scatter(
+                        np.full(arr.size, x_pos) + jitter,
+                        arr,
+                        color=col,
+                        edgecolor=edge_col,
+                        linewidth=0.75,
+                        s=22,
+                        zorder=4,
+                    )
+                    y_top_grp = float(np.max(arr))
+                    x_map_ct[(ct, grp)] = x_pos
+                    y_map_ct[(ct, grp)] = y_top_grp
+                    y_global_max = max(y_global_max, y_top_grp)
+
+            ax.set_xlim(-0.6, len(ctypes) - 0.4)
+            _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
+            ax.set_ylabel("Proportion (%)")
+            ax.set_title(f"Cell-Type Proportion by Group ({self.result.denominator_mode})")
+            ax.set_ylim(0.0, max(y_global_max * 1.16, 1e-6))
+
+            if getattr(cfg, "show_stats_brackets", True) and "cell_type" in stats_df.columns:
+                for ct in ctypes:
+                    sub_stats = stats_df[stats_df["cell_type"].astype(str) == str(ct)]
+                    if sub_stats.empty:
+                        continue
+                    ct_xs = {g: x_map_ct[(ct, g)] for g in groups if (ct, g) in x_map_ct}
+                    ct_ys = {g: y_map_ct[(ct, g)] for g in groups if (ct, g) in y_map_ct}
+                    valid_rows = sub_stats[
+                        sub_stats["group1"].astype(str).isin(ct_xs)
+                        & sub_stats["group2"].astype(str).isin(ct_xs)
+                    ]
+                    if not valid_rows.empty:
+                        draw_significance_brackets(ax, valid_rows, ct_xs, ct_ys, config=cfg)
+
+            handles = [
+                Patch(facecolor=grp_colors[g], edgecolor=edge_col, alpha=0.7, label=g)
+                for g in groups
+            ]
+            if handles:
+                ax.legend(handles=handles, loc="upper right", frameon=True)
+            return [ax]
+
+        colors = resolve_category_colors(ctypes, cfg)
         grouped_vals = [
             (
                 ct,
@@ -769,6 +925,13 @@ class CellProportionWidget(QWidget):
         self.combo_denominator.addItems([lbl for lbl, _ in DENOMINATOR_MODE_CHOICES])
         self.combo_denominator.currentTextChanged.connect(self._on_denominator_changed)
         mode_form.addRow("Denominator Mode:", self.combo_denominator)
+
+        self.chk_include_unassigned = QCheckBox("Include Unassigned")
+        self.chk_include_unassigned.setChecked(False)
+        self.chk_include_unassigned.setToolTip(
+            "Include 'Unassigned', missing, or empty phenotype labels in proportions and diversity."
+        )
+        mode_form.addRow("", self.chk_include_unassigned)
         denom_layout.addLayout(mode_form)
 
         self.parent_container = QWidget()
@@ -1189,6 +1352,15 @@ class CellProportionWidget(QWidget):
                 )
                 return None
 
+        include_unassigned = (
+            bool(self.chk_include_unassigned.isChecked())
+            if hasattr(self, "chk_include_unassigned")
+            else False
+        )
+        inferred_group_map = infer_sample_group_map(
+            self.df,
+            cell_type_col=self.celltype_col,
+        )
         self.last_result = compute_cell_proportions(
             self.df,
             cell_type_col=self.celltype_col,
@@ -1196,7 +1368,8 @@ class CellProportionWidget(QWidget):
             parent_subset=parent_subset,
             rois=effective_rois,
             scale_factor=self._effective_scale(),
-            group_map=None,
+            group_map=inferred_group_map,
+            include_unassigned=include_unassigned,
         )
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
         n_samples = int(self.last_result.metadata.get("n_samples", 0))
@@ -1333,7 +1506,7 @@ class CellProportionWidget(QWidget):
 
         if s_col in work_df.columns:
             sample_slices: Dict[str, np.ndarray] = {}
-            s_vals = work_df[s_col].fillna("Sample_0").astype(str).str.strip()
+            s_vals = work_df[s_col].where(work_df[s_col].notna(), "Sample_0").astype(str).str.strip()
             s_vals = s_vals.replace("", "Sample_0")
             for s_name in dict.fromkeys(s_vals.tolist()):
                 sample_slices[s_name] = np.flatnonzero((s_vals == s_name).to_numpy())

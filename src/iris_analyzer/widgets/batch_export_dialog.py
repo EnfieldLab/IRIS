@@ -27,6 +27,7 @@ from iris_analyzer.batch_export import (
     SpatialBatchExportResult,
     run_spatial_batch_export,
 )
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.widgets.publication_studio import DPI_OPTIONS
 from iris_common.widgets.theme import (
@@ -77,6 +78,34 @@ class SpatialBatchExportDialog(QDialog):
         cn_method: str = "moving_window",
         dataset_name: str = "iris_cohort",
         default_output_dir: Optional[str] = None,
+        density_unit: str = "mm2",
+        alpha_ratio: float = 0.3,
+        area_mode: str = "auto_concave_hull",
+        proportion_mode: str = "total",
+        parent_subset: Optional[Sequence[str]] = None,
+        pseudocount: float = 1e-4,
+        include_unassigned: bool = False,
+        graph_mode: str = "delaunay",
+        graph_hop: int = 1,
+        graph_exact_ring: bool = True,
+        k_neighbors: Optional[int] = None,
+        graph_k: int = 10,
+        radius_um: float = 50.0,
+        max_edge_um: Optional[float] = None,
+        n_permutations: int = 200,
+        fdr_threshold: float = 0.05,
+        z_threshold: float = 1.96,
+        cn_window_mode: str = "knn",
+        cn_n_niches: int = 8,
+        cn_k: int = 15,
+        cn_radius_um: float = 50.0,
+        cn_cluster_method: str = "kmeans",
+        cn_leiden_resolution: float = 1.0,
+        cn_coordination_method: str = "cozi",
+        lda_n_topics: int = 6,
+        lda_difference_penalty: float = 0.25,
+        lda_n_iters: int = 5,
+        group_map: Optional[Dict[str, str]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -96,6 +125,43 @@ class SpatialBatchExportDialog(QDialog):
             str(cn_method or "moving_window").strip().lower(), "moving_window"
         )
         self.dataset_name: str = str(dataset_name or "iris_cohort").strip() or "iris_cohort"
+        self.density_unit: str = str(density_unit or "mm2")
+        self.alpha_ratio: float = float(alpha_ratio)
+        self.area_mode: str = str(area_mode or "auto_concave_hull")
+        self.proportion_mode: str = str(proportion_mode or "total")
+        self.parent_subset: Optional[List[str]] = (
+            list(parent_subset) if parent_subset is not None else None
+        )
+        self.pseudocount: float = float(pseudocount) if float(pseudocount) > 0 else 1e-4
+        self.include_unassigned: bool = bool(include_unassigned)
+        self.graph_mode: str = str(graph_mode or "delaunay")
+        self.graph_hop: int = int(graph_hop)
+        self.graph_exact_ring: bool = bool(graph_exact_ring)
+        eff_k = int(k_neighbors) if k_neighbors is not None else int(graph_k)
+        self.graph_k: int = eff_k
+        self.k_neighbors: int = eff_k
+        self.radius_um: float = float(radius_um)
+        self.max_edge_um: Optional[float] = (
+            float(max_edge_um) if max_edge_um is not None else None
+        )
+        self.n_permutations: int = int(n_permutations)
+        self.fdr_threshold: float = float(fdr_threshold)
+        self.z_threshold: float = float(z_threshold)
+        self.cn_window_mode: str = str(cn_window_mode or "knn")
+        self.cn_n_niches: int = int(cn_n_niches)
+        self.cn_k: int = int(cn_k)
+        self.cn_radius_um: float = float(cn_radius_um)
+        self.cn_cluster_method: str = str(cn_cluster_method or "kmeans")
+        self.cn_leiden_resolution: float = float(cn_leiden_resolution)
+        self.cn_coordination_method: str = str(cn_coordination_method or "cozi")
+        self.lda_n_topics: int = int(lda_n_topics)
+        self.lda_difference_penalty: float = float(lda_difference_penalty)
+        self.lda_n_iters: int = int(lda_n_iters)
+        self.group_map: Optional[Dict[str, str]] = (
+            dict(group_map)
+            if group_map is not None
+            else infer_sample_group_map(data, cell_type_col=self.cell_type_col)
+        )
         self.last_result: Optional[SpatialBatchExportResult] = None
         self._active_worker: Any = None
 
@@ -323,10 +389,38 @@ class SpatialBatchExportDialog(QDialog):
             cell_type_col=self.cell_type_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
+            density_unit=self.density_unit,
+            alpha_ratio=self.alpha_ratio,
+            area_mode=self.area_mode,
             rois=self.rois,
             image_shapes=self.image_shapes,
+            proportion_mode=self.proportion_mode,
+            parent_subset=self.parent_subset,
+            pseudocount=self.pseudocount,
+            include_unassigned=self.include_unassigned,
             interaction_method=self.interaction_method,
+            graph_mode=self.graph_mode,
+            graph_hop=self.graph_hop,
+            graph_exact_ring=self.graph_exact_ring,
+            graph_k=self.graph_k,
+            k_neighbors=self.k_neighbors,
+            radius_um=self.radius_um,
+            max_edge_um=self.max_edge_um,
+            n_permutations=self.n_permutations,
+            fdr_threshold=self.fdr_threshold,
+            z_threshold=self.z_threshold,
             cn_method=self.cn_method,
+            cn_window_mode=self.cn_window_mode,
+            cn_n_niches=self.cn_n_niches,
+            cn_k=self.cn_k,
+            cn_radius_um=self.cn_radius_um,
+            cn_cluster_method=self.cn_cluster_method,
+            cn_leiden_resolution=self.cn_leiden_resolution,
+            cn_coordination_method=self.cn_coordination_method,
+            lda_n_topics=self.lda_n_topics,
+            lda_difference_penalty=self.lda_difference_penalty,
+            lda_n_iters=self.lda_n_iters,
             figure_formats=self.selected_figure_formats(),
             figure_theme=self.combo_theme.currentText() or "Classic White",
             figure_dpi=dpi,

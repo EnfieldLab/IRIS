@@ -259,45 +259,63 @@ class SampleImpactDialog(QDialog):
         scope = self.combo_scope.currentText()
         mask = np.asarray(self.last_mask, dtype=bool)
 
-        filter_indices = np.ones(len(df), dtype=bool)
-        if self.last_parent_mask is not None and len(self.last_parent_mask) == len(df):
-            filter_indices = filter_indices & np.asarray(self.last_parent_mask, dtype=bool)
+        scope_mask = np.ones(len(df), dtype=bool)
         if scope.startswith("Selected") and getattr(self, "selected_samples", None):
             norm_targets = {_normalize_sample_name(s) for s in self.selected_samples}
             exact_targets = {str(s).strip() for s in self.selected_samples}
-            s_vals = df[sample_col].astype(str).str.strip()
-            filter_indices = filter_indices & (
+            s_vals = df[sample_col].where(df[sample_col].notna(), "").astype(str).str.strip()
+            scope_mask = scope_mask & (
                 s_vals.isin(exact_targets) | s_vals.map(_normalize_sample_name).isin(norm_targets)
             ).to_numpy()
         elif scope.startswith("Active") and getattr(self, "active_sample", None):
             act_str = str(self.active_sample).strip()
             act_norm = _normalize_sample_name(act_str)
-            s_vals = df[sample_col].astype(str).str.strip()
-            filter_indices = filter_indices & (
+            s_vals = df[sample_col].where(df[sample_col].notna(), "").astype(str).str.strip()
+            scope_mask = scope_mask & (
                 (s_vals == act_str) | (s_vals.map(_normalize_sample_name) == act_norm)
             ).to_numpy()
 
-        sub_df = df[filter_indices]
-        sub_mask = mask[filter_indices]
-
-        if len(sub_df) == 0:
+        scoped_df = df[scope_mask]
+        if len(scoped_df) == 0:
             self._render_empty("No cells match selected sample scope.")
             return
 
+        has_parent = (
+            self.last_parent_mask is not None
+            and len(self.last_parent_mask) == len(df)
+        )
+        parent_arr = (
+            np.asarray(self.last_parent_mask, dtype=bool)
+            if has_parent
+            else np.ones(len(df), dtype=bool)
+        )
+        eval_indices = scope_mask & parent_arr
+        sub_df = df[eval_indices]
+        sub_mask = mask[eval_indices]
+
         sample_stats = []
-        unique_samples = sub_df[sample_col].unique()
+        unique_samples = list(
+            dict.fromkeys(
+                scoped_df[sample_col].where(scoped_df[sample_col].notna(), "").astype(str).tolist()
+            )
+        )
 
         total_pos_all = int(sub_mask.sum())
         total_cells_all = len(sub_df)
         pct_all = (total_pos_all / total_cells_all) * 100.0 if total_cells_all > 0 else 0.0
 
+        sub_sample_vals = (
+            sub_df[sample_col].where(sub_df[sample_col].notna(), "").astype(str).to_numpy()
+            if len(sub_df) > 0
+            else np.empty(0, dtype=object)
+        )
         for s_name in unique_samples:
-            s_mask = (sub_df[sample_col] == s_name).to_numpy()
+            s_mask = sub_sample_vals == str(s_name)
             s_tot = int(s_mask.sum())
-            s_pos = int((s_mask & sub_mask).sum())
+            s_pos = int((s_mask & sub_mask).sum()) if s_tot > 0 else 0
             s_pct = (s_pos / s_tot) * 100.0 if s_tot > 0 else 0.0
             s_neg = s_tot - s_pos
-            s_neg_pct = 100.0 - s_pct
+            s_neg_pct = (100.0 - s_pct) if s_tot > 0 else 0.0
             sample_stats.append({
                 'sample': str(s_name),
                 'total': s_tot,

@@ -5,7 +5,8 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Sequence, Tuple
+import warnings
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -84,20 +85,58 @@ def compute_all_metrics(
     y_prob_arr = np.asarray(y_prob, dtype=float)
     n_classes = len(class_names)
 
+    all_labels = list(range(n_classes))
+    y_true_list = np.asarray(y_true_arr).tolist()
+    y_pred_list = np.asarray(y_pred_arr).tolist()
+    n_unique_observed = len(set(y_true_list) | set(y_pred_list))
+    if n_unique_observed <= 1:
+        kappa_val = 0.0
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            raw_kappa = float(cohen_kappa_score(y_true_arr, y_pred_arr))
+        kappa_val = 0.0 if np.isnan(raw_kappa) else raw_kappa
+
     metrics: Dict[str, Any] = {
         "model": model_name,
         "balanced_accuracy": float(balanced_accuracy_score(y_true_arr, y_pred_arr)),
-        "macro_f1": float(f1_score(y_true_arr, y_pred_arr, average="macro", zero_division=0)),
+        "macro_f1": float(
+            f1_score(
+                y_true_arr,
+                y_pred_arr,
+                labels=all_labels,
+                average="macro",
+                zero_division=0,
+            )
+        ),
         "weighted_f1": float(
-            f1_score(y_true_arr, y_pred_arr, average="weighted", zero_division=0)
+            f1_score(
+                y_true_arr,
+                y_pred_arr,
+                labels=all_labels,
+                average="weighted",
+                zero_division=0,
+            )
         ),
         "macro_precision": float(
-            precision_score(y_true_arr, y_pred_arr, average="macro", zero_division=0)
+            precision_score(
+                y_true_arr,
+                y_pred_arr,
+                labels=all_labels,
+                average="macro",
+                zero_division=0,
+            )
         ),
         "macro_recall": float(
-            recall_score(y_true_arr, y_pred_arr, average="macro", zero_division=0)
+            recall_score(
+                y_true_arr,
+                y_pred_arr,
+                labels=all_labels,
+                average="macro",
+                zero_division=0,
+            )
         ),
-        "cohen_kappa": float(cohen_kappa_score(y_true_arr, y_pred_arr)),
+        "cohen_kappa": kappa_val,
         "matthews_corrcoef": float(matthews_corrcoef(y_true_arr, y_pred_arr)),
     }
 
@@ -175,12 +214,14 @@ def evaluate_against_manual_gating(
     prior_classes: Sequence[str],
     model_name: str = "Model",
     gating_col: str = MANUAL_GATING_COL,
+    collapse_map: Optional[Mapping[str, str]] = None,
+    broad_lineage_groups: Optional[Sequence[Sequence[str]]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Validate predictions against manual gating (``GROUP``) when present.
 
     Gracefully returns an empty summary if ``gating_col`` is absent or has no
-    matching classes. Applies hierarchical collapse rules for fine subtypes
-    when present in the panel.
+    matching classes. Project-specific subtype collapse rules are opt-in via
+    *collapse_map* and *broad_lineage_groups* (defaulting to exact matching).
     """
     if len(df_subset) == 0 or gating_col not in df_subset.columns:
         return _empty_manual_gating_result(model_name)
@@ -195,20 +236,26 @@ def evaluate_against_manual_gating(
         if isinstance(pred_labels, pd.Series)
         else np.asarray(pred_labels)
     )
-    pred_s = pd.Series(pred_vals, index=df_subset.index).loc[valid.index]
-    true_s = valid[gating_col]
+    pred_raw = pd.Series(pred_vals, index=df_subset.index).loc[valid.index]
+    pred_s = pred_raw.where(pred_raw.notna(), "Unassigned").astype(str)
+    true_s = valid[gating_col].where(valid[gating_col].notna(), "").astype(str)
 
     exact_match = pred_s == true_s
-    collapsed_pred = pred_s.replace(
-        {"PD1+ CD4+ T cells": "CD4+ T cells", "Treg": "CD4+ T cells"}
-    )
-    lineage_match = (collapsed_pred == true_s) | (
-        (pred_s == "CD11c+ CD68+ cells") & true_s.isin(["CD11c+ cells", "Macrophages"])
-    )
-    broad_match = lineage_match | (
-        pred_s.isin(["Epithelial cells", "PD-L1+ Tumour cells"])
-        & true_s.isin(["Epithelial cells", "PD-L1+ Tumour cells"])
-    )
+    if collapse_map:
+        cmap = {str(k): str(v) for k, v in collapse_map.items()}
+        collapsed_pred = pred_s.replace(cmap)
+        collapsed_true = true_s.replace(cmap)
+        lineage_match = (collapsed_pred == true_s) | (collapsed_pred == collapsed_true)
+    else:
+        lineage_match = exact_match.copy()
+
+    if broad_lineage_groups:
+        broad_match = lineage_match.copy()
+        for grp in broad_lineage_groups:
+            grp_set = [str(g) for g in grp]
+            broad_match = broad_match | (pred_s.isin(grp_set) & true_s.isin(grp_set))
+    else:
+        broad_match = lineage_match.copy()
 
     per_class = []
     for cls in sorted(true_s.astype(str).unique()):
