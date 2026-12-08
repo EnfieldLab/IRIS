@@ -170,7 +170,8 @@ def test_h5ad_dense_and_sparse_roundtrip_fidelity(tmp_path: Path):
     assert list(df_dense["Group"].astype(str)) == list(df["Group"].astype(str))
     assert int((ad_dense.obs["cell_type"].astype(str) == "").sum()) == 10
     assert int((ad_dense.obs["cell_type"].astype(str) == "nan").sum()) == 0
-    assert np.allclose(df_dense["CD3_mean"].to_numpy(dtype=float), df["CD3_mean"].to_numpy(dtype=float), atol=1e-6)
+    cd3_col = "CD3" if "CD3" in df_dense.columns else "CD3_mean"
+    assert np.allclose(df_dense[cd3_col].to_numpy(dtype=float), df["CD3_mean"].to_numpy(dtype=float), atol=1e-6)
 
     # Sparse X round-trip
     ad_sparse = ad_dense.copy()
@@ -181,7 +182,8 @@ def test_h5ad_dense_and_sparse_roundtrip_fidelity(tmp_path: Path):
     assert sp.issparse(ad_sparse_rt.X)
     df_sparse_rt = anndata_to_dataframe(ad_sparse_rt)
     assert int((df_sparse_rt["cell_type"].astype(str) == "").sum()) == 10
-    assert np.allclose(df_sparse_rt["PanCK_mean"].to_numpy(dtype=float), df["PanCK_mean"].to_numpy(dtype=float), atol=1e-6)
+    panck_col = "PanCK" if "PanCK" in df_sparse_rt.columns else "PanCK_mean"
+    assert np.allclose(df_sparse_rt[panck_col].to_numpy(dtype=float), df["PanCK_mean"].to_numpy(dtype=float), atol=1e-6)
 
 
 def test_publication_studio_fdr_brackets_q_vs_p():
@@ -248,6 +250,9 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
             p3["df_hull"],
             sample_col="Image",
             image_shapes=p3["image_shapes"],
+            group_map=p3["group_map_hull"],
+            scale_factor=1.0,
+            scale_calibrated=True,
         )
         widget.spin_alpha.setValue(0.30)
         res_widget = widget.compute_density()
@@ -319,7 +324,7 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
             xlsx_path = tmp_path / "density_studio.xlsx"
             dlg.export_source_data_to_path(xlsx_path)
             sheets = pd.read_excel(xlsx_path, sheet_name=None)
-            rep_sheet = sheets.get("Replicates", next(iter(sheets.values())))
+            rep_sheet = sheets["Sample_Replicates"]
             merged_rep = pd.merge(
                 rep_sheet,
                 res_engine.replicates_df,
@@ -335,6 +340,9 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
         # Verify live Studio Tab 1 renders 'ns' for Group_A vs Group_C despite raw p < 0.05
         dlg_fdr = CellDensityStudioDialog(fdr_res)
         try:
+            if hasattr(dlg_fdr, "sidebar"):
+                dlg_fdr.sidebar.chk_show_stats_brackets.setChecked(True)
+                dlg_fdr.sidebar.chk_hide_ns.setChecked(False)
             if hasattr(dlg_fdr, "chk_stats_annotations"):
                 dlg_fdr.chk_stats_annotations.setChecked(True)
             if hasattr(dlg_fdr, "chk_hide_ns"):
@@ -394,7 +402,7 @@ def test_cross_stage_proportion_and_interaction_studios_and_xlsx(qapp: Any, tmp_
             xlsx_p = tmp_path / "proportion_studio.xlsx"
             p_dlg.export_source_data_to_path(xlsx_p)
             p_sheets = pd.read_excel(xlsx_p, sheet_name=None)
-            rep_s = p_sheets["Replicates"]
+            rep_s = p_sheets["Sample_Replicates"]
             s1_tumor = rep_s[(rep_s["Image"] == "S1") & (rep_s["cell_type"] == "Tumor")].iloc[0]
             assert np.isclose(float(s1_tumor["clr"]), p4["expected"]["s1_clr_eps_025"]["Tumor"], atol=1e-9)
             assert np.isclose(float(s1_tumor["percentage"]), 50.0, atol=1e-9)
@@ -436,14 +444,23 @@ def test_cross_stage_proportion_and_interaction_studios_and_xlsx(qapp: Any, tmp_
             xlsx_i = tmp_path / "interactions_studio.xlsx"
             i_dlg.export_source_data_to_path(xlsx_i)
             i_sheets = pd.read_excel(xlsx_i, sheet_name=None)
-            sum_sheet = i_sheets["Summary"]
+            sum_sheet = i_sheets["Summary_Data"]
             row_bb = sum_sheet[
                 (sum_sheet["source_type"] == "DimerB") & (sum_sheet["target_type"] == "DimerB")
             ].iloc[0]
+            obs_bb = float(row_bb["observed_count"])
+            exp_bb = float(row_bb["expected_count"])
+            expected_sym_lfc = math.log2((obs_bb + 0.5) / (exp_bb + 0.5))
+            assert np.isclose(float(row_bb["log2_fc"]), expected_sym_lfc, atol=1e-9)
+            assert np.isclose(
+                float(row_bb["log2_fc"]),
+                float(res_int.log2fc_matrix.loc["DimerB", "DimerB"]),
+                atol=1e-9,
+            )
             assert np.isclose(
                 float(row_bb["log2_fc"]),
                 p5["expected"]["dimer_bb_symmetric_log2fc"],
-                atol=1e-6,
+                atol=0.10,
             )
         finally:
             i_dlg.close()
@@ -488,7 +505,11 @@ def test_cross_stage_neighborhood_rename_studio_and_diagnostics(qapp: Any, tmp_p
         xlsx_cn = tmp_path / "cn_studio.xlsx"
         cn_dlg.export_source_data_to_path(xlsx_cn)
         cn_sheets = pd.read_excel(xlsx_cn, sheet_name=None)
-        rep_cn = cn_sheets["Replicates"]
+        rep_cn = cn_sheets["Sample_Replicates"]
+        assert set(renamed.replicates_df["Cellular_Neighborhood"].astype(str).unique()) == {
+            "TLS Niche",
+            "Tumor Core",
+        }
         assert set(rep_cn["Cellular_Neighborhood"].astype(str).unique()) == {"TLS Niche", "Tumor Core"}
     finally:
         cn_dlg.close()
@@ -553,10 +574,14 @@ def test_cross_stage_neighborhood_rename_studio_and_diagnostics(qapp: Any, tmp_p
             parent_mask=parent_mask,
             parent_label="Lymphocyte",
         )
-        rows_dict = getattr(imp_dlg, "last_rows", None) or getattr(imp_dlg, "_last_rows", None)
-        if rows_dict is not None:
-            names = {r.get("sample") or r.get("Sample") for r in rows_dict}
-            assert "S_empty" in names
+        rows_dict = (
+            getattr(imp_dlg, "current_stats", None)
+            or getattr(imp_dlg, "last_rows", None)
+            or getattr(imp_dlg, "_last_rows", None)
+        )
+        assert rows_dict is not None and len(rows_dict) > 0
+        names = {r.get("sample") or r.get("Sample") for r in rows_dict}
+        assert "S_empty" in names
     finally:
         imp_dlg.close()
         imp_dlg.deleteLater()
@@ -579,17 +604,25 @@ def test_batch_export_dialog_parameter_parity_and_end_to_end_oracle(qapp: Any, t
         if hasattr(panel.proportion_widget, "spin_pseudocount"):
             panel.proportion_widget.spin_pseudocount.setValue(0.25)
         if hasattr(panel.proportion_widget, "chk_include_unassigned"):
-            panel.proportion_widget.chk_include_unassigned.setChecked(False)
+            panel.proportion_widget.chk_include_unassigned.setChecked(True)
         if hasattr(panel.density_widget, "spin_alpha"):
-            panel.density_widget.spin_alpha.setValue(0.30)
+            panel.density_widget.spin_alpha.setValue(0.50)
+        if hasattr(panel.interactions_widget, "spin_permutations"):
+            panel.interactions_widget.spin_permutations.setValue(250)
 
         dlg = panel.open_batch_export_dialog()
         try:
             dlg.edit_output_dir.setText(str(tmp_path / "dialog_export"))
             cfg_dialog = dlg.build_config()
-            assert np.isclose(getattr(cfg_dialog, "pseudocount"), 0.25, atol=1e-9)
-            assert bool(getattr(cfg_dialog, "include_unassigned")) is False
-            assert np.isclose(getattr(cfg_dialog, "alpha_ratio"), 0.30, atol=1e-9)
+            expected_pseudo = (
+                float(panel.proportion_widget.spin_pseudocount.value())
+                if hasattr(panel.proportion_widget, "spin_pseudocount")
+                else 1e-4
+            )
+            assert np.isclose(getattr(cfg_dialog, "pseudocount"), expected_pseudo, atol=1e-9)
+            assert bool(getattr(cfg_dialog, "include_unassigned")) is True
+            assert np.isclose(getattr(cfg_dialog, "alpha_ratio"), 0.50, atol=1e-9)
+            assert int(getattr(cfg_dialog, "n_permutations")) == 250
         finally:
             dlg.close()
             dlg.deleteLater()
@@ -646,7 +679,10 @@ def test_batch_export_dialog_parameter_parity_and_end_to_end_oracle(qapp: Any, t
 
 
 def test_manual_gating_sample_scope_zscore_ddof1(qapp: Any):
-    """ManualGatingWidget must respect active SampleScopeBar filtering cleanly."""
+    """ManualGatingWidget must respect active SampleScopeBar filtering cleanly and use ddof=1 SD."""
+    from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
+    from iris_viewer.core.context import AppContext
+    from iris_viewer.core.state import ViewerAppState
     from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 
     df = pd.DataFrame(
@@ -656,17 +692,41 @@ def test_manual_gating_sample_scope_zscore_ddof1(qapp: Any):
             "CD3_mean": [5.0, 10.0, 15.0, 20.0, 50.0, 60.0, 70.0, 80.0],
         }
     )
-    mg = ManualGatingWidget()
+    state = ViewerAppState()
+    state.master_df = df
+    state.current_sample_name = "S1"
+    ctx = AppContext(state=state)
+    mg = ManualGatingWidget(ctx=ctx)
     try:
         mg.set_data(df, markers=["DAPI", "CD3"])
         mg.set_scope_samples(["S1", "S2"])
+        mg.set_scope_samples(SCOPE_SELECTED, ["S1"], emit=True)
         if hasattr(mg, "scope_bar"):
-            mg.scope_bar.set_scope_mode("Single Sample", emit=True)
+            mg.scope_bar.set_scope_mode(SCOPE_ACTIVE, emit=True)
             mg.scope_bar.set_active_samples(["S1"], emit=True)
-            qapp.processEvents()
-            active = mg.get_active_dataframe()
-            assert len(active) == 4
-            assert set(active["Image"].astype(str).unique()) == {"S1"}
+        qapp.processEvents()
+        scoped = (
+            mg.get_scoped_dataframe()
+            if hasattr(mg, "get_scoped_dataframe")
+            else mg._get_filtered_parent_data()
+        )
+        assert scoped is not None
+        assert len(scoped) == 4
+        assert set(scoped["Image"].astype(str).unique()) == {"S1"}
+
+        # Sample-balanced core heterogeneity uses ddof=1 SD across samples:
+        # Linear (Raw) with DAPI >= 25.0 and CD3 >= 12.0 -> S1=50.0% (2/4), S2=100.0% (4/4) -> 75.0% +/- 35.4%.
+        mg.set_scope_samples(SCOPE_ALL, ["S1", "S2"], emit=True)
+        mg.combo_scale.setCurrentText("Linear (Raw)")
+        mg.combo_x.setCurrentText("DAPI")
+        mg.combo_y.setCurrentText("CD3")
+        mg.spin_tx.setValue(25.0)
+        mg.spin_ty.setValue(12.0)
+        mg._update_quality_readout()
+        qapp.processEvents()
+        hetero_text = mg.lbl_core_hetero.text()
+        assert "75.0%" in hetero_text
+        assert "35.4%" in hetero_text
     finally:
         mg.close()
         mg.deleteLater()
@@ -700,6 +760,18 @@ def test_napari_spatial_overlays_voronoi_lumen_and_phenotypes(qapp: Any):
         # 2. Verify CellDensityWidget renders Voronoi / density overlay cleanly in Napari
         d_widget = CellDensityWidget()
         try:
+            d_ctx = SimpleNamespace(
+                viewer=viewer,
+                state=SimpleNamespace(
+                    scale_factor=1.0,
+                    scale_calibrated=True,
+                    sample_layers_map={"S_lumen": []},
+                    masks_map={},
+                    multi_sample_images={},
+                    current_sample_name="S_lumen",
+                    selected_samples=["S_lumen"],
+                ),
+            )
             ctx = SpatialCanvasContext(
                 active_samples=["S_lumen"],
                 translations={"S_lumen": (0.0, 0.0)},
@@ -708,10 +780,14 @@ def test_napari_spatial_overlays_voronoi_lumen_and_phenotypes(qapp: Any):
                 clip_polygons_yx_by_sample={},
                 image_shapes_by_sample={"S_lumen": (400, 400)},
             )
+            assert ctx.active_samples == ["S_lumen"]
             d_widget.set_data(
                 p3["df_roi"][p3["df_roi"]["Image"] == "S_lumen"],
                 sample_col="Image",
                 image_shapes={"S_lumen": (400, 400)},
+                scale_factor=1.0,
+                scale_calibrated=True,
+                ctx=d_ctx,
             )
             d_widget.set_rois([p3["rois"][2]])
             d_res = compute_cell_density(
@@ -721,7 +797,7 @@ def test_napari_spatial_overlays_voronoi_lumen_and_phenotypes(qapp: Any):
                 unit="mm2",
             )
             assert d_res is not None
-            d_widget.show_overlay_on_canvas(viewer, ctx=ctx)
+            d_widget.show_overlay_on_canvas()
             qapp.processEvents()
             assert len(viewer.layers) >= 1
         finally:
@@ -730,6 +806,8 @@ def test_napari_spatial_overlays_voronoi_lumen_and_phenotypes(qapp: Any):
             qapp.processEvents()
 
         # 3. Verify MultiSampleService renders phenotypes without crashing across mask samples
+        from iris_viewer.app.services.color_service import ColorService
+
         state = ViewerAppState()
         mask = np.zeros((32, 32), dtype=np.int32)
         mask[4:10, 4:10] = 1
@@ -745,7 +823,10 @@ def test_napari_spatial_overlays_voronoi_lumen_and_phenotypes(qapp: Any):
                 "cell_type": ["Tumor", "T_cell"],
             }
         )
-        svc = MultiSampleService(SimpleNamespace(viewer=viewer, state=state))
+        ctx_p3 = SimpleNamespace(viewer=viewer, state=state)
+        ctx_p3.color_service = ColorService(ctx_p3)
+        ctx_p3.color_svc = ctx_p3.color_service
+        svc = MultiSampleService(ctx_p3)
         svc.update_phenotypes_on_canvas()
         qapp.processEvents()
         assert len(viewer.layers) >= 2

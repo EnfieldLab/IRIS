@@ -39,13 +39,13 @@ def test_multiscale_tiff_pyramid_contrast_and_uint16_labels(tmp_path: Path):
     # 1. Standardized write: small (<256) stays untiled, >=1024 writes tiled SubIFD pyramid
     small_img = np.arange(3 * 64 * 64, dtype=np.uint16).reshape(3, 64, 64)
     small_tif = tmp_path / "small_untiled.ome.tiff"
-    write_standardized_image_tiff(small_tif, small_img, ["DAPI", "CD3", "PanCK"])
+    write_standardized_image_tiff(small_img, small_tif, channel_names=["DAPI", "CD3", "PanCK"])
     pyr_small, ch_small = load_multichannel_tiff_pyramid(small_tif)
     assert ch_small == ["DAPI", "CD3", "PanCK"]
     assert len(pyr_small) == 1
     lvl0_compat, ch_compat = load_multichannel_tiff(small_tif)
     assert lvl0_compat.shape == (3, 64, 64)
-    assert ch_compat == ch_small
+    assert ch_compat == len(ch_small) == 3
 
     # Native multi-level tiled pyramid (>= 1024x1024)
     large_img = da.from_array(
@@ -53,7 +53,7 @@ def test_multiscale_tiff_pyramid_contrast_and_uint16_labels(tmp_path: Path):
         chunks=(1, 256, 256),
     )
     large_tif = tmp_path / "wsi_pyramid.ome.tiff"
-    write_standardized_image_tiff(large_tif, large_img, ["DAPI", "CD3", "PanCK"])
+    write_standardized_image_tiff(large_img, large_tif, channel_names=["DAPI", "CD3", "PanCK"])
 
     pyr_large, ch_large = load_multichannel_tiff_pyramid(large_tif)
     assert ch_large == ["DAPI", "CD3", "PanCK"]
@@ -120,13 +120,15 @@ def test_tma_24_core_virtual_mosaic_per_sample_and_legacy_backcompat(qapp: Any):
                 }
             )
             df_rows.append(sub_df)
+            img_data = [(ch, img[c_idx], [0.0, 255.0]) for c_idx, ch in enumerate(channels)]
             loaded_results.append(
-                (sname, img, channels, sub_df, "cell_type", None, {"Default": mask}, None, {}, {})
+                (sname, img_data, [], sub_df, "cell_type", img, {"Default": mask}, None, None, {})
             )
 
         state.master_df = pd.concat(df_rows, ignore_index=True)
         ctx = SimpleNamespace(viewer=viewer, state=state)
         ctx.color_service = ColorService(ctx)
+        ctx.color_svc = ctx.color_service
         svc = MultiSampleService(ctx)
         svc._on_samples_loaded(loaded_results, sample_names, scale_val=1.0)
         qapp.processEvents()
@@ -164,8 +166,10 @@ def test_tma_24_core_virtual_mosaic_per_sample_and_legacy_backcompat(qapp: Any):
             and (lyr.metadata or {}).get("layer_kind") == "phenotype_labels"
         ]
         assert len(pheno_layers) >= 1
+        state.celltype_colors["Tumor"] = "#00FFAA"
+        ctx.color_service.celltype_colors["Tumor"] = "#00FFAA"
         t_cmap = time.perf_counter()
-        ctx.color_service.refresh_phenotype_linked_layers(changed_types={"Tumor"})
+        ctx.color_service.refresh_phenotype_linked_layers()
         cmap_dt = time.perf_counter() - t_cmap
         assert cmap_dt < 0.05, f"Colormap update took {cmap_dt:.4f}s"
 
@@ -178,6 +182,7 @@ def test_tma_24_core_virtual_mosaic_per_sample_and_legacy_backcompat(qapp: Any):
         state_small.master_df = pd.concat(df_rows[:3], ignore_index=True)
         ctx_s = SimpleNamespace(viewer=viewer, state=state_small)
         ctx_s.color_service = ColorService(ctx_s)
+        ctx_s.color_svc = ctx_s.color_service
         svc_s = MultiSampleService(ctx_s)
         svc_s._on_samples_loaded(loaded_results[:3], small_names, scale_val=1.0)
         qapp.processEvents()
@@ -218,6 +223,7 @@ def test_tma_24_core_virtual_mosaic_per_sample_and_legacy_backcompat(qapp: Any):
 
         ctx_leg = SimpleNamespace(viewer=viewer, state=state_leg)
         ctx_leg.color_service = ColorService(ctx_leg)
+        ctx_leg.color_svc = ctx_leg.color_service
         cur = CurationService(ctx_leg)
         cur.apply_quick_phenotype_change(obj_id=2, new_type="CD3_T", ref_col="cell_type", sample_name="Core_00")
         assert int(np.asarray(l_tum.data)[20, 20]) == 0
@@ -255,7 +261,8 @@ def test_iris_phenotype_mapper_o_n_accuracy_and_speed():
     )
     t0 = time.perf_counter()
     mapper = IrisPhenotypeMapper(mask, df_direct, target_col="cell_type")
-    ids_explicit = mapper.resolve_ids()
+    res_explicit = mapper.resolve_ids()
+    ids_explicit = res_explicit["ObjectNumber"].to_numpy(dtype=np.int32)
     dt_explicit = time.perf_counter() - t0
     assert np.array_equal(ids_explicit, expected_ids)
     assert dt_explicit < 0.5, f"Explicit resolve_ids took {dt_explicit:.4f}s"
@@ -274,7 +281,8 @@ def test_iris_phenotype_mapper_o_n_accuracy_and_speed():
     )
     t1 = time.perf_counter()
     mapper_c = IrisPhenotypeMapper(mask, df_coord, target_col="cell_type")
-    ids_coord = mapper_c.resolve_ids()
+    res_coord = mapper_c.resolve_ids()
+    ids_coord = res_coord["ObjectNumber"].to_numpy(dtype=np.int32)
     dt_coord = time.perf_counter() - t1
     assert np.array_equal(ids_coord, expected_ids)
     assert dt_coord < 0.5, f"Coordinate resolve_ids took {dt_coord:.4f}s"
@@ -510,7 +518,9 @@ def test_o1_sample_lookup_scope_bar_and_canvas_legend_flush(qapp: Any):
     scope = SampleScopeBar()
     try:
         scope.set_samples(samples_200)
-        scope.set_scope_mode("Checked Subset", emit=False)
+        scope.set_scope_mode("Active Sample(s)", emit=False)
+        scope.set_scope_mode("All Samples", emit=False)
+        scope.set_scope_mode("Selected Samples", emit=False)
         scope.set_checked_samples(samples_200[:10], emit=False)
         # Warm once and measure 50 filtered slices
         _ = scope.filter_dataframe(df_200k, sample_col="Image")
@@ -536,6 +546,7 @@ def test_o1_sample_lookup_scope_bar_and_canvas_legend_flush(qapp: Any):
                     name=f"M_{idx}",
                     metadata={"layer_kind": "channel"},
                 )
+            overlay.set_visible(True)
             overlay.refresh()
             flush_fn = getattr(overlay, "flush_pending_refresh", None)
             if callable(flush_fn):
