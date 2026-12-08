@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 import numpy as np
 import pandas as pd
-from qtpy.QtWidgets import QMessageBox
+from qtpy.QtWidgets import QApplication, QMessageBox
 
+from iris_common.anndata_io import _clean_sample_series as _clean_categorical_sample_series
+from iris_common.anndata_io import _transform_string_series_fast
 from iris_common.logging import iris_log, log_warn
 from iris_viewer.io.data_adapter import (
     _CELLTYPE_ALIASES,
@@ -23,7 +25,6 @@ from iris_viewer.io.data_adapter import (
     _NULL_STRINGS,
     _SAMPLE_ALIASES,
     IrisDataAdapter,
-    _clean_sample_series,
 )
 
 _PRIORITY_PHENOTYPE_COLS = (
@@ -143,9 +144,10 @@ class AnnotationService:
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
+        self._active_annotation_worker: Optional[Any] = None
 
-    def load_annotation_file(self, file_path: str, show_dialog: bool = True) -> None:
-        """Parse *file_path* via ``IrisDataAdapter`` and populate downstream panels."""
+    def _resolve_load_params(self) -> tuple[str, Optional[float]]:
+        """Read coordinate units and calibrated micron-per-pixel factor from UI/state."""
         ctx = self.ctx
         cw = getattr(ctx, "control_widget", None)
         comp = getattr(ctx, "comparison_widget", None)
@@ -168,28 +170,122 @@ class AnnotationService:
             )
             if np.isfinite(raw_mpp) and raw_mpp > 0.0:
                 cal_mpp = raw_mpp
+        return coord_units, cal_mpp
 
-        try:
-            adapter = IrisDataAdapter.from_file(
-                file_path,
-                coordinate_units=coord_units,
-                microns_per_pixel=cal_mpp,
+    def _handle_load_error(self, exc: BaseException, file_path: str, show_dialog: bool) -> None:
+        """Report an annotation parsing error to UI dialog or warning log."""
+        if show_dialog:
+            QMessageBox.critical(
+                getattr(self.ctx, "control_widget", None),
+                "Annotation Load Error",
+                f"Failed to parse annotation file:\n{exc}",
             )
-        except Exception as exc:
-            if show_dialog:
-                QMessageBox.critical(
-                    ctx.control_widget,
-                    "Annotation Load Error",
-                    f"Failed to parse annotation file:\n{exc}",
+        else:
+            log_warn(
+                "IRIS-Viewer",
+                "Annotation",
+                f"Failed to parse annotation file '{file_path}': {exc}",
+            )
+
+    def _normalize_master_categoricals(self, df: pd.DataFrame) -> None:
+        """Keep low-cardinality Image and cell_type columns categorical in-place."""
+        if "Image" in df.columns:
+            df["Image"] = _clean_categorical_sample_series(
+                df["Image"], clean_suffixes=True, preserve_categorical=True
+            )
+        if "cell_type" in df.columns:
+            ct_ser = df["cell_type"]
+            if (
+                isinstance(ct_ser.dtype, (pd.CategoricalDtype, pd.StringDtype))
+                or ct_ser.dtype == object
+            ):
+                df["cell_type"] = _transform_string_series_fast(
+                    ct_ser,
+                    col_name="cell_type",
+                    strip=True,
+                    empty_or_na_word_to_nan=False,
+                    clean_sample_suffixes=False,
+                    na_to_empty_if_object=False,
+                    force_preserve_categorical=True,
                 )
-            else:
-                log_warn(
-                    "IRIS-Viewer",
-                    "Annotation",
-                    f"Failed to parse annotation file '{file_path}': {exc}",
+
+    def _apply_scale_metadata_from_adata(self, master_adata: Any) -> None:
+        """Sync calibrated pixel scale from AnnData ``uns['iris']`` if not set yet."""
+        ctx = self.ctx
+        cw = getattr(ctx, "control_widget", None)
+        comp = getattr(ctx, "comparison_widget", None)
+        if bool(getattr(ctx.state, "scale_calibrated", False)) or master_adata is None:
+            return
+        iris_uns = (getattr(master_adata, "uns", None) or {}).get("iris")
+        if not isinstance(iris_uns, dict) or not bool(iris_uns.get("scale_calibrated", False)):
+            return
+        try:
+            uns_sf = float(iris_uns.get("scale_factor", 1.0))
+        except (TypeError, ValueError):
+            uns_sf = 1.0
+        if not np.isfinite(uns_sf) or uns_sf <= 0.0:
+            return
+        if hasattr(ctx.state, "set_scale_calibration"):
+            ctx.state.set_scale_calibration(uns_sf, True)
+        else:
+            ctx.state.scale_factor = uns_sf
+            ctx.state.scale_calibrated = True
+        if cw is not None and hasattr(cw, "set_scale_calibration"):
+            cw.set_scale_calibration(uns_sf, True, emit=True)
+        elif hasattr(ctx, "image_svc") and hasattr(ctx.image_svc, "update_scale"):
+            ctx.image_svc.update_scale(uns_sf)
+        if comp is not None and hasattr(comp, "set_scale_calibration"):
+            comp.set_scale_calibration(uns_sf, True)
+
+    def _sync_single_master_anndata(self, adapter: IrisDataAdapter) -> None:
+        """Populate ``ctx.state.master_adata`` at most once without redundant resyncs."""
+        ctx = self.ctx
+        master_adata = getattr(adapter, "_adata", None)
+        if master_adata is not None:
+            if hasattr(ctx.state, "master_adata"):
+                ctx.state.master_adata = master_adata
+            if (
+                "Image" in ctx.state.master_df.columns
+                and hasattr(master_adata, "obs")
+                and "Image" in master_adata.obs.columns
+                and len(master_adata.obs) == len(ctx.state.master_df)
+            ):
+                img_ser = ctx.state.master_df["Image"]
+                master_adata.obs["Image"] = (
+                    img_ser.array
+                    if isinstance(img_ser.dtype, pd.CategoricalDtype)
+                    else img_ser.to_numpy()
                 )
+            uns_dict = getattr(master_adata, "uns", None)
+            if isinstance(uns_dict, dict):
+                iris_uns = uns_dict.setdefault("iris", {})
+                if isinstance(iris_uns, dict):
+                    is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+                    sf = float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+                    iris_uns["scale_factor"] = sf if is_cal else 1.0
+                    iris_uns["scale_calibrated"] = is_cal
             return
 
+        if hasattr(ctx.state, "sync_master_anndata"):
+            if hasattr(ctx.state, "master_adata"):
+                ctx.state.master_adata = None
+            try:
+                ctx.state.sync_master_anndata()
+            except Exception:
+                pass
+            return
+
+        if hasattr(adapter, "to_anndata") and hasattr(ctx.state, "master_adata"):
+            try:
+                ctx.state.master_adata = adapter.to_anndata()
+            except Exception:
+                ctx.state.master_adata = None
+
+    def _apply_loaded_adapter(
+        self, adapter: IrisDataAdapter, file_path: str, show_dialog: bool = True
+    ) -> None:
+        """Populate viewer state and downstream panels from a parsed *adapter*."""
+        ctx = self.ctx
         if (
             getattr(adapter, "effective_coordinate_unit", "px") == "um"
             and not getattr(adapter, "coordinates_converted_from_um", False)
@@ -208,46 +304,11 @@ class AnnotationService:
                 ctx.state.annotation_path = Path(file_path)
 
         ctx.state.master_df = adapter.normalised
-        if "Image" in ctx.state.master_df.columns:
-            ctx.state.master_df["Image"] = _clean_sample_series(
-                ctx.state.master_df["Image"]
-            )
-
+        self._normalize_master_categoricals(ctx.state.master_df)
         ctx.state._data_adapter = adapter
 
-        master_adata = getattr(adapter, "_adata", None)
-        if not bool(getattr(ctx.state, "scale_calibrated", False)) and master_adata is not None:
-            iris_uns = (getattr(master_adata, "uns", None) or {}).get("iris")
-            if isinstance(iris_uns, dict) and bool(iris_uns.get("scale_calibrated", False)):
-                try:
-                    uns_sf = float(iris_uns.get("scale_factor", 1.0))
-                except (TypeError, ValueError):
-                    uns_sf = 1.0
-                if np.isfinite(uns_sf) and uns_sf > 0.0:
-                    if hasattr(ctx.state, "set_scale_calibration"):
-                        ctx.state.set_scale_calibration(uns_sf, True)
-                    else:
-                        ctx.state.scale_factor = uns_sf
-                        ctx.state.scale_calibrated = True
-                    if cw is not None and hasattr(cw, "set_scale_calibration"):
-                        cw.set_scale_calibration(uns_sf, True, emit=True)
-                    elif hasattr(ctx, "image_svc") and hasattr(ctx.image_svc, "update_scale"):
-                        ctx.image_svc.update_scale(uns_sf)
-                    if comp is not None and hasattr(comp, "set_scale_calibration"):
-                        comp.set_scale_calibration(uns_sf, True)
-
-        if master_adata is None and hasattr(adapter, "to_anndata"):
-            try:
-                master_adata = adapter.to_anndata()
-            except Exception:
-                master_adata = None
-        if hasattr(ctx.state, "master_adata"):
-            ctx.state.master_adata = master_adata
-        if hasattr(ctx.state, "sync_master_anndata"):
-            try:
-                ctx.state.sync_master_anndata()
-            except Exception:
-                pass
+        self._apply_scale_metadata_from_adata(getattr(adapter, "_adata", None))
+        self._sync_single_master_anndata(adapter)
 
         if not ctx.state.markers and adapter.markers:
             ctx.state.markers = adapter.markers
@@ -261,7 +322,15 @@ class AnnotationService:
         if hasattr(ctx, "comparison_widget") and hasattr(ctx.comparison_widget, "lbl_annotation"):
             ctx.comparison_widget.lbl_annotation.setText(Path(file_path).name)
 
-        if hasattr(ctx, "multi_sample_svc") and ctx.multi_sample_svc is not None:
+        has_canvas_samples = bool(
+            getattr(ctx.state, "sample_layers_map", None)
+            or getattr(ctx.state, "mosaic_core_slots", None)
+        )
+        if (
+            has_canvas_samples
+            and hasattr(ctx, "multi_sample_svc")
+            and ctx.multi_sample_svc is not None
+        ):
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
 
         cw = getattr(ctx, "control_widget", None)
@@ -332,6 +401,91 @@ class AnnotationService:
                 f"Samples: {adapter.normalised['Image'].nunique():,}"
                 if "Image" in adapter.normalised.columns else "",
             )
+
+    def load_annotation_file(
+        self,
+        file_path: str,
+        show_dialog: bool = True,
+        *,
+        async_load: bool = False,
+        on_finished: Optional[Callable[[Any], None]] = None,
+    ) -> Optional[Any]:
+        """Parse *file_path* via ``IrisDataAdapter`` and populate downstream panels."""
+        if async_load:
+            return self.load_annotation_file_async(
+                file_path, show_dialog=show_dialog, on_finished=on_finished
+            )
+        coord_units, cal_mpp = self._resolve_load_params()
+        try:
+            adapter = IrisDataAdapter.from_file(
+                file_path,
+                coordinate_units=coord_units,
+                microns_per_pixel=cal_mpp,
+            )
+        except Exception as exc:
+            self._handle_load_error(exc, file_path, show_dialog)
+            return None
+        self._apply_loaded_adapter(adapter, file_path, show_dialog=show_dialog)
+        if on_finished is not None:
+            on_finished(adapter)
+        return adapter
+
+    def load_annotation_file_async(
+        self,
+        file_path: str,
+        show_dialog: bool = True,
+        on_finished: Optional[Callable[[Any], None]] = None,
+    ) -> Optional[Any]:
+        """Load *file_path* on a Napari background ``@thread_worker`` when a Qt loop is active."""
+        coord_units, cal_mpp = self._resolve_load_params()
+        try:
+            has_qt_app = QApplication.instance() is not None
+        except Exception:
+            has_qt_app = False
+
+        if not has_qt_app:
+            return self.load_annotation_file(
+                file_path,
+                show_dialog=show_dialog,
+                async_load=False,
+                on_finished=on_finished,
+            )
+
+        try:
+            from napari.qt.threading import thread_worker
+        except Exception:
+            return self.load_annotation_file(
+                file_path,
+                show_dialog=show_dialog,
+                async_load=False,
+                on_finished=on_finished,
+            )
+
+        @thread_worker
+        def _parse_worker() -> IrisDataAdapter:
+            return IrisDataAdapter.from_file(
+                file_path,
+                coordinate_units=coord_units,
+                microns_per_pixel=cal_mpp,
+            )
+
+        worker = _parse_worker()
+        self._active_annotation_worker = worker
+
+        def _on_done(adapter: IrisDataAdapter) -> None:
+            self._active_annotation_worker = None
+            self._apply_loaded_adapter(adapter, file_path, show_dialog=show_dialog)
+            if on_finished is not None:
+                on_finished(adapter)
+
+        def _on_err(exc: BaseException) -> None:
+            self._active_annotation_worker = None
+            self._handle_load_error(exc, file_path, show_dialog)
+
+        worker.returned.connect(_on_done)
+        worker.errored.connect(_on_err)
+        worker.start()
+        return worker
 
     def _populate_celltype_combos(self, adapter: IrisDataAdapter) -> None:
         """Fill the Cell Phenotype and Quick Curation dropdowns from *adapter*."""
