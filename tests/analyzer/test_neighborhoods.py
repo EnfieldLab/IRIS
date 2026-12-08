@@ -545,9 +545,24 @@ def test_widget_studio_overlays_and_exports(qapp, tmp_path) -> None:
                 "Statistical_Tests",
                 "Figure_Parameters",
             }
-            assert (
-                wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
-            )
+            ws_stats = wb["Statistical_Tests"]
+            stats_headers = [
+                ws_stats.cell(1, c).value for c in range(1, ws_stats.max_column + 1)
+            ]
+            assert "Cellular_Neighborhood" in stats_headers
+            cn_col = stats_headers.index("Cellular_Neighborhood") + 1
+            g1_col = stats_headers.index("group1") + 1
+            g2_col = stats_headers.index("group2") + 1
+            stats_cns = {
+                ws_stats.cell(r, cn_col).value for r in range(2, ws_stats.max_row + 1)
+            }
+            stats_groups = {
+                ws_stats.cell(r, g1_col).value for r in range(2, ws_stats.max_row + 1)
+            } | {
+                ws_stats.cell(r, g2_col).value for r in range(2, ws_stats.max_row + 1)
+            }
+            assert "B-Cell Niche" in stats_cns
+            assert {"Healthy", "Tumor"} == stats_groups
         finally:
             wb.close()
 

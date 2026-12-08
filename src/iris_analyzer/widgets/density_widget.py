@@ -2667,6 +2667,9 @@ class CellDensityWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self.ctx: Any = None
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
         self.rois: List[ROISpec] = []
         self._roi_source_mode: Optional[str] = None
         self._intensity_key: Optional[Tuple[Any, ...]] = None
@@ -3397,6 +3400,14 @@ class CellDensityWidget(QWidget):
 
         self._update_roi_status_label()
 
+    def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        target = self.df if df is None else df
+        if target is not None and self._sample_col and self._sample_col in target.columns:
+            return self._sample_col
+        if target is not None and not target.empty:
+            return find_sample_column(target)
+        return self._sample_col
+
     def set_data(
         self,
         df: Optional[Any],
@@ -3405,10 +3416,20 @@ class CellDensityWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Bind single-cell table (DataFrame or AnnData), markers, calibration scale, and context."""
         if ctx is not None:
             self.ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
             state = self.ctx.state
             df = (
@@ -3762,7 +3783,7 @@ class CellDensityWidget(QWidget):
         """Generate concave-hull inclusion and hole ROIs per sample from cell coordinates."""
         if self.df is None or self.df.empty:
             return []
-        s_col = find_sample_column(self.df) or COL_SAMPLE
+        s_col = self._effective_sample_col(self.df) or COL_SAMPLE
         alpha = float(self.spin_alpha.value())
         self._hull_alpha = alpha
         new_rois: List[ROISpec] = []
@@ -3855,7 +3876,11 @@ class CellDensityWidget(QWidget):
 
         new_rois: List[ROISpec] = []
         alpha = float(self.spin_alpha.value())
-        s_col = find_sample_column(self.df) if self.df is not None and not self.df.empty else None
+        s_col = (
+            self._effective_sample_col(self.df)
+            if self.df is not None and not self.df.empty
+            else None
+        )
 
         for sname in active_samples:
             nkey = normalize_sample_key(sname)
@@ -3909,7 +3934,7 @@ class CellDensityWidget(QWidget):
             return None
 
         sub_df = work_df
-        s_col = find_sample_column(work_df)
+        s_col = self._effective_sample_col(work_df)
         if s_col and s_col in work_df.columns:
             norm_target = normalize_sample_key(sample_name)
             s_vals = work_df[s_col].astype(str).str.strip()
@@ -4355,17 +4380,25 @@ class CellDensityWidget(QWidget):
                     for r in effective_rois
                 ]
 
-        inferred_group_map = infer_sample_group_map(
-            self.df,
-            cell_type_col=self.celltype_col,
+        eff_sample_col = self._effective_sample_col(self.df)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                self.df,
+                sample_col=eff_sample_col,
+                cell_type_col=self.celltype_col,
+            )
         )
+        eff_image_shapes = dict(self._image_shapes) if self._image_shapes is not None else None
         self.last_result = compute_cell_density(
             self.df,
             cell_type_col=self.celltype_col,
+            sample_col=eff_sample_col,
             scale_factor=eff_scale,
             rois=rois_arg,
-            image_shapes=None,
-            group_map=inferred_group_map,
+            image_shapes=eff_image_shapes,
+            group_map=eff_group_map,
             unit=unit_code,
             alpha_ratio=eff_alpha,
             area_mode="auto_concave_hull",
@@ -4482,6 +4515,13 @@ class CellDensityWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
+        if self._image_shapes:
+            for skey, hw in self._image_shapes.items():
+                if str(skey) not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[str(skey)] = (int(hw[0]), int(hw[1]))
+                nkey = normalize_sample_key(skey)
+                if nkey and nkey not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[nkey] = (int(hw[0]), int(hw[1]))
         eff_geom = (
             normalize_render_geometry(
                 self.combo_render_geometry.currentText(),
@@ -4506,7 +4546,7 @@ class CellDensityWidget(QWidget):
         work_df: pd.DataFrame,
         canvas_ctx: SpatialCanvasContext,
     ) -> Tuple[pd.DataFrame, str]:
-        s_col = find_sample_column(work_df) or COL_SAMPLE
+        s_col = self._effective_sample_col(work_df) or COL_SAMPLE
         if s_col in work_df.columns and canvas_ctx.active_samples:
             exact = set(canvas_ctx.active_samples)
             norm = {

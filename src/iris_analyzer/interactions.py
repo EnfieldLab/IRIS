@@ -1012,11 +1012,11 @@ def run_pairwise_interactions(
                 obs_s, s_acc["sum"], s_acc["sum_sq"], s_acc["ge"], s_acc["le"], n_perm
             )
             if is_symmetric:
-                log2fc_s = np.log2((obs_s + 0.5) / (exp_s + 0.5))
                 rep_obs_s = obs_s.copy()
                 rep_exp_s = exp_s.copy()
                 rep_obs_s[diag_idx] *= 0.5
                 rep_exp_s[diag_idx] *= 0.5
+                log2fc_s = np.log2((rep_obs_s + 0.5) / (rep_exp_s + 0.5))
             else:
                 rep_obs_s = obs_s
                 rep_exp_s = exp_s
@@ -1090,11 +1090,11 @@ def run_pairwise_interactions(
         )
         c_expected_g = None
         if is_symmetric:
-            log2fc_g = np.log2((total_obs + 0.5) / (expected_g + 0.5))
             rep_total_obs = total_obs.copy()
             rep_expected_g = expected_g.copy()
             rep_total_obs[diag_idx] *= 0.5
             rep_expected_g[diag_idx] *= 0.5
+            log2fc_g = np.log2((rep_total_obs + 0.5) / (rep_expected_g + 0.5))
         else:
             rep_total_obs = total_obs
             rep_expected_g = expected_g

@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from qtpy.QtCore import Signal
@@ -66,6 +66,9 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
 
         self._build_ui()
         state = getattr(self._ctx, "state", None) if self._ctx is not None else None
@@ -259,7 +262,11 @@ class IrisAnalyzerPanelWidget(QWidget):
         """Collect total available sample IDs and active canvas sample IDs."""
         all_candidates: List[str] = []
         if self._full_df is not None and not self._full_df.empty:
-            s_col = find_sample_column(self._full_df)
+            s_col = (
+                self._sample_col
+                if (self._sample_col and self._sample_col in self._full_df.columns)
+                else find_sample_column(self._full_df)
+            )
             if s_col and s_col in self._full_df.columns:
                 all_candidates.extend(
                     str(v).strip()
@@ -334,6 +341,9 @@ class IrisAnalyzerPanelWidget(QWidget):
                     scale_factor=self.scale_factor,
                     ctx=self._ctx,
                     scale_calibrated=self.scale_calibrated,
+                    sample_col=self._sample_col,
+                    image_shapes=self._image_shapes,
+                    group_map=self.group_map,
                 )
             else:
                 child.set_data(
@@ -342,6 +352,9 @@ class IrisAnalyzerPanelWidget(QWidget):
                     celltype_col=self.celltype_col,
                     scale_factor=self.scale_factor,
                     ctx=self._ctx,
+                    sample_col=self._sample_col,
+                    image_shapes=self._image_shapes,
+                    group_map=self.group_map,
                 )
 
         self._update_summary_header()
@@ -549,10 +562,20 @@ class IrisAnalyzerPanelWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Propagate dataset or AnnData, markers, phenotype column, scale, and context to all 4 sub-panels."""
         if ctx is not None:
             self._ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self._ctx is not None and getattr(self._ctx, "state", None) is not None:
             state = self._ctx.state
             df = (
@@ -691,7 +714,11 @@ class IrisAnalyzerPanelWidget(QWidget):
             if hasattr(self.proportion_widget, "chk_include_unassigned")
             else False
         )
-        pseudocount = 1e-4
+        pseudocount = (
+            float(self.proportion_widget.spin_pseudocount.value())
+            if hasattr(self.proportion_widget, "spin_pseudocount")
+            else 1e-4
+        )
 
         g_kwargs = (
             self.interactions_widget._current_graph_kwargs()
@@ -841,9 +868,17 @@ class IrisAnalyzerPanelWidget(QWidget):
             if hasattr(self.neighborhoods_widget, "spin_lda_iters")
             else 5
         )
-        inferred_group_map = infer_sample_group_map(
-            data_for_export,
-            cell_type_col=self.celltype_col,
+        eff_image_shapes = dict(canvas_ctx.image_shapes_by_sample or {})
+        if self._image_shapes:
+            eff_image_shapes.update(self._image_shapes)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                data_for_export,
+                sample_col=self._sample_col,
+                cell_type_col=self.celltype_col,
+            )
         )
 
         if self.batch_export_dialog is not None:
@@ -855,7 +890,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
             rois=rois,
-            image_shapes=canvas_ctx.image_shapes_by_sample or None,
+            image_shapes=eff_image_shapes or None,
             interaction_method=inter_method,
             cn_method=cn_method,
             density_unit=density_unit,
@@ -883,7 +918,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             lda_n_topics=lda_n_topics,
             lda_difference_penalty=lda_difference_penalty,
             lda_n_iters=lda_n_iters,
-            group_map=inferred_group_map,
+            group_map=eff_group_map,
             parent=self.window(),
         )
         self.batch_export_dialog.show()
@@ -910,7 +945,11 @@ class IrisAnalyzerPanelWidget(QWidget):
         n_cells = len(self._scoped_df) if self._scoped_df is not None else 0
 
         if self._scoped_df is not None and not self._scoped_df.empty:
-            s_col = find_sample_column(self._scoped_df)
+            s_col = (
+                self._sample_col
+                if (self._sample_col and self._sample_col in self._scoped_df.columns)
+                else find_sample_column(self._scoped_df)
+            )
             n_df_samples = (
                 int(self._scoped_df[s_col].nunique())
                 if s_col and s_col in self._scoped_df.columns

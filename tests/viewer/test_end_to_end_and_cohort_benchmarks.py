@@ -759,7 +759,11 @@ def test_phase4_full_analyzer_panel_end_to_end_and_exports(qapp, tmp_path):
     ].iloc[0]
     # 100x100 - 40x40 = 8400 px^2 * (0.5 um/px)^2 = 2100 um^2
     assert resp_area == pytest.approx(2100.0)
-    assert res_den.stats_df.empty
+    assert not res_den.stats_df.empty
+    den_groups = set(res_den.stats_df["group1"].astype(str)) | set(
+        res_den.stats_df["group2"].astype(str)
+    )
+    assert {"Responder", "NonResponder"}.issubset(den_groups)
 
     hull_rois = dw.run_auto_concave_hull()
     assert len(hull_rois) == 6
@@ -883,7 +887,19 @@ def test_phase4_full_analyzer_panel_end_to_end_and_exports(qapp, tmp_path):
     wb = openpyxl.load_workbook(nb_xlsx)
     try:
         assert "Summary_Data" in wb.sheetnames
-        assert wb["Statistical_Tests"]["A2"].value == "No statistical test results provided."
+        ws_stats = wb["Statistical_Tests"]
+        stats_headers = [
+            ws_stats.cell(1, c).value for c in range(1, ws_stats.max_column + 1)
+        ]
+        assert "Cellular_Neighborhood" in stats_headers
+        g1_col = stats_headers.index("group1") + 1
+        g2_col = stats_headers.index("group2") + 1
+        nb_groups = {
+            ws_stats.cell(r, g1_col).value for r in range(2, ws_stats.max_row + 1)
+        } | {
+            ws_stats.cell(r, g2_col).value for r in range(2, ws_stats.max_row + 1)
+        }
+        assert {"Responder", "NonResponder"}.issubset(nb_groups)
     finally:
         wb.close()
     nb_studio.close()

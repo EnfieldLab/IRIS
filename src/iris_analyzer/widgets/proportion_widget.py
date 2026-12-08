@@ -893,6 +893,9 @@ class CellProportionWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self.ctx: Any = None
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
         self.rois: List[ROISpec] = []
         self.last_result: Optional[ProportionResult] = None
         self.popup_dialog: Optional[CellProportionStudioDialog] = None
@@ -932,6 +935,16 @@ class CellProportionWidget(QWidget):
             "Include 'Unassigned', missing, or empty phenotype labels in proportions and diversity."
         )
         mode_form.addRow("", self.chk_include_unassigned)
+
+        self.spin_pseudocount = QDoubleSpinBox()
+        self.spin_pseudocount.setRange(1e-6, 10.0)
+        self.spin_pseudocount.setDecimals(4)
+        self.spin_pseudocount.setSingleStep(0.05)
+        self.spin_pseudocount.setValue(1e-4)
+        self.spin_pseudocount.setToolTip(
+            "Bayes-Laplace pseudocount epsilon for CLR log-ratio stabilization."
+        )
+        mode_form.addRow("CLR Pseudocount:", self.spin_pseudocount)
         denom_layout.addLayout(mode_form)
 
         self.parent_container = QWidget()
@@ -1160,6 +1173,14 @@ class CellProportionWidget(QWidget):
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
+    def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        target = self.df if df is None else df
+        if target is not None and self._sample_col and self._sample_col in target.columns:
+            return self._sample_col
+        if target is not None and not target.empty:
+            return find_sample_column(target)
+        return self._sample_col
+
     def set_data(
         self,
         df: Optional[Any],
@@ -1168,10 +1189,20 @@ class CellProportionWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Bind single-cell table or AnnData, physical calibration scale, and viewer context."""
         if ctx is not None:
             self.ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
             state = self.ctx.state
             df = (
@@ -1357,18 +1388,31 @@ class CellProportionWidget(QWidget):
             if hasattr(self, "chk_include_unassigned")
             else False
         )
-        inferred_group_map = infer_sample_group_map(
-            self.df,
-            cell_type_col=self.celltype_col,
+        pseudocount = (
+            float(self.spin_pseudocount.value())
+            if hasattr(self, "spin_pseudocount")
+            else 1e-4
+        )
+        eff_sample_col = self._effective_sample_col(self.df)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                self.df,
+                sample_col=eff_sample_col,
+                cell_type_col=self.celltype_col,
+            )
         )
         self.last_result = compute_cell_proportions(
             self.df,
             cell_type_col=self.celltype_col,
+            sample_col=eff_sample_col,
             denominator_mode=mode,
             parent_subset=parent_subset,
             rois=effective_rois,
             scale_factor=self._effective_scale(),
-            group_map=inferred_group_map,
+            group_map=eff_group_map,
+            pseudocount=pseudocount,
             include_unassigned=include_unassigned,
         )
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
@@ -1446,6 +1490,13 @@ class CellProportionWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
+        if self._image_shapes:
+            for skey, hw in self._image_shapes.items():
+                if str(skey) not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[str(skey)] = (int(hw[0]), int(hw[1]))
+                nkey = normalize_sample_key(skey)
+                if nkey and nkey not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[nkey] = (int(hw[0]), int(hw[1]))
         eff_geom = (
             normalize_render_geometry(
                 self.combo_render_geometry.currentText(),
@@ -1473,7 +1524,7 @@ class CellProportionWidget(QWidget):
         geometry: str = GEOMETRY_VORONOI,
     ) -> List[Any]:
         work_df = self.df.copy()
-        s_col = find_sample_column(work_df) or COL_SAMPLE
+        s_col = self._effective_sample_col(work_df) or COL_SAMPLE
         if s_col in work_df.columns and canvas_ctx.active_samples:
             exact = set(canvas_ctx.active_samples)
             norm = {

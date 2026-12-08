@@ -271,8 +271,14 @@ def _extract_result_matrices(
         default_names = [f"CN {i}" for i in range(k_count)]
         enrichment = result.log2_enrichment
 
+    meta_names = (getattr(result, "metadata", None) or {}).get("cn_names")
+    if isinstance(meta_names, (list, tuple)) and len(meta_names) == k_count:
+        fallback_names = [str(meta_names[i]) for i in range(k_count)]
+    else:
+        fallback_names = default_names
+
     cn_names = [
-        niche_metadata.get(i, {}).get("name", default_names[i])
+        niche_metadata.get(i, {}).get("name", fallback_names[i])
         for i in range(k_count)
     ]
     return comp, np.asarray(enrichment, dtype=np.float64), cn_names, list(result.cell_types)
@@ -286,19 +292,36 @@ def _extract_replicates_with_custom_names(
     if isinstance(result, SpatialLDAResult):
         rep_df = result.metadata.get("replicates_df")
         if rep_df is None or rep_df.empty:
-            rep_df = compute_cn_replicates_df(result.updated_df)
+            s_col_meta = result.metadata.get("sample_col")
+            rep_df = compute_cn_replicates_df(
+                result.updated_df,
+                sample_col=s_col_meta,
+                cn_names=result.metadata.get("cn_names"),
+            )
         else:
             rep_df = rep_df.copy()
     else:
         rep_df = result.replicates_df.copy()
 
+    meta_names = (getattr(result, "metadata", None) or {}).get("cn_names")
+
+    def _fallback_name(cid: int) -> str:
+        if isinstance(meta_names, (list, tuple)) and 0 <= cid < len(meta_names):
+            return str(meta_names[cid])
+        return f"Topic {cid}" if isinstance(result, SpatialLDAResult) else f"CN {cid}"
+
     if not rep_df.empty and "Cellular_Neighborhood_ID" in rep_df.columns:
-        rep_df["Cellular_Neighborhood"] = rep_df["Cellular_Neighborhood_ID"].apply(
-            lambda cid: niche_metadata.get(int(cid), {}).get(
-                "name",
-                f"Topic {int(cid)}" if isinstance(result, SpatialLDAResult) else f"CN {int(cid)}",
+        if niche_metadata:
+            rep_df["Cellular_Neighborhood"] = rep_df["Cellular_Neighborhood_ID"].apply(
+                lambda cid: niche_metadata.get(int(cid), {}).get(
+                    "name",
+                    _fallback_name(int(cid)),
+                )
             )
-        )
+        elif isinstance(meta_names, (list, tuple)) and meta_names:
+            rep_df["Cellular_Neighborhood"] = rep_df["Cellular_Neighborhood_ID"].apply(
+                lambda cid: _fallback_name(int(cid))
+            )
     return rep_df
 
 
@@ -496,6 +519,8 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
             if not isinstance(v, (pd.DataFrame, np.ndarray))
         }
         cohort_stats = raw_meta.get("cohort_stats_df")
+        if cohort_stats is None or (isinstance(cohort_stats, pd.DataFrame) and cohort_stats.empty):
+            cohort_stats = raw_meta.get("stats_df")
         stats_df = (
             cohort_stats
             if isinstance(cohort_stats, pd.DataFrame) and not cohort_stats.empty
@@ -683,8 +708,14 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
         edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
 
         k_topics = probs.shape[1]
+        meta_names = (getattr(self.result, "metadata", None) or {}).get("cn_names")
         topic_names = [
-            self.niche_metadata.get(i, {}).get("name", f"Topic {i}")
+            self.niche_metadata.get(i, {}).get(
+                "name",
+                str(meta_names[i])
+                if isinstance(meta_names, (list, tuple)) and i < len(meta_names)
+                else f"Topic {i}",
+            )
             for i in range(k_topics)
         ]
         cn_colors = [
@@ -1006,10 +1037,15 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
             if "Group" in rep_df.columns
             else []
         )
+        raw_meta_stats = (getattr(self.result, "metadata", None) or {}).get("cohort_stats_df")
+        if raw_meta_stats is None or (
+            isinstance(raw_meta_stats, pd.DataFrame) and raw_meta_stats.empty
+        ):
+            raw_meta_stats = (getattr(self.result, "metadata", None) or {}).get("stats_df")
         raw_stats = (
             self._stats_df
             if isinstance(getattr(self, "_stats_df", None), pd.DataFrame) and not self._stats_df.empty
-            else (getattr(self.result, "metadata", None) or {}).get("cohort_stats_df")
+            else raw_meta_stats
         )
         has_group_stats = (
             len(groups) >= 2 and isinstance(raw_stats, pd.DataFrame) and not raw_stats.empty
@@ -1195,6 +1231,9 @@ class CellularNeighborhoodsWidget(QWidget):
         self.celltype_col: str = COL_CELL_TYPE
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
         self.phenotype_colors: Dict[str, str] = {}
         self.niche_metadata: Dict[int, Dict[str, str]] = {}
         self._hidden_cn_ids: set[int] = set()
@@ -1703,6 +1742,14 @@ class CellularNeighborhoodsWidget(QWidget):
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
+    def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        target = self.df if df is None else df
+        if target is not None and self._sample_col and self._sample_col in target.columns:
+            return self._sample_col
+        if target is not None and not target.empty:
+            return find_sample_column(target)
+        return self._sample_col
+
     def set_data(
         self,
         df: Optional[Any],
@@ -1711,8 +1758,18 @@ class CellularNeighborhoodsWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Bind active single-cell DataFrame or AnnData, markers, scale factor, and viewer context."""
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         self._source_adata = (
             df
             if (df is not None and not isinstance(df, pd.DataFrame) and hasattr(df, "obs") and hasattr(df, "uns"))
@@ -1792,7 +1849,7 @@ class CellularNeighborhoodsWidget(QWidget):
             res_pair = compute_inter_cn_coordination(
                 self.last_result.updated_df,
                 cn_col="Cellular_Neighborhood_ID",
-                sample_col=find_sample_column(self.last_result.updated_df),
+                sample_col=self._effective_sample_col(self.last_result.updated_df),
                 microns_per_pixel=self._effective_scale(),
                 n_permutations=100,
                 cn_names=cn_names,
@@ -1831,7 +1888,16 @@ class CellularNeighborhoodsWidget(QWidget):
             method if method is not None else self.combo_method.currentText()
         )
         coord_method = self._current_coord_method()
-        inferred_group_map = infer_sample_group_map(df_snap, cell_type_col=ct_col)
+        eff_sample_col = self._effective_sample_col(df_snap)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                df_snap,
+                sample_col=eff_sample_col,
+                cell_type_col=ct_col,
+            )
+        )
 
         if canonical_method == METHOD_SPATIAL_LDA:
             n_topics = int(self.spin_lda_topics.value())
@@ -1845,6 +1911,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 res = run_spatial_lda(
                     df_snap,
                     cell_type_col=ct_col,
+                    sample_col=eff_sample_col,
                     n_topics=n_topics,
                     difference_penalty=penalty,
                     radius_um=radius_um,
@@ -1855,12 +1922,12 @@ class CellularNeighborhoodsWidget(QWidget):
                 )
                 if isinstance(getattr(res, "metadata", None), dict):
                     res.metadata["coordination_method"] = coord_method
-                    if inferred_group_map is not None:
+                    if eff_group_map is not None:
                         lda_rep = res.metadata.get("replicates_df")
                         if isinstance(lda_rep, pd.DataFrame) and not lda_rep.empty:
                             res.metadata["cohort_stats_df"] = compute_cn_cohort_stats(
                                 lda_rep,
-                                inferred_group_map,
+                                eff_group_map,
                                 cn_names=res.metadata.get("cn_names"),
                             )
                 return res
@@ -1903,6 +1970,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 return run_cozi_neighborhood_cn(
                     df_snap,
                     cell_type_col=ct_col,
+                    sample_col=eff_sample_col,
                     window_mode=cozi_win_mode,
                     k_neighbors=cozi_k,
                     radius_um=cozi_rad,
@@ -1911,7 +1979,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     leiden_resolution=cozi_res,
                     coordination_method=coord_method,
                     microns_per_pixel=scale,
-                    group_map=inferred_group_map,
+                    group_map=eff_group_map,
                 )
 
             return _run_cozi
@@ -1929,6 +1997,7 @@ class CellularNeighborhoodsWidget(QWidget):
             return run_moving_window_cn(
                 df_snap,
                 cell_type_col=ct_col,
+                sample_col=eff_sample_col,
                 window_mode=mw_mode,
                 k_neighbors=k_val,
                 radius_um=rad_val,
@@ -1940,7 +2009,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 compute_coordination=do_coord,
                 coordination_method=coord_method,
                 compute_spatial_contexts=False,
-                group_map=inferred_group_map,
+                group_map=eff_group_map,
             )
 
         return _run_mw
@@ -1959,7 +2028,7 @@ class CellularNeighborhoodsWidget(QWidget):
         canonical_method = _normalize_method_name(
             method if method is not None else self.combo_method.currentText()
         )
-        s_col = find_sample_column(self.df)
+        s_col = self._effective_sample_col(self.df)
         n_samples = (
             int(self.df[s_col].nunique())
             if s_col and s_col in self.df.columns
@@ -2078,7 +2147,7 @@ class CellularNeighborhoodsWidget(QWidget):
         self._render_compact_preview(result)
         self.render_canvas_overlay()
 
-        s_col = find_sample_column(result.updated_df)
+        s_col = self._effective_sample_col(result.updated_df)
         n_samples = (
             int(result.updated_df[s_col].nunique())
             if s_col and s_col in result.updated_df.columns
@@ -2147,7 +2216,7 @@ class CellularNeighborhoodsWidget(QWidget):
         if state is None:
             return
         updated_df = result.updated_df
-        sample_col = find_sample_column(updated_df)
+        sample_col = self._effective_sample_col(updated_df)
         new_cols = [
             c
             for c in updated_df.columns
@@ -3006,7 +3075,7 @@ class CellularNeighborhoodsWidget(QWidget):
             df=df,
             scoped_samples=self._scoped_samples,
         )
-        sample_col = find_sample_column(df)
+        sample_col = self._effective_sample_col(df)
         canvas_ctx = resolve_spatial_canvas_context(
             self.ctx,
             "neighborhoods",
@@ -3015,6 +3084,13 @@ class CellularNeighborhoodsWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
+        if self._image_shapes:
+            for skey, hw in self._image_shapes.items():
+                if str(skey) not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[str(skey)] = (int(hw[0]), int(hw[1]))
+                nkey = normalize_sample_key(skey)
+                if nkey and nkey not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[nkey] = (int(hw[0]), int(hw[1]))
         eff_scale = float(canvas_ctx.scale_val)
 
         bounds_translations: Dict[str, Tuple[float, float]] = {}

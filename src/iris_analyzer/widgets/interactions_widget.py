@@ -330,11 +330,22 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         ctx: Any = None,
         df: Optional[pd.DataFrame] = None,
         celltype_col: str = COL_CELL_TYPE,
+        sample_col: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         self._ctx: Any = ctx
         self._df: Optional[pd.DataFrame] = _coerce_df_input(df)
         self._celltype_col: str = celltype_col or COL_CELL_TYPE
+        meta_sample = (
+            (result.metadata or {}).get("sample_col")
+            if isinstance(getattr(result, "metadata", None), dict)
+            else None
+        )
+        self._sample_col: Optional[str] = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else (str(meta_sample).strip() if meta_sample else None)
+        )
         self._nnd_cache: Dict[Tuple[Any, ...], NearestNeighborDistanceResult] = {}
         self._co_occ_cache: Dict[Tuple[Any, ...], pd.DataFrame] = {}
         base_cfg = config if config is not None else style_config
@@ -550,6 +561,7 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         ctx: Any = None,
         df: Optional[pd.DataFrame] = None,
         celltype_col: Optional[str] = None,
+        sample_col: Optional[str] = None,
     ) -> None:
         """Replace the active InteractionResult and refresh all views and payload."""
         if ctx is not None:
@@ -558,6 +570,15 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             self._df = _coerce_df_input(df)
         if celltype_col:
             self._celltype_col = celltype_col
+        meta_sample = (
+            (result.metadata or {}).get("sample_col")
+            if isinstance(getattr(result, "metadata", None), dict)
+            else None
+        )
+        if sample_col is not None and str(sample_col).strip():
+            self._sample_col = str(sample_col).strip()
+        elif meta_sample:
+            self._sample_col = str(meta_sample).strip()
         self.result = result
         self._nnd_cache.clear()
         self._co_occ_cache.clear()
@@ -1114,6 +1135,13 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
                     return cand_df, resolved_col
         return None, self._celltype_col
 
+    def _dialog_sample_col(self, df_use: Optional[pd.DataFrame]) -> Optional[str]:
+        if df_use is not None and self._sample_col and self._sample_col in df_use.columns:
+            return self._sample_col
+        if df_use is not None and not df_use.empty:
+            return find_sample_column(df_use)
+        return self._sample_col
+
     def _render_shell_enrichment_tab(
         self,
         fig: Figure,
@@ -1139,7 +1167,7 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         g_res = self.result.graph_result
         if g_res.mode == "delaunay" and int(g_res.params.get("hop", 1)) != 1:
-            s_col_shell = find_sample_column(df_use)
+            s_col_shell = self._dialog_sample_col(df_use)
             g_res = build_spatial_graph(
                 df_use,
                 mode="delaunay",
@@ -1151,7 +1179,7 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
 
         shell_res = compute_concentric_neighbor_layers(
             g_res,
-            df_use[ct_col].where(df_use[ct_col].notna(), "").astype(str).str.strip().tolist(),
+            df_use[ct_col].astype("string").fillna("").str.strip().tolist(),
             [anchor],
             max_layers=3,
         )
@@ -1271,10 +1299,9 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         is_cal = bool(mpp > 0.0 and mpp != 1.0)
         return (mpp if is_cal else 1.0), is_cal
 
-    @staticmethod
-    def _df_fingerprint(df_use: pd.DataFrame, ct_col: str) -> str:
+    def _df_fingerprint(self, df_use: pd.DataFrame, ct_col: str) -> str:
         """Compute deterministic content fingerprint to key NND and co-occurrence caches."""
-        s_col = find_sample_column(df_use)
+        s_col = self._dialog_sample_col(df_use)
         cols = [c for c in (s_col, COL_X, COL_Y, ct_col) if c and c in df_use.columns]
         sub = df_use[cols] if cols else df_use
         h = hashlib.blake2b(digest_size=16)
@@ -1392,13 +1419,15 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         target_type: Optional[str] = None,
     ) -> NearestNeighborDistanceResult:
         sf, is_cal = self._resolve_scale_and_calibrated()
+        s_col = self._dialog_sample_col(df_use)
         fp = self._df_fingerprint(df_use, ct_col)
-        key = (fp, ct_col, source_type, target_type, round(sf, 6), is_cal)
+        key = (fp, ct_col, s_col, source_type, target_type, round(sf, 6), is_cal)
         cached = self._nnd_cache.get(key)
         if cached is None:
             cached = compute_nearest_neighbor_distances(
                 df_use,
                 cell_type_col=ct_col,
+                sample_col=s_col,
                 source_type=source_type,
                 target_type=target_type,
                 scale_factor=sf,
@@ -1580,14 +1609,16 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             ref_ct = self.result.cell_types[0]
         n_splits = int(self.spin_co_occ_splits.value()) if hasattr(self, "spin_co_occ_splits") else 8
         sf, is_cal = self._resolve_scale_and_calibrated()
+        s_col = self._dialog_sample_col(df_use)
         fp = self._df_fingerprint(df_use, ct_col)
-        cache_key = (fp, ct_col, ref_ct, n_splits, round(sf, 6), is_cal)
+        cache_key = (fp, ct_col, s_col, ref_ct, n_splits, round(sf, 6), is_cal)
         co_df = self._co_occ_cache.get(cache_key)
         if co_df is None:
             co_df = compute_spatial_co_occurrence(
                 df_use,
                 reference_type=ref_ct,
                 cell_type_col=ct_col,
+                sample_col=s_col,
                 n_splits=n_splits,
                 scale_factor=sf,
                 calibrated=is_cal,
@@ -1886,6 +1917,9 @@ class PairwiseInteractionsWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self.ctx: Any = ctx
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
         self.last_result: Optional[InteractionResult] = None
         self.last_nnd_result: Optional[NearestNeighborDistanceResult] = None
         self.last_graph: Optional[SpatialGraphResult] = None
@@ -2231,6 +2265,14 @@ class PairwiseInteractionsWidget(QWidget):
         self.scale_factor = sf
         self.scale_calibrated = is_cal
 
+    def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        target = self.df if df is None else df
+        if target is not None and self._sample_col and self._sample_col in target.columns:
+            return self._sample_col
+        if target is not None and not target.empty:
+            return find_sample_column(target)
+        return self._sample_col
+
     def set_data(
         self,
         df: Optional[Any],
@@ -2239,10 +2281,20 @@ class PairwiseInteractionsWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Set active single-cell DataFrame or AnnData, phenotype column, scale factor, and context."""
         if ctx is not None:
             self.ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
             state = self.ctx.state
             df = (
@@ -2352,9 +2404,15 @@ class PairwiseInteractionsWidget(QWidget):
             "classical" if "classical" in method_label.lower() else "cozi",
         )
 
-        inferred_group_map = infer_sample_group_map(
-            df_snap,
-            cell_type_col=ct_col,
+        eff_sample_col = self._effective_sample_col(df_snap)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                df_snap,
+                sample_col=eff_sample_col,
+                cell_type_col=ct_col,
+            )
         )
 
         def _run() -> InteractionResult:
@@ -2362,17 +2420,19 @@ class PairwiseInteractionsWidget(QWidget):
                 return run_cozi_interactions(
                     df_snap,
                     cell_type_col=ct_col,
+                    sample_col=eff_sample_col,
                     n_permutations=n_perm,
                     fdr_threshold=fdr_thr,
-                    group_map=inferred_group_map,
+                    group_map=eff_group_map,
                     **kwargs,
                 )
             return run_pairwise_interactions(
                 df_snap,
                 cell_type_col=ct_col,
+                sample_col=eff_sample_col,
                 n_permutations=n_perm,
                 fdr_threshold=fdr_thr,
-                group_map=inferred_group_map,
+                group_map=eff_group_map,
                 method="classical",
                 **kwargs,
             )
@@ -2572,19 +2632,24 @@ class PairwiseInteractionsWidget(QWidget):
         return clear_canvas_overlays(self.ctx, "interactions")
 
     def _get_or_build_graph(self, *, force_1hop_delaunay: bool = False) -> SpatialGraphResult:
+        eff_sample_col = self._effective_sample_col(self.df)
         if self.last_result is not None and self.last_result.graph_result.n_cells == len(self.df):
             g_res = self.last_result.graph_result
         elif self.last_graph is not None and self.last_graph.n_cells == len(self.df):
             g_res = self.last_graph
         else:
-            g_res = build_spatial_graph(self.df, **self._current_graph_kwargs())
+            g_res = build_spatial_graph(
+                self.df,
+                sample_col=eff_sample_col,
+                **self._current_graph_kwargs(),
+            )
             self.last_graph = g_res
 
         if force_1hop_delaunay and (g_res.mode != "delaunay" or int(g_res.params.get("hop", 1)) != 1):
             kwargs = self._current_graph_kwargs()
             kwargs["mode"] = "delaunay"
             kwargs["hop"] = 1
-            return build_spatial_graph(self.df, **kwargs)
+            return build_spatial_graph(self.df, sample_col=eff_sample_col, **kwargs)
 
         if g_res.coords_yx is None and self.df is not None and not self.df.empty:
             canon = ensure_canonical_dataframe(self.df, inplace=False, require_coordinates=False)
@@ -2617,14 +2682,20 @@ class PairwiseInteractionsWidget(QWidget):
     def _filter_df_to_active_canvas(
         df_in: pd.DataFrame,
         canvas_ctx: Any,
+        *,
+        sample_col: Optional[str] = None,
     ) -> Tuple[pd.DataFrame, Optional[str]]:
         """Filter DataFrame strictly to active canvas samples when sample column exists."""
-        s_col = find_sample_column(df_in)
+        s_col = (
+            sample_col
+            if (sample_col and sample_col in df_in.columns)
+            else find_sample_column(df_in)
+        )
         active = list(getattr(canvas_ctx, "active_samples", []) or [])
         if s_col and s_col in df_in.columns:
             if not active:
                 return df_in, s_col
-            s_vals = df_in[s_col].where(df_in[s_col].notna(), "").astype(str)
+            s_vals = df_in[s_col].astype("string").fillna("")
             exact = set(active)
             norm = {
                 normalize_sample_key(s)
@@ -2644,7 +2715,9 @@ class PairwiseInteractionsWidget(QWidget):
     ) -> List[Any]:
         if viewer is None or not hasattr(viewer, "add_shapes"):
             return []
-        work_df, s_col = self._filter_df_to_active_canvas(self.df, canvas_ctx)
+        work_df, s_col = self._filter_df_to_active_canvas(
+            self.df, canvas_ctx, sample_col=self._effective_sample_col(self.df)
+        )
         if work_df.empty:
             return []
         radius_px = self._get_voronoi_radius_px()
@@ -2867,7 +2940,13 @@ class PairwiseInteractionsWidget(QWidget):
             g_res = self._get_or_build_graph(force_1hop_delaunay=True)
 
         vor = None
-        labels = self.df[self.celltype_col].where(self.df[self.celltype_col].notna(), "").astype(str).str.strip().tolist()
+        labels = (
+            self.df[self.celltype_col]
+            .astype("string")
+            .fillna("")
+            .str.strip()
+            .tolist()
+        )
         coords_yx = g_res.coords_yx
         if coords_yx is None:
             return np.empty((0, 2, 2), dtype=np.float64)
@@ -2966,7 +3045,7 @@ class PairwiseInteractionsWidget(QWidget):
                 and hasattr(viewer, "add_shapes")
             ):
                 if vor is None:
-                    s_col = find_sample_column(self.df) or COL_SAMPLE
+                    s_col = self._effective_sample_col(self.df) or COL_SAMPLE
                     radius_px = self._get_voronoi_radius_px()
                     vor_radius_arg = (
                         radius_px * float(canvas_ctx.scale_val)
@@ -3129,7 +3208,9 @@ class PairwiseInteractionsWidget(QWidget):
         if self.celltype_col not in self.df.columns:
             return None, 0
 
-        work_df, s_col = self._filter_df_to_active_canvas(self.df, canvas_ctx)
+        work_df, s_col = self._filter_df_to_active_canvas(
+            self.df, canvas_ctx, sample_col=self._effective_sample_col(self.df)
+        )
         if work_df.empty:
             self.last_nnd_result = None
             return None, 0
@@ -3749,6 +3830,7 @@ class PairwiseInteractionsWidget(QWidget):
                 ctx=self.ctx,
                 df=self.df,
                 celltype_col=self.celltype_col,
+                sample_col=self._effective_sample_col(self.df),
                 parent=self.window(),
             )
         else:
@@ -3757,6 +3839,7 @@ class PairwiseInteractionsWidget(QWidget):
                 ctx=self.ctx,
                 df=self.df,
                 celltype_col=self.celltype_col,
+                sample_col=self._effective_sample_col(self.df),
             )
 
         self.popup_dialog.show()
