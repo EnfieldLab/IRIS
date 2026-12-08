@@ -1100,48 +1100,47 @@ def _filter_single_label_mask(
     excl: np.ndarray,
     max_overlap_fraction: float,
 ) -> np.ndarray:
-    """Zero out cells whose centroid falls inside *excl* or overlap > threshold."""
+    """Zero out cells whose overlap fraction exceeds *max_overlap_fraction* and mask *excl* pixels."""
     arr = np.asarray(mask)
     if arr.shape != excl.shape:
         raise ValueError(
             f"Mask shape {arr.shape} does not match exclusion_mask shape {excl.shape}."
         )
-    max_lbl = int(arr.max()) if arr.size > 0 else 0
-    if max_lbl <= 0:
+    if arr.size == 0:
         return np.zeros(arr.shape, dtype=np.uint32)
 
-    h, w = arr.shape
     pos = arr > 0
-    y_nz, x_nz = np.nonzero(pos)
-    if y_nz.size == 0:
+    if not np.any(pos):
         return np.zeros(arr.shape, dtype=np.uint32)
 
-    lbl_nz = arr[y_nz, x_nz].astype(np.int64, copy=False)
-    areas = np.bincount(lbl_nz, minlength=max_lbl + 1)
-    sum_y = np.bincount(lbl_nz, weights=y_nz.astype(np.float64), minlength=max_lbl + 1)
-    sum_x = np.bincount(lbl_nz, weights=x_nz.astype(np.float64), minlength=max_lbl + 1)
-    excl_hits = excl[y_nz, x_nz]
-    overlap_counts = np.bincount(
-        lbl_nz, weights=excl_hits.astype(np.float64), minlength=max_lbl + 1
-    )
-
-    keep_lut = np.zeros(max_lbl + 1, dtype=bool)
-    present_ids = np.flatnonzero(areas[1:] > 0) + 1
+    lbl_nz = np.asarray(arr[pos], dtype=np.int64)
+    excl_hits = np.asarray(excl[pos], dtype=bool)
+    max_lbl = int(lbl_nz.max())
     thresh = float(max_overlap_fraction)
-    for cid in present_ids:
-        area = float(areas[cid])
-        cy = float(sum_y[cid] / area)
-        cx = float(sum_x[cid] / area)
-        ry = min(h - 1, max(0, int(round(cy))))
-        rx = min(w - 1, max(0, int(round(cx))))
-        if bool(excl[ry, rx]):
-            continue
-        if (float(overlap_counts[cid]) / area) > thresh:
-            continue
-        keep_lut[cid] = True
+
+    if max_lbl <= 1_000_000:
+        areas = np.bincount(lbl_nz, minlength=max_lbl + 1)
+        overlap_counts = np.bincount(lbl_nz[excl_hits], minlength=max_lbl + 1)
+        keep_lut = np.zeros(max_lbl + 1, dtype=bool)
+        valid_ids = areas > 0
+        keep_lut[valid_ids] = (
+            overlap_counts[valid_ids].astype(np.float64)
+            / areas[valid_ids].astype(np.float64)
+        ) <= thresh
+        keep_lut[0] = False
+        keep_px = keep_lut[lbl_nz] & (~excl_hits)
+    else:
+        uniq_ids, inv = np.unique(lbl_nz, return_inverse=True)
+        n_uniq = len(uniq_ids)
+        areas = np.bincount(inv, minlength=n_uniq)
+        overlap_counts = np.bincount(inv[excl_hits], minlength=n_uniq)
+        keep_uniq = (
+            overlap_counts.astype(np.float64) / np.maximum(areas.astype(np.float64), 1.0)
+        ) <= thresh
+        keep_px = keep_uniq[inv] & (~excl_hits)
 
     out = np.zeros(arr.shape, dtype=np.uint32)
-    out[pos] = np.where(keep_lut[lbl_nz], lbl_nz, 0).astype(np.uint32)
+    out[pos] = np.where(keep_px, lbl_nz, 0).astype(np.uint32)
     return out
 
 
@@ -1169,12 +1168,17 @@ def filter_masks_by_exclusion(
     if nuclear is not None:
         filtered_nuc = _filter_single_label_mask(nuclear, excl, max_overlap_fraction)
         cyto_arr = np.asarray(cytoplasm) if cytoplasm is not None else None
-        if cyto_arr is not None and cyto_arr.shape != excl.shape:
-            raise ValueError(
-                f"Cytoplasm mask shape {cyto_arr.shape} does not match exclusion_mask "
-                f"shape {excl.shape}."
-            )
-        return _ensure_paired_masks(filtered_nuc, cyto_arr)
+        if cyto_arr is not None:
+            if cyto_arr.shape != excl.shape:
+                raise ValueError(
+                    f"Cytoplasm mask shape {cyto_arr.shape} does not match exclusion_mask "
+                    f"shape {excl.shape}."
+                )
+            filtered_cyto = cyto_arr.copy()
+            filtered_cyto[excl] = 0
+        else:
+            filtered_cyto = None
+        return _ensure_paired_masks(filtered_nuc, filtered_cyto)
 
     assert cytoplasm is not None
     filtered_cyto = _filter_single_label_mask(cytoplasm, excl, max_overlap_fraction)

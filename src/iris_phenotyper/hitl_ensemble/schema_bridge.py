@@ -106,6 +106,7 @@ _MORPH_COLS_LOWER: frozenset[str] = frozenset(
         "cell_size",
         "nc_area_ratio",
         "circularity",
+        "compactness",
         "roundness",
     }
 )
@@ -141,7 +142,7 @@ _META_SUFFIXES: Tuple[str, ...] = (
 )
 
 _COMPARTMENT_STAT_RE = re.compile(
-    r"^(?P<marker>.+?)_(?P<comp>nuc|nuclear|cyto|cytoplasm|membrane|whole_cell)_(?P<stat>"
+    r"^(?P<marker>.+?)_(?P<comp>nuc|nuclear|cyto|cytoplasm|mem|membrane|whole_cell)_(?P<stat>"
     + "|".join(INTENSITY_STAT_PRIORITY)
     + r")$",
     re.IGNORECASE,
