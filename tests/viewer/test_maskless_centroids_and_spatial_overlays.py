@@ -459,6 +459,7 @@ def test_live_controller_dock_titles_legend_tab_order_and_compute_sync(qapp) -> 
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
     qapp, tmp_path: Path
 ) -> None:

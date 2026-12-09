@@ -1272,6 +1272,7 @@ def test_round20_real_iris_test_multiblock_workbooks_and_rankings(iris_test_dir:
         assert (fdir / "HIGHLIGHTS_AND_TAKEAWAYS.md").is_file()
 
 
+@pytest.mark.slow_regression
 def test_round22_real_iris_test_data_adapter_services_and_analyzer_stress(
     iris_test_dir: Path,
     qapp: Any,

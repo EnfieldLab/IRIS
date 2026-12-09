@@ -100,6 +100,7 @@ def test_leiden_clustering_igraph_parameters() -> None:
     assert "leiden" in adata.obs.columns
 
 
+@pytest.mark.slow_regression
 def test_qthread_clustering_147k_no_leaked_semaphores() -> None:
     """Verify QThread 147,801x14 execution completes with zero leaked semaphore warnings."""
     sub_code = r"""

@@ -1625,6 +1625,7 @@ def test_stage1_zero_inflated_parent_tail_wildcard_raw_and_derived():
         )
 
 
+@pytest.mark.slow_regression
 def test_stage2_to_4_optuna_bundle_persistence_and_al_pruning_decay(tmp_path: Path):
     """Verify Optuna BO, bundle persistence (cal_thresh/prior/quality), and AL pruning+decay."""
     df_raw, prior = _make_multicore_r19_cohort(
