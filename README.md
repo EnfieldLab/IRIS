@@ -1,4 +1,4 @@
-# IRIS: Interactive Refinement and Insights for Spatial Omics
+# IRIS: Interactive Research viewer for Integrated Spatial-omics
 
 [![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
