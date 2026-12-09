@@ -1,6 +1,6 @@
 # IRIS Reproducible Cohort & Benchmark Scripts
 
-Standalone, headless command-line scripts for reproducing all 12-class multiplexed TMA phenotyping benchmarks and running read-only verification checks without importing `qtpy` or `napari`. All scripts work cleanly on macOS, Linux, and Windows via either `python scripts/<name>.py` or `python -m scripts.<name>`.
+Standalone, headless command-line scripts for reproducing all 12-class multiplexed TMA phenotyping benchmarks, validating the five `examples/` datasets, and running read-only verification checks without importing `qtpy` or `napari`. All scripts work cleanly on macOS, Linux, and Windows via either `python scripts/<name>.py` or `python -m scripts.<name>`.
 
 ## Portable Data & Benchmark Paths
 
@@ -22,8 +22,6 @@ $env:IRIS_TEST_DIR = "C:\path\to\IRIS_Test"
 $env:IRIS_BENCHMARKS_DIR = "C:\path\to\IRIS_Benchmarks"
 ```
 
----
-
 ## Scripts Overview
 
 | Script | Purpose | Modifies `--data-dir`? |
@@ -31,9 +29,8 @@ $env:IRIS_BENCHMARKS_DIR = "C:\path\to\IRIS_Benchmarks"
 | [`verify_reproducibility.py`](verify_reproducibility.py) | Strictly read-only integrity, `IrisDataAdapter` reload, metric recomputation, and live determinism audit | **Never** (read-only) |
 | [`reproduce_block_a_benchmarks.py`](reproduce_block_a_benchmarks.py) | Block A 12-class 6-method benchmark (`HITLEnsemble`, `MAPS`, `STELLAR`, `CellSighter` Fold 0, `ASTIR`, `Nimbus`) | Writes to `--output-dir` |
 | [`reproduce_multiblock_phenotyping.py`](reproduce_multiblock_phenotyping.py) | Multi-block A/B/C 5-method evaluation, pooled 184-core summary, and atomic 41-col Excel integration | Writes to `--output-dir` (safe `excel_workbooks/` subdir unless `--in-place-excel`) |
+| [`run_examples_e2e_validation.py`](run_examples_e2e_validation.py) | End-to-end validation across all five `examples/` datasets (standardization, segmentation, features, phenotyping, spatial analyzers) | Writes standardized/validation outputs under `--examples-dir` (asserts raw inputs unchanged) |
 | [`_cohort_utils.py`](_cohort_utils.py) | Shared headless utilities, pure-NumPy mask/centroid alignment, evaluators, runners, and Excel writers | Library module |
-
----
 
 ## 1. Read-Only End-to-End Verification
 
@@ -55,8 +52,6 @@ python -m scripts.verify_reproducibility \
 ```
 
 `verify_reproducibility.py` strictly forbids writing inside `--data-dir` (`--json-out` raises an error if pointed inside `--data-dir`).
-
----
 
 ## 2. Reproduce Block A 6-Method Benchmarks
 
@@ -80,8 +75,6 @@ python scripts/reproduce_block_a_benchmarks.py \
 # Rebuild cross_method_comparison.csv and Markdown summaries from saved JSONs
 python scripts/reproduce_block_a_benchmarks.py --output-dir outputs/iris_block_a --finalize-only
 ```
-
----
 
 ## 3. Reproduce Multi-Block (A, B, C) Phenotyping & Excel Integration
 
@@ -120,9 +113,19 @@ python scripts/reproduce_multiblock_phenotyping.py \
 - **Dynamic Pooled Validation**: Pooled counts are computed dynamically from the loaded workbooks unless `--strict-paper` is passed to enforce exact `326,475` / `312,117` paper counts.
 - **Pristine 29-Column Backups & Lock Guard**: Before in-place modification, pristine backups are preserved under `<output-dir>/original_backups/`, and writing fails fast if any `~$*OneCytoNoOverlap.xlsx` Excel lock file is open.
 
----
+## 4. End-to-End Validation Across `examples/` Datasets
 
-## 4. Upstream Paper Benchmarks
+`scripts/run_examples_e2e_validation.py` runs an end-to-end headless validation pipeline across all five datasets under `examples/` while asserting that every raw input file retains identical `st_mtime_ns` and `st_size`:
+
+```bash
+python scripts/run_examples_e2e_validation.py --examples-dir examples
+# Or as a module:
+python -m scripts.run_examples_e2e_validation --examples-dir examples
+```
+
+The runner exercises raw/1-channel-per-TIFF discovery, channel standardization (never overwriting `*_image.tif`), InstanSeg full-image segmentation, StarDist/Cellpose crop validation, compartment-aware feature extraction, `HITLEnsemble` + Leiden phenotyping, all spatial analyzers (`compute_cell_density`, `compute_cell_proportions`, `run_pairwise_interactions`, `run_moving_window_cn`, `run_spatial_lda`), and persists `EXAMPLES_VALIDATION_SUMMARY.csv` and `EXAMPLES_VALIDATION_REPORT.md` inside `--examples-dir`.
+
+## 5. Upstream Paper Benchmarks
 
 Individual paper-reproduction drivers for the five published reference methods live inside `src/iris_phenotyper/<method>/reproduce_paper.py` and also respect `IRIS_BENCHMARKS_DIR`:
 
