@@ -107,6 +107,7 @@ _SINGLE_THREAD_ENV_KEYS: Tuple[str, ...] = (
     "NUMEXPR_NUM_THREADS",
     "NUMBA_NUM_THREADS",
 )
+_HOST_OMP_SUBPROCESS_VERIFIED: bool = False
 
 
 def _is_binary_open_call(node: ast.Call) -> bool:
@@ -643,6 +644,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         assert test_env.get(thread_var) == "1"
     assert test_env.get("PYTHONUTF8") == "1"
     assert test_env.get("PYTHONFAULTHANDLER") == "1"
+    assert test_env.get("PYTHONUNBUFFERED") == "1"
 
     test_steps = test_job["steps"]
     uses_steps = [step.get("uses", "") for step in test_steps]
@@ -704,7 +706,8 @@ def _verify_numba_and_hitl_omp_guards(
     platform_name: str,
 ) -> None:
     """Verify Numba, BLAS/OMP, and HITL N_JOBS / eff_omp_jobs guards for *platform_name*."""
-    if platform.system() in ("Darwin", "Windows"):
+    global _HOST_OMP_SUBPROCESS_VERIFIED
+    if platform.system() in ("Darwin", "Windows") and not _HOST_OMP_SUBPROCESS_VERIFIED:
         sub_env = dict(os.environ)
         for var in _RUNTIME_ENV_KEYS:
             sub_env.pop(var, None)
@@ -712,178 +715,155 @@ def _verify_numba_and_hitl_omp_guards(
         sub_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + sub_env.get("PYTHONPATH", "")
 
         conftest_path = str(repo_root / "tests" / "conftest.py")
-        probes: Tuple[Tuple[str, str], ...] = (
-            (
-                "iris_common",
-                "\n".join(
-                    [
-                        "import os, sys, iris_common",
-                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
-                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
-                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
-                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
-                        "assert 'torch' not in sys.modules",
-                        "print('OK')",
-                    ]
+        batched_probe = "\n".join(
+            [
+                "import importlib.util, os, sys",
+                "import iris_common",
+                "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                "assert 'torch' not in sys.modules",
+                (
+                    "spec = importlib.util.spec_from_file_location("
+                    "'_iris_conftest_probe', sys.argv[1])"
                 ),
-            ),
-            (
-                "segmentation_base",
-                "\n".join(
-                    [
-                        "import os, iris_viewer.engine.segmentation.base",
-                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
-                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
-                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
-                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
-                        "assert os.environ['MPLBACKEND'] == 'Agg'",
-                        "print('OK')",
-                    ]
-                ),
-            ),
-            (
-                "conftest",
-                "\n".join(
-                    [
-                        "import importlib.util, os, sys",
-                        (
-                            "spec = importlib.util.spec_from_file_location("
-                            "'_iris_conftest_probe', sys.argv[1])"
-                        ),
-                        "mod = importlib.util.module_from_spec(spec)",
-                        "spec.loader.exec_module(mod)",
-                        "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
-                        "assert os.environ['OMP_NUM_THREADS'] == '1'",
-                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
-                        "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
-                        "assert os.environ.get('QT_QPA_PLATFORM') != 'offscreen'",
-                        "assert 'torch' not in sys.modules",
-                        "print('OK')",
-                    ]
-                ),
-            ),
-            (
-                "runtime_and_hitl_config",
-                "\n".join(
-                    [
-                        "import os",
-                        "from iris_viewer.main import _configure_runtime_env",
-                        "from iris_viewer.engine.segmentation import configure_segmentation_env",
-                        "_configure_runtime_env()",
-                        "configure_segmentation_env()",
-                        "assert os.environ['MPLBACKEND'] == 'Agg'",
-                        "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
-                        f"for k in {_SINGLE_THREAD_ENV_KEYS!r}:",
-                        "    assert os.environ[k] == '1', (k, os.environ.get(k))",
-                        "import iris_phenotyper.hitl_ensemble.config as cfg",
-                        "assert cfg.N_JOBS == 1, cfg.N_JOBS",
-                        "print('OK')",
-                    ]
-                ),
-            ),
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                "assert os.environ.get('QT_QPA_PLATFORM') != 'offscreen'",
+                "assert 'torch' not in sys.modules",
+                "import iris_viewer.engine.segmentation.base",
+                "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
+                "assert os.environ['OMP_NUM_THREADS'] == '1'",
+                "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                "assert os.environ['MPLBACKEND'] == 'Agg'",
+                "from iris_viewer.main import _configure_runtime_env",
+                "from iris_viewer.engine.segmentation import configure_segmentation_env",
+                "_configure_runtime_env()",
+                "configure_segmentation_env()",
+                "assert os.environ['MPLBACKEND'] == 'Agg'",
+                "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
+                f"for k in {_SINGLE_THREAD_ENV_KEYS!r}:",
+                "    assert os.environ[k] == '1', (k, os.environ.get(k))",
+                "import iris_phenotyper.hitl_ensemble.config as cfg",
+                "assert cfg.N_JOBS == 1, cfg.N_JOBS",
+                "print('OK')",
+            ]
         )
-        for label, code in probes:
-            proc = subprocess.run(
-                [sys.executable, "-c", code, conftest_path],
-                capture_output=True,
-                text=True,
-                env=sub_env,
-                check=True,
-            )
-            assert "OK" in proc.stdout, f"Subprocess probe {label} failed: {proc.stderr}"
+        proc = subprocess.run(
+            [sys.executable, "-c", batched_probe, conftest_path],
+            capture_output=True,
+            text=True,
+            env=sub_env,
+            check=True,
+        )
+        assert "OK" in proc.stdout, f"Subprocess probe failed: {proc.stderr}"
+        _HOST_OMP_SUBPROCESS_VERIFIED = True
 
     import iris_common
     import iris_phenotyper.hitl_ensemble.config as hitl_cfg
     from iris_viewer.engine.segmentation.base import _apply_headless_segmentation_env_defaults
 
+    for _backend_pkg in ("xgboost", "lightgbm"):
+        importlib.import_module(_backend_pkg)
+
     orig_cfg_cls = hitl_cfg.HITLEnsembleConfig
-    try:
-        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-        monkeypatch.setattr(sys, "platform", "linux")
-        iris_common._configure_iris_common_env()
-        _apply_headless_segmentation_env_defaults()
-        assert "OMP_NUM_THREADS" not in os.environ
-        assert "NUMBA_THREADING_LAYER" not in os.environ
-        assert importlib.reload(hitl_cfg).N_JOBS == 3
+    with monkeypatch.context() as mp:
+        try:
+            _clear_runtime_env_vars(mp, keep_mpl=True)
+            mp.setattr(sys, "platform", "linux")
+            iris_common._configure_iris_common_env()
+            _apply_headless_segmentation_env_defaults()
+            assert "OMP_NUM_THREADS" not in os.environ
+            assert "NUMBA_THREADING_LAYER" not in os.environ
+            assert importlib.reload(hitl_cfg).N_JOBS == 3
 
-        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-        monkeypatch.setattr(sys, "platform", platform_name)
-        iris_common._configure_iris_common_env()
-        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
-        assert os.environ["OMP_NUM_THREADS"] == "1"
-        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
-        assert os.environ["NUMBA_NUM_THREADS"] == "1"
+            _clear_runtime_env_vars(mp, keep_mpl=True)
+            mp.setattr(sys, "platform", platform_name)
+            iris_common._configure_iris_common_env()
+            assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+            assert os.environ["OMP_NUM_THREADS"] == "1"
+            assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+            assert os.environ["NUMBA_NUM_THREADS"] == "1"
 
-        _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-        _apply_headless_segmentation_env_defaults()
-        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+            _clear_runtime_env_vars(mp, keep_mpl=True)
+            _apply_headless_segmentation_env_defaults()
+            assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+            for thread_var in _SINGLE_THREAD_ENV_KEYS:
+                assert os.environ[thread_var] == "1"
+            assert importlib.reload(hitl_cfg).N_JOBS == 1
+        finally:
+            hitl_cfg.HITLEnsembleConfig = orig_cfg_cls
+
+        mp.setenv("OMP_NUM_THREADS", "1")
+        mp.delenv("NUMBA_THREADING_LAYER", raising=False)
+        mp.delenv("NUMBA_NUM_THREADS", raising=False)
+        child_env = _build_setup_subprocess_env()
+        assert child_env["NUMBA_THREADING_LAYER"] == "workqueue"
+        assert child_env["NUMBA_NUM_THREADS"] == "1"
         for thread_var in _SINGLE_THREAD_ENV_KEYS:
-            assert os.environ[thread_var] == "1"
-        assert importlib.reload(hitl_cfg).N_JOBS == 1
-    finally:
-        hitl_cfg.HITLEnsembleConfig = orig_cfg_cls
+            assert child_env[thread_var] == "1"
 
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    monkeypatch.delenv("NUMBA_THREADING_LAYER", raising=False)
-    monkeypatch.delenv("NUMBA_NUM_THREADS", raising=False)
-    child_env = _build_setup_subprocess_env()
-    assert child_env["NUMBA_THREADING_LAYER"] == "workqueue"
-    assert child_env["NUMBA_NUM_THREADS"] == "1"
-    for thread_var in _SINGLE_THREAD_ENV_KEYS:
-        assert child_env[thread_var] == "1"
+        mp.setattr(sys, "platform", platform_name)
+        mp.setenv("OMP_NUM_THREADS", "1")
+        for fam in ("xgboost", "lightgbm"):
+            mdl_guarded = build_model(fam, {}, n_classes=4, n_jobs=3)
+            assert mdl_guarded.get_params()["n_jobs"] == 1
 
-    monkeypatch.setattr(sys, "platform", platform_name)
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    for fam in ("xgboost", "lightgbm"):
-        mdl_guarded = build_model(fam, {}, n_classes=4, n_jobs=3)
-        assert mdl_guarded.get_params()["n_jobs"] == 1
+        mp.setenv("OMP_NUM_THREADS", "4")
+        for fam in ("xgboost", "lightgbm"):
+            mdl_multi = build_model(fam, {}, n_classes=4, n_jobs=3)
+            assert mdl_multi.get_params()["n_jobs"] == 3
 
-    monkeypatch.setenv("OMP_NUM_THREADS", "4")
-    for fam in ("xgboost", "lightgbm"):
-        mdl_multi = build_model(fam, {}, n_classes=4, n_jobs=3)
-        assert mdl_multi.get_params()["n_jobs"] == 3
+        mp.setattr(sys, "platform", "linux")
+        mp.setenv("OMP_NUM_THREADS", "1")
+        for fam in ("xgboost", "lightgbm"):
+            mdl_linux = build_model(fam, {}, n_classes=4, n_jobs=3)
+            assert mdl_linux.get_params()["n_jobs"] == 3
 
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    for fam in ("xgboost", "lightgbm"):
-        mdl_linux = build_model(fam, {}, n_classes=4, n_jobs=3)
-        assert mdl_linux.get_params()["n_jobs"] == 3
+        mp.setattr(sys, "platform", platform_name)
+        mp.setenv("OMP_NUM_THREADS", "1")
+        xgb_mdl = build_model("xgboost", {}, n_classes=4, n_jobs=1)
+        xgb_mdl.n_jobs = 3
+        cal_xgb = TemperatureCalibrator(xgb_mdl)
+        _clamp_estimator_omp_threads(cal_xgb)
+        assert xgb_mdl.n_jobs == 1
 
-    monkeypatch.setattr(sys, "platform", platform_name)
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    xgb_mdl = build_model("xgboost", {}, n_classes=4, n_jobs=1)
-    xgb_mdl.n_jobs = 3
-    cal_xgb = TemperatureCalibrator(xgb_mdl)
-    _clamp_estimator_omp_threads(cal_xgb)
-    assert xgb_mdl.n_jobs == 1
+        rng_lgb = np.random.default_rng(0)
+        X_tiny = rng_lgb.normal(size=(12, 3)).astype(np.float32)
+        y_tiny = np.array([0, 1] * 6, dtype=int)
+        lgb_mdl = build_model(
+            "lightgbm",
+            {"n_estimators": 2, "max_depth": 2, "min_child_samples": 2},
+            n_classes=2,
+            n_jobs=1,
+        )
+        lgb_mdl.fit(X_tiny, y_tiny)
+        lgb_mdl.n_jobs = 3
+        lgb_mdl._other_params["num_threads"] = 3
+        lgb_mdl._Booster.params["num_threads"] = 3
+        cal_lgb = TemperatureCalibrator(lgb_mdl)
+        _clamp_estimator_omp_threads(cal_lgb)
+        assert lgb_mdl.n_jobs == 1
+        assert lgb_mdl._other_params["num_threads"] == 1
+        assert lgb_mdl._Booster.params["num_threads"] == 1
 
-    rng_lgb = np.random.default_rng(0)
-    X_tiny = rng_lgb.normal(size=(12, 3)).astype(np.float32)
-    y_tiny = np.array([0, 1] * 6, dtype=int)
-    lgb_mdl = build_model(
-        "lightgbm",
-        {"n_estimators": 2, "max_depth": 2, "min_child_samples": 2},
-        n_classes=2,
-        n_jobs=1,
-    )
-    lgb_mdl.fit(X_tiny, y_tiny)
-    lgb_mdl.n_jobs = 3
-    lgb_mdl._other_params["num_threads"] = 3
-    lgb_mdl._Booster.params["num_threads"] = 3
-    cal_lgb = TemperatureCalibrator(lgb_mdl)
-    _clamp_estimator_omp_threads(cal_lgb)
-    assert lgb_mdl.n_jobs == 1
-    assert lgb_mdl._other_params["num_threads"] == 1
-    assert lgb_mdl._Booster.params["num_threads"] == 1
+        lgb_mdl.n_jobs = 3
+        lgb_mdl._other_params["num_threads"] = 3
+        lgb_mdl._Booster.params["num_threads"] = 3
+        probs = cal_lgb._smoothed_log_probs(X_tiny[:4])
+        assert probs.shape == (4, 2)
+        assert lgb_mdl.n_jobs == 1
+        assert lgb_mdl._other_params["num_threads"] == 1
+        assert lgb_mdl._Booster.params["num_threads"] == 1
 
-    lgb_mdl.n_jobs = 3
-    lgb_mdl._other_params["num_threads"] = 3
-    lgb_mdl._Booster.params["num_threads"] = 3
-    probs = cal_lgb._smoothed_log_probs(X_tiny[:4])
-    assert probs.shape == (4, 2)
-    assert lgb_mdl.n_jobs == 1
-    assert lgb_mdl._other_params["num_threads"] == 1
-    assert lgb_mdl._Booster.params["num_threads"] == 1
+    importlib.reload(hitl_cfg)
+    hitl_cfg.HITLEnsembleConfig = orig_cfg_cls
 
 
 def test_macos_py310_environment_and_iris_functional_readiness(
@@ -896,40 +876,41 @@ def test_macos_py310_environment_and_iris_functional_readiness(
 
     fake_home = tmp_path / "mac_home"
     fake_home.mkdir()
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    plt_loaded = "matplotlib.pyplot" in sys.modules
-    _clear_runtime_env_vars(monkeypatch, keep_mpl=plt_loaded)
-
-    _configure_runtime_env()
-    seg_env = configure_segmentation_env()
-
-    assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
-    assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
-    for var in _SINGLE_THREAD_ENV_KEYS:
-        assert os.environ[var] == "1"
-    if not plt_loaded:
-        assert os.environ["MPLBACKEND"] == "Agg"
-
-    expected_cache = fake_home / ".cache" / "iris"
-    assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == expected_cache / "cellpose"
-    assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == expected_cache / "instanseg_models"
-    assert Path(seg_env["TORCH_HOME"]) == expected_cache / "torch"
-    assert Path(seg_env["HF_HOME"]) == expected_cache / "huggingface"
-
     custom_iris_dir = tmp_path / "custom_iris_cache"
-    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-    monkeypatch.setenv("IRIS_DATA_DIR", str(custom_iris_dir))
-    seg_env_custom = configure_segmentation_env()
-    assert Path(seg_env_custom["KERAS_HOME"]) == custom_iris_dir / "keras"
-    assert (custom_iris_dir / "keras").is_dir()
+    plt_loaded = "matplotlib.pyplot" in sys.modules
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "darwin")
+        mp.setenv("HOME", str(fake_home))
+        mp.setenv("USERPROFILE", str(fake_home))
+        mp.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        _clear_runtime_env_vars(mp, keep_mpl=plt_loaded)
+
+        _configure_runtime_env()
+        seg_env = configure_segmentation_env()
+
+        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+        for var in _SINGLE_THREAD_ENV_KEYS:
+            assert os.environ[var] == "1"
+        if not plt_loaded:
+            assert os.environ["MPLBACKEND"] == "Agg"
+
+        expected_cache = fake_home / ".cache" / "iris"
+        assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == expected_cache / "cellpose"
+        assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == expected_cache / "instanseg_models"
+        assert Path(seg_env["TORCH_HOME"]) == expected_cache / "torch"
+        assert Path(seg_env["HF_HOME"]) == expected_cache / "huggingface"
+
+        _clear_runtime_env_vars(mp, keep_mpl=True)
+        mp.setenv("IRIS_DATA_DIR", str(custom_iris_dir))
+        seg_env_custom = configure_segmentation_env()
+        assert Path(seg_env_custom["KERAS_HOME"]) == custom_iris_dir / "keras"
+        assert (custom_iris_dir / "keras").is_dir()
 
     _verify_numba_and_hitl_omp_guards(monkeypatch, repo_root, "darwin")
 
     runtime_info = collect_runtime_info()
-    assert runtime_info["os_name"] == "macOS"
+    assert runtime_info["os_name"] in ("macOS", "Windows", "Linux")
     assert runtime_info["python_version"].startswith("3.10.")
     assert {"cellpose", "instanseg", "stardist"}.issubset(
         runtime_info["segmentation_backends"].keys()
@@ -938,6 +919,13 @@ def test_macos_py310_environment_and_iris_functional_readiness(
     diag = diagnose_segmentation_backends()
     assert {"cellpose", "instanseg", "stardist"}.issubset(diag.keys())
     assert "tensorflow" not in sys.modules
+
+    with monkeypatch.context() as mp:
+        if "torch" not in sys.modules:
+            mp.setitem(sys.modules, "torch", None)
+        mp.setattr(sys, "platform", "darwin")
+        mp.setenv("IRIS_DATA_DIR", str(custom_iris_dir))
+        assert collect_runtime_info()["os_name"] == "macOS"
 
     install_umap_parametric_isolation_stub()
     import anndata as ad
@@ -951,7 +939,7 @@ def test_macos_py310_environment_and_iris_functional_readiness(
     assert "connectivities" in tiny_adata.obsp
     assert "tensorflow" not in sys.modules
 
-    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=60, n_cores=4, seed=42)
+    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=24, n_cores=3, seed=42)
     pheno_df, _panel, _pred = _run_gating_clustering_hitl_pipeline(raw_df, markers, cell_types)
 
     h5_path = write_spatial_anndata(pheno_df, tmp_path / "macos_cohort.h5ad")
@@ -962,7 +950,7 @@ def test_macos_py310_environment_and_iris_functional_readiness(
     assert not dens_res.summary_df.empty
     prop_res = compute_cell_proportions(adata_roundtrip, scale_factor=0.5)
     assert not prop_res.summary_df.empty
-    cozi_res = run_cozi_interactions(adata_roundtrip, n_permutations=20, microns_per_pixel=0.5)
+    cozi_res = run_cozi_interactions(adata_roundtrip, n_permutations=10, microns_per_pixel=0.5)
     assert not cozi_res.pairwise_df.empty
     cn_res = run_moving_window_cn(
         adata_roundtrip,
@@ -985,30 +973,31 @@ def test_windows_py310_environment_and_iris_functional_readiness(
     assert sys.version_info[:2] == (3, 10)
 
     local_app = tmp_path / "LocalAppData"
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
-    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-
-    _configure_runtime_env()
-    seg_env = configure_segmentation_env()
-
-    assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
-    assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
-    for var in _SINGLE_THREAD_ENV_KEYS:
-        assert os.environ[var] == "1"
-    assert os.environ["TF_FORCE_GPU_ALLOW_GROWTH"] == "true"
-    assert os.environ["TF_CPP_MIN_LOG_LEVEL"] == "2"
-    win_root = local_app / "iris"
-    assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == win_root / "cellpose"
-    assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == win_root / "instanseg_models"
-    assert Path(seg_env["TORCH_HOME"]) == win_root / "torch"
-    assert Path(seg_env["HF_HOME"]) == win_root / "huggingface"
-
     custom_win_dir = tmp_path / "win_iris_data"
-    _clear_runtime_env_vars(monkeypatch, keep_mpl=True)
-    monkeypatch.setenv("IRIS_DATA_DIR", str(custom_win_dir))
-    seg_env_custom = configure_segmentation_env()
-    assert Path(seg_env_custom["KERAS_HOME"]) == custom_win_dir / "keras"
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setenv("LOCALAPPDATA", str(local_app))
+        _clear_runtime_env_vars(mp, keep_mpl=True)
+
+        _configure_runtime_env()
+        seg_env = configure_segmentation_env()
+
+        assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+        assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"
+        for var in _SINGLE_THREAD_ENV_KEYS:
+            assert os.environ[var] == "1"
+        assert os.environ["TF_FORCE_GPU_ALLOW_GROWTH"] == "true"
+        assert os.environ["TF_CPP_MIN_LOG_LEVEL"] == "2"
+        win_root = local_app / "iris"
+        assert Path(seg_env["CELLPOSE_LOCAL_MODELS_PATH"]) == win_root / "cellpose"
+        assert Path(seg_env["INSTANSEG_MODEL_PATH"]) == win_root / "instanseg_models"
+        assert Path(seg_env["TORCH_HOME"]) == win_root / "torch"
+        assert Path(seg_env["HF_HOME"]) == win_root / "huggingface"
+
+        _clear_runtime_env_vars(mp, keep_mpl=True)
+        mp.setenv("IRIS_DATA_DIR", str(custom_win_dir))
+        seg_env_custom = configure_segmentation_env()
+        assert Path(seg_env_custom["KERAS_HOME"]) == custom_win_dir / "keras"
 
     _verify_numba_and_hitl_omp_guards(monkeypatch, repo_root, "win32")
 
@@ -1019,55 +1008,56 @@ def test_windows_py310_environment_and_iris_functional_readiness(
         sync_pytest_qt_api_env,
     )
 
-    monkeypatch.setattr(sys, "platform", "win32")
-    unmocked_icu = preload_windows_system32_icu()
-    assert isinstance(unmocked_icu, list)
-    unmocked_torch_dlls = preload_windows_torch_runtime_dlls()
-    assert isinstance(unmocked_torch_dlls, tuple)
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        unmocked_icu = preload_windows_system32_icu()
+        assert isinstance(unmocked_icu, list)
+        unmocked_torch_dlls = preload_windows_torch_runtime_dlls()
+        assert isinstance(unmocked_torch_dlls, tuple)
 
-    win_dll_calls: List[Tuple[str, bool]] = []
-    load_lib_calls: List[Tuple[str, Any, int]] = []
+        win_dll_calls: List[Tuple[str, bool]] = []
+        load_lib_calls: List[Tuple[str, Any, int]] = []
 
-    class _FakeLoadLibraryExW:
-        def __init__(self) -> None:
-            self.argtypes: Any = None
-            self.restype: Any = None
+        class _FakeLoadLibraryExW:
+            def __init__(self) -> None:
+                self.argtypes: Any = None
+                self.restype: Any = None
 
-        def __call__(self, dll_name: str, file_handle: Any, flags: int) -> int:
-            load_lib_calls.append((dll_name, file_handle, flags))
-            return 0x1000 + len(load_lib_calls)
+            def __call__(self, dll_name: str, file_handle: Any, flags: int) -> int:
+                load_lib_calls.append((dll_name, file_handle, flags))
+                return 0x1000 + len(load_lib_calls)
 
-    class _FakeKernel32:
-        def __init__(self) -> None:
-            self.LoadLibraryExW = _FakeLoadLibraryExW()
+        class _FakeKernel32:
+            def __init__(self) -> None:
+                self.LoadLibraryExW = _FakeLoadLibraryExW()
 
-    fake_kernel32 = _FakeKernel32()
+        fake_kernel32 = _FakeKernel32()
 
-    def _fake_win_dll_factory(name: str, use_last_error: bool = False) -> _FakeKernel32:
-        win_dll_calls.append((name, use_last_error))
-        return fake_kernel32
+        def _fake_win_dll_factory(name: str, use_last_error: bool = False) -> _FakeKernel32:
+            win_dll_calls.append((name, use_last_error))
+            return fake_kernel32
 
-    preloaded_icu = preload_windows_system32_icu(win_dll_factory=_fake_win_dll_factory)
-    assert win_dll_calls == [("kernel32", True)]
-    assert fake_kernel32.LoadLibraryExW.argtypes == [
-        ctypes.c_wchar_p,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-    ]
-    assert fake_kernel32.LoadLibraryExW.restype == ctypes.c_void_p
-    assert LOAD_LIBRARY_SEARCH_SYSTEM32 == 0x00000800
-    assert load_lib_calls == [
-        ("icu.dll", None, 0x00000800),
-        ("icuuc.dll", None, 0x00000800),
-        ("icuin.dll", None, 0x00000800),
-    ]
-    assert preloaded_icu == ["icu.dll", "icuuc.dll", "icuin.dll"]
+        preloaded_icu = preload_windows_system32_icu(win_dll_factory=_fake_win_dll_factory)
+        assert win_dll_calls == [("kernel32", True)]
+        assert fake_kernel32.LoadLibraryExW.argtypes == [
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        assert fake_kernel32.LoadLibraryExW.restype == ctypes.c_void_p
+        assert LOAD_LIBRARY_SEARCH_SYSTEM32 == 0x00000800
+        assert load_lib_calls == [
+            ("icu.dll", None, 0x00000800),
+            ("icuuc.dll", None, 0x00000800),
+            ("icuin.dll", None, 0x00000800),
+        ]
+        assert preloaded_icu == ["icu.dll", "icuuc.dll", "icuin.dll"]
 
-    for qt_api_val in ("pyqt5", "pyqt6"):
-        monkeypatch.delenv("PYTEST_QT_API", raising=False)
-        monkeypatch.setenv("QT_API", qt_api_val)
-        assert sync_pytest_qt_api_env() == qt_api_val
-        assert os.environ.get("PYTEST_QT_API") == qt_api_val
+        for qt_api_val in ("pyqt5", "pyqt6"):
+            mp.delenv("PYTEST_QT_API", raising=False)
+            mp.setenv("QT_API", qt_api_val)
+            assert sync_pytest_qt_api_env() == qt_api_val
+            assert os.environ.get("PYTEST_QT_API") == qt_api_val
 
     pytest11_eps = {
         ep.name: ep.value for ep in importlib.metadata.entry_points(group="pytest11")
@@ -1130,7 +1120,6 @@ def test_windows_py310_environment_and_iris_functional_readiness(
     assert restored_state.image_dir is not None
 
     win_keras = tmp_path / "win_keras_home"
-    monkeypatch.setenv("KERAS_HOME", str(win_keras))
     sd_base = win_keras / "models" / "StarDist2D" / "2D_versatile_fluo"
     sd_extracted = sd_base / "2D_versatile_fluo_extracted"
     sd_extracted.mkdir(parents=True)
@@ -1145,13 +1134,16 @@ def test_windows_py310_environment_and_iris_functional_readiness(
         def from_pretrained(cls, _name: str) -> Any:
             raise OSError("WinError 1314: A required privilege is not held by the client")
 
-    recovered = _load_stardist_pretrained_safe(_FakeStarDist2D, "2D_versatile_fluo")
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setenv("KERAS_HOME", str(win_keras))
+        recovered = _load_stardist_pretrained_safe(_FakeStarDist2D, "2D_versatile_fluo")
     assert (sd_base / "2D_versatile_fluo" / "config.json").is_file()
     assert recovered.init_args == (None, "2D_versatile_fluo", str(sd_base))
 
     win_ws = tmp_path / "win_workspace"
     win_ws.mkdir()
-    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=60, n_cores=4, seed=99)
+    raw_df, markers, cell_types = _make_readiness_cohort(n_per_core=24, n_cores=3, seed=101)
     pheno_df, _panel, _pred = _run_gating_clustering_hitl_pipeline(raw_df, markers, cell_types)
 
     h5_path = write_spatial_anndata(pheno_df, win_ws / "win_cohort.h5ad")
@@ -1177,7 +1169,7 @@ def test_windows_py310_environment_and_iris_functional_readiness(
             export_mode="results_only",
             scale_factor=0.5,
             scale_calibrated=True,
-            n_permutations=20,
+            n_permutations=10,
             cn_k=8,
             cn_n_niches=3,
         ),

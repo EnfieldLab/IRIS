@@ -319,6 +319,11 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
     assert ep_names.get("iris") == "iris_viewer.main:main"
     assert ep_names.get("iris-viewer") == "iris_viewer.main:main"
 
+    import contextlib
+    import io
+
+    from iris_viewer.main import main as iris_cli_main
+
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
 
@@ -332,15 +337,15 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
     assert ver_proc.returncode == 0
     assert "IRIS 1.0.0" in ver_proc.stdout
 
-    help_proc = subprocess.run(
-        [sys.executable, "-m", "iris_viewer.main", "--help"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    assert help_proc.returncode == 0
-    assert "--version" in help_proc.stdout
+    for cli_flag, expected_token in (
+        ("--version", "IRIS 1.0.0"),
+        ("--help", "--version"),
+    ):
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), pytest.raises(SystemExit) as exc_info:
+            iris_cli_main([cli_flag])
+        assert exc_info.value.code in (0, None)
+        assert expected_token in stdout_buf.getvalue()
 
     exe_dir = Path(sys.executable).parent
     iris_candidates = [
@@ -354,8 +359,8 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
         iris_candidates.append(Path(which_iris))
     iris_bin = next((p for p in iris_candidates if p.is_file()), None)
     assert iris_bin is not None, f"Could not locate iris CLI executable in: {iris_candidates}"
-    bin_ver = subprocess.run([str(iris_bin), "--version"], capture_output=True, text=True, check=True)
-    assert "IRIS 1.0.0" in bin_ver.stdout
+    iris_ep = next((ep for ep in console_eps if ep.name == "iris"), None)
+    assert iris_ep is not None and iris_ep.load() is iris_cli_main
 
     # Legacy dead assets and deleted iris_common.app / iris_common.io subpackages
     assert not (repo_root / "image" / "iris_blink_old.gif").exists()

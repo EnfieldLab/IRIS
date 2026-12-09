@@ -50,6 +50,7 @@ jobs:
       NUMBA_NUM_THREADS: "1"
       PYTHONUTF8: "1"
       PYTHONFAULTHANDLER: "1"
+      PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Create iris Python 3.10 environment from environment.yml
@@ -145,4 +146,4 @@ jobs:
       - name: Import sanity check (Qt6 + Torch + ML stack)
         run: python -c "import iris_common, PyQt6.QtCore, numpy, scipy, sklearn, lightgbm, xgboost, anndata, torch; assert int(torch.ones(2).sum().item()) == 2"
       - name: Run pytest suite
-        run: python -m pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper and not slow_regression" -q
+        run: python -m pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper and not slow_regression" -ra --durations=15 -q
