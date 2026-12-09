@@ -584,6 +584,7 @@ def test_round8_legend_context_menu_chevrons_dark_surface_and_show_hide_all(qapp
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round8_welcome_gif_visibility_lifecycle_and_clear_canvas(qapp, tmp_path):
     """Verify iris_welcome is visible over QtWelcomeWidget on startup & after Clear Canvas."""
     img_dir = tmp_path / "welcome_samples"

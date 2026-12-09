@@ -4651,6 +4651,7 @@ def _make_multicore_r19_cohort(
     return pd.DataFrame(rows), prior
 
 
+@pytest.mark.slow_regression
 def test_round19_gui_optuna_and_learner_defaults(qapp):
     """Verify default Optuna mode and XGBoost+CatBoost checkboxes in Panel and Studio GUI."""
     df_raw, _ = _make_multicore_r19_cohort(n_per_core=24, n_cores=2, seed=42)
@@ -4864,6 +4865,7 @@ def _write_synthetic_12x12_prior_xlsx(path: Path) -> Path:
     return path
 
 
+@pytest.mark.slow_regression
 def test_round20_studio_load_prior_file_switches_omitted_markers_to_functional_state(
     qapp: Any,
     tmp_path: Path,

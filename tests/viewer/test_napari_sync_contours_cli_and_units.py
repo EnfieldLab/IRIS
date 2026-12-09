@@ -273,6 +273,7 @@ def _iter_direct_returns(fn_node: ast.FunctionDef) -> List[ast.Return]:
     return found
 
 
+@pytest.mark.slow_regression
 def test_virtual_return_signatures_ast_and_analyzer_canvas_double_click(
     qapp, repo_root: Path
 ) -> None:
@@ -960,6 +961,7 @@ def test_outer_segmentation_contour_layer_e2e(qapp, tmp_path: Path) -> None:
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_logging_verbosity_file_and_headless_cli_inspect_info(
     repo_root: Path, tmp_path: Path
 ) -> None:
@@ -1329,6 +1331,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_cli_info_segmentation_suite_and_tf_keras_headless(
     repo_root: Path, capsys
 ) -> None:

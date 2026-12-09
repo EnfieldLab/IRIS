@@ -742,6 +742,7 @@ def test_no_orange_cn_ghost_in_active_legend_and_multisample_topic_toggle_e2e(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_cozi_interactions_ccr_nnd_cooccurrence_and_cozi_cn(qapp: Any) -> None:
     """Verify asymmetric COZI Z-scores, CCR, NND self-skip/calibration, co-occurrence, and Studio tabs."""
     df = _build_asymmetric_tissue_df()

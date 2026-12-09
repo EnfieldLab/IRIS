@@ -882,7 +882,6 @@ def test_cellpose_backend(dummy_image):
     assert res["nuclear"].shape == (128, 128)
 
 
-@pytest.mark.slow_regression
 def test_stardist_backend(dummy_image):
     backend = StardistBackend()
     if not backend.is_available():
@@ -1620,6 +1619,7 @@ def _close_controller(ctrl: ViewerController, qapp) -> None:
     qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_single_sample_segmentation_dask_tiff_progress_and_contours(qapp, tmp_path, capsys):
     """Test 2: Live single-sample segmentation on lazy Dask TIFF with StarDist & Cellpose."""
     tiff_path = tmp_path / "Sample_single_image.tiff"
@@ -4192,6 +4192,7 @@ def test_round22_segmentation_backend_guards_and_models(monkeypatch):
     assert int(np.max(out_blank["nuclear"])) == 0
 
 
+@pytest.mark.slow_regression
 def test_round29_headless_openmp_subprocess_and_cache_env(
     repo_root: Path, tmp_path: Path, monkeypatch
 ):
@@ -5291,6 +5292,7 @@ def test_round32_segmentation_subprocess_isolation_and_keras_env(
         sd_mod.shutdown_stardist_worker()
 
 
+@pytest.mark.slow_regression
 def test_round33_instanseg_headless_agg_mps_guard_and_temp_json_setup(
     monkeypatch, tmp_path: Path
 ):
