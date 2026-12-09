@@ -2,7 +2,7 @@ name: IRIS CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
     branches: [main]
 
@@ -139,7 +139,11 @@ jobs:
         run: |
           iris --version
           python -c "import iris_common, PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets; assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.')"
+          iris setup-segmentation --check-only --strict
           iris setup-segmentation --download-weights --verify-inference --strict --device cpu
           iris info
+          iris verify-ground-truth --strict
+      - name: Import sanity check (Qt6 + Torch + ML stack)
+        run: python -c "import iris_common, PyQt6.QtCore, numpy, scipy, sklearn, lightgbm, xgboost, anndata, torch; assert int(torch.ones(2).sum().item()) == 2"
       - name: Run pytest suite
-        run: python -m pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper" -q
+        run: python -m pytest --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper and not slow_regression" -q

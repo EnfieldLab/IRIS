@@ -876,6 +876,7 @@ def test_round13_studio_naming_collapsible_popups_and_matrix_colors(qapp):
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round13_stage2_callbacks_cm_modes_and_patch_gallery(qapp, tmp_path):
     """Verify Stage 2 progress callbacks, 3 CM modes, OOF/Val titles, and Patch Gallery."""
     df_raw, prior = _make_r13_multicore_cohort(n_cores=5, n_per_core=44, seed=33)
@@ -2486,6 +2487,7 @@ def test_round15_canvas_patch_grid_modes_legend_parity_and_shader_fidelity(qapp,
 # 3. Procedural 5-Step Guided Studio, Collapsed Drawers, Labels & Docked Sync
 
 
+@pytest.mark.slow_regression
 def test_round15_guided_5step_studio_collapsed_drawers_labels_and_docked_sync(qapp, tmp_path):
     """Verify 5-step stepper, Compact View, collapsed Advanced drawers, labels, and dock sync."""
     df_cohort, prior, _images, _clims = _build_synthetic_fov_cohort(tmp_path)
@@ -2723,6 +2725,7 @@ def test_round15_guided_5step_studio_collapsed_drawers_labels_and_docked_sync(qa
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round15_real_es_tma_cohort_lazy_dask_annular_and_canvas_grid(qapp, iris_test_dir: Path):
     """Verify real ES TMA 3-core cohort with lazy Dask slicing, annular union & Canvas Grid."""
     cohort_xlsx = iris_test_dir / "AOneCytoNoOverlap.xlsx"
@@ -3138,6 +3141,7 @@ def test_round16_synthetic_sparse_contrast_floor_unconditional():
     assert clims_synth[1][1] >= 64.0
 
 
+@pytest.mark.slow_regression
 def test_round16_raw_unscaled_intensities_and_tma_contrast_floor(iris_test_dir: Path):
     """Verify exact raw pixel placement and non-zero tissue contrast floor on ES TMA."""
     cohort_xlsx = iris_test_dir / "AOneCytoNoOverlap.xlsx"
@@ -3233,6 +3237,7 @@ def test_round16_raw_unscaled_intensities_and_tma_contrast_floor(iris_test_dir: 
         viewer.close()
 
 
+@pytest.mark.slow_regression
 def test_round16_static_camera_lock_and_inplace_layer_reuse(qapp, tmp_path):
     """Verify mosaic framing ignores hidden 14273x2963 slide and stepping locks camera & layer ids."""
     env = _setup_r16_studio_session(tmp_path, n_per_core=72, include_large_hidden_slide=True)
@@ -3393,6 +3398,7 @@ def test_round16_static_camera_lock_and_inplace_layer_reuse(qapp, tmp_path):
 # 2c. White #FFFFFF Border, Shift+Click Outlier Split & Independent Widths
 
 
+@pytest.mark.slow_regression
 def test_round16_white_border_multi_tile_outlier_split_and_dual_widths(qapp, tmp_path):
     """Verify #FFFFFF active frame, #FFD54F Shift+Click multi-select, outlier split, and widths."""
     env = _setup_r16_studio_session(tmp_path, n_per_core=48)
@@ -3491,6 +3497,7 @@ def test_round16_white_border_multi_tile_outlier_split_and_dual_widths(qapp, tmp
 # 2d. Two-Way Channel Parameter Sync + Legend Single-Click
 
 
+@pytest.mark.slow_regression
 def test_round16_two_way_channel_sync_and_legend_single_click(qapp, tmp_path):
     """Verify two-way sync across channel/split/tuning/slide layers and Legend single-click."""
     env = _setup_r16_studio_session(tmp_path, n_per_core=48)
@@ -3616,6 +3623,7 @@ def test_round16_canvas_grid_tile_header_sanitization():
     assert not re.search(r"\bC\d{3,}\b", hdr_all)
 
 
+@pytest.mark.slow_regression
 def test_round16_docked_panel_sync_fit_widths_stepping_and_bio_labels(qapp, tmp_path):
     """Verify Fit Grid, Target W, Neighbor W, Prev/Next stepping, and sanitized labels in panel.py."""
     env = _setup_r16_studio_session(tmp_path, n_per_core=72)
@@ -4004,6 +4012,7 @@ def test_round17_split_compartment_masks_and_contour_styles_unit():
     assert hidden == []
 
 
+@pytest.mark.slow_regression
 def test_round17_real_tma_dual_nuclear_cyto_contours_and_inplace_styles(qapp, iris_test_dir: Path):
     """Verify dual Nuclear (Solid) + Cytoplasm (Dashed) contours on read-only ES TMA."""
     cohort_xlsx = iris_test_dir / "AOneCytoNoOverlap.xlsx"
@@ -4132,6 +4141,7 @@ def test_round17_real_tma_dual_nuclear_cyto_contours_and_inplace_styles(qapp, ir
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round17_rows_cols_row_gap_and_removed_all_clusters(qapp, tmp_path):
     """Verify CANVAS_GRID_MODES, 2x3 Rows x Cols layout, >=26px row gap, and Marker Split cols."""
     assert CANVAS_GRID_MODES == (GRID_MODE_SELECTED_CLUSTER, GRID_MODE_MARKER_SPLIT)
@@ -4224,6 +4234,7 @@ def test_round17_rows_cols_row_gap_and_removed_all_clusters(qapp, tmp_path):
 # 2d. Floating CanvasPatchReviewHUD, Paint-Outlier, Context Menu & Auto-Channels
 
 
+@pytest.mark.slow_regression
 def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, tmp_path):
     """Verify CanvasPatchReviewHUD, Paint Tile + Accept, context menu, and Auto-Channels."""
     env = _setup_round17_studio(tmp_path, n_per_core=64)

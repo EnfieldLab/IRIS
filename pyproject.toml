@@ -135,6 +135,7 @@ qt_api = "pyqt6"
 testpaths = ["tests"]
 markers = [
     "external_phenotyper: External phenotyping methods excluded from CI (ASTIR, MAPS, STELLAR, CellSighter, Nimbus)",
+    "slow_regression: Heavy historical regression, multi-pass stress, or external-cohort tests excluded from quick essential CI",
 ]
 
 [tool.ruff]

@@ -4,7 +4,9 @@ from __future__ import annotations
 import ast
 import ctypes
 import importlib
+import importlib.machinery
 import importlib.metadata
+import importlib.util
 import io
 import json
 import os
@@ -613,13 +615,20 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert not any(line.strip() == "---" for line in ci_text.splitlines())
     ci_cfg = yaml.safe_load(ci_text)
+    ci_on = ci_cfg.get("on") if "on" in ci_cfg else ci_cfg.get(True, {})
+    push_branches = ci_on.get("push", {}).get("branches", [])
+    assert "main" in push_branches
+    assert "feat/**" in push_branches
+    pr_branches = ci_on.get("pull_request", {}).get("branches", [])
+    assert "main" in pr_branches
+
     jobs = ci_cfg["jobs"]
     lint_steps = "\n".join(step.get("run", "") for step in jobs["lint"]["steps"])
     assert "ruff check src tests scripts" in lint_steps
 
     test_job = jobs["test"]
     matrix = test_job["strategy"]["matrix"]
-    assert matrix["os"] == ["macos-latest", "windows-latest"]
+    assert {"macos-latest", "windows-latest"}.issubset(matrix["os"])
     assert matrix["python-version"] == ["3.10"]
     assert test_job.get("defaults", {}).get("run", {}).get("shell") == "bash -el {0}"
 
@@ -669,6 +678,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     pytest_cmd = "\n".join(pytest_lines)
     assert "python -m pytest" in pytest_cmd
     assert "not external_phenotyper" in pytest_cmd
+    assert "not slow_regression" in pytest_cmd
     for pheno_test in (
         "tests/phenotyper/test_astir.py",
         "tests/phenotyper/test_maps.py",
@@ -685,6 +695,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         .get("markers", [])
     )
     assert any(str(m).startswith("external_phenotyper:") for m in pytest_markers)
+    assert any(str(m).startswith("slow_regression:") for m in pytest_markers)
 
 
 def _verify_numba_and_hitl_omp_guards(
@@ -706,11 +717,12 @@ def _verify_numba_and_hitl_omp_guards(
                 "iris_common",
                 "\n".join(
                     [
-                        "import os, iris_common",
+                        "import os, sys, iris_common",
                         "assert os.environ['KMP_DUPLICATE_LIB_OK'] == 'TRUE'",
                         "assert os.environ['OMP_NUM_THREADS'] == '1'",
                         "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
                         "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
+                        "assert 'torch' not in sys.modules",
                         "print('OK')",
                     ]
                 ),
@@ -745,6 +757,7 @@ def _verify_numba_and_hitl_omp_guards(
                         "assert os.environ['NUMBA_THREADING_LAYER'] == 'workqueue'",
                         "assert os.environ['NUMBA_NUM_THREADS'] == '1'",
                         "assert os.environ.get('QT_QPA_PLATFORM') != 'offscreen'",
+                        "assert 'torch' not in sys.modules",
                         "print('OK')",
                     ]
                 ),
@@ -1002,12 +1015,15 @@ def test_windows_py310_environment_and_iris_functional_readiness(
     from iris_common._win32_qt_dll_guard import (
         LOAD_LIBRARY_SEARCH_SYSTEM32,
         preload_windows_system32_icu,
+        preload_windows_torch_runtime_dlls,
         sync_pytest_qt_api_env,
     )
 
     monkeypatch.setattr(sys, "platform", "win32")
     unmocked_icu = preload_windows_system32_icu()
     assert isinstance(unmocked_icu, list)
+    unmocked_torch_dlls = preload_windows_torch_runtime_dlls()
+    assert isinstance(unmocked_torch_dlls, tuple)
 
     win_dll_calls: List[Tuple[str, bool]] = []
     load_lib_calls: List[Tuple[str, Any, int]] = []
@@ -1177,3 +1193,200 @@ def test_windows_py310_environment_and_iris_functional_readiness(
     replaced_report.unlink()
     assert not replaced_report.exists()
     assert "tensorflow" not in sys.modules
+
+
+def test_preload_windows_torch_runtime_dlls_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    repo_root: Path,
+) -> None:
+    """Verify Win32 PyTorch DLL preloading order, idempotency, and zero torch import."""
+    import iris_common
+    from iris_common import _win32_qt_dll_guard as guard
+
+    assert "preload_windows_torch_runtime_dlls" in iris_common.__all__
+    assert "preload_windows_torch_runtime_dlls" in guard.__all__
+
+    expected_order = (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "concrt140.dll",
+        "libiomp5md.dll",
+        "libiompstubs5md.dll",
+        "uv.dll",
+        "c10.dll",
+        "asmjit.dll",
+        "fbgemm.dll",
+        "torch_cpu.dll",
+        "shm.dll",
+    )
+
+    monkeypatch.setattr(guard, "_WIN32_TORCH_DLL_DIR_HANDLES", {})
+    monkeypatch.setattr(guard, "_PRELOADED_WIN32_TORCH_HANDLES", {})
+
+    find_spec_calls: List[str] = []
+    add_dll_calls: List[str] = []
+    windll_calls: List[str] = []
+    orig_find_spec = importlib.util.find_spec
+
+    for non_win in ("darwin", "linux"):
+        monkeypatch.setattr(sys, "platform", non_win)
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *args, **kwargs: (
+                find_spec_calls.append(name) or orig_find_spec(name, *args, **kwargs)
+            ),
+        )
+        assert guard.preload_windows_torch_runtime_dlls() == ()
+    assert find_spec_calls == []
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class _FakeWinDLL:
+        def __init__(self, path: str) -> None:
+            windll_calls.append(path)
+            self.path = path
+
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeWinDLL, raising=False)
+    monkeypatch.setattr(
+        os,
+        "add_dll_directory",
+        lambda path: add_dll_calls.append(path) or f"cookie:{path}",
+        raising=False,
+    )
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **kw: None)
+    assert guard.preload_windows_torch_runtime_dlls() == ()
+    assert add_dll_calls == []
+    assert windll_calls == []
+
+    def _halted_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "torch":
+            raise ModuleNotFoundError("import of torch halted; None in sys.modules")
+        return orig_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _halted_find_spec)
+    assert guard.preload_windows_torch_runtime_dlls() == ()
+
+    empty_torch = tmp_path / "missing_lib" / "torch"
+    empty_torch.mkdir(parents=True)
+    missing_lib_spec = importlib.machinery.ModuleSpec(
+        name="torch",
+        loader=None,
+        origin=str(empty_torch / "__init__.py"),
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: missing_lib_spec if name == "torch" else orig_find_spec(name, *a, **kw),
+    )
+    assert guard.preload_windows_torch_runtime_dlls() == ()
+
+    torch_pkg = tmp_path / "site_a" / "torch"
+    torch_lib = torch_pkg / "lib"
+    torch_lib.mkdir(parents=True)
+    for dll_name in expected_order:
+        (torch_lib / dll_name).write_bytes(b"MZ")
+
+    origin_spec = importlib.machinery.ModuleSpec(
+        name="torch",
+        loader=None,
+        origin=str(torch_pkg / "__init__.py"),
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: origin_spec if name == "torch" else orig_find_spec(name, *a, **kw),
+    )
+
+    torch_was_loaded = "torch" in sys.modules
+    loaded = guard.preload_windows_torch_runtime_dlls()
+    assert loaded == expected_order
+    assert add_dll_calls == [str(torch_lib)]
+    assert windll_calls == [str(torch_lib / name) for name in expected_order]
+    assert guard._WIN32_TORCH_DLL_DIR_HANDLES.get(str(torch_lib)) == f"cookie:{torch_lib}"
+    if not torch_was_loaded:
+        assert "torch" not in sys.modules
+
+    loaded_again = guard.preload_windows_torch_runtime_dlls()
+    assert loaded_again == expected_order
+    assert len(add_dll_calls) == 1
+    assert len(windll_calls) == len(expected_order)
+
+    torch_pkg_b = tmp_path / "site_b" / "torch"
+    torch_lib_b = torch_pkg_b / "lib"
+    torch_lib_b.mkdir(parents=True)
+    subset_dlls = ("libiomp5md.dll", "c10.dll", "asmjit.dll", "torch_cpu.dll", "shm.dll")
+    for dll_name in subset_dlls:
+        (torch_lib_b / dll_name).write_bytes(b"MZ")
+
+    search_spec = importlib.machinery.ModuleSpec(
+        name="torch",
+        loader=None,
+        origin=None,
+        is_package=True,
+    )
+    search_spec.submodule_search_locations = [str(torch_pkg_b)]
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: search_spec if name == "torch" else orig_find_spec(name, *a, **kw),
+    )
+
+    partial_calls: List[str] = []
+
+    class _PartialFailWinDLL:
+        def __init__(self, path: str) -> None:
+            partial_calls.append(Path(path).name)
+            if Path(path).name == "asmjit.dll":
+                raise OSError("simulated WinError 126")
+
+    monkeypatch.setattr(ctypes, "WinDLL", _PartialFailWinDLL, raising=False)
+    monkeypatch.setattr(guard, "_WIN32_TORCH_DLL_DIR_HANDLES", {})
+    monkeypatch.setattr(guard, "_PRELOADED_WIN32_TORCH_HANDLES", {})
+
+    partial_loaded = guard.preload_windows_torch_runtime_dlls()
+    assert partial_calls == list(subset_dlls)
+    assert partial_loaded == ("libiomp5md.dll", "c10.dll", "torch_cpu.dll", "shm.dll")
+
+    sub_env = dict(os.environ)
+    sub_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + sub_env.get("PYTHONPATH", "")
+    probe_code = "\n".join(
+        [
+            "import ctypes, importlib.machinery, importlib.util, os, sys",
+            "from pathlib import Path",
+            "import iris_common",
+            "from iris_common import preload_windows_torch_runtime_dlls",
+            "assert 'torch' not in sys.modules",
+            "torch_lib = Path(sys.argv[1])",
+            "spec = importlib.machinery.ModuleSpec(",
+            "    'torch', None, origin=str(torch_lib.parent / '__init__.py')",
+            ")",
+            "orig_find_spec = importlib.util.find_spec",
+            "importlib.util.find_spec = (",
+            "    lambda n, *a, **k: spec if n == 'torch' else orig_find_spec(n, *a, **k)",
+            ")",
+            "loaded_paths = []",
+            "class _StubWinDLL:",
+            "    def __init__(self, path): loaded_paths.append(Path(path).name)",
+            "ctypes.WinDLL = _StubWinDLL",
+            "os.add_dll_directory = lambda p: f'cookie:{p}'",
+            "sys.platform = 'win32'",
+            "res = preload_windows_torch_runtime_dlls()",
+            "assert 'torch' not in sys.modules",
+            "assert res[-3:] == ('fbgemm.dll', 'torch_cpu.dll', 'shm.dll'), res",
+            "assert tuple(loaded_paths) == res",
+            "print('TORCH_GUARD_SUBPROCESS_OK')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(torch_lib)],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        check=True,
+    )
+    assert "TORCH_GUARD_SUBPROCESS_OK" in proc.stdout

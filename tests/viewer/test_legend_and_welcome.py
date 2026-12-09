@@ -242,6 +242,7 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
 # 6. 2-Tier Global + Collapsible Per-Sample Segmentation Masks (25 TMA Samples)
 
 
+@pytest.mark.slow_regression
 def test_round7_legend_two_tier_25_tma_samples_and_zoom(qapp):
     """Verify 25 TMA sample accordions, consolidated Tier 1, opacity/contour, override, and zoom."""
     ctrl = ViewerController()

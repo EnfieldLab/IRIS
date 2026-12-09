@@ -15,6 +15,7 @@ from iris_common.logging import iris_log, log_warn
 
 from .base import (
     SegmentationBackend,
+    _should_fallback_paravirtual_mps,
     configure_segmentation_env,
     has_modules,
     resolve_segmentation_device,
@@ -206,13 +207,23 @@ class InstanSegBackend(SegmentationBackend):
         req_device = str(device or "").strip().lower()
         if not req_device or req_device == "auto":
             device = resolve_segmentation_device("auto")
-        else:
-            device = req_device
-
-        backends_mod = getattr(torch, "backends", None)
-        mps_mod = getattr(backends_mod, "mps", None)
-        if device == "mps" and mps_mod is not None and not mps_mod.is_available():
+        elif "cpu" in req_device:
             device = "cpu"
+        elif "mps" in req_device:
+            device = resolve_segmentation_device("mps")
+            if device == "cpu" and _should_fallback_paravirtual_mps(torch):
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    "Detected virtualized macOS Metal GPU (Apple Paravirtual); "
+                    "falling back to CPU for InstanSeg.",
+                )
+        elif "cuda" in req_device:
+            cuda_mod = getattr(torch, "cuda", None)
+            cuda_fn = getattr(cuda_mod, "is_available", None) if cuda_mod is not None else None
+            device = req_device if (callable(cuda_fn) and cuda_fn()) else "cpu"
+        else:
+            device = resolve_segmentation_device("auto")
 
         if (
             self._cached_model is None
