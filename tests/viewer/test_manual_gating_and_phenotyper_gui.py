@@ -890,6 +890,7 @@ def test_nimbus_tab_positivity_columns_and_default_ckpt(
     qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_diagnostics_dialog_all_tabs_and_publication_studio(qapp):
     """Verify PhenotyperDiagnosticDialog tabs, concordance math, and Publication Studio."""
     df, markers, _, _ = _make_synthetic_cohort()
@@ -950,6 +951,7 @@ def test_diagnostics_dialog_all_tabs_and_publication_studio(qapp):
     qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_marker_expression_dialog_publication_studio(qapp):
     """Verify MarkerExpressionDialog Publication Studio launch & live re-rendering."""
     df, markers, _, _ = _make_synthetic_cohort()
@@ -1416,6 +1418,7 @@ def _make_fake_worker_harness():
     return tracked, _fake_thread_worker, _track_worker
 
 
+@pytest.mark.slow_regression
 def test_phenotyper_panel_async_workers_and_sync_fallback(qapp, monkeypatch):
     import napari.qt
 
@@ -1557,6 +1560,7 @@ def _make_r18_phenotyper_ctx(
 
 
 
+@pytest.mark.slow_regression
 def test_round18_manual_gating_and_studio_high_throughput_163k(qapp):
     """Verify 2-tab Studio, 'file' detection, 2D Density, Box gate, and < 25 ms updates."""
     # Sample column detection across canonical aliases including 'file'
