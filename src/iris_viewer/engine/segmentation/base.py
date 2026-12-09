@@ -106,7 +106,7 @@ def configure_segmentation_env() -> Dict[str, str]:
 @functools.lru_cache(maxsize=1)
 def _is_paravirtual_mps_gpu() -> bool:
     """Return True when running on a macOS virtualized Apple Paravirtual Metal GPU."""
-    if sys.platform != "darwin":
+    if not {"darwin": True, "win32": False}.get(sys.platform, False):
         return False
     for cmd in (
         ["ioreg", "-rd1", "-c", "IOAccelerator"],
