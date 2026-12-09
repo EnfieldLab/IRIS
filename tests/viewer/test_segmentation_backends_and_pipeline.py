@@ -826,14 +826,29 @@ def _load_real_or_synthetic_crop(real_image_path: Path) -> np.ndarray:
 
     h, w = 192, 192
     rng = np.random.default_rng(42)
-    img = rng.integers(5, 18, size=(2, h, w), dtype=np.uint8)
+    nuc_disks = np.zeros((h, w), dtype=np.float32)
+    nuc_peaks = np.zeros((h, w), dtype=np.float32)
+    mem_rings = np.zeros((h, w), dtype=np.float32)
     yy, xx = np.ogrid[:h, :w]
-    for cy in (40, 96, 152):
-        for cx in (40, 96, 152):
-            d2 = (yy - cy) ** 2 + (xx - cx) ** 2
-            img[0, d2 <= 49] = 220
-            img[1, (d2 > 36) & (d2 <= 169)] = 180
-    return img
+    centers = [(cy, cx) for cy in (40, 96, 152) for cx in (40, 96, 152)]
+    for idx, (cy, cx) in enumerate(centers):
+        d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+        nuc_disks[d2 <= 64] = 1900.0 + 90.0 * (idx % 3)
+        if idx in (1, 4):
+            # Realistic bright sub-nuclear peaks (<0.2% of pixels) so p99.8 < max
+            nuc_peaks += 1100.0 * np.exp(-d2 / (2.0 * 1.4**2))
+        mem_rings += 1600.0 * np.exp(-((np.sqrt(d2) - 10.5) ** 2) / (2.0 * 2.4**2))
+
+    nuc_f = rng.normal(18.0, 4.0, size=(h, w)).clip(4.0, 40.0)
+    nuc_f += gaussian_filter(nuc_disks, sigma=1.8) + nuc_peaks
+    mem_f = rng.normal(16.0, 4.0, size=(h, w)).clip(4.0, 40.0) + mem_rings
+    return np.stack(
+        [
+            np.clip(np.rint(nuc_f), 0, 65535).astype(np.uint16),
+            np.clip(np.rint(mem_f), 0, 65535).astype(np.uint16),
+        ],
+        axis=0,
+    )
 
 
 @pytest.fixture
@@ -849,6 +864,7 @@ def parity_crop(iris_test_dir: Path):
     return _load_real_or_synthetic_crop(real_image_path)
 
 
+@pytest.mark.slow_regression
 def test_cellpose_backend(dummy_image):
     backend = CellposeBackend()
     if not backend.is_available():
@@ -973,12 +989,9 @@ def test_cellpose_native_upstream_parity(parity_crop):
     if model_name is None:
         model_name = "cpsam_v2"
 
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        dev_str, use_gpu, t_dev = "mps", True, torch.device("mps")
-    elif torch.cuda.is_available():
-        dev_str, use_gpu, t_dev = "cuda", True, torch.device("cuda")
-    else:
-        dev_str, use_gpu, t_dev = "cpu", False, torch.device("cpu")
+    dev_str = resolve_segmentation_device()
+    use_gpu = dev_str in ("cuda", "mps")
+    t_dev = torch.device(dev_str)
 
     native_model = cp_models.CellposeModel(
         gpu=use_gpu, device=t_dev, pretrained_model=model_name
@@ -2114,6 +2127,7 @@ def test_cellpose_tile_overlap_clamping_and_sequential_single_pass(qapp, monkeyp
     assert res_seq["cytoplasm"] is not None
 
 
+@pytest.mark.slow_regression
 def test_cellpose_real_multi_tile_with_clamped_zero_overlap():
     """Verify real Cellpose tiling math and end-to-end execution with tile_overlap=0.0."""
     backend = CellposeBackend()
@@ -4784,6 +4798,137 @@ def test_round29_device_resolution_empty_methods_and_controller_guard(qapp, monk
         seg_panel.close()
         ctrl_widget.close()
         qapp.processEvents()
+
+
+def test_paravirtual_mps_gpu_detection_and_real_torch_guard(monkeypatch, tmp_path):
+    """Verify Apple Paravirtual GPU detection and CPU downgrade only on real torch."""
+    import iris_viewer.engine.segmentation.base as seg_base
+    from iris_viewer.engine.segmentation.base import _is_paravirtual_mps_gpu
+    from iris_viewer.engine.segmentation.cellpose_backend import _resolve_torch_device
+
+    _is_paravirtual_mps_gpu.cache_clear()
+    try:
+        # 1. Non-darwin skips subprocess probes
+        monkeypatch.setattr(seg_base.sys, "platform", "linux")
+        monkeypatch.setattr(
+            seg_base.subprocess,
+            "run",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected probe")),
+        )
+        assert _is_paravirtual_mps_gpu() is False
+
+        # 2. darwin + ioreg reporting Apple Paravirtual -> True
+        _is_paravirtual_mps_gpu.cache_clear()
+        monkeypatch.setattr(seg_base.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            seg_base.subprocess,
+            "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0, stdout='"model" = "Apple Paravirtual device"\n', stderr=""
+            ),
+        )
+        assert _is_paravirtual_mps_gpu() is True
+
+        # 3. darwin + ioreg error -> fallback to system_profiler SPDisplaysDataType
+        _is_paravirtual_mps_gpu.cache_clear()
+        seen_cmds: List[List[str]] = []
+
+        def _fallback_probe(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            if cmd[0] == "ioreg":
+                raise FileNotFoundError("ioreg missing")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Chipset Model: Apple Paravirtual\n", stderr=""
+            )
+
+        monkeypatch.setattr(seg_base.subprocess, "run", _fallback_probe)
+        assert _is_paravirtual_mps_gpu() is True
+        assert [c[0] for c in seen_cmds] == ["ioreg", "system_profiler"]
+
+        # 4. Physical Apple Silicon (AGXAccelerator) -> False
+        _is_paravirtual_mps_gpu.cache_clear()
+        monkeypatch.setattr(
+            seg_base.subprocess,
+            "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout='+-o AGXAcceleratorG16X\n"model" = "Apple M4 Pro"\n',
+                stderr="",
+            ),
+        )
+        assert _is_paravirtual_mps_gpu() is False
+
+        # 5. Subprocess timeout -> caught -> False
+        _is_paravirtual_mps_gpu.cache_clear()
+        monkeypatch.setattr(
+            seg_base.subprocess,
+            "run",
+            lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 2)),
+        )
+        assert _is_paravirtual_mps_gpu() is False
+
+        # 6. Mock torch (__file__=None) preserves mps even when _is_paravirtual_mps_gpu is True,
+        #    while real torch (__file__ set) downgrades auto/mps -> cpu unless opt-out env is set.
+        monkeypatch.setattr(seg_base, "_is_paravirtual_mps_gpu", lambda: True)
+        monkeypatch.delenv("IRIS_ALLOW_PARAVIRTUAL_MPS", raising=False)
+        monkeypatch.setenv("IRIS_COMPUTE_DEVICE", "auto")
+
+        mock_torch = types.ModuleType("torch")
+        mock_torch.device = lambda name: name
+        mock_torch.cuda = SimpleNamespace(is_available=lambda: False)
+        mock_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))
+        monkeypatch.setitem(sys.modules, "torch", mock_torch)
+        assert resolve_segmentation_device("auto") == "mps"
+        assert resolve_segmentation_device("mps") == "mps"
+        assert _resolve_torch_device(mock_torch, "mps") == ("mps", True, "mps")
+
+        fake_real_torch = types.ModuleType("torch")
+        fake_real_torch.__file__ = str(tmp_path / "torch" / "__init__.py")
+        fake_real_torch.device = lambda name: name
+        fake_real_torch.cuda = SimpleNamespace(is_available=lambda: False)
+        fake_real_torch.backends = SimpleNamespace(
+            mps=SimpleNamespace(is_available=lambda: True)
+        )
+        fake_real_torch.Tensor = type("FakeTensor", (), {})
+        fake_real_torch.from_numpy = lambda arr: MagicMock(
+            unsqueeze=lambda _d: arr[np.newaxis, ...]
+        )
+        fake_real_torch.quantile = lambda inp, _q, **_kw: inp
+        monkeypatch.setitem(sys.modules, "torch", fake_real_torch)
+
+        assert resolve_segmentation_device("auto") == "cpu"
+        assert resolve_segmentation_device("mps") == "cpu"
+        assert _resolve_torch_device(fake_real_torch, "auto") == ("cpu", False, "cpu")
+        assert _resolve_torch_device(fake_real_torch, "mps") == ("cpu", False, "cpu")
+
+        seen_ins_dev: List[str] = []
+
+        class _RecordingInstanSeg:
+            def __init__(self, _model_arg, device="cpu", verbosity=0):
+                seen_ins_dev.append(device)
+
+            def eval_medium_image(self, inp, **_kw):
+                h, w = inp.shape[-2:]
+                out = np.zeros((1, 2, h, w), dtype=np.int32)
+                out[0, 0, 4:14, 4:14] = 1
+                out[0, 1, 2:16, 2:16] = 1
+                return (out,)
+
+        fake_is = types.ModuleType("instanseg")
+        fake_is.InstanSeg = _RecordingInstanSeg
+        monkeypatch.setitem(sys.modules, "instanseg", fake_is)
+        InstanSegBackend().segment(
+            np.ones((2, 24, 24), dtype=np.uint16), 0, 1, device="mps"
+        )
+        assert seen_ins_dev == ["cpu"]
+
+        monkeypatch.setenv("IRIS_ALLOW_PARAVIRTUAL_MPS", "1")
+        assert resolve_segmentation_device("auto") == "mps"
+        assert resolve_segmentation_device("mps") == "mps"
+        assert _resolve_torch_device(fake_real_torch, "mps") == ("mps", True, "mps")
+    finally:
+        _is_paravirtual_mps_gpu.cache_clear()
 
 
 def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration():

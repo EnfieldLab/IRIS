@@ -39,8 +39,10 @@ def _apply_headless_segmentation_env_defaults() -> None:
 
 _apply_headless_segmentation_env_defaults()
 
+import functools
 import importlib.util
 import json
+import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -101,6 +103,46 @@ def configure_segmentation_env() -> Dict[str, str]:
     return resolved
 
 
+@functools.lru_cache(maxsize=1)
+def _is_paravirtual_mps_gpu() -> bool:
+    """Return True when running on a macOS virtualized Apple Paravirtual Metal GPU."""
+    if sys.platform != "darwin":
+        return False
+    for cmd in (
+        ["ioreg", "-rd1", "-c", "IOAccelerator"],
+        ["system_profiler", "SPDisplaysDataType"],
+    ):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+                check=False,
+            )
+        except Exception:
+            continue
+        out = (proc.stdout or "").lower()
+        if "apple paravirtual" in out:
+            return True
+        if cmd[0] == "ioreg" and proc.returncode == 0 and "agxaccelerator" in out:
+            return False
+    return False
+
+
+def _should_fallback_paravirtual_mps(torch_mod: Any) -> bool:
+    """Return True when real PyTorch targets a broken Apple Paravirtual MPS GPU."""
+    torch_file = getattr(torch_mod, "__file__", None)
+    if not isinstance(torch_file, (str, os.PathLike)) or not str(torch_file):
+        return False
+    allow_raw = os.environ.get("IRIS_ALLOW_PARAVIRTUAL_MPS", "").strip().lower()
+    if allow_raw in ("1", "true", "yes", "on"):
+        return False
+    return _is_paravirtual_mps_gpu()
+
+
 def resolve_segmentation_device(preferred: Optional[str] = None) -> str:
     """Resolve preferred or ``IRIS_COMPUTE_DEVICE`` compute device safely.
 
@@ -150,6 +192,8 @@ def resolve_segmentation_device(preferred: Optional[str] = None) -> str:
     try:
         mps_ok = bool(mps_mod is not None and callable(mps_fn) and mps_fn())
     except Exception:
+        mps_ok = False
+    if mps_ok and _should_fallback_paravirtual_mps(torch):
         mps_ok = False
 
     if norm == "cuda":

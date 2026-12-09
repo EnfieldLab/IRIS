@@ -19,6 +19,7 @@ from iris_common.logging import iris_log, log_warn
 
 from .base import (
     SegmentationBackend,
+    _should_fallback_paravirtual_mps,
     configure_segmentation_env,
     has_modules,
     resolve_segmentation_device,
@@ -85,11 +86,27 @@ def _default_cellpose_model_type() -> str:
 
 def _resolve_torch_device(torch_mod: Any, req_device: str) -> tuple[Any, bool, str]:
     """Resolve requested compute device to an available PyTorch device tuple."""
-    norm_req = str(req_device or "").strip().lower()
-    if not norm_req or norm_req == "auto":
+    raw_req = str(req_device or "").strip().lower()
+    if not raw_req or raw_req == "auto":
+        norm_req = resolve_segmentation_device("auto")
+    elif "cpu" in raw_req:
+        norm_req = "cpu"
+    elif "cuda" in raw_req:
+        norm_req = "cuda"
+    elif "mps" in raw_req:
+        norm_req = "mps"
+    else:
         norm_req = resolve_segmentation_device("auto")
     device_fn = getattr(torch_mod, "device", lambda name: name)
     if norm_req == "mps":
+        if _should_fallback_paravirtual_mps(torch_mod):
+            log_warn(
+                "IRIS-Viewer",
+                "Segmentation",
+                "Detected virtualized macOS Metal GPU (Apple Paravirtual); "
+                "falling back to CPU for Cellpose.",
+            )
+            return device_fn("cpu"), False, "cpu"
         mps_mod = getattr(getattr(torch_mod, "backends", None), "mps", None)
         if mps_mod is None or mps_mod.is_available():
             return device_fn("mps"), True, "mps"
