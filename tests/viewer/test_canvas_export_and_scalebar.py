@@ -125,6 +125,7 @@ def test_canvas_scalebar_screenshot_overlay_integration(test_viewer, qapp):
     assert white_pixels_legend > 0, "On-canvas legend should composite when chk_legend_in_export is True"
 
 
+@pytest.mark.slow_regression
 def test_image_control_widget_clipboard_copy_with_scalebar(test_viewer, qapp):
     """Verify copying canvas to clipboard via in-built napari method includes scale bar."""
     widget = ImageControlWidget(viewer=test_viewer)
@@ -141,6 +142,7 @@ def test_image_control_widget_clipboard_copy_with_scalebar(test_viewer, qapp):
     assert copied_img.height() > 0
 
 
+@pytest.mark.slow_regression
 def test_image_control_widget_set_viewer_late_binding(qapp):
     """Verify set_viewer binds overlays and hooks when viewer is assigned after init."""
     widget = ImageControlWidget(viewer=None)
@@ -158,6 +160,7 @@ def test_image_control_widget_set_viewer_late_binding(qapp):
     viewer.close()
 
 
+@pytest.mark.slow_regression
 def test_image_control_widget_ui_labels_and_button_formatting(test_viewer, qapp):
     """Verify updated label names, button styling, and absence of ellipsis on buttons."""
     from qtpy.QtWidgets import QPushButton
@@ -179,6 +182,7 @@ def test_image_control_widget_ui_labels_and_button_formatting(test_viewer, qapp)
     assert "#1E4D6B" not in widget.btn_copy_canvas.styleSheet()
 
 
+@pytest.mark.slow_regression
 def test_canvas_scalebar_background_opacity_rendering(test_viewer, qapp):
     """Verify scale bar background is transparent at 0.0 and pure black with configurable opacity."""
     from napari._qt.qt_viewer import QImg2array
@@ -206,6 +210,7 @@ def test_canvas_scalebar_background_opacity_rendering(test_viewer, qapp):
 
 
 
+@pytest.mark.slow_regression
 def test_zero_scale_bar_deprecation_warnings(qapp):
     """Test 1: ViewerController and update_scale emit zero ScaleBar deprecation warnings."""
     ctrl = None

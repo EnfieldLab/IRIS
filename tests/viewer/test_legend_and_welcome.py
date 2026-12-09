@@ -91,6 +91,7 @@ def _assert_rgba_close(actual: Any, hex_color: str) -> None:
 
 
 
+@pytest.mark.slow_regression
 def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
     """Verify overlapping channel groups, mirror sync, context menu, tri-state, solo, search."""
     import napari
@@ -583,6 +584,7 @@ def test_round8_legend_context_menu_chevrons_dark_surface_and_show_hide_all(qapp
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round8_welcome_gif_visibility_lifecycle_and_clear_canvas(qapp, tmp_path):
     """Verify iris_welcome is visible over QtWelcomeWidget on startup & after Clear Canvas."""
     img_dir = tmp_path / "welcome_samples"
@@ -666,6 +668,7 @@ def test_round8_welcome_gif_visibility_lifecycle_and_clear_canvas(qapp, tmp_path
 
 
 
+@pytest.mark.slow_regression
 def test_active_legend_consolidation_two_tier_and_single_sample(qapp, tmp_path):
     """Verify Active Legend #FFFFFF rows and Tier 1 vs Tier 2 smart consolidation."""
     cohort_dir = tmp_path / "tma_r11"

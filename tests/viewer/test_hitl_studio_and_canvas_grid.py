@@ -670,6 +670,7 @@ def _make_r13_panel_ctx(
     return AppContext(viewer=_FakeViewer(), state=state, control_widget=cw)
 
 
+@pytest.mark.slow_regression
 def test_round13_nav_bar_order_and_popup_routing(qapp):
     """Verify Round 13 2x4 nav layout (HITL Ensemble at index 2) and Pop-up routing."""
     df, _ = _make_r13_multicore_cohort(n_cores=2, n_per_core=16, seed=11)
@@ -716,6 +717,7 @@ def test_round13_nav_bar_order_and_popup_routing(qapp):
 # 2. Studio Naming, Stage 1 Pop-ups & Matrix Colors
 
 
+@pytest.mark.slow_regression
 def test_round13_studio_naming_collapsible_popups_and_matrix_colors(qapp):
     """Verify Studio naming, collapsible settings, ChannelRolesDialog, and Prior Matrix sync."""
     df, prior = _make_r13_multicore_cohort(n_cores=2, n_per_core=20, seed=22)
@@ -1033,6 +1035,7 @@ def test_round13_stage2_callbacks_cm_modes_and_patch_gallery(qapp, tmp_path):
 # 5. Disk-Backed SpatialPatchGalleryWidget, Custom Styling & IRIS Grid
 
 
+@pytest.mark.slow_regression
 def test_round13_disk_backed_gallery_styling_napari_grid_and_canvas_guard(qapp, tmp_path):
     """Verify disk-backed TIFF slicing, channel/contour styling, IRIS Grid, and canvas guard."""
     rng = np.random.default_rng(77)
@@ -1178,6 +1181,7 @@ def test_round13_disk_backed_gallery_styling_napari_grid_and_canvas_guard(qapp, 
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round13_stage4_microcluster_studio_batch_adjudication_and_quant_dialog(qapp):
     """Verify 1-click Accept Candidate adjudicates micro-cluster and opens QuantitativeProfileDialog."""
     df_cohort, cohort_prior = _make_r13_multicore_cohort(n_cores=3, n_per_core=36, seed=44)
@@ -1360,6 +1364,7 @@ def _collect_napari_grid_hits(root_widget: Any) -> List[str]:
     return hits
 
 
+@pytest.mark.slow_regression
 def test_round14_iris_masks_discovery_and_unmasked_fallback(qapp, tmp_path):
     """Verify iris_masks pipeline mask discovery, QC mask ignoring, and unmasked fallback."""
     markers = ["DAPI", "CD3", "CD20", "CK"]
@@ -1544,6 +1549,7 @@ def test_round14_iris_masks_discovery_and_unmasked_fallback(qapp, tmp_path):
 # 2. _orig_object_number == -1 Sentinel, Concave Snap & Anti-Aliased Colors
 
 
+@pytest.mark.slow_regression
 def test_round14_sentinel_fix_concave_snap_and_contour_colors(qapp, tmp_path):
     """Verify -1 sentinel skipping, concave centroid snap, and target/neighbor contours."""
     markers = ["DAPI", "CD3", "CD20", "CK"]
@@ -1657,6 +1663,7 @@ def test_round14_sentinel_fix_concave_snap_and_contour_colors(qapp, tmp_path):
 # 3. IRISGridDialog Mosaic Viewer & "IRIS Grid" Terminology
 
 
+@pytest.mark.slow_regression
 def test_round14_iris_grid_dialog_mosaic_zoom_sync_and_terminology(qapp, tmp_path):
     """Verify IRISGridDialog tiles, vector contours, grid/zoom controls, sync, and viewer purity."""
     markers = ["DAPI", "CD3", "CD20", "CK"]
@@ -1796,6 +1803,7 @@ def test_round14_iris_grid_dialog_mosaic_zoom_sync_and_terminology(qapp, tmp_pat
 # 4. Stage 4 Decluttered Layout, Channels Menu, 5-Col Queue, Drawer & Adjudication
 
 
+@pytest.mark.slow_regression
 def test_round14_stage4_layout_channels_menu_queue_drawer_and_in_grid_adjudication(qapp, tmp_path):
     """Verify Stage 4 stay-open Channels menu, 5-col queue, collapsible drawer, and IRIS Grid actions."""
     df_cohort, cohort_prior = _make_r14_multicore_cohort(n_cores=4, n_per_core=36, seed=202)
@@ -2261,6 +2269,7 @@ def test_round15_annular_cyto_nuclear_whole_cell_union():
 # 2. Native IRIS Canvas Patch Grid, Legend Parity & Shader Fidelity
 
 
+@pytest.mark.slow_regression
 def test_round15_canvas_patch_grid_modes_legend_parity_and_shader_fidelity(qapp, tmp_path):
     """Verify All Micro-Clusters, Selected Cluster, Marker Split, Legend, Shader, and Exit."""
     df_cohort, prior, images, fov_clims = _build_synthetic_fov_cohort(tmp_path)
@@ -4440,6 +4449,7 @@ def test_round17_canvas_hud_paint_outlier_context_menu_and_auto_channels(qapp, t
 # 2e. Docked Panel Sync (panel.py)
 
 
+@pytest.mark.slow_regression
 def test_round17_docked_panel_two_way_sync(qapp, tmp_path):
     """Verify Rows x Cols, Nuc/Cyto styles, Focus Channels, dynamic labels, and numeric IDs."""
     env = _setup_round17_studio(tmp_path, n_per_core=64)
@@ -4641,6 +4651,7 @@ def _make_multicore_r19_cohort(
     return pd.DataFrame(rows), prior
 
 
+@pytest.mark.slow_regression
 def test_round19_gui_optuna_and_learner_defaults(qapp):
     """Verify default Optuna mode and XGBoost+CatBoost checkboxes in Panel and Studio GUI."""
     df_raw, _ = _make_multicore_r19_cohort(n_per_core=24, n_cores=2, seed=42)
@@ -4854,6 +4865,7 @@ def _write_synthetic_12x12_prior_xlsx(path: Path) -> Path:
     return path
 
 
+@pytest.mark.slow_regression
 def test_round20_studio_load_prior_file_switches_omitted_markers_to_functional_state(
     qapp: Any,
     tmp_path: Path,
@@ -4909,6 +4921,7 @@ def test_round20_studio_load_prior_file_switches_omitted_markers_to_functional_s
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round22_hitl_sample_scope_bar_propagation_and_single_pad_crop_2d(
     qapp: Any,
     repo_root: Path,

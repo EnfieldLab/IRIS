@@ -521,6 +521,7 @@ def test_round2_mask_visualization_defaults_across_viewer(qapp, tmp_path):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round2_disagreement_metrics_method_colors_and_hotspot_inspector(qapp, monkeypatch):
     """Verify Dice, Overlap %, method checkboxes/swatches, overlays, legend, & Studio."""
     nuc_a = np.zeros((80, 80), dtype=np.uint32)
@@ -953,6 +954,7 @@ def test_round5_curation_consensus_and_region_splicing():
     assert set(np.unique(spliced_poly.cytoplasm).tolist()) - {0} == {1, 2, 3}
 
 
+@pytest.mark.slow_regression
 def test_round5_end_to_end_final_curated_mask_in_review_service(qapp):
     """Streamlined UI + ReviewService ROI/hotspot/consensus curation updates Final Curated Mask."""
     ctrl = ViewerController()
@@ -1361,6 +1363,7 @@ def test_round6_interactive_hotspot_keep_auto_advance_and_revisit(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round6_no_cell_artifact_removal_and_keyboard_shortcuts(qapp):
     """[0] No Cell / Artifact removes false positives cleanly; keyboard 1..9, 0, Space work."""
     ctrl = ViewerController()
@@ -2318,6 +2321,7 @@ def test_round9_headless_splice_manual_polygons_and_consensus_preservation():
     assert excl_item.region_id not in overridden.manual_region_masks
 
 
+@pytest.mark.slow_regression
 def test_round9_studio_manual_contours_composite_and_side_by_side_workflow(qapp):
     """Verify interactive [D] Draw Mode, drag/click contours, undo/cancel/commit, and revisit."""
     ctrl = ViewerController()

@@ -338,6 +338,7 @@ def test_stage1_calibration_eb_alignment_and_seed_selection():
 
 
 
+@pytest.mark.slow_regression
 def test_stage2_all_learners_fast_optuna_bundle_and_adapter(tmp_path):
     """Verify all 4 models in fast_preset + optuna(2), calibration, IO, and adapter."""
     df_raw, prior = _make_multicore_cohort(n_per_core=70, n_cores=4, seed=99)
@@ -439,6 +440,7 @@ def test_stage2_all_learners_fast_optuna_bundle_and_adapter(tmp_path):
     assert len(pred_reloaded.labels) == 20
 
 
+@pytest.mark.slow_regression
 def test_real_artifacts_legacy_temperature_calibrator_and_stage3_compat(repo_root: Path):
     """Verify legacy model_utils.TemperatureCalibrator unpickles and runs Stage 3."""
     legacy_root = Path(
@@ -611,6 +613,7 @@ def test_stage3_ensemble_zero_vote_guard_all_triage_flags_and_locks():
     assert df_out.loc[7, "triage_flags"] == "none"
 
 
+@pytest.mark.slow_regression
 def test_stage4_graduation_decay_novel_class_and_dry_run(tmp_path):
     """Verify boundary-tie decay, dim-class decay, Novel_APC_Subset, and dry_run."""
     # 1. Pairwise boundary-tie graduation decay + dim-class decay
@@ -1361,6 +1364,7 @@ def _make_multicore_r19_cohort(
     return pd.DataFrame(rows), prior
 
 
+@pytest.mark.slow_regression
 def test_12class_prior_schema_and_config_ordering(iris_test_dir: Path):
     """Verify 12-class config constants and real prior_marker_info.xlsx lineage schema."""
     assert "Other T cells" in ORDERED_CELL_TYPES
@@ -1818,6 +1822,7 @@ class _LabelEncoderStub:
         self.classes_ = np.array(classes, dtype=object)
 
 
+@pytest.mark.slow_regression
 def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
     """Verify Stage 1 3-regime GMM + per-ctrl spillover, Stage 3 gating, and Stage 4 mature cap."""
     # 1. Stage 1: 3-regime GMM separates bimodal background spillover from bright positive cells

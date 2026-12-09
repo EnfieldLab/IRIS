@@ -530,6 +530,7 @@ def test_multichannel_intensity_tissue_mask_parameters_headless(tmp_path: Path) 
     assert len(loaded_json["rois"][0].exclusion_polygons) == len(excl_h)
 
 
+@pytest.mark.slow_regression
 def test_density_tissue_mask_legend_editing_and_persistence_e2e(
     qapp: Any,
     tmp_path: Path,
@@ -706,6 +707,7 @@ def test_density_tissue_mask_legend_editing_and_persistence_e2e(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_explicit_geometry_modes_voronoi_radius_and_shannon_diversity_e2e(
     qapp: Any,
     tmp_path: Path,
@@ -988,6 +990,7 @@ def test_compact_elided_legend_dock_and_widths(qapp: Any) -> None:
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_figure_studio_defaults_per_tab_subplot_scoping_and_safe_cursors(
     qapp: Any,
     tmp_path: Path,

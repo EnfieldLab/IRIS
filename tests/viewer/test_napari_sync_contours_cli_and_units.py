@@ -273,6 +273,7 @@ def _iter_direct_returns(fn_node: ast.FunctionDef) -> List[ast.Return]:
     return found
 
 
+@pytest.mark.slow_regression
 def test_virtual_return_signatures_ast_and_analyzer_canvas_double_click(
     qapp, repo_root: Path
 ) -> None:
@@ -539,6 +540,7 @@ def test_napari_two_way_shapes_and_points_sync_e2e(qapp, tmp_path: Path) -> None
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
     qapp, tmp_path: Path
 ) -> None:
@@ -870,6 +872,7 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_outer_segmentation_contour_layer_e2e(qapp, tmp_path: Path) -> None:
     """Verify independent 1 px outer contour ring, custom color/width, Filled/Outline independence, and removal."""
     markers = ("CD3", "CD8")
@@ -958,6 +961,7 @@ def test_outer_segmentation_contour_layer_e2e(qapp, tmp_path: Path) -> None:
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_logging_verbosity_file_and_headless_cli_inspect_info(
     repo_root: Path, tmp_path: Path
 ) -> None:
@@ -1100,6 +1104,7 @@ def test_logging_verbosity_file_and_headless_cli_inspect_info(
     assert "companion_mask=yes" in proc.stdout
 
 
+@pytest.mark.slow_regression
 def test_cli_apply_launch_options_e2e(qapp, tmp_path: Path) -> None:
     """Verify apply_cli_launch_options wires verbosity, scale, device, image-dir, mask-dir, annotation, and samples."""
     markers = ("CD3", "CD8")
@@ -1171,6 +1176,7 @@ def test_cli_apply_launch_options_e2e(qapp, tmp_path: Path) -> None:
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
     """Verify 1.0 um/px editingFinished/activate_um_calibration, 0.5 um/px rescaling, and Reset to px across all widgets."""
     df_cells, _ = _build_grid_cells_and_masks(["S1"], grid_n=4, spacing_px=16.0, shape=(80, 80))
@@ -1325,6 +1331,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_cli_info_segmentation_suite_and_tf_keras_headless(
     repo_root: Path, capsys
 ) -> None:
