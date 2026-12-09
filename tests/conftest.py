@@ -31,19 +31,21 @@ if str(_SRC_ROOT) not in sys.path:
 
 
 def _configure_test_omp_numba_env() -> None:
-    """Set OpenMP/Numba defaults, preload Win32 System32 ICU, and sync PYTEST_QT_API."""
+    """Set OpenMP/Numba defaults, preload Win32 DLL guards, and sync PYTEST_QT_API."""
     if sys.platform in ("darwin", "win32"):
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
         os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
         os.environ.setdefault("NUMBA_NUM_THREADS", "1")
-    from iris_common._win32_qt_dll_guard import (
-        preload_windows_system32_icu,
-        sync_pytest_qt_api_env,
-    )
+    from iris_common import _win32_qt_dll_guard
 
-    preload_windows_system32_icu()
-    sync_pytest_qt_api_env()
+    _win32_qt_dll_guard.preload_windows_system32_icu()
+    preload_torch = getattr(
+        _win32_qt_dll_guard, "preload_windows_torch_runtime_dlls", None
+    )
+    if sys.platform == "win32" and callable(preload_torch):
+        preload_torch()
+    _win32_qt_dll_guard.sync_pytest_qt_api_env()
 
 
 _configure_test_omp_numba_env()
