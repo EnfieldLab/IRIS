@@ -415,6 +415,7 @@ def _make_2ch_tissue_and_mask(
     return img, mask
 
 
+@pytest.mark.slow_regression
 def test_round2_mask_visualization_defaults_across_viewer(qapp, tmp_path):
     """Verify contour=0, nuclear opacity=0.8, and cytoplasm opacity=0.5 everywhere."""
     img_2ch, mask_2ch = _make_2ch_tissue_and_mask((96, 96))
@@ -664,6 +665,7 @@ def test_round2_disagreement_metrics_method_colors_and_hotspot_inspector(qapp, m
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round3_tabs_untruncated_and_multichannel_hotspot_inspector(qapp):
     """Verify full untruncated QTabBar text, lazy Dask RGB compositing, & channel UI."""
     # A. Tab bar non-elision across dialogs/widgets
@@ -784,6 +786,7 @@ def test_round3_tabs_untruncated_and_multichannel_hotspot_inspector(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round3_hollow_contours_preserve_underlying_channels_on_canvas(qapp):
     """Verify Disagreement QC hides opaque filled masks so fluorescence channels stay visible."""
     h, w = 80, 80
@@ -1175,6 +1178,7 @@ def _build_three_model_curation_fixture(ctrl: ViewerController) -> None:
     ctrl.review_svc.render_disagreement_overlays(report)
 
 
+@pytest.mark.slow_regression
 def test_round6_curation_ui_labels_hidden_legacy_and_auto_seed_reference(qapp):
     """Confusing Base/Override labels are gone and agreed cells auto-seed from Reference."""
     ctrl = ViewerController()
@@ -1218,6 +1222,7 @@ def test_round6_curation_ui_labels_hidden_legacy_and_auto_seed_reference(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round6_dynamic_keep_buttons_sync_with_method_color_key(qapp):
     """Dynamic [Keep <Method> (N)] buttons & Batch combo sync live with Method Color Key."""
     ctrl = ViewerController()
@@ -1275,6 +1280,7 @@ def test_round6_dynamic_keep_buttons_sync_with_method_color_key(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round6_interactive_hotspot_keep_auto_advance_and_revisit(qapp):
     """Keep splices model, updates 'Picked', auto-advances, & replaces cleanly on revisit."""
     ctrl = ViewerController()
@@ -1426,6 +1432,7 @@ def test_round6_no_cell_artifact_removal_and_keyboard_shortcuts(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round6_auto_consensus_preserves_manual_and_batch_roi_reset(qapp):
     """Auto-consensus preserves manual picks; Selected Rows, ROI, & Reset work cleanly."""
     ctrl = ViewerController()
@@ -1638,6 +1645,7 @@ def _pill_marker_colors(pill_widgets: List[QWidget]) -> List[tuple[str, str]]:
     return out
 
 
+@pytest.mark.slow_regression
 def test_round8_hands_free_hotspot_keyboard_shortcuts_studio_and_dock(qapp):
     """Verify [1..9], [0], [Space] work across Studio & Dock while editable inputs stay safe."""
     ctrl = ViewerController()
@@ -1818,6 +1826,7 @@ def test_round8_hands_free_hotspot_keyboard_shortcuts_studio_and_dock(qapp):
 # Item 2B: Active Marker Row + Side-by-Side Legend + Live Legend Sync
 
 
+@pytest.mark.slow_regression
 def test_round8_active_marker_row_side_by_side_and_live_legend_sync(qapp):
     """Verify color-coded Active Marker row in Composite/Side-by-Side & live Legend sync."""
     ctrl = ViewerController()
@@ -1933,6 +1942,7 @@ def test_round8_active_marker_row_side_by_side_and_live_legend_sync(qapp):
 # Item 2C: Manual 0.00-1.00 spin_threshold, Two-Way Sync & 180 ms Debounce
 
 
+@pytest.mark.slow_regression
 def test_round8_threshold_spinbox_two_way_sync_debounce_and_clamping(qapp):
     """Verify spin_threshold two-way sync, 180ms slider drag debounce, and clamping."""
     ctrl = ViewerController()
@@ -2504,6 +2514,7 @@ def test_round9_studio_manual_contours_composite_and_side_by_side_workflow(qapp)
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round9_dock_manual_contours_and_controller_wiring(qapp):
     """Verify docked DisagreementPanelWidget [D] manual drawing and controller wiring."""
     ctrl = ViewerController()
@@ -2563,6 +2574,7 @@ def test_round9_dock_manual_contours_and_controller_wiring(qapp):
 # Item 2: Side-by-Side Header Cleanup + Local Contrast Default & Noise-Floor Guard
 
 
+@pytest.mark.slow_regression
 def test_round9_side_by_side_dedup_local_contrast_default_and_noise_floor_guard(qapp):
     """Verify Side-by-Side header deduplication, Local Contrast OFF default, and noise guard."""
     # 1. Headless compose_multichannel_patch_rgb default and noise-floor guard

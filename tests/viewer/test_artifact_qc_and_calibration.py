@@ -761,6 +761,7 @@ class _RegionAwareDummyBackend(SegmentationBackend):
         return {"nuclear": nuc, "cytoplasm": cyto}
 
 
+@pytest.mark.slow_regression
 def test_round9_artifact_qc_engine_headless_dask_and_classifiers(tmp_path):
     """Verify headless artifact_qc.py, Dask lazy slicing, RF/ET/HGB, and filtering."""
     repo_root = pathlib.Path(__file__).resolve().parents[2]
@@ -1462,6 +1463,7 @@ def _collect_canvas_legend_rows(canvas_legend) -> List[Tuple[str, str]]:
     return rows
 
 
+@pytest.mark.slow_regression
 def test_round10_multiselect_stay_open_and_artifact_qc_rf_only(qapp):
     """Verify MultiSelectButton stay-open UX and RF-only bounded ArtifactQCPanelWidget."""
     long_markers = [f"Marker_Long_Panel_Name_{i:02d}" for i in range(42)]
@@ -1645,6 +1647,7 @@ def test_round10_multiselect_stay_open_and_artifact_qc_rf_only(qapp):
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round10_unified_white_exclusion_mask_and_auto_hide_annotations(
     qapp, tmp_path, monkeypatch
 ):
@@ -1813,6 +1816,7 @@ def test_round10_unified_white_exclusion_mask_and_auto_hide_annotations(
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypatch):
     """Verify startup px -> calibrated 0.5 & 1.0 um/px -> Reset to px -> session round-trip."""
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
@@ -2808,6 +2812,7 @@ def test_round11_qc_panel_ui_grey_legend_dual_colormaps_and_active_legend_consol
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round11_persistence_geojson_json_reload_and_annotated_region_extraction(
     qapp, tmp_path, monkeypatch
 ):
