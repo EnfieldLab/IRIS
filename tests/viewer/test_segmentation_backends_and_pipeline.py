@@ -882,6 +882,7 @@ def test_cellpose_backend(dummy_image):
     assert res["nuclear"].shape == (128, 128)
 
 
+@pytest.mark.slow_regression
 def test_stardist_backend(dummy_image):
     backend = StardistBackend()
     if not backend.is_available():
@@ -899,6 +900,7 @@ def test_stardist_backend(dummy_image):
     assert res["nuclear"].shape == (128, 128)
 
 
+@pytest.mark.slow_regression
 def test_instanseg_backend(dummy_image):
     backend = InstanSegBackend()
     if not backend.is_available():
@@ -916,6 +918,7 @@ def test_instanseg_backend(dummy_image):
     assert res["nuclear"].shape == (128, 128)
 
 
+@pytest.mark.slow_regression
 def test_cellsam_backend(dummy_image):
     backend = CellSAMBackend()
     if not backend.is_available():
@@ -938,6 +941,7 @@ def test_cellsam_backend(dummy_image):
             raise
 
 
+@pytest.mark.slow_regression
 def test_cellpose_native_upstream_parity(parity_crop):
     """CellposeBackend matches direct CellposeModel.eval bit-for-bit on default params."""
     backend = CellposeBackend()
@@ -1034,6 +1038,7 @@ def test_cellpose_native_upstream_parity(parity_crop):
     assert cyto_ids <= nuc_ids
 
 
+@pytest.mark.slow_regression
 def test_stardist_native_upstream_parity(parity_crop, tmp_path):
     """StardistBackend matches csbdeep.normalize(clip=False) + StarDist2D defaults."""
     backend = StardistBackend()
@@ -1121,6 +1126,7 @@ def test_stardist_native_upstream_parity(parity_crop, tmp_path):
     assert "stardist" not in sys.modules
 
 
+@pytest.mark.slow_regression
 def test_instanseg_native_upstream_parity(parity_crop):
     """InstanSegBackend matches native InstanSeg.eval_medium_image with pixel_size=None."""
     backend = InstanSegBackend()
@@ -1181,6 +1187,7 @@ def test_instanseg_native_upstream_parity(parity_crop):
     )
 
 
+@pytest.mark.slow_regression
 def test_sequential_nuclear_to_cytoplasm_reconciliation_real_backends(parity_crop):
     """Sequential StarDist (Nuclear) -> InstanSeg (Cytoplasm) enforces nuclear reconciliation."""
     sd = StardistBackend()
@@ -1725,6 +1732,7 @@ def test_single_sample_segmentation_dask_tiff_progress_and_contours(qapp, tmp_pa
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_single_to_multi_sample_transition_and_live_tma_segmentation(qapp, tmp_path):
     """Test 3: Transition from single-sample to multi-sample TMA and run StarDist on both."""
     path_a = tmp_path / "SampleA_image.tiff"
@@ -1816,6 +1824,7 @@ def test_single_to_multi_sample_transition_and_live_tma_segmentation(qapp, tmp_p
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_live_roi_preview_lazy_dask_and_multi_sample_offset(qapp, monkeypatch):
     """Test 4: ROI preview computes only cropped ROI region and honors TMA Bounds offset."""
     centers = [(96, 96), (96, 156), (156, 128)]
@@ -2196,6 +2205,7 @@ def test_stardist_backend_contiguity_and_gc(monkeypatch):
 # Test 2: Variable-Shape Multi-Sample Segmentation & TMA QC Sample Translation
 
 
+@pytest.mark.slow_regression
 def test_multisample_variable_shapes_and_tma_qc_sample_switching(qapp):
     """Verify variable-size TMA cores never mix shapes and QC overlays follow sample translate."""
     ctrl = ViewerController()
@@ -2555,6 +2565,7 @@ def test_round3_filter_mask_by_area_float_and_instanseg(monkeypatch):
     assert set(np.unique(res["nuclear"]).tolist()) == {0, 1}
 
 
+@pytest.mark.slow_regression
 def test_round5_roi_preview_layers_registered_and_interactive_in_legend(qapp):
     """ROI preview layers appear in Legend, support swatch color -> edge_color, and select mode."""
     ctrl = ViewerController()
@@ -3947,6 +3958,7 @@ def _build_segmentation_test_scene():
     return img, markers, seg_results
 
 
+@pytest.mark.slow_regression
 def test_controller_sync_segmentation_sources_and_auto_preview(qapp):
     """Verify active mask visibility sync, sampleSelected clearing, and 400ms auto-preview."""
     img, markers, seg_results = _build_segmentation_test_scene()
@@ -4931,6 +4943,7 @@ def test_paravirtual_mps_gpu_detection_and_real_torch_guard(monkeypatch, tmp_pat
         _is_paravirtual_mps_gpu.cache_clear()
 
 
+@pytest.mark.slow_regression
 def test_round29_diagnostics_setup_and_live_three_model_odd_thread_integration():
     """Verify diagnostics/setup APIs and live 3-model worker thread on odd (2, 127, 131) image."""
     diag = diagnose_segmentation_backends()
