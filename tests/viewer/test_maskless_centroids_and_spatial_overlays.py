@@ -403,6 +403,7 @@ def test_multisample_legend_theme_segmentation_and_dialog_sizes(qapp) -> None:
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_live_controller_dock_titles_legend_tab_order_and_compute_sync(qapp) -> None:
     """Verify live ViewerController dock names, raised Legend tab, and compute device sync."""
     ctrl = ViewerController()
@@ -481,118 +482,124 @@ def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
 
     session_path = tmp_path / "iris_workspace_session.json"
 
-    ctrl1 = ViewerController()
+    prev_dev = os.environ.get("IRIS_COMPUTE_DEVICE")
     try:
-        QTest.qWait(260)
-        qapp.processEvents()
-        sample_names = _bind_directory_to_controller(ctrl1, img_dir, markers)
-        ctrl1.multi_sample_svc.add_samples_to_canvas(sample_names)
-        _pump_until(
-            qapp,
-            lambda: len(ctrl1._active_workers) == 0
-            and set(sample_names).issubset(ctrl1.state.multi_sample_images.keys()),
-        )
+        ctrl1 = ViewerController()
+        try:
+            QTest.qWait(260)
+            qapp.processEvents()
+            sample_names = _bind_directory_to_controller(ctrl1, img_dir, markers)
+            ctrl1.multi_sample_svc.add_samples_to_canvas(sample_names)
+            _pump_until(
+                qapp,
+                lambda: len(ctrl1._active_workers) == 0
+                and set(sample_names).issubset(ctrl1.state.multi_sample_images.keys()),
+            )
 
-        ctrl1.annotation_svc.load_annotation_file(str(anno_path), show_dialog=False)
-        qapp.processEvents()
-        ctrl1.color_svc.load_celltype_colors(str(ct_colors_path), show_dialog=False)
-        qapp.processEvents()
+            ctrl1.annotation_svc.load_annotation_file(str(anno_path), show_dialog=False)
+            qapp.processEvents()
+            ctrl1.color_svc.load_celltype_colors(str(ct_colors_path), show_dialog=False)
+            qapp.processEvents()
 
-        # Uncalibrated px mode: 11 px -> lyr.size == 11.0 px
-        assert ctrl1.state.scale_calibrated is False
-        assert ctrl1.legend_widget.spin_centroid_size.suffix() == " px"
-        ctrl1.legend_widget.spin_centroid_size.setValue(11)
-        qapp.processEvents()
-        ctrl1_pts = [
-            lyr
-            for lyr in ctrl1.viewer.layers
-            if lyr.__class__.__name__ == "Points"
-            and isinstance(getattr(lyr, "metadata", None), dict)
-            and lyr.metadata.get("layer_type") == "phenotype"
-            and lyr.metadata.get("representation") == "centroid"
-        ]
-        assert len(ctrl1_pts) == 6
-        for lyr in ctrl1_pts:
-            assert np.allclose(lyr.size, 11.0)
-        assert ctrl1.state.centroid_point_size == 11
-        assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(11.0)
+            # Uncalibrated px mode: 11 px -> lyr.size == 11.0 px
+            assert ctrl1.state.scale_calibrated is False
+            assert ctrl1.legend_widget.spin_centroid_size.suffix() == " px"
+            ctrl1.legend_widget.spin_centroid_size.setValue(11)
+            qapp.processEvents()
+            ctrl1_pts = [
+                lyr
+                for lyr in ctrl1.viewer.layers
+                if lyr.__class__.__name__ == "Points"
+                and isinstance(getattr(lyr, "metadata", None), dict)
+                and lyr.metadata.get("layer_type") == "phenotype"
+                and lyr.metadata.get("representation") == "centroid"
+            ]
+            assert len(ctrl1_pts) == 6
+            for lyr in ctrl1_pts:
+                assert np.allclose(lyr.size, 11.0)
+            assert ctrl1.state.centroid_point_size == 11
+            assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(11.0)
 
-        # Calibrated um mode at 0.5 um/px: 11 px rescales to 5.5 um, then 11.0 um -> 22.0 px
-        ctrl1.control_widget.spin_scale.setValue(0.5)
-        qapp.processEvents()
-        assert ctrl1.state.scale_calibrated is True
-        assert ctrl1.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
-        assert ctrl1.legend_widget.spin_centroid_size.value() == pytest.approx(5.5)
+            # Calibrated um mode at 0.5 um/px: 11 px rescales to 5.5 um, then 11.0 um -> 22.0 px
+            ctrl1.control_widget.spin_scale.setValue(0.5)
+            qapp.processEvents()
+            assert ctrl1.state.scale_calibrated is True
+            assert ctrl1.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
+            assert ctrl1.legend_widget.spin_centroid_size.value() == pytest.approx(5.5)
 
-        ctrl1.legend_widget.spin_centroid_size.setValue(11.0)
-        ctrl1.control_widget.set_compute_device("cpu", emit=True)
-        qapp.processEvents()
-        for lyr in ctrl1_pts:
-            assert np.allclose(lyr.size, 22.0)
-        assert ctrl1.state.centroid_point_size == 22
-        assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
+            ctrl1.legend_widget.spin_centroid_size.setValue(11.0)
+            ctrl1.control_widget.set_compute_device("cpu", emit=True)
+            qapp.processEvents()
+            for lyr in ctrl1_pts:
+                assert np.allclose(lyr.size, 22.0)
+            assert ctrl1.state.centroid_point_size == 22
+            assert ctrl1.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
 
-        ctrl1._save_session(session_path)
-        assert session_path.is_file()
+            ctrl1._save_session(session_path)
+            assert session_path.is_file()
+        finally:
+            _close_controller(qapp, ctrl1)
+
+        ctrl2 = ViewerController()
+        try:
+            QTest.qWait(260)
+            qapp.processEvents()
+            ctrl2._load_session(session_path)
+            _pump_until(
+                qapp,
+                lambda: len(ctrl2._active_workers) == 0
+                and {"S_A", "S_B"}.issubset(ctrl2.state.multi_sample_images.keys()),
+            )
+            qapp.processEvents()
+
+            assert ctrl2.state.image_dir == img_dir
+            assert set(ctrl2.state.sample_layers_map.keys()) == {"S_A", "S_B"}
+
+            img_layers = [
+                lyr
+                for lyr in ctrl2.viewer.layers
+                if lyr.__class__.__name__ == "Image"
+            ]
+            assert len(img_layers) == 4
+
+            assert ctrl2.state.master_df is not None
+            assert len(ctrl2.state.master_df) == len(df_ann)
+            assert set(ctrl2.state.master_df["Image"].astype(str)) == {"S_A", "S_B"}
+
+            pts_layers = [
+                lyr
+                for lyr in ctrl2.viewer.layers
+                if lyr.__class__.__name__ == "Points"
+                and isinstance(getattr(lyr, "metadata", None), dict)
+                and lyr.metadata.get("layer_type") == "phenotype"
+                and lyr.metadata.get("representation") == "centroid"
+            ]
+            assert len(pts_layers) == 6
+            assert {lyr.metadata.get("sample_name") for lyr in pts_layers} == {"S_A", "S_B"}
+
+            tumor_layers = [lyr for lyr in pts_layers if lyr.name.startswith("Tumor")]
+            assert len(tumor_layers) == 2
+            expected_tumor_rgb = np.array(mcolors.to_rgb("#FF2244"))
+            for lyr in tumor_layers:
+                assert np.allclose(lyr.face_color[0, :3], expected_tumor_rgb, atol=0.03)
+                assert np.allclose(lyr.size, 22.0)
+
+            assert ctrl2.state.scale_calibrated is True
+            assert ctrl2.state.scale_factor == pytest.approx(0.5)
+            assert ctrl2.control_widget.spin_scale.value() == pytest.approx(0.5)
+            assert ctrl2.state.centroid_point_size == 22
+            assert ctrl2.legend_widget.spin_centroid_size.value() == pytest.approx(11.0)
+            assert ctrl2.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
+            assert ctrl2.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
+            assert ctrl2.state.compute_device == "cpu"
+            assert ctrl2.control_widget.combo_compute_device.currentData() == "cpu"
+        finally:
+            _close_controller(qapp, ctrl2)
     finally:
-        _close_controller(qapp, ctrl1)
-
-    ctrl2 = ViewerController()
-    try:
-        QTest.qWait(260)
-        qapp.processEvents()
-        ctrl2._load_session(session_path)
-        _pump_until(
-            qapp,
-            lambda: len(ctrl2._active_workers) == 0
-            and {"S_A", "S_B"}.issubset(ctrl2.state.multi_sample_images.keys()),
-        )
-        qapp.processEvents()
-
-        assert ctrl2.state.image_dir == img_dir
-        assert set(ctrl2.state.sample_layers_map.keys()) == {"S_A", "S_B"}
-
-        img_layers = [
-            lyr
-            for lyr in ctrl2.viewer.layers
-            if lyr.__class__.__name__ == "Image"
-        ]
-        assert len(img_layers) == 4
-
-        assert ctrl2.state.master_df is not None
-        assert len(ctrl2.state.master_df) == len(df_ann)
-        assert set(ctrl2.state.master_df["Image"].astype(str)) == {"S_A", "S_B"}
-
-        pts_layers = [
-            lyr
-            for lyr in ctrl2.viewer.layers
-            if lyr.__class__.__name__ == "Points"
-            and isinstance(getattr(lyr, "metadata", None), dict)
-            and lyr.metadata.get("layer_type") == "phenotype"
-            and lyr.metadata.get("representation") == "centroid"
-        ]
-        assert len(pts_layers) == 6
-        assert {lyr.metadata.get("sample_name") for lyr in pts_layers} == {"S_A", "S_B"}
-
-        tumor_layers = [lyr for lyr in pts_layers if lyr.name.startswith("Tumor")]
-        assert len(tumor_layers) == 2
-        expected_tumor_rgb = np.array(mcolors.to_rgb("#FF2244"))
-        for lyr in tumor_layers:
-            assert np.allclose(lyr.face_color[0, :3], expected_tumor_rgb, atol=0.03)
-            assert np.allclose(lyr.size, 22.0)
-
-        assert ctrl2.state.scale_calibrated is True
-        assert ctrl2.state.scale_factor == pytest.approx(0.5)
-        assert ctrl2.control_widget.spin_scale.value() == pytest.approx(0.5)
-        assert ctrl2.state.centroid_point_size == 22
-        assert ctrl2.legend_widget.spin_centroid_size.value() == pytest.approx(11.0)
-        assert ctrl2.legend_widget.spin_centroid_size.suffix() == " \u00b5m"
-        assert ctrl2.legend_widget.get_centroid_size_px() == pytest.approx(22.0)
-        assert ctrl2.state.compute_device == "cpu"
-        assert ctrl2.control_widget.combo_compute_device.currentData() == "cpu"
-    finally:
-        os.environ.pop("IRIS_COMPUTE_DEVICE", None)
-        _close_controller(qapp, ctrl2)
+        if prev_dev is None:
+            os.environ.pop("IRIS_COMPUTE_DEVICE", None)
+        else:
+            os.environ["IRIS_COMPUTE_DEVICE"] = prev_dev
 
 
 def test_maskless_centroids_single_and_multi_sample_legend_and_curation(
@@ -863,6 +870,7 @@ def test_voronoi_tessellation_and_concentric_shell_engine_unit() -> None:
         )
 
 
+@pytest.mark.slow_regression
 def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
     qapp, tmp_path: Path
 ) -> None:

@@ -371,6 +371,7 @@ class TestStateReset:
         assert st.channel_contrast_limits == {}
 
 
+@pytest.mark.slow_regression
 def test_round7_session_json_and_pipeline_preset_persistence(qapp, tmp_path, monkeypatch):
     """Verify state, PipelineBuilderWidget presets, and ViewerController session save/load."""
     markers = ["DAPI", "PanCK", "CD45", "Ki67"]

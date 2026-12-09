@@ -756,6 +756,7 @@ def test_viewer_panel_config_dialog_and_step_widget_nuclear_aliases(
         step.close()
 
 
+@pytest.mark.slow_regression
 def test_external_mask_directory_and_downstream_pipeline(
     qapp: Any,
     tmp_path: Path,
@@ -914,6 +915,7 @@ def test_external_mask_directory_and_downstream_pipeline(
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_segmentation_completion_auto_saves_companion_mask_no_duplicate(
     qapp: Any,
     tmp_path: Path,
@@ -987,6 +989,7 @@ def test_segmentation_completion_auto_saves_companion_mask_no_duplicate(
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 @pytest.mark.skipif(not _EXAMPLES_DIR.is_dir(), reason="examples directory not present")
 def test_live_examples_five_datasets_viewer_load_end_to_end(
     qapp: Any,

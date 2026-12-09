@@ -338,6 +338,7 @@ def test_round2_external_phenotyper_sample_scope(qapp, monkeypatch):
         qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round2_viewer_segmentation_and_feature_extraction_scopes(qapp, tmp_path):
     """Verify PipelineBuilder, FeaturePanel, and ViewerController across all 3 sample scopes."""
     img_a, mask_a = _make_2ch_tissue_and_mask((96, 96), centers=[(24, 24), (64, 64)])

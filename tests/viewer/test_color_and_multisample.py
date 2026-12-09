@@ -465,6 +465,7 @@ def test_multi_sample_service_legend_clear_synchronizes_state(sample_switching_c
     assert len(ctx.added_legend_entries) == 0
 
 
+@pytest.mark.slow_regression
 def test_round10_multisample_iris_masks_autoload_parity(qapp, tmp_path):
     """Verify multi-sample iris_masks + companion _mask.tiff + exclusion auto-load parity."""
     cohort_dir = tmp_path / "tma_ome_cohort"

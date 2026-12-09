@@ -490,6 +490,7 @@ def test_round7_lazy_dask_feature_extraction_and_multisample_canvas(qapp, tmp_pa
         _close_controller(ctrl, qapp)
 
 
+@pytest.mark.slow_regression
 def test_round7_disk_streaming_batch_qc_extraction_and_load_saved_masks(
     qapp, tmp_path, monkeypatch
 ):
@@ -1105,6 +1106,7 @@ def test_round9_artifact_qc_persistence_geometry_and_pipeline(tmp_path):
 # Item 3: GUI / Controller / BoundaryService / BatchService E2E + Hygiene
 
 
+@pytest.mark.slow_regression
 def test_round9_artifact_qc_gui_controller_boundary_and_batch_e2e(qapp, tmp_path, monkeypatch):
     """Verify SegmentationPanel 4-tab nav, QC layer sync, RF train/predict, boundary, batch."""
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
@@ -2597,6 +2599,7 @@ def test_round11_merged_class_filter_bank_custom_compartments_and_dual_predictio
     assert [c["name"] for c in restored.region_classes] == [s.name for s in coerced]
 
 
+@pytest.mark.slow_regression
 def test_round11_qc_panel_ui_grey_legend_dual_colormaps_and_active_legend_consolidation(
     qapp, tmp_path, monkeypatch
 ):

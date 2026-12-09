@@ -394,6 +394,7 @@ def test_pillar_a_cn_legend_double_click_napari_controls_and_two_way_sync(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_pillar_a_continuous_scalar_transparency_and_multicategory_protection(
     qapp: Any, tmp_path: Path
 ) -> None:
@@ -527,6 +528,7 @@ def test_pillar_a_continuous_scalar_transparency_and_multicategory_protection(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_pillar_b_off_canvas_isolation_and_unmatched_cohort_non_dump(
     qapp: Any, tmp_path: Path
 ) -> None:
@@ -663,6 +665,7 @@ def test_pillar_b_off_canvas_isolation_and_unmatched_cohort_non_dump(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_pillar_b_update_scale_and_tma_alignment_gap_consistency(
     qapp: Any, tmp_path: Path
 ) -> None:
@@ -824,6 +827,7 @@ def test_pillar_b_update_scale_and_tma_alignment_gap_consistency(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_pillar_b_calibration_auto_import_and_coordinate_unit_conversion(
     qapp: Any, tmp_path: Path
 ) -> None:

@@ -362,6 +362,7 @@ def test_headless_imports_without_napari_or_qt():
     assert "HEADLESS_OK" in proc.stdout
 
 
+@pytest.mark.slow_regression
 def test_phase3_disagreement_roi_extraction_studio_and_controller(qapp, tmp_path):
     """Exercise multi-model disagreement QC, ROI preview, multi-compartment features, and wiring."""
     img, markers, seg_results = _build_segmentation_test_scene()
@@ -719,6 +720,7 @@ def test_phase3_five_method_phenotyping_and_diagnostics_concordance(qapp, tmp_pa
     qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_phase4_full_analyzer_panel_end_to_end_and_exports(qapp, tmp_path):
     """Exercise IrisAnalyzerPanelWidget across Density, Proportions, Interactions, Neighborhoods."""
     df, group_map, rois = _build_cohort_spatial_df()
@@ -923,6 +925,7 @@ def test_phase4_full_analyzer_panel_end_to_end_and_exports(qapp, tmp_path):
     qapp.processEvents()
 
 
+@pytest.mark.slow_regression
 def test_round22_analyzer_panel_neighborhoods_overlay_legend_and_studio_exports(qapp, tmp_path):
     """Verify IrisAnalyzerPanelWidget CN single-layer DirectLabelColormap, legend sync, and Studio exports."""
     from napari.utils.colormaps import DirectLabelColormap

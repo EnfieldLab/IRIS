@@ -461,6 +461,7 @@ def test_acellular_density_exclusion_holes_engine_and_widget_e2e(
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_phenotype_alpha_sync_voronoi_centroids_and_no_density_centroids_e2e(
     qapp: Any, tmp_path: Path
 ) -> None:
@@ -657,6 +658,7 @@ def test_phenotype_alpha_sync_voronoi_centroids_and_no_density_centroids_e2e(
         _close_controller(qapp, ctrl_ml)
 
 
+@pytest.mark.slow_regression
 def test_no_orange_cn_ghost_in_active_legend_and_multisample_topic_toggle_e2e(
     qapp: Any, tmp_path: Path
 ) -> None:
@@ -1079,6 +1081,7 @@ def test_anndata_dense_proteomics_and_sparse_2000_gene_consistency(
     assert len(adapter.markers) == 256
 
 
+@pytest.mark.slow_regression
 def test_viewer_anndata_state_and_live_cn_sync_e2e(qapp: Any, tmp_path: Path) -> None:
     """Verify .h5ad loading into ViewerAppState.master_adata and live CN sync across widgets."""
     img_dir, _, df, _ = _create_masked_multisample_cohort(
@@ -1134,6 +1137,7 @@ def test_viewer_anndata_state_and_live_cn_sync_e2e(qapp: Any, tmp_path: Path) ->
         _close_controller(qapp, ctrl)
 
 
+@pytest.mark.slow_regression
 def test_batch_export_dialog_modes_and_headless_cli(qapp: Any, tmp_path: Path) -> None:
     """Verify SpatialBatchExportDialog 3 modes, panel button, and headless iris analyze/inspect CLI."""
     df = _build_asymmetric_tissue_df()
