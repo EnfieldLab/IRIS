@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -17,13 +18,21 @@ import threading
 import time
 import urllib.error
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
 from .base import SegmentationBackend, configure_segmentation_env, has_modules
+
+
+def _has_lib_stardist_cext(pkg_dir: Path) -> bool:
+    """Return True when *pkg_dir*/lib contains a compiled ``stardist2d*`` extension."""
+    try:
+        return any((pkg_dir / "lib").glob("stardist2d*"))
+    except OSError:
+        return False
 
 
 def _has_stardist_cext() -> bool:
@@ -37,16 +46,18 @@ def _has_stardist_cext() -> bool:
         mod_file = getattr(mod, "__file__", None)
         if mod_file is None:
             return True
-        return any((Path(mod_file).parent / "lib").glob("stardist2d*"))
+        return _has_lib_stardist_cext(Path(mod_file).parent)
     try:
         spec = importlib.util.find_spec("stardist")
-    except (ImportError, ModuleNotFoundError, ValueError):
+    except (ImportError, ModuleNotFoundError, ValueError, OSError):
         return False
     if spec is None:
         return False
     if not spec.submodule_search_locations:
         return True
-    return any(any((Path(loc) / "lib").glob("stardist2d*")) for loc in spec.submodule_search_locations)
+    return any(
+        _has_lib_stardist_cext(Path(loc)) for loc in spec.submodule_search_locations
+    )
 
 
 def _prepare_tensorflow_and_keras_env() -> None:
@@ -142,12 +153,154 @@ def _get_keras_home_dir() -> Path:
     )
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return True when *path* is an accessible directory, ignoring OSError."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return True when *path* is an accessible file, ignoring OSError."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_nonempty_file(path: Path) -> bool:
+    """Return True when *path* is an accessible non-empty file, ignoring OSError."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _safe_iter_matching_files(
+    directory: Path, pattern: str, *, recursive: bool = False
+) -> List[Path]:
+    """Return sorted non-empty files matching *pattern* under *directory*, ignoring OSError."""
+    matches: List[Path] = []
+    try:
+        it = directory.rglob(pattern) if recursive else directory.glob(pattern)
+        for cand in it:
+            if _safe_is_nonempty_file(cand):
+                matches.append(cand)
+    except OSError:
+        pass
+    return sorted(matches)
+
+
+def _safe_lexists(path: Path) -> bool:
+    """Return True when *path* exists without following symlinks, ignoring OSError."""
+    try:
+        return os.path.lexists(path)
+    except OSError:
+        return False
+
+
+def _safe_is_symlink(path: Path) -> bool:
+    """Return True when *path* is a symbolic link, ignoring OSError."""
+    try:
+        return os.path.islink(path) or path.is_symlink()
+    except OSError:
+        return False
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """Return True when *path* carries a Windows NTFS reparse point attribute."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return bool((attrs & reparse_attr) or reparse_tag)
+
+
+def _safe_remove_path(path: Path) -> None:
+    """Safely remove a symlink, junction, reparse point, file, or directory."""
+    is_link = _safe_is_symlink(path)
+    if not is_link and not _safe_lexists(path):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not _safe_lexists(path):
+        return
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+    if not _safe_is_symlink(path) and _safe_lexists(path):
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def _is_valid_stardist_dir(model_dir: Path) -> bool:
     """Return True when *model_dir* holds non-empty ``config.json`` and ``*.h5`` weights."""
-    cfg_path = model_dir / "config.json"
-    if not (cfg_path.is_file() and cfg_path.stat().st_size > 0):
+    if not _safe_is_nonempty_file(model_dir / "config.json"):
         return False
-    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.h5"))
+    try:
+        for cand in model_dir.glob("*.h5"):
+            if _safe_is_nonempty_file(cand):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _materialize_stardist_symlink_dir(base_dir: Path, model_name_raw: str) -> None:
+    """Flatten StarDist symlinks and heal broken reparse points into real directories."""
+    clean = (model_name_raw or "").strip()
+    if not clean:
+        return
+    target = base_dir / clean
+    extracted = base_dir / f"{clean}_extracted"
+    is_link = _safe_is_symlink(target)
+    is_reparse = _is_reparse_point(target)
+    target_lexists = _safe_lexists(target)
+    target_valid = _is_valid_stardist_dir(target)
+    extracted_valid = _is_valid_stardist_dir(extracted)
+
+    if is_link or is_reparse:
+        if target_valid and not extracted_valid:
+            try:
+                resolved_src = target.resolve(strict=True)
+            except OSError:
+                resolved_src = None
+            if resolved_src is not None and _is_valid_stardist_dir(resolved_src):
+                tmp_copy = base_dir / f".{clean}_materialize_tmp"
+                _safe_remove_path(tmp_copy)
+                try:
+                    shutil.copytree(resolved_src, tmp_copy, dirs_exist_ok=True)
+                    _safe_remove_path(target)
+                    os.replace(tmp_copy, target)
+                except OSError:
+                    _safe_remove_path(tmp_copy)
+                return
+        _safe_remove_path(target)
+        if extracted_valid:
+            try:
+                shutil.copytree(extracted, target, dirs_exist_ok=True)
+            except OSError:
+                pass
+        return
+
+    if target_lexists and not target_valid:
+        target_is_real_dir = _safe_is_dir(target)
+        if not target_is_real_dir or extracted_valid:
+            _safe_remove_path(target)
+            if extracted_valid:
+                try:
+                    shutil.copytree(extracted, target, dirs_exist_ok=True)
+                except OSError:
+                    pass
 
 
 def _resolve_cached_stardist_dir(model_name_raw: str) -> Optional[Path]:
@@ -156,6 +309,7 @@ def _resolve_cached_stardist_dir(model_name_raw: str) -> Optional[Path]:
     if not clean:
         return None
     base_dir = _get_keras_home_dir() / "models" / "StarDist2D" / clean
+    _materialize_stardist_symlink_dir(base_dir, clean)
     for candidate in (
         base_dir / clean,
         base_dir,
@@ -181,24 +335,48 @@ def _supports_local_dir_init(stardist_cls: Any) -> bool:
     return "name" in params and "basedir" in params
 
 
+def _load_local_cached_stardist_model(
+    stardist_cls: Any,
+    model_name_raw: str,
+    cached_dir: Path,
+) -> Any:
+    """Materialize ``*_extracted`` when needed and instantiate *stardist_cls* offline."""
+    clean = (model_name_raw or "").strip()
+    load_dir = cached_dir
+    if clean and cached_dir.name == f"{clean}_extracted":
+        target = cached_dir.parent / clean
+        try:
+            _safe_remove_path(target)
+            shutil.copytree(cached_dir, target, dirs_exist_ok=True)
+            load_dir = target
+        except OSError:
+            load_dir = cached_dir
+    return stardist_cls(
+        None, name=load_dir.name, basedir=str(load_dir.parent)
+    )
+
+
 def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> Any:
     """Load a cached or pretrained StarDist2D model with bounded retry and symlink fallback."""
+    clean = (model_name_raw or "").strip()
     if _supports_local_dir_init(stardist_cls):
         cached_dir = _resolve_cached_stardist_dir(model_name_raw)
         if cached_dir is not None:
-            if cached_dir.name == f"{model_name_raw}_extracted":
-                target = cached_dir.parent / model_name_raw
-                shutil.copytree(cached_dir, target, dirs_exist_ok=True)
-                cached_dir = target
-            return stardist_cls(
-                None, name=cached_dir.name, basedir=str(cached_dir.parent)
+            return _load_local_cached_stardist_model(
+                stardist_cls, model_name_raw, cached_dir
             )
 
     max_attempts = len(_RETRY_BACKOFFS) + 1
     try:
         for attempt in range(max_attempts):
             try:
-                return stardist_cls.from_pretrained(model_name_raw)
+                model = stardist_cls.from_pretrained(model_name_raw)
+                if clean:
+                    _materialize_stardist_symlink_dir(
+                        _get_keras_home_dir() / "models" / "StarDist2D" / clean,
+                        clean,
+                    )
+                return model
             except Exception as exc:
                 if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
                     raise
@@ -212,14 +390,20 @@ def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> An
                 time.sleep(delay)
     except OSError:
         keras_home = _get_keras_home_dir()
-        base_dir = keras_home / "models" / "StarDist2D" / model_name_raw
-        extracted = base_dir / f"{model_name_raw}_extracted"
-        target = base_dir / model_name_raw
-        if extracted.is_dir() and (extracted / "config.json").is_file():
-            shutil.copytree(extracted, target, dirs_exist_ok=True)
-            return stardist_cls(None, name=target.name, basedir=str(target.parent))
+        base_dir = keras_home / "models" / "StarDist2D" / (clean or model_name_raw)
+        extracted = base_dir / f"{clean or model_name_raw}_extracted"
+        if _safe_is_dir(extracted) and _safe_is_file(extracted / "config.json"):
+            return _load_local_cached_stardist_model(
+                stardist_cls, model_name_raw, extracted
+            )
         raise
-    return stardist_cls.from_pretrained(model_name_raw)
+    model = stardist_cls.from_pretrained(model_name_raw)
+    if clean:
+        _materialize_stardist_symlink_dir(
+            _get_keras_home_dir() / "models" / "StarDist2D" / clean,
+            clean,
+        )
+    return model
 
 
 _ORIG_LOAD_STARDIST_PRETRAINED_SAFE = _load_stardist_pretrained_safe
@@ -332,7 +516,6 @@ def _filter_predict_kwargs(model: Any, predict_kw: Dict[str, Any]) -> Dict[str, 
 
 _STARDIST_WORKER_SCRIPT = """
 import os
-import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -366,6 +549,7 @@ import numpy as np
 from iris_viewer.engine.segmentation.stardist_backend import (
     _filter_predict_kwargs,
     _get_keras_home_dir,
+    _load_local_cached_stardist_model,
     _load_stardist_pretrained_safe,
     _prepare_tensorflow_and_keras_env,
     _read_worker_frame,
@@ -377,11 +561,7 @@ from iris_viewer.engine.segmentation.stardist_backend import (
 def _resolve_local_cached_model(sd_cls, model_type: str):
     cached_dir = _resolve_cached_stardist_dir(model_type)
     if cached_dir is not None:
-        if cached_dir.name == f"{model_type}_extracted":
-            target = cached_dir.parent / model_type
-            shutil.copytree(cached_dir, target, dirs_exist_ok=True)
-            cached_dir = target
-        return sd_cls(None, name=cached_dir.name, basedir=str(cached_dir.parent))
+        return _load_local_cached_stardist_model(sd_cls, model_type, cached_dir)
     keras_home = _get_keras_home_dir()
     base_dir = keras_home / "models" / "StarDist2D" / model_type
     raise FileNotFoundError(
@@ -805,7 +985,10 @@ class StardistBackend(SegmentationBackend):
         """
         model_name_raw = str(kwargs.get("model_name") or "2D_versatile_fluo").strip()
         expanded_dir = os.path.expanduser(model_name_raw)
-        is_local_dir = os.path.isdir(expanded_dir)
+        try:
+            is_local_dir = os.path.isdir(expanded_dir)
+        except OSError:
+            is_local_dir = False
         cache_key = expanded_dir if is_local_dir else model_name_raw
         allow_download = bool(kwargs.get("allow_download", not is_local_dir))
 

@@ -242,7 +242,11 @@ class CellposeBackend(SegmentationBackend):
         configure_segmentation_env()
         raw_mt = str(model_type or ("cpsam_v2" if is_v4 else "cyto3")).strip()
         expanded_mt = os.path.expanduser(raw_mt)
-        if os.path.exists(expanded_mt):
+        try:
+            explicit_exists = os.path.exists(expanded_mt)
+        except OSError:
+            explicit_exists = False
+        if explicit_exists:
             return models_mod.CellposeModel(
                 gpu=use_gpu, device=torch_device, pretrained_model=expanded_mt
             )
@@ -276,9 +280,12 @@ class CellposeBackend(SegmentationBackend):
         local_weight_path: Optional[Path] = None
         for d in local_dirs:
             cand = d / raw_mt
-            if cand.is_file() and cand.stat().st_size > 0:
-                local_weight_path = cand
-                break
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    local_weight_path = cand
+                    break
+            except OSError:
+                continue
 
         is_real_cp = _is_real_cellpose_module(models_mod)
         pretrained_arg = raw_mt

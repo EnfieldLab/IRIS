@@ -5836,3 +5836,222 @@ def test_warm_cache_offline_resolution_bounded_retries_and_setup_import_order(
     assert order_proc.returncode == 0, f"STDOUT:\n{order_proc.stdout}\nSTDERR:\n{order_proc.stderr}"
     assert order_marker.read_text(encoding="utf-8") == "iris_common_before_torch"
     assert json.loads(order_json.read_text(encoding="utf-8"))["status"] == "ok"
+
+
+def test_windows_reparse_broken_symlink_materialization_and_cache_probe_oserror_guards(
+    monkeypatch, tmp_path: Path
+):
+    """Verify broken StarDist symlink healing, flattening, and OSError-safe cache probes."""
+    import iris_viewer.engine.segmentation as seg_mod
+    import iris_viewer.engine.segmentation.instanseg_backend as ins_mod
+    import iris_viewer.engine.segmentation.stardist_backend as sd_mod
+
+    class _OfflineStarDist2D:
+        def __init__(self, config, name=None, basedir=None):
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, _name):
+            raise AssertionError("from_pretrained must not run for warm cache")
+
+    # (a) Broken symlink at 2D_versatile_fluo/2D_versatile_fluo alongside valid *_extracted
+    keras_broken = tmp_path / "keras_broken"
+    monkeypatch.setenv("KERAS_HOME", str(keras_broken))
+    sd_base = keras_broken / "models" / "StarDist2D" / "2D_versatile_fluo"
+    extracted = sd_base / "2D_versatile_fluo_extracted"
+    extracted.mkdir(parents=True)
+    (extracted / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+    (extracted / "weights_best.h5").write_bytes(b"sd_weights_v3")
+
+    broken_target = sd_base / "2D_versatile_fluo"
+    try:
+        os.symlink(
+            str(sd_base / "nonexistent_target"),
+            str(broken_target),
+            target_is_directory=True,
+        )
+    except OSError:
+        broken_target.write_bytes(b"broken_reparse_placeholder")
+
+    diag = diagnose_segmentation_backends()
+    assert diag["stardist"]["weights_cached"] is True
+    assert diag["stardist"]["weights_path"] == str(extracted / "config.json")
+
+    loaded = _load_stardist_pretrained_safe(_OfflineStarDist2D, "2D_versatile_fluo")
+    assert broken_target.is_dir()
+    assert not broken_target.is_symlink()
+    assert not os.path.islink(broken_target)
+    assert (broken_target / "config.json").is_file()
+    assert (broken_target / "weights_best.h5").read_bytes() == b"sd_weights_v3"
+    assert loaded.init_args == (None, "2D_versatile_fluo", str(sd_base))
+
+    # Fresh from_pretrained() symlink is flattened immediately into a real directory
+    keras_fresh = tmp_path / "keras_fresh"
+    monkeypatch.setenv("KERAS_HOME", str(keras_fresh))
+    fresh_base = keras_fresh / "models" / "StarDist2D" / "2D_versatile_fluo"
+    fresh_extracted = fresh_base / "2D_versatile_fluo_extracted"
+    fresh_target = fresh_base / "2D_versatile_fluo"
+
+    class _FreshSymlinkStarDist2D:
+        def __init__(self, config, name=None, basedir=None):
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, name):
+            fresh_extracted.mkdir(parents=True, exist_ok=True)
+            (fresh_extracted / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+            (fresh_extracted / "weights_best.h5").write_bytes(b"fresh_sd_weights")
+            try:
+                os.symlink(
+                    str(fresh_extracted),
+                    str(fresh_target),
+                    target_is_directory=True,
+                )
+            except OSError:
+                fresh_target.mkdir(parents=True, exist_ok=True)
+                (fresh_target / "config.json").write_text(
+                    '{"n_channel_in": 1}', encoding="utf-8"
+                )
+                (fresh_target / "weights_best.h5").write_bytes(b"fresh_sd_weights")
+            return cls(None, name=name, basedir=str(fresh_base))
+
+    fresh_loaded = _load_stardist_pretrained_safe(
+        _FreshSymlinkStarDist2D, "2D_versatile_fluo"
+    )
+    assert fresh_loaded.init_args == (None, "2D_versatile_fluo", str(fresh_base))
+    assert fresh_target.is_dir()
+    assert not fresh_target.is_symlink()
+    assert not os.path.islink(fresh_target)
+    assert (fresh_target / "weights_best.h5").read_bytes() == b"fresh_sd_weights"
+    assert (fresh_extracted / "weights_best.h5").read_bytes() == b"fresh_sd_weights"
+
+    # copytree failure falls back cleanly to loading *_extracted directly
+    keras_fb = tmp_path / "keras_fallback"
+    monkeypatch.setenv("KERAS_HOME", str(keras_fb))
+    fb_base = keras_fb / "models" / "StarDist2D" / "2D_versatile_fluo"
+    fb_extracted = fb_base / "2D_versatile_fluo_extracted"
+    fb_extracted.mkdir(parents=True)
+    (fb_extracted / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+    (fb_extracted / "weights_best.h5").write_bytes(b"fb_weights")
+
+    assert "_load_local_cached_stardist_model" in sd_mod._STARDIST_WORKER_SCRIPT
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sd_mod.shutil,
+            "copytree",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("copy failed")),
+        )
+        fb_loaded = _load_stardist_pretrained_safe(_OfflineStarDist2D, "2D_versatile_fluo")
+        assert fb_loaded.init_args == (None, "2D_versatile_fluo_extracted", str(fb_base))
+
+    # (b) Mocked OSError / broken reparse point in cache probes never crashes
+    fake_home = tmp_path / "reparse_home"
+    cp_dir = tmp_path / "reparse_cp"
+    bio_dir = tmp_path / "reparse_bio"
+    ins_dir = tmp_path / "reparse_ins"
+    sd_err_keras = tmp_path / "reparse_keras"
+    for d in (fake_home, cp_dir, bio_dir, ins_dir, sd_err_keras):
+        d.mkdir(parents=True)
+    (cp_dir / "cpsam_v2").write_bytes(b"cp")
+    (bio_dir / "fluorescence_nuclei_and_cells" / "0.1.0").mkdir(parents=True)
+    (bio_dir / "fluorescence_nuclei_and_cells" / "0.1.0" / "instanseg.pt").write_bytes(b"pt")
+    sd_err_dir = sd_err_keras / "models" / "StarDist2D" / "2D_versatile_fluo" / "2D_versatile_fluo"
+    sd_err_dir.mkdir(parents=True)
+    (sd_err_dir / "config.json").write_text("{}", encoding="utf-8")
+    (sd_err_dir / "weights_best.h5").write_bytes(b"sd")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("IRIS_DATA_DIR", str(tmp_path / "reparse_iris_data"))
+    monkeypatch.setenv("CELLPOSE_LOCAL_MODELS_PATH", str(cp_dir))
+    monkeypatch.setenv("INSTANSEG_BIOIMAGEIO_PATH", str(bio_dir))
+    monkeypatch.setenv("INSTANSEG_MODEL_PATH", str(ins_dir))
+    monkeypatch.setenv("KERAS_HOME", str(sd_err_keras))
+
+    def _raise_reparse_oserror(*_args, **_kwargs):
+        raise OSError("WinError 1920: The file cannot be accessed by the system")
+
+    for probe_name in ("is_file", "is_dir", "glob", "rglob"):
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, probe_name, _raise_reparse_oserror)
+            diag_err = diagnose_segmentation_backends()
+            assert diag_err["cellpose"]["weights_path"] is None or probe_name in (
+                "is_dir",
+                "glob",
+                "rglob",
+            )
+            assert diag_err["stardist"]["weights_cached"] is False or probe_name == "rglob"
+            if probe_name == "is_file":
+                assert diag_err["cellpose"]["weights_cached"] is False
+                assert diag_err["instanseg"]["weights_cached"] is False
+            if probe_name == "is_dir":
+                fake_mod = types.ModuleType("_fake_pkg_reparse")
+                fake_mod.__file__ = str(tmp_path / "_fake_pkg_reparse" / "__init__.py")
+                mp.setitem(sys.modules, "_fake_pkg_reparse", fake_mod)
+                assert seg_mod._find_package_subdir("_fake_pkg_reparse", "sub") is None
+            assert (
+                ins_mod._resolve_cached_instanseg_pt("fluorescence_nuclei_and_cells") is None
+                or probe_name in ("is_dir", "glob", "rglob")
+            )
+            assert (
+                ins_mod._resolve_explicit_instanseg_pt(
+                    str(bio_dir / "fluorescence_nuclei_and_cells")
+                )
+                is None
+                or probe_name in ("glob", "rglob")
+            )
+            assert (
+                ins_mod._resolve_instanseg_model_and_target(
+                    "fluorescence_nuclei_and_cells"
+                )[0]
+                == "fluorescence_nuclei_and_cells"
+            )
+            assert (
+                sd_mod._resolve_cached_stardist_dir("2D_versatile_fluo") is None
+                or probe_name == "rglob"
+            )
+            if probe_name in ("is_file", "glob"):
+                assert seg_mod._is_valid_stardist_cache_dir(sd_err_dir) is False
+
+    orig_stat = Path.stat
+
+    def _raise_stat_on_cache(self: Path, *args, **kwargs):
+        norm = str(self).replace("\\", "/")
+        if not norm.endswith("data/bioimageio"):
+            raise OSError("WinError 4390: The file or directory is not a reparse point")
+        return orig_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _raise_stat_on_cache)
+        diag_stat = diagnose_segmentation_backends()
+        assert diag_stat["cellpose"]["weights_cached"] is False
+        assert diag_stat["instanseg"]["weights_cached"] is False
+        assert diag_stat["stardist"]["weights_cached"] is False
+        assert seg_mod._find_cellpose_cached_weights("cpsam_v2") is None
+        assert seg_mod._find_instanseg_cached_weights("fluorescence_nuclei_and_cells") is None
+        assert seg_mod._find_stardist_cached_weights("2D_versatile_fluo") is None
+        assert ins_mod._resolve_cached_instanseg_pt("fluorescence_nuclei_and_cells") is None
+        assert ins_mod._resolve_explicit_instanseg_pt(str(cp_dir / "cpsam_v2")) is None
+        assert ins_mod._resolve_instanseg_model_and_target("fluorescence_nuclei_and_cells") == (
+            "fluorescence_nuclei_and_cells",
+            "all_outputs",
+        )
+        assert sd_mod._resolve_cached_stardist_dir("2D_versatile_fluo") is None
+
+        cp_calls: List[Dict[str, Any]] = []
+
+        class _RecordingCellposeModel:
+            __module__ = "cellpose.models"
+
+            def __init__(self, **kwargs):
+                cp_calls.append(dict(kwargs))
+
+        fake_cp_models = types.ModuleType("cellpose.models")
+        fake_cp_models.__file__ = str(tmp_path / "cellpose" / "models.py")
+        fake_cp_models.CellposeModel = _RecordingCellposeModel
+        fake_cp_models.MODEL_NAMES = ["cpsam_v2"]
+        fake_cp_models.MODEL_DIR = str(tmp_path / "cp_model_dir")
+
+        mp.setattr(os.path, "exists", _raise_reparse_oserror)
+        mp.setattr(Path, "is_file", _raise_reparse_oserror)
+        CellposeBackend()._build_model(fake_cp_models, "cpu", False, "cpsam_v2", True)
+        assert cp_calls == [{"gpu": False, "device": "cpu", "pretrained_model": "cpsam_v2"}]

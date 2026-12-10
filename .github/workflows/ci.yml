@@ -253,8 +253,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/iris_ci
-          key: iris-seg-weights-py310-v2-${{ runner.os }}
-          restore-keys: iris-seg-weights-py310-v2-
+          key: iris-seg-weights-py310-v3-${{ runner.os }}
+          restore-keys: iris-seg-weights-py310-v3-
       - name: Install dev test tools and verify Python 3.10 environment
         run: |
           python -c "import sys; assert sys.version_info[:2] == (3, 10), f'Expected Python 3.10, got {sys.version}'"
@@ -264,6 +264,7 @@ jobs:
           python -m pip install --no-build-isolation -e ".[hitl,segmentation,dev]"
       - name: Verify CLI and segmentation models
         run: |
+          set -x
           iris --version
           python -c "import iris_common, PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets; assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.')"
           iris setup-segmentation --check-only --strict

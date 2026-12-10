@@ -86,17 +86,45 @@ def _is_transient_network_error(exc: BaseException) -> bool:
     return isinstance(exc, (OSError, RuntimeError))
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return True when *path* is an accessible directory, ignoring OSError."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_nonempty_file(path: Path) -> bool:
+    """Return True when *path* is an accessible non-empty file, ignoring OSError."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _safe_glob_nonempty_files(directory: Path, pattern: str) -> list[Path]:
+    """Return sorted non-empty files matching *pattern* under *directory*, ignoring OSError."""
+    matches: list[Path] = []
+    try:
+        for cand in directory.glob(pattern):
+            if _safe_is_nonempty_file(cand):
+                matches.append(cand)
+    except OSError:
+        pass
+    return sorted(matches)
+
+
 def _resolve_explicit_instanseg_pt(resolved_model: str) -> Optional[Path]:
     """Return a non-empty TorchScript checkpoint when *resolved_model* is a local path."""
     clean = (resolved_model or "").strip()
     if not clean:
         return None
     model_path = Path(os.path.expanduser(clean))
-    if model_path.is_file() and model_path.stat().st_size > 0:
+    if _safe_is_nonempty_file(model_path):
         return model_path
-    if model_path.is_dir():
+    if _safe_is_dir(model_path):
         cand = model_path / "instanseg.pt"
-        if cand.is_file() and cand.stat().st_size > 0:
+        if _safe_is_nonempty_file(cand):
             return cand
     return None
 
@@ -127,14 +155,10 @@ def _resolve_cached_instanseg_pt(resolved_model: str) -> Optional[Path]:
     for root in search_roots:
         model_dir = root / clean
         direct_pt = model_dir / "instanseg.pt"
-        if direct_pt.is_file() and direct_pt.stat().st_size > 0:
+        if _safe_is_nonempty_file(direct_pt):
             return direct_pt
-        if model_dir.is_dir():
-            versioned = sorted(
-                p
-                for p in model_dir.glob("*/instanseg.pt")
-                if p.is_file() and p.stat().st_size > 0
-            )
+        if _safe_is_dir(model_dir):
+            versioned = _safe_glob_nonempty_files(model_dir, "*/instanseg.pt")
             if versioned:
                 return versioned[-1]
     return None
@@ -157,10 +181,9 @@ def _resolve_instanseg_model_and_target(
 
     expanded = os.path.expanduser(clean)
     expanded_path = Path(expanded)
-    if (expanded_path.is_file() and expanded_path.stat().st_size > 0) or (
-        expanded_path.is_dir()
-        and (expanded_path / "instanseg.pt").is_file()
-        and (expanded_path / "instanseg.pt").stat().st_size > 0
+    if _safe_is_nonempty_file(expanded_path) or (
+        _safe_is_dir(expanded_path)
+        and _safe_is_nonempty_file(expanded_path / "instanseg.pt")
     ):
         return expanded, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
 
@@ -172,15 +195,9 @@ def _resolve_instanseg_model_and_target(
     bio_dir = os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", "")
     if bio_dir:
         bio_model_dir = Path(bio_dir) / clean
-        if (
-            (bio_model_dir / "instanseg.pt").is_file()
-            and (bio_model_dir / "instanseg.pt").stat().st_size > 0
-        ) or (
-            bio_model_dir.is_dir()
-            and any(
-                p.is_file() and p.stat().st_size > 0
-                for p in bio_model_dir.glob("*/instanseg.pt")
-            )
+        if _safe_is_nonempty_file(bio_model_dir / "instanseg.pt") or (
+            _safe_is_dir(bio_model_dir)
+            and bool(_safe_glob_nonempty_files(bio_model_dir, "*/instanseg.pt"))
         ):
             if clean == "fluorescence_nuclei_and_cells":
                 if resolved_explicit in ("nuclei", "cells", "all_outputs"):

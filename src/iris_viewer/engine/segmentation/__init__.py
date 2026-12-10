@@ -44,6 +44,10 @@ from .instanseg_backend import InstanSegBackend
 from .stardist_backend import (
     StardistBackend,
     _has_stardist_cext,
+    _is_valid_stardist_dir,
+    _safe_is_dir,
+    _safe_is_nonempty_file,
+    _safe_iter_matching_files,
 )
 
 AVAILABLE_BACKENDS = [
@@ -116,20 +120,26 @@ def _find_package_subdir(pkg_name: str, subdir: str) -> Optional[Path]:
             return None
         mod_file = getattr(mod, "__file__", None)
         if mod_file:
-            cand = Path(mod_file).resolve().parent / subdir
-            if cand.is_dir():
-                return cand
+            try:
+                cand = Path(mod_file).resolve().parent / subdir
+                if _safe_is_dir(cand):
+                    return cand
+            except OSError:
+                return None
         return None
     try:
         spec = importlib.util.find_spec(pkg_name)
-    except (ImportError, ModuleNotFoundError, ValueError):
+    except (ImportError, ModuleNotFoundError, ValueError, OSError):
         return None
     if spec is None or not spec.submodule_search_locations:
         return None
     for loc in spec.submodule_search_locations:
-        cand = Path(loc) / subdir
-        if cand.is_dir():
-            return cand
+        try:
+            cand = Path(loc) / subdir
+            if _safe_is_dir(cand):
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -145,7 +155,7 @@ def _find_cellpose_cached_weights(default_model: str = "cpsam_v2") -> Optional[s
     )
     for d in dirs:
         cand = d / default_model
-        if cand.is_file() and cand.stat().st_size > 0:
+        if _safe_is_nonempty_file(cand):
             return str(cand)
     return None
 
@@ -167,13 +177,11 @@ def _find_instanseg_cached_weights(
     for d in dirs:
         model_root = d / default_model
         direct = model_root / "instanseg.pt"
-        if direct.is_file() and direct.stat().st_size > 0:
+        if _safe_is_nonempty_file(direct):
             return str(direct)
-        if model_root.is_dir():
-            nested = sorted(
-                p
-                for p in model_root.rglob("instanseg.pt")
-                if p.is_file() and p.stat().st_size > 0
+        if _safe_is_dir(model_root):
+            nested = _safe_iter_matching_files(
+                model_root, "instanseg.pt", recursive=True
             )
             if nested:
                 return str(nested[-1])
@@ -182,10 +190,7 @@ def _find_instanseg_cached_weights(
 
 def _is_valid_stardist_cache_dir(model_dir: Path) -> bool:
     """Return True when *model_dir* contains non-empty ``config.json`` and ``*.h5`` weights."""
-    cfg_file = model_dir / "config.json"
-    if not (cfg_file.is_file() and cfg_file.stat().st_size > 0):
-        return False
-    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.h5"))
+    return _is_valid_stardist_dir(model_dir)
 
 
 def _find_stardist_cached_weights(default_model: str = "2D_versatile_fluo") -> Optional[str]:
@@ -194,14 +199,13 @@ def _find_stardist_cached_weights(default_model: str = "2D_versatile_fluo") -> O
     dirs = [Path(os.path.expanduser(keras_env))] if keras_env else [Path.home() / ".keras"]
     for kh in dirs:
         sd_root = kh / "models" / "StarDist2D" / default_model
-        preferred = sd_root / default_model
-        if _is_valid_stardist_cache_dir(preferred):
-            return str(preferred / "config.json")
-        if _is_valid_stardist_cache_dir(sd_root):
-            return str(sd_root / "config.json")
-        extracted = sd_root / f"{default_model}_extracted"
-        if _is_valid_stardist_cache_dir(extracted):
-            return str(extracted / "config.json")
+        for candidate in (
+            sd_root / default_model,
+            sd_root,
+            sd_root / f"{default_model}_extracted",
+        ):
+            if _is_valid_stardist_cache_dir(candidate):
+                return str(candidate / "config.json")
     return None
 
 
@@ -813,7 +817,7 @@ def _run_setup_backend_subprocess(
                 device=device,
             )
 
-        if out_json.is_file():
+        if _safe_is_nonempty_file(out_json):
             try:
                 raw_json = out_json.read_text(encoding="utf-8").strip()
                 if raw_json:
