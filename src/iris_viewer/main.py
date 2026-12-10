@@ -1,8 +1,9 @@
 """CLI entry point and headless diagnostics for the IRIS spatial-omics viewer.
 
 - Configures cross-platform OpenMP, TensorFlow/Keras, UTF-8 streams, Qt binding, and caches
-- Provides headless ``iris info``, ``iris inspect``, ``iris analyze``, and
-  ``iris setup-segmentation`` commands without importing Qt or napari
+- Provides headless ``iris info``, ``iris inspect``, ``iris analyze``,
+  ``iris setup-segmentation``, and ``iris verify-ground-truth`` commands without
+  importing Qt or napari
 - Launches the napari desktop viewer and applies CLI workspace/logging startup flags
 """
 from __future__ import annotations
@@ -965,7 +966,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
             "  iris info                 Inspect OS, CPU, RAM, PyTorch/MPS/CUDA, packages, and caches\n"
             "  iris inspect <target>     Inspect an image directory, TIFF/QPTIFF, CSV/TSV/XLSX/Parquet, or .h5ad\n"
             "  iris analyze <input>      Run headless spatial batch analysis and export tables/figures\n"
-            "  iris setup-segmentation   Check, pre-cache weights, and verify Cellpose/InstanSeg/StarDist"
+            "  iris setup-segmentation   Check, pre-cache weights, and verify Cellpose/InstanSeg/StarDist\n"
+            "  iris verify-ground-truth  Run the 7 deterministic analytical ground-truth verification phantoms"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1487,6 +1489,13 @@ def _extract_setup_segmentation_subcommand_argv(
     return _extract_subcommand_argv(raw_argv, "setup-segmentation")
 
 
+def _extract_verify_ground_truth_subcommand_argv(
+    raw_argv: Sequence[str],
+) -> Optional[List[str]]:
+    """Return remaining arguments when the first CLI command token is ``verify-ground-truth``."""
+    return _extract_subcommand_argv(raw_argv, "verify-ground-truth")
+
+
 def build_setup_segmentation_parser() -> argparse.ArgumentParser:
     """Create the argument parser for headless ``iris setup-segmentation``."""
     parser = argparse.ArgumentParser(
@@ -1929,6 +1938,73 @@ def _run_iris_analyze(args: Any) -> int:
     return 0
 
 
+def build_verify_ground_truth_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for headless ``iris verify-ground-truth``."""
+    parser = argparse.ArgumentParser(
+        prog="iris verify-ground-truth",
+        description=(
+            "Run the deterministic analytical ground-truth phantom suite across "
+            "feature extraction, phenotyping evaluation, density, proportions, "
+            "interactions, neighborhoods, statistics, AnnData .h5ad round-trip, "
+            "and spatial batch export."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the complete structured verification report as JSON.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Enforce strict zero-failure and non-empty check count exit semantics.",
+    )
+    _add_cli_logging_arguments(parser)
+    return parser
+
+
+def _run_iris_verify_ground_truth(args: Any) -> int:
+    """Execute ``iris verify-ground-truth`` cleanly without Qt or napari imports."""
+    import json
+
+    from iris_common.synthetic_phantoms import verify_all_synthetic_ground_truth
+
+    use_json = bool(getattr(args, "json", False))
+    use_strict = bool(getattr(args, "strict", False))
+    verbosity = _resolve_cli_verbosity(args)
+    verbose_mode = bool(verbosity is not None and not use_json)
+
+    report = verify_all_synthetic_ground_truth(verbose=verbose_mode)
+
+    if use_json:
+        _cli_write(json.dumps(report, indent=2, default=str))
+    else:
+        _cli_write("IRIS Analytical Ground-Truth Verification")
+        for suite in report.get("suites", []):
+            badge = "PASS" if suite.get("passed") else "FAIL"
+            _cli_write(
+                f"  [{badge}] {suite.get('name')} ({float(suite.get('elapsed_s', 0.0)):.3f}s)"
+            )
+        for item in report.get("checks", []):
+            if not item.get("passed") or verbose_mode:
+                badge = "PASS" if item.get("passed") else "FAIL"
+                _cli_write(
+                    f"    [{badge}] {item.get('suite')}::{item.get('name')}: {item.get('detail')}"
+                )
+        summary_badge = "PASS" if report.get("all_passed") else "FAIL"
+        _cli_write(
+            f"[{summary_badge}] {report.get('passed_count', 0)}/{report.get('total_count', 0)} "
+            f"checks passed in {float(report.get('elapsed_s', 0.0)):.3f}s"
+        )
+
+    all_passed = bool(report.get("all_passed", False))
+    if use_strict:
+        total = int(report.get("total_count", 0))
+        passed = int(report.get("passed_count", 0))
+        return 0 if (all_passed and total > 0 and passed == total) else 1
+    return 0 if all_passed else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse CLI arguments, handle headless commands, or launch the IRIS viewer."""
     multiprocessing.freeze_support()
@@ -1947,6 +2023,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         setup_seg_args = setup_seg_parser.parse_args(setup_seg_argv)
         _apply_cli_logging_options(setup_seg_args)
         return _run_iris_setup_segmentation(setup_seg_args)
+
+    verify_gt_argv = _extract_verify_ground_truth_subcommand_argv(raw_argv)
+    if verify_gt_argv is not None:
+        verify_gt_parser = build_verify_ground_truth_parser()
+        verify_gt_args = verify_gt_parser.parse_args(verify_gt_argv)
+        _apply_cli_logging_options(verify_gt_args)
+        return _run_iris_verify_ground_truth(verify_gt_args)
 
     parser = build_cli_parser()
     args = parser.parse_args(_normalize_cli_argv(raw_argv))

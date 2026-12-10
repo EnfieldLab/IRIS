@@ -125,6 +125,7 @@ class NearestNeighborDistanceResult:
     summary_df: pd.DataFrame
     pair_matrix: pd.DataFrame
     cell_distances: pd.Series
+    pooled_pair_matrix: pd.DataFrame = field(default_factory=pd.DataFrame)
     replicates_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     cell_types: List[str] = field(default_factory=list)
     unit_label: str = "px"
@@ -887,10 +888,14 @@ def run_pairwise_interactions(
         )
         present_counts = np.bincount(labels_s[labels_s >= 0], minlength=n_types)
         both_present_mat = np.outer(present_counts > 0, present_counts > 0)
-        eligible_src_for_tgt += np.outer(
+        np.fill_diagonal(both_present_mat, present_counts >= 2)
+        diag_eligible_src = np.where(present_counts >= 2, present_counts, 0).astype(np.float64)
+        eligible_inc = np.outer(
             present_counts.astype(np.float64),
             (present_counts > 0).astype(np.float64),
         )
+        np.fill_diagonal(eligible_inc, diag_eligible_src)
+        eligible_src_for_tgt += eligible_inc
         any_both_present |= both_present_mat
         total_obs += obs_s
         total_act_obs += act_obs_s
@@ -1055,6 +1060,7 @@ def run_pairwise_interactions(
                     "source_type": src_name,
                     "target_type": tgt_name,
                     "pair": f"{src_name}{pair_sep}{tgt_name}",
+                    "eligible": both_present,
                     "observed_count": float(rep_obs_s[i, j]),
                     "expected_count": float(rep_exp_s[i, j]),
                     "conditional_cell_ratio": ccr_val,
@@ -1142,6 +1148,7 @@ def run_pairwise_interactions(
             p_rec: Dict[str, Any] = {
                 "source_type": src,
                 "target_type": tgt,
+                "eligible": both_present,
                 "observed_count": float(rep_total_obs[i, j]),
                 "expected_count": float(rep_expected_g[i, j]),
                 "conditional_prob": float(cond_prob_g[i, j]) if both_present else np.nan,
@@ -1366,6 +1373,7 @@ def compute_nearest_neighbor_distances(
     tgt_types = [str(target_type)] if target_type is not None else list(cell_types)
 
     pair_mat = pd.DataFrame(np.nan, index=src_types, columns=tgt_types, dtype=np.float64)
+    pooled_pair_mat = pd.DataFrame(np.nan, index=src_types, columns=tgt_types, dtype=np.float64)
     summary_rows: List[Dict[str, Any]] = []
     rep_rows: List[Dict[str, Any]] = []
 
@@ -1432,7 +1440,8 @@ def compute_nearest_neighbor_distances(
                 min_d = float(np.min(pooled))
                 max_d = float(np.max(pooled))
                 q25_d, q75_d = (float(v) for v in np.percentile(pooled, [25.0, 75.0]))
-                pair_mat.loc[src_ct, tgt_ct] = mean_d
+                pair_mat.loc[src_ct, tgt_ct] = samp_mean_d
+                pooled_pair_mat.loc[src_ct, tgt_ct] = mean_d
             else:
                 mean_d = med_d = samp_mean_d = samp_med_d = std_d = min_d = max_d = q25_d = q75_d = np.nan
 
@@ -1525,6 +1534,7 @@ def compute_nearest_neighbor_distances(
         summary_df=pd.DataFrame(summary_rows, columns=summary_cols),
         pair_matrix=pair_mat,
         cell_distances=cell_series,
+        pooled_pair_matrix=pooled_pair_mat,
         replicates_df=pd.DataFrame(rep_rows),
         cell_types=cell_types,
         unit_label=unit_label,
@@ -1745,6 +1755,8 @@ def _compute_cohort_stats(
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
 
     mapped_df = replicates_df[replicates_df["group"] != "Unassigned"].copy()
+    if "eligible" in mapped_df.columns:
+        mapped_df = mapped_df[mapped_df["eligible"].fillna(False).astype(bool)]
     if mapped_df.empty or mapped_df["group"].nunique() < 2:
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
 

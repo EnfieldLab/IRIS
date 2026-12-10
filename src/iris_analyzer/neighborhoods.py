@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -67,6 +67,61 @@ class SpatialLDAResult:
     elbo_history: List[float]
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def composition_df(self) -> pd.DataFrame:
+        """Return ``topic_word_matrix`` labeled with topic/CN names and cell types."""
+        cn_names = self.metadata.get(
+            "cn_names", [f"Topic {i}" for i in range(self.topic_word_matrix.shape[0])]
+        )
+        return pd.DataFrame(
+            self.topic_word_matrix,
+            index=cn_names,
+            columns=self.cell_types,
+        )
+
+    @composition_df.setter
+    def composition_df(self, value: pd.DataFrame) -> None:
+        if isinstance(value, pd.DataFrame):
+            arr = np.asarray(value.to_numpy(dtype=np.float64), dtype=np.float64)
+            self.topic_word_matrix = arr
+            if len(value.index) == arr.shape[0]:
+                self.metadata["cn_names"] = [str(x) for x in value.index]
+            self.cell_types = [str(c) for c in value.columns]
+
+    @property
+    def log2_enrichment_df(self) -> pd.DataFrame:
+        """Return ``log2_enrichment`` labeled with topic/CN names and cell types."""
+        cn_names = self.metadata.get(
+            "cn_names", [f"Topic {i}" for i in range(self.topic_word_matrix.shape[0])]
+        )
+        enr = self.metadata.get("log2_enrichment")
+        if enr is None:
+            return pd.DataFrame(index=cn_names, columns=self.cell_types, dtype=np.float64)
+        return pd.DataFrame(enr, index=cn_names, columns=self.cell_types)
+
+    @log2_enrichment_df.setter
+    def log2_enrichment_df(self, value: pd.DataFrame) -> None:
+        if isinstance(value, pd.DataFrame):
+            arr = np.asarray(value.to_numpy(dtype=np.float64), dtype=np.float64)
+            self.metadata["log2_enrichment"] = arr
+            if len(value.index) == arr.shape[0]:
+                self.metadata["cn_names"] = [str(x) for x in value.index]
+            if len(value.columns) > 0:
+                self.cell_types = [str(c) for c in value.columns]
+
+    @property
+    def stats_df(self) -> pd.DataFrame:
+        """Return cohort group comparison stats stored in ``metadata``."""
+        df = self.metadata.get("cohort_stats_df")
+        if df is None:
+            df = self.metadata.get("stats_df")
+        return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+    @stats_df.setter
+    def stats_df(self, value: pd.DataFrame) -> None:
+        self.metadata["cohort_stats_df"] = value
+        self.metadata["stats_df"] = value
+
     def write_to_anndata(self, adata: Any) -> Any:
         """Write Spatial-LDA cell annotations, topic probabilities, and matrices into *adata*."""
         if not _is_anndata_obj(adata):
@@ -115,6 +170,27 @@ class MovingWindowCNResult:
     inter_cn_ccr: Optional[pd.DataFrame] = None
 
     @property
+    def composition_df(self) -> pd.DataFrame:
+        """Return ``centers`` composition matrix labeled with CN names and cell types."""
+        cn_names = self.metadata.get(
+            "cn_names", [f"CN {i}" for i in range(self.centers.shape[0])]
+        )
+        return pd.DataFrame(
+            self.centers,
+            index=cn_names,
+            columns=self.cell_types,
+        )
+
+    @composition_df.setter
+    def composition_df(self, value: pd.DataFrame) -> None:
+        if isinstance(value, pd.DataFrame):
+            arr = np.asarray(value.to_numpy(dtype=np.float64), dtype=np.float64)
+            self.centers = arr
+            if len(value.index) == arr.shape[0]:
+                self.metadata["cn_names"] = [str(x) for x in value.index]
+            self.cell_types = [str(c) for c in value.columns]
+
+    @property
     def log2_enrichment_df(self) -> pd.DataFrame:
         """Return ``log2_enrichment`` labeled with CN names and cell types."""
         cn_names = self.metadata.get(
@@ -125,6 +201,29 @@ class MovingWindowCNResult:
             index=cn_names,
             columns=self.cell_types,
         )
+
+    @log2_enrichment_df.setter
+    def log2_enrichment_df(self, value: pd.DataFrame) -> None:
+        if isinstance(value, pd.DataFrame):
+            arr = np.asarray(value.to_numpy(dtype=np.float64), dtype=np.float64)
+            self.log2_enrichment = arr
+            if len(value.index) == arr.shape[0]:
+                self.metadata["cn_names"] = [str(x) for x in value.index]
+            if len(value.columns) > 0:
+                self.cell_types = [str(c) for c in value.columns]
+
+    @property
+    def stats_df(self) -> pd.DataFrame:
+        """Return cohort group comparison stats stored in ``metadata``."""
+        df = self.metadata.get("cohort_stats_df")
+        if df is None:
+            df = self.metadata.get("stats_df")
+        return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+    @stats_df.setter
+    def stats_df(self, value: pd.DataFrame) -> None:
+        self.metadata["cohort_stats_df"] = value
+        self.metadata["stats_df"] = value
 
     def write_to_anndata(self, adata: Any) -> Any:
         """Write cellular neighborhood assignments, enrichment, and coordination into *adata*."""
@@ -465,10 +564,14 @@ def compute_cn_cohort_stats(
     value_col: str = "percentage",
     stat_test: str = "mann_whitney",
     correction: str = "fdr_bh",
+    p_adjust: Optional[str] = None,
+    cn_names: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Run sample-level group comparisons across all CNs with cross-CN multiple-testing adjustment."""
     if replicates_df is None or replicates_df.empty or not group_map:
         return pd.DataFrame()
+
+    eff_correction = p_adjust if p_adjust is not None else correction
 
     exact_gm, norm_unique_gm = _build_norm_group_lookup(group_map)
     if exact_gm is None:
@@ -490,7 +593,16 @@ def compute_cn_cohort_stats(
         return pd.DataFrame()
 
     stat_tables: List[pd.DataFrame] = []
-    ordered_cns = list(dict.fromkeys(work["Cellular_Neighborhood"].astype(str).tolist()))
+    present_cns = list(dict.fromkeys(work["Cellular_Neighborhood"].astype(str).tolist()))
+    if cn_names is not None:
+        requested = [str(name) for name in cn_names]
+        present_set = set(present_cns)
+        ordered_cns = [name for name in requested if name in present_set] + [
+            name for name in present_cns if name not in requested
+        ]
+    else:
+        ordered_cns = present_cns
+
     for cn_name in ordered_cns:
         sub = work[work["Cellular_Neighborhood"].astype(str) == cn_name].copy()
         if sub["_CohortGroup"].nunique() < 2:
@@ -502,7 +614,7 @@ def compute_cn_cohort_stats(
             sample_col=COL_SAMPLE,
             aggregate_by_sample=True,
             test=stat_test,
-            correction=correction,
+            correction=eff_correction,
         )
         res_df = res_list.to_dataframe()
         if not res_df.empty:
@@ -512,10 +624,10 @@ def compute_cn_cohort_stats(
     if not stat_tables:
         return pd.DataFrame()
     out_df = pd.concat(stat_tables, ignore_index=True)
-    if len(out_df) > 1 and correction.lower().strip() != "tukey":
+    if len(out_df) > 1 and eff_correction.lower().strip() != "tukey":
         adj_qs = adjust_p_values(
             out_df["p_value"].to_numpy(dtype=float),
-            method=correction,
+            method=eff_correction,
         )
         q_clean = np.where(np.isfinite(adj_qs), adj_qs, 1.0)
         out_df["q_value"] = q_clean
@@ -1112,6 +1224,7 @@ def run_spatial_lda(
         elbo_history=elbo_hist,
         metadata={
             "method": "Spatial-LDA",
+            "sample_col": resolved_sample,
             "n_cells": n_cells,
             "n_samples": len(sample_slices),
             "n_topics": k_topics,
@@ -1340,6 +1453,9 @@ def run_moving_window_cn(
     random_state: int = 42,
     max_edge_um: Optional[float] = None,
     coordination_method: str = "classical",
+    group_map: Optional[Dict[str, str]] = None,
+    stat_test: str = "mann_whitney",
+    p_adjust: str = "fdr_bh",
 ) -> MovingWindowCNResult:
     """Identify Cellular Neighborhoods via moving-window cell-type compositions.
 
@@ -1479,6 +1595,18 @@ def run_moving_window_cn(
             return_ccr=True,
         )
 
+    cohort_stats_df = (
+        compute_cn_cohort_stats(
+            replicates_df,
+            group_map,
+            cn_names=cn_names,
+            stat_test=stat_test,
+            p_adjust=p_adjust,
+        )
+        if group_map is not None
+        else pd.DataFrame()
+    )
+
     return MovingWindowCNResult(
         updated_df=updated_df,
         centers=centers,
@@ -1490,6 +1618,7 @@ def run_moving_window_cn(
         inter_cn_ccr=inter_cn_ccr,
         metadata={
             "method": "Moving Window",
+            "sample_col": resolved_sample,
             "n_cells": n_cells,
             "n_unassigned": int(n_cells - valid_idx.size),
             "n_samples": len(sample_slices),
@@ -1506,6 +1635,7 @@ def run_moving_window_cn(
             "coordination_method": _normalize_interaction_method(coordination_method),
             "baseline_proportions": baseline,
             "spatial_contexts_summary": spatial_contexts_summary,
+            "cohort_stats_df": cohort_stats_df,
         },
     )
 
@@ -1699,6 +1829,7 @@ def run_cozi_neighborhood_cn(
         compute_cn_cohort_stats(
             replicates_df,
             group_map,
+            cn_names=cn_names,
             stat_test=stat_test,
             correction=p_adjust,
         )
@@ -1735,6 +1866,7 @@ def run_cozi_neighborhood_cn(
         inter_cn_ccr=inter_cn_ccr,
         metadata={
             "method": "COZI Neighborhood",
+            "sample_col": resolved_sample,
             "n_cells": n_cells,
             "n_unassigned": int(n_cells - valid_idx.size),
             "n_samples": len(sample_slices),
@@ -1758,12 +1890,139 @@ def run_cozi_neighborhood_cn(
     )
 
 
+def _remap_cn_matrix_labels(
+    mat_df: Optional[pd.DataFrame],
+    old_names: Sequence[str],
+    new_names: Sequence[str],
+    name_to_new: Mapping[str, str],
+) -> Optional[pd.DataFrame]:
+    """Rename row and column labels of a symmetric CN matrix DataFrame cleanly."""
+    if mat_df is None or not isinstance(mat_df, pd.DataFrame) or mat_df.empty:
+        return mat_df
+    renamed = mat_df.copy()
+    if len(renamed.index) == len(new_names) and list(renamed.index.astype(str)) == list(old_names):
+        idx_labels = list(new_names)
+    else:
+        idx_labels = [name_to_new.get(str(x), str(x)) for x in renamed.index]
+    if len(renamed.columns) == len(new_names) and list(renamed.columns.astype(str)) == list(old_names):
+        col_labels = list(new_names)
+    else:
+        col_labels = [name_to_new.get(str(c), str(c)) for c in renamed.columns]
+    renamed.index = idx_labels
+    renamed.columns = col_labels
+    return renamed
+
+
+def rename_cellular_neighborhood_result(
+    result: Union[MovingWindowCNResult, SpatialLDAResult],
+    rename_map: Mapping[Union[int, str], str],
+) -> Union[MovingWindowCNResult, SpatialLDAResult]:
+    """Propagate custom CN/topic names across every table, matrix, and metadata field."""
+    if result is None or not rename_map:
+        return result
+
+    is_lda = isinstance(result, SpatialLDAResult)
+    default_prefix = "Topic" if is_lda else "CN"
+    if is_lda:
+        k_count = int(result.topic_word_matrix.shape[0])
+    else:
+        k_count = int(result.centers.shape[0])
+
+    raw_meta = result.metadata if isinstance(getattr(result, "metadata", None), dict) else {}
+    cur_names_raw = raw_meta.get("cn_names")
+    if isinstance(cur_names_raw, (list, tuple)) and len(cur_names_raw) == k_count:
+        old_names = [str(n) for n in cur_names_raw]
+    else:
+        old_names = [f"{default_prefix} {i}" for i in range(k_count)]
+
+    id_to_new: Dict[int, str] = {}
+    name_to_new: Dict[str, str] = {
+        str(k): str(v).strip()
+        for k, v in rename_map.items()
+        if not isinstance(k, (int, np.integer)) and str(v).strip()
+    }
+    for i in range(k_count):
+        old_n = old_names[i]
+        def_n = f"{default_prefix} {i}"
+        cand: Optional[str] = None
+        for key in (i, str(i), old_n, def_n):
+            if key in rename_map and str(rename_map[key]).strip():
+                cand = str(rename_map[key]).strip()
+                break
+        new_n = cand if cand is not None else old_n
+        id_to_new[i] = new_n
+        name_to_new[old_n] = new_n
+        name_to_new[def_n] = new_n
+
+    new_names = [id_to_new[i] for i in range(k_count)]
+    if isinstance(getattr(result, "metadata", None), dict):
+        result.metadata["cn_names"] = list(new_names)
+
+    def _remap_series_cn(
+        df_obj: pd.DataFrame,
+        *,
+        name_col: str = "Cellular_Neighborhood",
+        id_col: str = "Cellular_Neighborhood_ID",
+    ) -> None:
+        if id_col in df_obj.columns:
+            cids = pd.to_numeric(df_obj[id_col], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
+            mapped = [id_to_new[int(cid)] if int(cid) in id_to_new else "Unassigned" for cid in cids]
+            df_obj[name_col] = mapped
+        elif name_col in df_obj.columns:
+            cur_vals = df_obj[name_col].astype("string").fillna("")
+            df_obj[name_col] = [name_to_new.get(str(val), str(val)) for val in cur_vals.tolist()]
+
+    if getattr(result, "updated_df", None) is not None and not result.updated_df.empty:
+        _remap_series_cn(result.updated_df)
+        if "Spatial_Context" in result.updated_df.columns:
+            ctx_raw = result.updated_df["Spatial_Context"].astype("string").fillna("")
+            new_ctx: List[str] = []
+            for item in ctx_raw.tolist():
+                if "+" in item:
+                    parts = [name_to_new.get(p.strip(), p.strip()) for p in item.split("+")]
+                    new_ctx.append(" + ".join(parts))
+                else:
+                    new_ctx.append(name_to_new.get(item.strip(), item))
+            result.updated_df["Spatial_Context"] = new_ctx
+
+    if not is_lda and getattr(result, "replicates_df", None) is not None and not result.replicates_df.empty:
+        _remap_series_cn(result.replicates_df)
+    if isinstance(raw_meta.get("replicates_df"), pd.DataFrame) and not raw_meta["replicates_df"].empty:
+        rep_copy = raw_meta["replicates_df"].copy()
+        _remap_series_cn(rep_copy)
+        result.metadata["replicates_df"] = rep_copy
+
+    for stats_key in ("cohort_stats_df", "stats_df"):
+        s_df = raw_meta.get(stats_key)
+        if isinstance(s_df, pd.DataFrame) and not s_df.empty:
+            s_copy = s_df.copy()
+            _remap_series_cn(s_copy)
+            result.metadata[stats_key] = s_copy
+
+    if not is_lda:
+        result.inter_cn_coordination = _remap_cn_matrix_labels(
+            result.inter_cn_coordination, old_names, new_names, name_to_new
+        )
+        result.inter_cn_ccr = _remap_cn_matrix_labels(
+            result.inter_cn_ccr, old_names, new_names, name_to_new
+        )
+    for meta_key in ("inter_cn_coordination", "inter_cn_ccr"):
+        m_df = raw_meta.get(meta_key)
+        if isinstance(m_df, pd.DataFrame) and not m_df.empty:
+            result.metadata[meta_key] = _remap_cn_matrix_labels(
+                m_df, old_names, new_names, name_to_new
+            )
+
+    return result
+
+
 __all__ = [
     "MovingWindowCNResult",
     "SpatialLDAResult",
     "compute_cn_cohort_stats",
     "compute_cn_replicates_df",
     "compute_inter_cn_coordination",
+    "rename_cellular_neighborhood_result",
     "run_cozi_neighborhood_cn",
     "run_moving_window_cn",
     "run_spatial_lda",

@@ -46,9 +46,11 @@ from scipy.ndimage import binary_fill_holes
 from skimage import measure
 
 import iris_analyzer.density as _density_engine
+import iris_analyzer.graph as _graph_mod
 from iris_analyzer.density import (
     DensityResult,
     ROISpec,
+    aggregate_sample_densities_by_type,
     build_shapely_region,
     compute_cell_density,
     generate_concave_hull_polygon,
@@ -57,6 +59,7 @@ from iris_analyzer.density import (
     save_tissue_mask_bundle,
 )
 from iris_analyzer.graph import compute_clipped_voronoi_cells
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import (
     CANONICAL_CELLTYPE_PALETTE,
@@ -72,6 +75,7 @@ from iris_common.widgets.publication_studio import (
     PlotStyleConfig,
     TabbedPublicationStudioDialog,
     apply_plot_style,
+    draw_significance_brackets,
     populate_table_widget,
     resolve_category_colors,
 )
@@ -2373,17 +2377,128 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        sample_df = (
-            sub.groupby([COL_SAMPLE, "cell_type"], observed=True, as_index=False)["Density"].mean()
-        )
-        colors = resolve_category_colors(ctypes, cfg)
+        unit_key = str((self.result.metadata or {}).get("unit", "") or "").strip() or None
+        if "Area_um2" in sub.columns and "Count" in sub.columns:
+            sample_df = aggregate_sample_densities_by_type(sub, unit_key=unit_key)
+        else:
+            group_cols = [c for c in ("Group", COL_SAMPLE, "cell_type") if c in sub.columns]
+            sample_df = sub.groupby(group_cols, observed=True, as_index=False)["Density"].mean()
+
+        if sample_df.empty:
+            ax.text(0.5, 0.5, "No finite cell-type density data available.", ha="center", va="center")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return [ax]
+
         preset = THEME_PRESETS.get(cfg.theme, THEME_PRESETS["IRIS Dark"])
         edge_col = "#FFFFFF" if preset["is_dark"] else "#111111"
-
         x_base = np.arange(len(ctypes), dtype=float)
         rng = np.random.default_rng(17)
         cell_max_y = np.zeros(len(ctypes), dtype=float)
 
+        groups = (
+            [
+                g
+                for g in dict.fromkeys(sample_df["Group"].astype(str).tolist())
+                if g not in ("", "All", "Unassigned")
+            ]
+            if "Group" in sample_df.columns
+            else []
+        )
+        stats_df = getattr(self.result, "stats_df", None)
+        has_group_stats = (
+            len(groups) >= 2 and isinstance(stats_df, pd.DataFrame) and not stats_df.empty
+        )
+
+        if has_group_stats:
+            grp_colors = resolve_category_colors(groups, cfg)
+            n_grps = len(groups)
+            total_w = 0.76
+            bar_w = total_w / float(n_grps)
+            x_map: Dict[Tuple[str, str], float] = {}
+            y_map: Dict[Tuple[str, str], float] = {}
+            drawn_labels: set[str] = set()
+
+            for c_idx, ct in enumerate(ctypes):
+                for g_idx, grp in enumerate(groups):
+                    offset = (g_idx - (n_grps - 1) / 2.0) * bar_w
+                    x_pos = float(x_base[c_idx]) + offset
+                    vals = sample_df.loc[
+                        (sample_df["cell_type"] == ct)
+                        & (sample_df["Group"].astype(str) == grp),
+                        "Density",
+                    ].to_numpy(dtype=float)
+                    vals = vals[np.isfinite(vals)]
+                    mean_v = float(np.mean(vals)) if vals.size else 0.0
+                    sem_v = (
+                        float(np.std(vals, ddof=1) / np.sqrt(vals.size))
+                        if vals.size > 1
+                        else 0.0
+                    )
+                    col = grp_colors[grp]
+                    lbl = grp if grp not in drawn_labels else None
+                    if lbl is not None:
+                        drawn_labels.add(grp)
+
+                    ax.bar(
+                        [x_pos],
+                        [mean_v],
+                        width=bar_w * 0.90,
+                        yerr=[sem_v],
+                        capsize=2.5,
+                        color=col,
+                        edgecolor=edge_col,
+                        linewidth=0.7,
+                        alpha=0.85,
+                        label=lbl,
+                        error_kw={"ecolor": edge_col, "elinewidth": 1.0},
+                        zorder=2,
+                    )
+                    top_y = mean_v + sem_v
+                    if vals.size:
+                        jitter = (
+                            rng.uniform(-bar_w * 0.24, bar_w * 0.24, size=vals.size)
+                            if vals.size > 1
+                            else np.zeros(1)
+                        )
+                        ax.scatter(
+                            np.full(vals.size, x_pos) + jitter,
+                            vals,
+                            color=col,
+                            edgecolor=edge_col,
+                            linewidth=0.75,
+                            s=22,
+                            zorder=4,
+                        )
+                        top_y = max(top_y, float(np.max(vals)))
+                    x_map[(str(ct), grp)] = x_pos
+                    y_map[(str(ct), grp)] = top_y
+                    cell_max_y[c_idx] = max(cell_max_y[c_idx], top_y)
+
+            _apply_auto_xtick_thinning(ax, ctypes, cfg, max_ticks=25, target_ticks=20)
+            ax.set_ylabel(f"Cell Density ({self.result.unit_label})")
+            ax.set_title("Cell-Type Density Distribution by Group (Mean +- SEM)")
+            y_top = float(np.max(cell_max_y)) if cell_max_y.size else 1.0
+            ax.set_ylim(0.0, max(y_top * 1.18, 1e-6))
+
+            if getattr(cfg, "show_stats_brackets", True):
+                for ct in ctypes:
+                    sub_stats = stats_df[stats_df["cell_type"].astype(str) == str(ct)]
+                    if sub_stats.empty:
+                        continue
+                    ct_xs = {g: x_map[(str(ct), g)] for g in groups if (str(ct), g) in x_map}
+                    ct_ys = {g: y_map[(str(ct), g)] for g in groups if (str(ct), g) in y_map}
+                    valid_rows = sub_stats[
+                        sub_stats["group1"].astype(str).isin(ct_xs)
+                        & sub_stats["group2"].astype(str).isin(ct_xs)
+                    ]
+                    if not valid_rows.empty:
+                        draw_significance_brackets(ax, valid_rows, ct_xs, ct_ys, config=cfg)
+
+            ax.legend(loc="upper right", frameon=True)
+            return [ax]
+
+        colors = resolve_category_colors(ctypes, cfg)
         for c_idx, ct in enumerate(ctypes):
             vals = sample_df.loc[sample_df["cell_type"] == ct, "Density"].to_numpy(dtype=float)
             vals = vals[np.isfinite(vals)]
@@ -2552,6 +2667,9 @@ class CellDensityWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self.ctx: Any = None
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
         self.rois: List[ROISpec] = []
         self._roi_source_mode: Optional[str] = None
         self._intensity_key: Optional[Tuple[Any, ...]] = None
@@ -3282,6 +3400,14 @@ class CellDensityWidget(QWidget):
 
         self._update_roi_status_label()
 
+    def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        target = self.df if df is None else df
+        if target is not None and self._sample_col and self._sample_col in target.columns:
+            return self._sample_col
+        if target is not None and not target.empty:
+            return find_sample_column(target)
+        return self._sample_col
+
     def set_data(
         self,
         df: Optional[Any],
@@ -3290,10 +3416,20 @@ class CellDensityWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Bind single-cell table (DataFrame or AnnData), markers, calibration scale, and context."""
         if ctx is not None:
             self.ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
             state = self.ctx.state
             df = (
@@ -3647,11 +3783,12 @@ class CellDensityWidget(QWidget):
         """Generate concave-hull inclusion and hole ROIs per sample from cell coordinates."""
         if self.df is None or self.df.empty:
             return []
-        s_col = find_sample_column(self.df) or COL_SAMPLE
+        s_col = self._effective_sample_col(self.df) or COL_SAMPLE
         alpha = float(self.spin_alpha.value())
+        self._hull_alpha = alpha
         new_rois: List[ROISpec] = []
         if s_col in self.df.columns:
-            for sample_name, sub in self.df.groupby(s_col, sort=False):
+            for sample_name, sub in self.df.groupby(s_col, observed=True, sort=False):
                 incl_polys, excl_polys = _concave_hull_region_compat(sub, alpha_ratio=alpha)
                 if incl_polys:
                     new_rois.append(
@@ -3739,7 +3876,11 @@ class CellDensityWidget(QWidget):
 
         new_rois: List[ROISpec] = []
         alpha = float(self.spin_alpha.value())
-        s_col = find_sample_column(self.df) if self.df is not None and not self.df.empty else None
+        s_col = (
+            self._effective_sample_col(self.df)
+            if self.df is not None and not self.df.empty
+            else None
+        )
 
         for sname in active_samples:
             nkey = normalize_sample_key(sname)
@@ -3793,7 +3934,7 @@ class CellDensityWidget(QWidget):
             return None
 
         sub_df = work_df
-        s_col = find_sample_column(work_df)
+        s_col = self._effective_sample_col(work_df)
         if s_col and s_col in work_df.columns:
             norm_target = normalize_sample_key(sample_name)
             s_vals = work_df[s_col].astype(str).str.strip()
@@ -4169,6 +4310,11 @@ class CellDensityWidget(QWidget):
             return None
 
         unit_code = self._current_unit_code(calibrated=self.scale_calibrated)
+        eff_alpha = (
+            float(self.spin_alpha.value())
+            if hasattr(self, "spin_alpha")
+            else 0.30
+        )
 
         area_mode = self.combo_area_mode.currentText()
         if self._roi_source_mode == "explicit" and self.rois:
@@ -4207,7 +4353,12 @@ class CellDensityWidget(QWidget):
                 self._sync_rois_from_viewer()
             effective_rois = self._filter_rois_for_scope(self.rois)
         else:
-            if self._roi_source_mode == "Auto Concave Hull" and self.rois:
+            hull_alpha = getattr(self, "_hull_alpha", eff_alpha)
+            if (
+                self._roi_source_mode == "Auto Concave Hull"
+                and self.rois
+                and abs(eff_alpha - float(hull_alpha)) <= 1e-6
+            ):
                 effective_rois = self._filter_rois_for_scope(self.rois)
             else:
                 effective_rois = []
@@ -4229,14 +4380,28 @@ class CellDensityWidget(QWidget):
                     for r in effective_rois
                 ]
 
+        eff_sample_col = self._effective_sample_col(self.df)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                self.df,
+                sample_col=eff_sample_col,
+                cell_type_col=self.celltype_col,
+            )
+        )
+        eff_image_shapes = dict(self._image_shapes) if self._image_shapes is not None else None
         self.last_result = compute_cell_density(
             self.df,
             cell_type_col=self.celltype_col,
+            sample_col=eff_sample_col,
             scale_factor=eff_scale,
             rois=rois_arg,
-            image_shapes=None,
-            group_map=None,
+            image_shapes=eff_image_shapes,
+            group_map=eff_group_map,
             unit=unit_code,
+            alpha_ratio=eff_alpha,
+            area_mode="auto_concave_hull",
         )
         n_rois = int(self.last_result.metadata.get("n_rois", 0))
         n_cells = int(self.last_result.metadata.get("n_cells", 0))
@@ -4293,8 +4458,13 @@ class CellDensityWidget(QWidget):
             self.canvas.draw_idle()
             return
 
+        unit_key = str((self.last_result.metadata or {}).get("unit", "") or "").strip() or None
+        if "Area_um2" in sub_rep.columns and "Count" in sub_rep.columns:
+            sample_rep = aggregate_sample_densities_by_type(sub_rep, unit_key=unit_key)
+        else:
+            sample_rep = sub_rep
         means = (
-            sub_rep.groupby("cell_type", observed=True)["Density"]
+            sample_rep.groupby("cell_type", observed=True)["Density"]
             .mean()
             .sort_values(ascending=False)
             .head(8)
@@ -4345,6 +4515,13 @@ class CellDensityWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
+        if self._image_shapes:
+            for skey, hw in self._image_shapes.items():
+                if str(skey) not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[str(skey)] = (int(hw[0]), int(hw[1]))
+                nkey = normalize_sample_key(skey)
+                if nkey and nkey not in canvas_ctx.image_shapes_by_sample:
+                    canvas_ctx.image_shapes_by_sample[nkey] = (int(hw[0]), int(hw[1]))
         eff_geom = (
             normalize_render_geometry(
                 self.combo_render_geometry.currentText(),
@@ -4369,7 +4546,7 @@ class CellDensityWidget(QWidget):
         work_df: pd.DataFrame,
         canvas_ctx: SpatialCanvasContext,
     ) -> Tuple[pd.DataFrame, str]:
-        s_col = find_sample_column(work_df) or COL_SAMPLE
+        s_col = self._effective_sample_col(work_df) or COL_SAMPLE
         if s_col in work_df.columns and canvas_ctx.active_samples:
             exact = set(canvas_ctx.active_samples)
             norm = {
@@ -4423,11 +4600,211 @@ class CellDensityWidget(QWidget):
         work_df, s_col = self._filter_df_to_active_canvas_samples(work_df, canvas_ctx)
         if work_df.empty:
             return []
+
+        geom = normalize_render_geometry(
+            geometry,
+            ctx=self.ctx,
+            df=work_df,
+            scoped_samples=self._scoped_samples,
+        )
+        if geom == GEOMETRY_CENTROID:
+            geom = GEOMETRY_VORONOI
+
+        active_rois = (
+            self._filter_rois_for_scope(self.rois)
+            if getattr(self, "rois", None)
+            else []
+        )
         eff_scale = float(canvas_ctx.scale_val)
         radius_px = self._get_voronoi_radius_px()
         vor_radius_arg = (
             radius_px * eff_scale if canvas_ctx.calibrated else radius_px
         )
+
+        raster_fn = getattr(_graph_mod, "build_bounded_voronoi_raster", None)
+        raster_threshold = int(getattr(_graph_mod, "VORONOI_RASTER_THRESHOLD", 15_000))
+        use_raster_voronoi = (
+            geom == GEOMETRY_VORONOI
+            and callable(raster_fn)
+            and len(work_df) > raster_threshold
+            and hasattr(viewer, "add_labels")
+        )
+
+        unit_code = self._current_unit_code(calibrated=bool(canvas_ctx.calibrated))
+        unit_label_map = {
+            "mm2": "cells/mm\u00b2",
+            "1e4_um2": "cells/10^4 \u00b5m\u00b2",
+            "um2": "cells/\u00b5m\u00b2",
+            "1e6_px2": "cells/10^6 px\u00b2",
+            "1e4_px2": "cells/10^4 px\u00b2",
+            "px2": "cells/px\u00b2",
+        }
+        rel_per_1e6 = {
+            "mm2": 1.0,
+            "1e4_um2": 1e-2,
+            "um2": 1e-6,
+            "1e6_px2": 1.0,
+            "1e4_px2": 1e-2,
+            "px2": 1e-6,
+        }
+
+        if use_raster_voronoi:
+            from iris_analyzer.density import rasterize_roi_polygons_to_mask
+
+            resolved_s_col = s_col if s_col in work_df.columns else COL_SAMPLE
+            sample_slices_map: Dict[str, np.ndarray] = {}
+            if resolved_s_col in work_df.columns:
+                s_vals = work_df[resolved_s_col].where(work_df[resolved_s_col].notna(), "Sample_0").astype(str)
+                for sn in dict.fromkeys(s_vals.tolist()):
+                    sample_slices_map[sn] = np.flatnonzero(s_vals.to_numpy() == sn)
+            else:
+                sample_slices_map["Sample_0"] = np.arange(len(work_df), dtype=np.int64)
+
+            is_cal = bool(canvas_ctx.calibrated and eff_scale > 0.0)
+            px_area_factor = ((eff_scale ** 2) / 1_000_000.0) if is_cal else (1.0 / 1_000_000.0)
+            unit_mult = float(rel_per_1e6.get(unit_code, 1.0))
+            overlay_unit_label = unit_label_map.get(
+                unit_code, "cells/mm\u00b2" if is_cal else "cells/px\u00b2"
+            )
+
+            raster_entries: List[Tuple[str, np.ndarray, Tuple[float, float], Tuple[float, float], np.ndarray, np.ndarray]] = []
+            all_log_vals: List[np.ndarray] = []
+            for s_name, idx_arr in sample_slices_map.items():
+                sub_df = work_df.iloc[idx_arr]
+                if sub_df.empty:
+                    continue
+                xs = pd.to_numeric(sub_df[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+                ys = pd.to_numeric(sub_df[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+                fin = np.isfinite(xs) & np.isfinite(ys)
+                if not np.any(fin):
+                    continue
+                coords_yx = np.column_stack([ys[fin], xs[fin]])
+                seed_ids = np.arange(1, len(coords_yx) + 1, dtype=np.int32)
+                shape_hw = canvas_ctx.image_shape_for(s_name)
+                if shape_hw is None:
+                    h_est = max(64, int(np.ceil(float(np.max(coords_yx[:, 0])) + radius_px + 4.0)))
+                    w_est = max(64, int(np.ceil(float(np.max(coords_yx[:, 1])) + radius_px + 4.0)))
+                    shape_hw = (h_est, w_est)
+
+                incl_polys: List[np.ndarray] = []
+                excl_polys: List[np.ndarray] = []
+                clip_ctx = canvas_ctx.clip_polygons_for(s_name)
+                if clip_ctx:
+                    incl_polys.extend([np.asarray(p, dtype=np.float64) for p in clip_ctx])
+                norm_s = normalize_sample_key(s_name)
+                for roi in active_rois:
+                    r_samp = getattr(roi, "sample", None)
+                    if r_samp is None or not str(r_samp).strip():
+                        if len(sample_slices_map) != 1:
+                            continue
+                    elif str(r_samp) != s_name and normalize_sample_key(r_samp) != norm_s:
+                        continue
+                    incl_polys.extend(getattr(roi, "inclusion_polygons", []) or ())
+                    excl_polys.extend(getattr(roi, "exclusion_polygons", []) or ())
+
+                roi_mask = None
+                excl_mask = None
+                if (incl_polys or excl_polys) and int(shape_hw[0]) * int(shape_hw[1]) <= 64_000_000:
+                    if incl_polys:
+                        roi_mask = rasterize_roi_polygons_to_mask(shape_hw, incl_polys, excl_polys) > 0
+                    elif excl_polys:
+                        excl_mask = rasterize_roi_polygons_to_mask(shape_hw, excl_polys, None) > 0
+
+                labels_grid, r_scale_yx, r_trans_yx = raster_fn(
+                    coords_yx,
+                    seed_ids,
+                    shape_hw,
+                    float(radius_px),
+                    roi_mask=roi_mask,
+                    exclusion_mask=excl_mask,
+                )
+                counts = np.bincount(labels_grid.ravel(), minlength=len(seed_ids) + 1)[1:]
+                cell_px_area = (
+                    counts.astype(np.float64) * float(r_scale_yx[0]) * float(r_scale_yx[1])
+                )
+                dens_vals = np.where(
+                    cell_px_area > 0.0,
+                    unit_mult / np.maximum(cell_px_area * px_area_factor, 1e-18),
+                    np.nan,
+                )
+                valid_d = np.isfinite(dens_vals) & (dens_vals > 0.0)
+                if np.any(valid_d):
+                    all_log_vals.append(np.log10(dens_vals[valid_d]))
+                    raster_entries.append((s_name, labels_grid, r_scale_yx, r_trans_yx, seed_ids, dens_vals))
+
+            if not all_log_vals:
+                return []
+            concat_logs = np.concatenate(all_log_vals)
+            vmin = float(np.min(concat_logs))
+            vmax = float(np.max(concat_logs))
+
+            try:
+                from napari.utils.colormaps import DirectLabelColormap as _DirectLabelColormap
+            except ImportError:
+                _DirectLabelColormap = None
+
+            created: List[Any] = []
+            multi = len(raster_entries) > 1
+            for s_name, labels_grid, r_scale_yx, r_trans_yx, seed_ids, dens_vals in raster_entries:
+                valid_d = np.isfinite(dens_vals) & (dens_vals > 0.0)
+                valid_seeds = seed_ids[valid_d]
+                log_v = np.log10(dens_vals[valid_d])
+                rgba = map_values_to_rgba(
+                    log_v,
+                    cmap_name="viridis",
+                    vmin=vmin,
+                    vmax=vmax,
+                    alpha=0.78,
+                )
+                color_dict: Dict[Any, Any] = {
+                    0: (0.0, 0.0, 0.0, 0.0),
+                    None: (0.0, 0.0, 0.0, 0.0),
+                }
+                for sid, col_rgba in zip(valid_seeds.tolist(), rgba):
+                    color_dict[int(sid)] = tuple(float(x) for x in col_rgba)
+
+                trans = canvas_ctx.translation_for(s_name)
+                total_scale = (eff_scale * float(r_scale_yx[0]), eff_scale * float(r_scale_yx[1]))
+                total_trans = (
+                    trans[0] + eff_scale * float(r_trans_yx[0]),
+                    trans[1] + eff_scale * float(r_trans_yx[1]),
+                )
+                layer_name = f"Density Voronoi - {s_name}" if multi else "Density Voronoi"
+                lbl_kwargs: Dict[str, Any] = {
+                    "name": layer_name,
+                    "opacity": 0.78,
+                    "scale": total_scale,
+                    "translate": total_trans,
+                }
+                if _DirectLabelColormap is not None:
+                    lbl_kwargs["colormap"] = _DirectLabelColormap(color_dict=color_dict)
+                else:
+                    lbl_kwargs["color"] = color_dict
+                lyr = viewer.add_labels(labels_grid, **lbl_kwargs)
+                register_spatial_overlay_layer(
+                    self.ctx,
+                    lyr,
+                    sample_name=s_name,
+                    tab_key="density",
+                    base_name="Density Voronoi",
+                    legend_color="#35B779",
+                    layer_type="labels",
+                    extra_metadata={
+                        "target_cell_type": focus,
+                        "unit_label": overlay_unit_label,
+                        "geometry": GEOMETRY_VORONOI,
+                        "rasterized": True,
+                    },
+                )
+                created.append(lyr)
+            iris_log(
+                "IRIS-Analyzer",
+                "Cell Density",
+                f"Rendered rasterized Local Cell Density ({focus}, {len(work_df):,} cells) across {len(created)} sample(s).",
+                flush=True,
+            )
+            return created
+
         vor = compute_clipped_voronoi_cells(
             work_df,
             sample_col=s_col if s_col in work_df.columns else COL_SAMPLE,
@@ -4438,6 +4815,7 @@ class CellDensityWidget(QWidget):
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            rois=active_rois or None,
         )
 
         unit_mult, overlay_unit_label = self._resolve_overlay_density_scale(
@@ -4451,15 +4829,7 @@ class CellDensityWidget(QWidget):
         vmin = float(np.min(log_global))
         vmax = float(np.max(log_global))
 
-        geom = normalize_render_geometry(
-            geometry,
-            ctx=self.ctx,
-            df=work_df,
-            scoped_samples=self._scoped_samples,
-        )
-        if geom == GEOMETRY_CENTROID:
-            geom = GEOMETRY_VORONOI
-        created: List[Any] = []
+        created = []
         n_samples = len(vor.sample_slices)
         multi = n_samples > 1
 

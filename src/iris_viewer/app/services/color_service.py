@@ -12,7 +12,14 @@ from napari.utils.colormaps import Colormap
 from qtpy.QtWidgets import QMessageBox
 
 from iris_common.logging import iris_log, log_warn
-from iris_viewer.core.layers import get_layer_base_name, get_layer_type
+from iris_viewer.core.layers import (
+    get_layer_base_name,
+    get_layer_type,
+    get_viewer_layer_index,
+    hex_to_rgba_tuple,
+    is_phenotype_labels_layer,
+    update_phenotype_labels_colormap,
+)
 from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE, DEFAULT_MARKER_COLORS
 
 _NULL_TYPE_STRINGS = {"", "nan", "none", "<na>"}
@@ -235,6 +242,17 @@ class ColorService:
 
         updated_layers = 0
         for layer in list(getattr(viewer, "layers", [])):
+            if is_phenotype_labels_layer(layer):
+                p_meta = getattr(layer, "metadata", None)
+                if isinstance(p_meta, dict):
+                    t_rgba = p_meta.setdefault("type_to_rgba", {})
+                    for ct_name in list(t_rgba.keys()):
+                        hex_c = self.get_celltype_color(str(ct_name), fallback="")
+                        if hex_c:
+                            t_rgba[ct_name] = hex_to_rgba_tuple(hex_c)
+                    update_phenotype_labels_colormap(layer, sync_visibility=True)
+                    updated_layers += 1
+                continue
             meta = getattr(layer, "metadata", None)
             if not isinstance(meta, dict) or "cell_phenotypes" not in meta:
                 continue
@@ -488,6 +506,19 @@ class ColorService:
                             updated += 1
 
             for layer in ctx.viewer.layers:
+                if is_phenotype_labels_layer(layer):
+                    meta = getattr(layer, "metadata", None)
+                    if isinstance(meta, dict):
+                        t_rgba = meta.setdefault("type_to_rgba", {})
+                        changed = False
+                        for ct_key in list(t_rgba.keys()):
+                            c = self.celltype_colors.get(ct_key.lower()) or self.celltype_colors.get(ct_key)
+                            if c:
+                                t_rgba[ct_key] = hex_to_rgba_tuple(c)
+                                changed = True
+                        if changed:
+                            update_phenotype_labels_colormap(layer, sync_visibility=True)
+                    continue
                 layer_base = get_layer_base_name(layer)
                 if layer_base.lower() in self.celltype_colors:
                     c = self.celltype_colors[layer_base.lower()]
@@ -607,10 +638,52 @@ class ColorService:
 
     def _apply_colormap_to_layers(self, cell_type: str, hex_color: str) -> None:
         """Push a new color/colormap to every canvas layer matching *cell_type*."""
-        for layer in self.ctx.viewer.layers:
+        target_low = cell_type.lower()
+        layer_idx = get_viewer_layer_index(self.ctx.viewer)
+        if layer_idx is not None:
+            candidates = list(layer_idx.get_by_base_name(cell_type))
+            candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+            if not candidates:
+                candidates = list(self.ctx.viewer.layers)
+        else:
+            candidates = list(self.ctx.viewer.layers)
+
+        seen_ids: set[int] = set()
+        matched_any = False
+
+        def _apply_one(layer: Any) -> bool:
+            if is_phenotype_labels_layer(layer):
+                meta = getattr(layer, "metadata", None)
+                if isinstance(meta, dict):
+                    t_rgba = meta.setdefault("type_to_rgba", {})
+                    matched_key = next(
+                        (k for k in t_rgba.keys() if str(k).lower() == target_low),
+                        None,
+                    )
+                    if matched_key is not None:
+                        t_rgba[matched_key] = hex_to_rgba_tuple(hex_color)
+                        update_phenotype_labels_colormap(layer, sync_visibility=True)
+                        return True
+                return False
             layer_base = get_layer_base_name(layer)
-            if layer_base.lower() == cell_type.lower():
+            if layer_base.lower() == target_low:
                 if hasattr(layer, "colormap"):
                     self._apply_colormap_to_layer(layer, hex_color)
                 elif self._is_points_layer(layer) and get_layer_type(layer) != "centroids":
                     self._apply_points_color_to_layer(layer, hex_color)
+                return True
+            return False
+
+        for layer in candidates:
+            if id(layer) in seen_ids:
+                continue
+            seen_ids.add(id(layer))
+            if _apply_one(layer):
+                matched_any = True
+
+        if not matched_any and layer_idx is not None:
+            for layer in self.ctx.viewer.layers:
+                if id(layer) in seen_ids:
+                    continue
+                seen_ids.add(id(layer))
+                _apply_one(layer)

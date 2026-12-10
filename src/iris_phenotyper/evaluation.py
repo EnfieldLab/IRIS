@@ -136,16 +136,24 @@ def _align_inputs(
     if len(yt_raw) == 0:
         raise ValueError("Cannot evaluate empty predictions.")
 
-    valid_mask = ~pd.isna(yt_raw)
+    yt_s = pd.Series(yt_raw, dtype=object)
+    yt_str_clean = yt_s.where(yt_s.notna(), "").astype(str).str.strip()
+    null_tokens = {"", "nan", "none", "<na>", "nat"}
+    valid_mask = (
+        yt_s.notna().to_numpy()
+        & (~yt_str_clean.str.lower().isin(null_tokens).to_numpy())
+    )
     if not np.any(valid_mask):
-        raise ValueError("y_true contains only missing/NaN values.")
+        raise ValueError("y_true contains only missing/unannotated values.")
 
-    yt_clean = yt_raw[valid_mask]
-    yp_clean = yp_raw[valid_mask]
-    yp_clean = np.where(pd.isna(yp_clean), "Unassigned", yp_clean)
-
-    yt_str = np.asarray([str(v) for v in yt_clean], dtype=object)
-    yp_str = np.asarray([str(v) for v in yp_clean], dtype=object)
+    yt_str = yt_str_clean.to_numpy(dtype=object)[valid_mask]
+    yp_s = pd.Series(yp_raw[valid_mask], dtype=object)
+    yp_str_clean = yp_s.where(yp_s.notna(), "").astype(str).str.strip()
+    yp_missing = (
+        yp_s.isna().to_numpy()
+        | yp_str_clean.str.lower().isin(null_tokens).to_numpy()
+    )
+    yp_str = np.where(yp_missing, "Unassigned", yp_str_clean.to_numpy(dtype=object))
 
     prob_aligned: Optional[Union[pd.DataFrame, np.ndarray]] = None
     if y_prob is not None:

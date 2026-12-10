@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import gc
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -56,7 +57,11 @@ from iris_viewer.core import (
 )
 from iris_viewer.core.layers import (
     bind_napari_layer_property_sync,
+    get_viewer_layer_index,
+    hex_to_rgba_tuple,
+    is_phenotype_labels_layer,
     layer_prop_differs,
+    update_phenotype_labels_colormap,
 )
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
@@ -132,6 +137,13 @@ except ImportError:  # pragma: no cover - fallback for older napari
     DirectLabelColormap = None
 
 
+def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return ``(nuclear, cytoplasm)`` masks from a pipeline dict or raw mask array."""
+    if isinstance(entry, dict):
+        return entry.get("nuclear"), entry.get("cytoplasm")
+    return entry, None
+
+
 class ViewerController:
     """Thin MVC coordinator wiring viewer docks, context, and domain services.
 
@@ -156,6 +168,7 @@ class ViewerController:
         self._bound_artifact_shapes_layers: set[int] = set()
         self._last_propagated_scale_cal: Optional[Tuple[float, bool]] = None
         self._syncing_napari_style: bool = False
+        self._welcome_hidden: bool = False
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
@@ -351,8 +364,10 @@ class ViewerController:
         orig_finalize_canvas = getattr(self.multi_sample_svc, "_finalize_canvas", None)
         if callable(orig_finalize_canvas):
 
-            def _wrapped_finalize_canvas(sample_names: List[str]) -> None:
-                orig_finalize_canvas(sample_names)
+            def _wrapped_finalize_canvas(
+                sample_names: List[str], *args: Any, **kwargs: Any
+            ) -> None:
+                orig_finalize_canvas(sample_names, *args, **kwargs)
                 self._sync_artifact_qc_canvas_multi()
 
             self.multi_sample_svc._finalize_canvas = _wrapped_finalize_canvas
@@ -453,6 +468,17 @@ class ViewerController:
     def _sync_iris_welcome_overlay(self, *_args: Any) -> None:
         """Keep Napari's welcome screen hidden and show IRIS welcome when canvas is empty."""
         viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return
+        try:
+            n_layers = len(viewer.layers)
+        except Exception:
+            return
+        if n_layers == 0:
+            self._welcome_hidden = False
+        elif getattr(self, "_welcome_hidden", False):
+            return
+
         try:
             qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
         except RuntimeError:
@@ -486,11 +512,7 @@ class ViewerController:
                     pass
 
         iris_welcome = getattr(self, "iris_welcome", None)
-        if iris_welcome is None or viewer is None:
-            return
-        try:
-            n_layers = len(viewer.layers)
-        except Exception:
+        if iris_welcome is None:
             return
 
         try:
@@ -504,8 +526,10 @@ class ViewerController:
                         movie.start()
                 iris_welcome.show()
                 iris_welcome.raise_()
+                self._welcome_hidden = False
             else:
                 iris_welcome.hide()
+                self._welcome_hidden = True
         except Exception:
             pass
 
@@ -594,6 +618,23 @@ class ViewerController:
         if hasattr(self, "multi_sample_svc") and self.multi_sample_svc is not None:
             self.multi_sample_svc.CELLTYPE_COLORS[ct] = hex_color
             self.multi_sample_svc.CELLTYPE_COLORS[ct_low] = hex_color
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None:
+            layer_idx = get_viewer_layer_index(viewer)
+            p_cands = (
+                layer_idx.get_by_base_name("Phenotypes")
+                if layer_idx is not None
+                else list(getattr(viewer, "layers", []))
+            )
+            rgba = hex_to_rgba_tuple(hex_color)
+            for p_lyr in p_cands:
+                if not is_phenotype_labels_layer(p_lyr):
+                    continue
+                p_meta = getattr(p_lyr, "metadata", None)
+                if isinstance(p_meta, dict) and ct in (p_meta.get("type_to_rgba") or {}):
+                    if p_meta["type_to_rgba"].get(ct) != rgba:
+                        p_meta["type_to_rgba"][ct] = rgba
+                        update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
         self._refresh_canvas_legend()
 
     @staticmethod
@@ -1664,6 +1705,67 @@ class ViewerController:
         )
         default_scale = self._get_scale_val()
 
+        mosaic_slots = getattr(state, "mosaic_core_slots", None) or {}
+        if mosaic_slots:
+            nuc_mosaic = next(
+                (
+                    l
+                    for l in getattr(viewer, "layers", [])
+                    if (getattr(l, "metadata", None) or {}).get("mosaic")
+                    and get_layer_type(l) == "segmentation"
+                ),
+                None,
+            )
+            if nuc_mosaic is not None:
+                import dask.array as da
+
+                raw_data = getattr(nuc_mosaic, "data", None)
+                lvl0 = raw_data[0] if isinstance(raw_data, (list, tuple)) else raw_data
+                if lvl0 is not None:
+                    d_mask = (
+                        lvl0
+                        if hasattr(lvl0, "compute") and hasattr(lvl0, "chunks")
+                        else da.from_array(np.asarray(lvl0), chunks=(1024, 1024))
+                    )
+
+                    def _contour_block(block: np.ndarray) -> np.ndarray:
+                        arr = np.asarray(block)
+                        if not np.any(arr > 0):
+                            return np.zeros(arr.shape, dtype=np.uint8)
+                        b_mask = find_boundaries(arr, connectivity=1, mode="outer")
+                        if width > 1:
+                            from skimage.morphology import binary_dilation
+
+                            b_mask = binary_dilation(
+                                b_mask, footprint=np.ones((width, width), dtype=bool)
+                            )
+                        return b_mask.astype(np.uint8)
+
+                    c_da = d_mask.map_overlap(
+                        _contour_block,
+                        depth=width,
+                        boundary=0,
+                        dtype=np.uint8,
+                        meta=np.empty((0, 0), dtype=np.uint8),
+                    )
+                    m_scale = tuple(getattr(nuc_mosaic, "scale", (default_scale, default_scale)))
+                    viewer.add_image(
+                        c_da,
+                        name="Cell Outer Contour",
+                        blending="translucent",
+                        colormap=cmap,
+                        contrast_limits=[0, 1],
+                        opacity=1.0,
+                        visible=True,
+                        scale=m_scale,
+                        metadata={
+                            "base_name": "Cell Outer Contour",
+                            "layer_type": "outer_mask_contour",
+                            "mosaic": True,
+                        },
+                    )
+            return
+
         for sample_name in active_samples:
             mask_2d = self._resolve_outer_contour_mask_2d(
                 sample_name, len(active_samples)
@@ -2087,11 +2189,22 @@ class ViewerController:
     def _select_layer(self, layer_name: str) -> None:
         """Set active layer selection in napari's layer list by name or legend row."""
         matched: List[Any] = []
-        for layer in self.viewer.layers:
-            base = get_layer_base_name(layer)
-            if base == layer_name or getattr(layer, "name", "") == layer_name:
-                matched.append(layer)
-                break
+        layer_idx = get_viewer_layer_index(self.viewer)
+        if layer_idx is not None:
+            matched.extend(layer_idx.get_by_base_name(layer_name))
+            if not matched:
+                for p_lyr in layer_idx.get_by_base_name("Phenotypes"):
+                    if is_phenotype_labels_layer(p_lyr):
+                        p_meta = getattr(p_lyr, "metadata", None) or {}
+                        if layer_name in (p_meta.get("type_to_rgba") or {}):
+                            matched.append(p_lyr)
+                            break
+        if not matched:
+            for layer in self.viewer.layers:
+                base = get_layer_base_name(layer)
+                if base == layer_name or getattr(layer, "name", "") == layer_name:
+                    matched.append(layer)
+                    break
 
         if not matched:
             matched, _ = self._resolve_legend_row_targets(layer_name)
@@ -3104,18 +3217,20 @@ class ViewerController:
             and FINAL_CURATED_MASK_NAME
             not in getattr(self.state, "saved_mask_index", {}).get(cur_sample, {})
         ):
-            c_entry = self.state.segmentation_results[FINAL_CURATED_MASK_NAME]
+            c_nuc, c_cyto = _unpack_mask_entry(
+                self.state.segmentation_results[FINAL_CURATED_MASK_NAME]
+            )
             self._persist_pipeline_mask_to_disk(
                 cur_sample,
                 FINAL_CURATED_MASK_NAME,
-                c_entry.get("nuclear"),
-                c_entry.get("cytoplasm"),
+                c_nuc,
+                c_cyto,
             )
 
         methods = [
             m
             for m, r in self.state.segmentation_results.items()
-            if r.get("nuclear") is not None or r.get("cytoplasm") is not None
+            if any(arr is not None for arr in _unpack_mask_entry(r))
         ]
         saved_methods: List[str] = []
         saved_seen = set(methods)
@@ -3143,14 +3258,12 @@ class ViewerController:
                 self._refresh_outer_contour_layers()
             return
 
-        cell_counts = {
-            m: _count_labels(
-                self.state.segmentation_results[m].get("nuclear")
-                if _has_positive_labels(self.state.segmentation_results[m].get("nuclear"))
-                else self.state.segmentation_results[m].get("cytoplasm")
+        cell_counts = {}
+        for m in methods:
+            m_nuc, m_cyto = _unpack_mask_entry(self.state.segmentation_results[m])
+            cell_counts[m] = _count_labels(
+                m_nuc if _has_positive_labels(m_nuc) else m_cyto
             )
-            for m in methods
-        }
 
         active = self.state.active_segmentation_method
         if not active or active not in methods:
@@ -4215,7 +4328,7 @@ class ViewerController:
         methods = [
             m
             for m, r in self.state.segmentation_results.items()
-            if r.get("nuclear") is not None or r.get("cytoplasm") is not None
+            if any(arr is not None for arr in _unpack_mask_entry(r))
         ]
         if hasattr(self, "feature_panel") and self.feature_panel is not None:
             self.feature_panel.update_mask_sources(methods, active=method)
@@ -4268,15 +4381,16 @@ class ViewerController:
                 continue
             if selected_methods is not None and m not in selected_methods:
                 continue
+            r_nuc, r_cyto = _unpack_mask_entry(res)
             if compare_mode == "Nuclear Masks":
-                if res.get("nuclear") is not None:
-                    seg_results[m] = {"nuclear": res["nuclear"], "cytoplasm": None}
+                if r_nuc is not None:
+                    seg_results[m] = {"nuclear": r_nuc, "cytoplasm": None}
             elif compare_mode == "Cytoplasm Masks":
-                if res.get("cytoplasm") is not None:
-                    seg_results[m] = {"nuclear": None, "cytoplasm": res["cytoplasm"]}
+                if r_cyto is not None:
+                    seg_results[m] = {"nuclear": None, "cytoplasm": r_cyto}
             else:
-                if res.get("nuclear") is not None or res.get("cytoplasm") is not None:
-                    seg_results[m] = res
+                if r_nuc is not None or r_cyto is not None:
+                    seg_results[m] = {"nuclear": r_nuc, "cytoplasm": r_cyto}
 
         if not seg_results:
             QMessageBox.warning(
@@ -4392,9 +4506,9 @@ class ViewerController:
                 img_dir_single = Path(self.state.file_map[sample_tag]).parent
             mask_root_single = getattr(self.state, "saved_masks_dir", None)
             if active_method and active_method in self.state.segmentation_results:
-                entry = self.state.segmentation_results[active_method]
-                nuc_mask = entry.get("nuclear")
-                cyto_mask = entry.get("cytoplasm")
+                nuc_mask, cyto_mask = _unpack_mask_entry(
+                    self.state.segmentation_results[active_method]
+                )
             elif active_method and sample_tag in getattr(self.state, "saved_mask_index", {}):
                 sn_saved = self.state.saved_mask_index.get(sample_tag, {})
                 if active_method in sn_saved:
@@ -4511,17 +4625,14 @@ class ViewerController:
             cyto_src: Any = None
             # (a) batch_results (in-memory or lightweight saved_path)
             b_entry = self.state.batch_results.get(sn)
-            if (
-                isinstance(b_entry, dict)
-                and active_method
-                and isinstance(b_entry.get(active_method), dict)
-            ):
-                nuc_src = b_entry[active_method].get("nuclear")
-                cyto_src = b_entry[active_method].get("cytoplasm")
+            if isinstance(b_entry, dict) and active_method and active_method in b_entry:
+                b_pipe = b_entry[active_method]
+                nuc_src, cyto_src = _unpack_mask_entry(b_pipe)
                 if (
                     nuc_src is None
                     and cyto_src is None
-                    and b_entry[active_method].get("saved_path")
+                    and isinstance(b_pipe, dict)
+                    and b_pipe.get("saved_path")
                 ):
                     img_dir = (
                         getattr(self.state, "image_dir", None)
@@ -4533,7 +4644,7 @@ class ViewerController:
                     )
                     nuc_src = (
                         "__saved_pipeline__",
-                        Path(b_entry[active_method]["saved_path"]),
+                        Path(b_pipe["saved_path"]),
                         active_method,
                         img_dir,
                         getattr(self.state, "saved_masks_dir", None),
@@ -4546,9 +4657,9 @@ class ViewerController:
                 and active_method
                 and active_method in self.state.segmentation_results
             ):
-                s_entry = self.state.segmentation_results[active_method]
-                nuc_src = s_entry.get("nuclear")
-                cyto_src = s_entry.get("cytoplasm")
+                nuc_src, cyto_src = _unpack_mask_entry(
+                    self.state.segmentation_results[active_method]
+                )
             # (c) masks_map
             if nuc_src is None and cyto_src is None and sn in self.state.masks_map:
                 m_entry = self.state.masks_map[sn]
@@ -4648,8 +4759,8 @@ class ViewerController:
 
         @thread_worker
         def _extract_multi():
-            dfs: List[pd.DataFrame] = []
-            for sn, img_src, nuc_src, cyto_src in jobs:
+            def _extract_one(job):
+                sn, img_src, nuc_src, cyto_src = job
                 raw_arr = None
                 nuc_arr = None
                 cyto_arr = None
@@ -4685,7 +4796,7 @@ class ViewerController:
                     elif isinstance(nuc_src, Path):
                         loaded = load_existing_mask(nuc_src)
                         if loaded is None:
-                            continue
+                            return None
                         if loaded.ndim == 3:
                             nuc_arr = loaded[0]
                             cyto_arr = loaded[1] if loaded.shape[0] > 1 else None
@@ -4701,7 +4812,7 @@ class ViewerController:
                     primary = nuc_arr if has_nuc else cyto_arr
                     cyto_arg = cyto_arr if (has_nuc and has_cyto) else None
                     if not _has_positive_labels(primary):
-                        continue
+                        return None
 
                     sn_ann_mask = ann_masks_snap.get(sn)
                     sn_id_to_name = dict(region_id_to_name)
@@ -4747,18 +4858,26 @@ class ViewerController:
                     )
                     if sub_df is not None and not sub_df.empty:
                         sub_df["Image"] = sn
-                        dfs.append(sub_df)
                         iris_log(
                             "IRIS-Viewer",
                             "Features",
                             f"Extracted {len(sub_df):,} cells from '{sn}'.",
                         )
+                        return sub_df
+                    return None
                 finally:
                     raw_arr = None
                     nuc_arr = None
                     cyto_arr = None
-                    gc.collect()
 
+            max_workers = min(4, max(1, len(jobs)))
+            if max_workers <= 1:
+                raw_dfs = [_extract_one(jobs[0])] if jobs else []
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    raw_dfs = list(pool.map(_extract_one, jobs))
+
+            dfs = [d for d in raw_dfs if d is not None and not d.empty]
             if not dfs:
                 return pd.DataFrame()
             return pd.concat(dfs, ignore_index=True)
@@ -7562,7 +7681,6 @@ class ViewerController:
                 finally:
                     if loaded_from_disk:
                         img = None
-                        gc.collect()
 
         def _on_yield(item: tuple) -> None:
             sn, res, is_disp = item

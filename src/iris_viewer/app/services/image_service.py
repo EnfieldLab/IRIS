@@ -23,10 +23,12 @@ from iris_viewer.io.loaders import (
     SampleImageSource,
     _align_channel_names,
     _collect_source_input_paths,
+    _probe_tiff_shape_and_channels,
+    build_multiscale_labels_pyramid,
     deduplicate_marker_names,
     discover_sample_sources,
     load_existing_mask,
-    load_multichannel_tiff,
+    load_multichannel_tiff_pyramid,
     probe_channel_count,
     probe_ome_channel_names,
     probe_panel_metadata,
@@ -59,13 +61,62 @@ def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
         return [0.0, 1.0]
-    lo = float(np.nanpercentile(finite, 1))
-    hi = float(np.nanpercentile(finite, 99.9))
+    lo_val, hi_val = np.percentile(finite, [1.0, 99.9])
+    lo = float(lo_val)
+    hi = float(hi_val)
     if not np.isfinite(lo):
         lo = 0.0
     if not np.isfinite(hi) or lo >= hi:
         hi = lo + 1.0
     return [lo, hi]
+
+
+def _compute_contrast_limits(chan_or_pyramid: Any) -> List[float]:
+    """Compute contrast limits from the coarsest pyramid level (<= 256x256 samples)."""
+    target = (
+        chan_or_pyramid[-1]
+        if isinstance(chan_or_pyramid, (list, tuple)) and len(chan_or_pyramid) > 0
+        else chan_or_pyramid
+    )
+    if target is None or getattr(target, "ndim", 0) < 2:
+        return [0.0, 1.0]
+    h, w = int(target.shape[-2]), int(target.shape[-1])
+    if h <= 0 or w <= 0:
+        return [0.0, 1.0]
+
+    chunks = getattr(target, "chunks", None)
+    if (
+        chunks is not None
+        and hasattr(target, "blocks")
+        and len(chunks) >= 2
+        and len(chunks[-2]) * len(chunks[-1]) > 16
+    ):
+        by = max(1, len(chunks[-2]) // 4)
+        bx = max(1, len(chunks[-1]) // 4)
+        target = target.blocks[::by, ::bx]
+        h, w = int(target.shape[-2]), int(target.shape[-1])
+
+    step_h = max(1, h // 256)
+    step_w = max(1, w // 256)
+    small_chan = target[::step_h, ::step_w]
+    if hasattr(small_chan, "compute"):
+        small_chan = small_chan.compute()
+    return compute_channel_contrast_limits(small_chan)
+
+
+def _labels_layer_args(
+    data: Any,
+    kwargs: Dict[str, Any],
+) -> Tuple[Any, Dict[str, Any]]:
+    """Wrap large 2-D label masks (`max(H, W) > 2048`) into a multiscale pyramid."""
+    out_kwargs = dict(kwargs)
+    shape = getattr(data, "shape", None)
+    if shape is not None and len(shape) >= 2 and max(int(shape[-2]), int(shape[-1])) > 2048:
+        pyr = build_multiscale_labels_pyramid(data)
+        if len(pyr) > 1:
+            out_kwargs["multiscale"] = True
+            return pyr, out_kwargs
+    return data, out_kwargs
 
 
 def _resolve_qt_parent(ctx: Any) -> Optional[QWidget]:
@@ -99,17 +150,32 @@ def _sample_channel_count(src: SampleImageSource) -> int:
     return int(probe_channel_count(src.primary_path))
 
 
+def _sample_hw(src: SampleImageSource) -> Optional[Tuple[int, int]]:
+    """Return cached ``(H, W)`` of *src*'s primary image if available."""
+    primary = getattr(src, "primary_path", None)
+    if primary is None:
+        return None
+    probed = _probe_tiff_shape_and_channels(Path(primary))
+    return probed[1] if probed is not None else None
+
+
 def _sample_needs_standardization(
     src: SampleImageSource,
     selected_indices: Optional[Sequence[int]],
 ) -> bool:
-    """Return True if *src* is non-standardized or requires channel subsetting."""
-    if not getattr(src, "is_standardized", False):
+    """Return True for 1-ch folders or non-WSI files requiring channel subsetting."""
+    if not getattr(src, "is_standardized", False) and getattr(src, "channel_paths", None):
         return True
+    n_ch = _sample_channel_count(src)
     if selected_indices is None:
         return False
-    n_ch = _sample_channel_count(src)
-    return [int(i) for i in selected_indices] != list(range(n_ch))
+    sel_list = [int(i) for i in selected_indices]
+    if sel_list == list(range(n_ch)):
+        return False
+    hw = _sample_hw(src)
+    if hw is not None and max(hw) > 4096:
+        return False
+    return True
 
 
 def _resolve_standardization_target_path(
@@ -499,6 +565,22 @@ class ImageService:
         ctx.state._directory_loaded_once = True
         ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
+        virtual_sel_map: Dict[str, List[int]] = {}
+        if sel_list is not None:
+            for sn, src in sources.items():
+                if getattr(src, "channel_paths", None):
+                    continue
+                if sel_list == list(range(_sample_channel_count(src))):
+                    continue
+                hw = _sample_hw(src)
+                if hw is not None and max(hw) > 4096:
+                    virtual_sel_map[sn] = list(sel_list)
+        setattr(ctx.state, "selected_channel_indices_map", virtual_sel_map)
+        setattr(
+            ctx.state,
+            "selected_channel_indices",
+            list(sel_list) if sel_list is not None else None,
+        )
 
         if ctx.state.markers:
             if hasattr(ctx, "segmentation_panel") and hasattr(
@@ -586,6 +668,7 @@ class ImageService:
             ctx.multi_sample_svc._added_master_legends.clear()
         ctx.state.sample_layers_map.clear()
         ctx.state.reset_sample_state()
+        setattr(ctx.state, "raw_image_pyramid", [])
         ctx.state.current_sample_name = sample_name
         img_path = ctx.state.file_map[sample_name]
         if not bool(getattr(ctx.state, "scale_calibrated", False)):
@@ -600,9 +683,15 @@ class ImageService:
             except Exception:
                 pass
 
+        sel_map = getattr(ctx.state, "selected_channel_indices_map", None) or {}
+        sel_indices = sel_map.get(sample_name)
+
         @thread_worker
         def _load() -> tuple:
-            return load_multichannel_tiff(img_path)
+            pyramid, _names = load_multichannel_tiff_pyramid(img_path)
+            if sel_indices is not None:
+                pyramid = [lvl[sel_indices] for lvl in pyramid]
+            return pyramid, int(pyramid[0].shape[0])
 
         worker = _load()
         worker.returned.connect(lambda res: self._on_image_loaded(res, sample_name))
@@ -619,6 +708,11 @@ class ImageService:
                 ctx.active_workers.append(worker)
         worker.start()
 
+    @staticmethod
+    def _compute_contrast_limits(chan_or_pyramid: Any) -> List[float]:
+        """Compute contrast limits from the coarsest pyramid level."""
+        return _compute_contrast_limits(chan_or_pyramid)
+
     def _on_image_load_error(self, exc: Exception, sample_name: str) -> None:
         """Handle image loading failure gracefully with user feedback."""
         ctx = self.ctx
@@ -633,8 +727,20 @@ class ImageService:
     def _on_image_loaded(self, result: tuple, sample_name: str) -> None:
         """Add multi-channel layers to the viewer after the dask array is loaded."""
         ctx = self.ctx
-        raw_image, n_channels = result
+        first, second = result
+        if isinstance(first, (list, tuple)):
+            pyramid = list(first)
+            raw_image = pyramid[0]
+        else:
+            raw_image = first
+            pyramid = [raw_image]
+        n_channels = (
+            int(second)
+            if isinstance(second, (int, np.integer))
+            else int(raw_image.shape[0])
+        )
         ctx.state.raw_image = raw_image
+        setattr(ctx.state, "raw_image_pyramid", pyramid)
         scale_val = self._get_effective_scale()
 
         if sample_name not in ctx.state.sample_layers_map:
@@ -644,17 +750,8 @@ class ImageService:
             if i >= raw_image.shape[0]:
                 break
 
-            chan_data = raw_image[i]
-
-            # Compute contrast limits from a sub-sampled view (avoids computing
-            # the full dask array) and cache them in state for later reuse.
-            step_h = max(1, chan_data.shape[0] // 500)
-            step_w = max(1, chan_data.shape[1] // 500)
-            small_chan = chan_data[::step_h, ::step_w]
-            if hasattr(small_chan, 'compute'):
-                small_chan = small_chan.compute()
-
-            clims = compute_channel_contrast_limits(small_chan)
+            chan_pyramid = [lvl[i] for lvl in pyramid]
+            clims = self._compute_contrast_limits(chan_pyramid)
             ctx.state.channel_contrast_limits[marker] = clims
 
             cname = self.get_marker_color(marker)
@@ -676,16 +773,19 @@ class ImageService:
             else:
                 cmap = cname
 
-            layer = ctx.viewer.add_image(
-                chan_data,
-                name=marker,
-                colormap=cmap,
-                blending='additive',
-                visible=is_vis,
-                contrast_limits=clims,
-                scale=(scale_val, scale_val),
-                metadata={"sample_name": sample_name, "marker": marker, "layer_type": "channel"},
-            )
+            layer_data: Any = chan_pyramid if len(chan_pyramid) > 1 else chan_pyramid[0]
+            add_kwargs: Dict[str, Any] = {
+                "name": marker,
+                "colormap": cmap,
+                "blending": "additive",
+                "visible": is_vis,
+                "contrast_limits": clims,
+                "scale": (scale_val, scale_val),
+                "metadata": {"sample_name": sample_name, "marker": marker, "layer_type": "channel"},
+            }
+            if len(chan_pyramid) > 1:
+                add_kwargs["multiscale"] = True
+            layer = ctx.viewer.add_image(layer_data, **add_kwargs)
             ctx.state.sample_layers_map[sample_name].append(layer)
 
             # Persist layer colormap so it survives sample switching
@@ -825,16 +925,22 @@ class ImageService:
             return
 
         def _add_labels(data: np.ndarray, name: str, opacity: float = 0.8):
-            layer = ctx.viewer.add_labels(
-                data, name=name, opacity=opacity, visible=True,
-                scale=(scale_val, scale_val),
-                metadata={
-                    "sample_name": sample_name,
-                    "layer_type": "segmentation",
-                    "base_name": name,
-                    "segmentation_name": name,
+            lbl_data, lbl_kwargs = _labels_layer_args(
+                data,
+                {
+                    "name": name,
+                    "opacity": opacity,
+                    "visible": True,
+                    "scale": (scale_val, scale_val),
+                    "metadata": {
+                        "sample_name": sample_name,
+                        "layer_type": "segmentation",
+                        "base_name": name,
+                        "segmentation_name": name,
+                    },
                 },
             )
+            layer = ctx.viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 layer.contour = 0
             except Exception:
@@ -983,14 +1089,17 @@ class ImageService:
                     "base_name": lname,
                     "segmentation_name": lname,
                 }
-                lyr = ctx.viewer.add_labels(
+                lbl_data, lbl_kwargs = _labels_layer_args(
                     arr,
-                    name=lname,
-                    opacity=opac,
-                    visible=False,
-                    scale=(scale_val, scale_val),
-                    metadata=meta,
+                    {
+                        "name": lname,
+                        "opacity": opac,
+                        "visible": False,
+                        "scale": (scale_val, scale_val),
+                        "metadata": meta,
+                    },
                 )
+                lyr = ctx.viewer.add_labels(lbl_data, **lbl_kwargs)
                 try:
                     lyr.contour = 0
                 except Exception:
@@ -1264,7 +1373,8 @@ class ImageService:
                     ann_kwargs["colormap"] = cmap
                 else:
                     ann_kwargs["color"] = cmap
-            ann_lyr = viewer.add_labels(ann_disp, **ann_kwargs)
+            lbl_ann_data, lbl_ann_kwargs = _labels_layer_args(ann_disp, ann_kwargs)
+            ann_lyr = viewer.add_labels(lbl_ann_data, **lbl_ann_kwargs)
             state.sample_layers_map.setdefault(sample_name, []).append(ann_lyr)
             if lw is not None and hasattr(lw, "add_segmentation_row"):
                 lw.add_segmentation_row(ann_lyr, "Annotated Regions Mask", "#888888")
@@ -1296,7 +1406,8 @@ class ImageService:
                         excl_kwargs["colormap"] = ecmap
                     else:
                         excl_kwargs["color"] = ecmap
-                excl_lyr = viewer.add_labels(disp, **excl_kwargs)
+                lbl_excl_data, lbl_excl_kwargs = _labels_layer_args(disp, excl_kwargs)
+                excl_lyr = viewer.add_labels(lbl_excl_data, **lbl_excl_kwargs)
                 state.sample_layers_map.setdefault(sample_name, []).append(excl_lyr)
                 if lw is not None and hasattr(lw, "add_segmentation_row"):
                     lw.add_segmentation_row(excl_lyr, "Artifact Exclusion Mask", "#888888")

@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from qtpy.QtCore import Signal
@@ -30,7 +30,11 @@ from iris_analyzer.widgets.density_widget import (
 )
 from iris_analyzer.widgets.interactions_widget import PairwiseInteractionsWidget
 from iris_analyzer.widgets.neighborhoods_widget import CellularNeighborhoodsWidget
-from iris_analyzer.widgets.proportion_widget import CellProportionWidget
+from iris_analyzer.widgets.proportion_widget import (
+    CellProportionWidget,
+    denominator_mode_code_from_label,
+)
+from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
 from iris_common.widgets import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED, SampleScopeBar
@@ -62,6 +66,9 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.celltype_col: str = "cell_type"
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self._sample_col: Optional[str] = None
+        self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
+        self.group_map: Optional[Dict[str, str]] = None
 
         self._build_ui()
         state = getattr(self._ctx, "state", None) if self._ctx is not None else None
@@ -255,7 +262,11 @@ class IrisAnalyzerPanelWidget(QWidget):
         """Collect total available sample IDs and active canvas sample IDs."""
         all_candidates: List[str] = []
         if self._full_df is not None and not self._full_df.empty:
-            s_col = find_sample_column(self._full_df)
+            s_col = (
+                self._sample_col
+                if (self._sample_col and self._sample_col in self._full_df.columns)
+                else find_sample_column(self._full_df)
+            )
             if s_col and s_col in self._full_df.columns:
                 all_candidates.extend(
                     str(v).strip()
@@ -330,6 +341,9 @@ class IrisAnalyzerPanelWidget(QWidget):
                     scale_factor=self.scale_factor,
                     ctx=self._ctx,
                     scale_calibrated=self.scale_calibrated,
+                    sample_col=self._sample_col,
+                    image_shapes=self._image_shapes,
+                    group_map=self.group_map,
                 )
             else:
                 child.set_data(
@@ -338,6 +352,9 @@ class IrisAnalyzerPanelWidget(QWidget):
                     celltype_col=self.celltype_col,
                     scale_factor=self.scale_factor,
                     ctx=self._ctx,
+                    sample_col=self._sample_col,
+                    image_shapes=self._image_shapes,
+                    group_map=self.group_map,
                 )
 
         self._update_summary_header()
@@ -460,6 +477,22 @@ class IrisAnalyzerPanelWidget(QWidget):
             if len(self._source_anndata) == len(coerced):
                 for col in new_cols:
                     self._source_anndata.obs[col] = coerced[col].to_numpy()
+                last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
+                if last_cn_res is not None and callable(getattr(last_cn_res, "write_to_anndata", None)):
+                    try:
+                        last_cn_res.write_to_anndata(self._source_anndata)
+                    except Exception:
+                        pass
+
+        master_adata = getattr(state, "master_adata", None) if state is not None else None
+        if master_adata is not None and hasattr(master_adata, "obs"):
+            if len(master_adata) == len(coerced):
+                last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
+                if last_cn_res is not None and callable(getattr(last_cn_res, "write_to_anndata", None)):
+                    try:
+                        last_cn_res.write_to_anndata(master_adata)
+                    except Exception:
+                        pass
 
         meta_map = niche_metadata
         if meta_map is None and hasattr(self.neighborhoods_widget, "niche_metadata"):
@@ -529,10 +562,20 @@ class IrisAnalyzerPanelWidget(QWidget):
         scale_factor: Optional[float] = None,
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
+        sample_col: Optional[str] = None,
+        image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
+        group_map: Optional[Dict[str, str]] = None,
     ) -> None:
         """Propagate dataset or AnnData, markers, phenotype column, scale, and context to all 4 sub-panels."""
         if ctx is not None:
             self._ctx = ctx
+        self._sample_col = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self._image_shapes = dict(image_shapes) if image_shapes is not None else None
+        self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self._ctx is not None and getattr(self._ctx, "state", None) is not None:
             state = self._ctx.state
             df = (
@@ -637,6 +680,67 @@ class IrisAnalyzerPanelWidget(QWidget):
             default_scale=self.scale_factor,
             default_calibrated=self.scale_calibrated,
         )
+        density_unit = (
+            self.density_widget._current_unit_code(calibrated=self.scale_calibrated)
+            if hasattr(self.density_widget, "_current_unit_code")
+            else ("mm2" if self.scale_calibrated else "1e6_px2")
+        )
+        alpha_ratio = (
+            float(self.density_widget.spin_alpha.value())
+            if hasattr(self.density_widget, "spin_alpha")
+            else 0.3
+        )
+        area_mode_txt = (
+            self.density_widget.combo_area_mode.currentText().strip().lower()
+            if hasattr(self.density_widget, "combo_area_mode")
+            else "auto concave hull"
+        )
+        area_mode = "image_bounds" if "bound" in area_mode_txt else "auto_concave_hull"
+
+        prop_lbl = (
+            self.proportion_widget.combo_denominator.currentText()
+            if hasattr(self.proportion_widget, "combo_denominator")
+            else "Total Cells"
+        )
+        proportion_mode = denominator_mode_code_from_label(prop_lbl)
+        parent_subset = (
+            self.proportion_widget.get_parent_subset()
+            if proportion_mode == "parent_lineage"
+            and hasattr(self.proportion_widget, "get_parent_subset")
+            else None
+        )
+        include_unassigned = (
+            bool(self.proportion_widget.chk_include_unassigned.isChecked())
+            if hasattr(self.proportion_widget, "chk_include_unassigned")
+            else False
+        )
+        pseudocount = (
+            float(self.proportion_widget.spin_pseudocount.value())
+            if hasattr(self.proportion_widget, "spin_pseudocount")
+            else 1e-4
+        )
+
+        g_kwargs = (
+            self.interactions_widget._current_graph_kwargs()
+            if hasattr(self.interactions_widget, "_current_graph_kwargs")
+            else {}
+        )
+        graph_mode = str(g_kwargs.get("mode", "delaunay"))
+        graph_hop = int(g_kwargs.get("hop", 1))
+        graph_exact_ring = bool(g_kwargs.get("exact_ring", True))
+        k_neighbors = int(g_kwargs.get("k", 10))
+        radius_um = float(g_kwargs.get("radius_um", 50.0))
+        max_edge_um = g_kwargs.get("max_edge_um", None)
+        n_permutations = (
+            int(self.interactions_widget.spin_permutations.value())
+            if hasattr(self.interactions_widget, "spin_permutations")
+            else 200
+        )
+        fdr_threshold = (
+            float(self.interactions_widget.spin_fdr.value())
+            if hasattr(self.interactions_widget, "spin_fdr")
+            else 0.05
+        )
         inter_txt = ""
         if hasattr(self.interactions_widget, "combo_interaction_method"):
             inter_txt = self.interactions_widget.combo_interaction_method.currentText()
@@ -647,10 +751,135 @@ class IrisAnalyzerPanelWidget(QWidget):
             cn_txt = self.neighborhoods_widget.combo_method.currentText().strip().lower()
         if "spatial" in cn_txt:
             cn_method = "spatial_lda"
+            cn_window_mode = (
+                "knn"
+                if hasattr(self.neighborhoods_widget, "combo_lda_window")
+                and self.neighborhoods_widget.combo_lda_window.currentText() == "k-NN"
+                else "radius"
+            )
+            cn_k = (
+                int(self.neighborhoods_widget.spin_lda_k.value())
+                if hasattr(self.neighborhoods_widget, "spin_lda_k")
+                else 10
+            )
+            cn_radius_um = (
+                float(self.neighborhoods_widget.spin_lda_radius.value())
+                if hasattr(self.neighborhoods_widget, "spin_lda_radius")
+                else 50.0
+            )
+            cn_n_niches = (
+                int(self.neighborhoods_widget.spin_mw_niches.value())
+                if hasattr(self.neighborhoods_widget, "spin_mw_niches")
+                else 8
+            )
+            cn_cluster_method = "kmeans"
+            cn_leiden_resolution = 1.0
         elif "cozi" in cn_txt:
             cn_method = "cozi"
+            win_t = (
+                self.neighborhoods_widget.combo_cozi_window.currentText()
+                if hasattr(self.neighborhoods_widget, "combo_cozi_window")
+                else "KNN"
+            )
+            if win_t.startswith("Delaunay"):
+                cn_window_mode = "delaunay"
+            elif "Radius" in win_t:
+                cn_window_mode = "radius"
+            else:
+                cn_window_mode = "knn"
+            cn_k = (
+                int(self.neighborhoods_widget.spin_cozi_k.value())
+                if hasattr(self.neighborhoods_widget, "spin_cozi_k")
+                else 15
+            )
+            cn_radius_um = (
+                float(self.neighborhoods_widget.spin_cozi_radius.value())
+                if hasattr(self.neighborhoods_widget, "spin_cozi_radius")
+                else 50.0
+            )
+            cn_n_niches = (
+                int(self.neighborhoods_widget.spin_cozi_niches.value())
+                if hasattr(self.neighborhoods_widget, "spin_cozi_niches")
+                else 10
+            )
+            cozi_cl_txt = (
+                self.neighborhoods_widget.combo_cozi_cluster.currentText().lower()
+                if hasattr(self.neighborhoods_widget, "combo_cozi_cluster")
+                else "kmeans"
+            )
+            cn_cluster_method = "leiden" if "leiden" in cozi_cl_txt else "kmeans"
+            cn_leiden_resolution = (
+                float(self.neighborhoods_widget.spin_cozi_resolution.value())
+                if hasattr(self.neighborhoods_widget, "spin_cozi_resolution")
+                else 1.0
+            )
         else:
             cn_method = "moving_window"
+            cn_window_mode = (
+                "radius"
+                if hasattr(self.neighborhoods_widget, "combo_mw_mode")
+                and "Radius" in self.neighborhoods_widget.combo_mw_mode.currentText()
+                else "knn"
+            )
+            cn_k = (
+                int(self.neighborhoods_widget.spin_mw_k.value())
+                if hasattr(self.neighborhoods_widget, "spin_mw_k")
+                else 10
+            )
+            cn_radius_um = (
+                float(self.neighborhoods_widget.spin_mw_radius.value())
+                if hasattr(self.neighborhoods_widget, "spin_mw_radius")
+                else 50.0
+            )
+            cn_n_niches = (
+                int(self.neighborhoods_widget.spin_mw_niches.value())
+                if hasattr(self.neighborhoods_widget, "spin_mw_niches")
+                else 10
+            )
+            mw_cl_txt = (
+                self.neighborhoods_widget.combo_mw_cluster.currentText().lower()
+                if hasattr(self.neighborhoods_widget, "combo_mw_cluster")
+                else "kmeans"
+            )
+            cn_cluster_method = "leiden" if "leiden" in mw_cl_txt else "kmeans"
+            cn_leiden_resolution = (
+                float(self.neighborhoods_widget.spin_mw_resolution.value())
+                if hasattr(self.neighborhoods_widget, "spin_mw_resolution")
+                else 0.5
+            )
+
+        cn_coordination_method = (
+            self.neighborhoods_widget._current_coord_method()
+            if hasattr(self.neighborhoods_widget, "_current_coord_method")
+            else "cozi"
+        )
+        lda_n_topics = (
+            int(self.neighborhoods_widget.spin_lda_topics.value())
+            if hasattr(self.neighborhoods_widget, "spin_lda_topics")
+            else 6
+        )
+        lda_difference_penalty = (
+            float(self.neighborhoods_widget.spin_lda_penalty.value())
+            if hasattr(self.neighborhoods_widget, "spin_lda_penalty")
+            else 0.25
+        )
+        lda_n_iters = (
+            int(self.neighborhoods_widget.spin_lda_iters.value())
+            if hasattr(self.neighborhoods_widget, "spin_lda_iters")
+            else 5
+        )
+        eff_image_shapes = dict(canvas_ctx.image_shapes_by_sample or {})
+        if self._image_shapes:
+            eff_image_shapes.update(self._image_shapes)
+        eff_group_map = (
+            dict(self.group_map)
+            if self.group_map is not None
+            else infer_sample_group_map(
+                data_for_export,
+                sample_col=self._sample_col,
+                cell_type_col=self.celltype_col,
+            )
+        )
 
         if self.batch_export_dialog is not None:
             self.batch_export_dialog.close()
@@ -661,9 +890,35 @@ class IrisAnalyzerPanelWidget(QWidget):
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
             rois=rois,
-            image_shapes=canvas_ctx.image_shapes_by_sample or None,
+            image_shapes=eff_image_shapes or None,
             interaction_method=inter_method,
             cn_method=cn_method,
+            density_unit=density_unit,
+            alpha_ratio=alpha_ratio,
+            area_mode=area_mode,
+            proportion_mode=proportion_mode,
+            parent_subset=parent_subset,
+            pseudocount=pseudocount,
+            include_unassigned=include_unassigned,
+            graph_mode=graph_mode,
+            graph_hop=graph_hop,
+            graph_exact_ring=graph_exact_ring,
+            k_neighbors=k_neighbors,
+            radius_um=radius_um,
+            max_edge_um=max_edge_um,
+            n_permutations=n_permutations,
+            fdr_threshold=fdr_threshold,
+            cn_window_mode=cn_window_mode,
+            cn_n_niches=cn_n_niches,
+            cn_k=cn_k,
+            cn_radius_um=cn_radius_um,
+            cn_cluster_method=cn_cluster_method,
+            cn_leiden_resolution=cn_leiden_resolution,
+            cn_coordination_method=cn_coordination_method,
+            lda_n_topics=lda_n_topics,
+            lda_difference_penalty=lda_difference_penalty,
+            lda_n_iters=lda_n_iters,
+            group_map=eff_group_map,
             parent=self.window(),
         )
         self.batch_export_dialog.show()
@@ -690,7 +945,11 @@ class IrisAnalyzerPanelWidget(QWidget):
         n_cells = len(self._scoped_df) if self._scoped_df is not None else 0
 
         if self._scoped_df is not None and not self._scoped_df.empty:
-            s_col = find_sample_column(self._scoped_df)
+            s_col = (
+                self._sample_col
+                if (self._sample_col and self._sample_col in self._scoped_df.columns)
+                else find_sample_column(self._scoped_df)
+            )
             n_df_samples = (
                 int(self._scoped_df[s_col].nunique())
                 if s_col and s_col in self._scoped_df.columns

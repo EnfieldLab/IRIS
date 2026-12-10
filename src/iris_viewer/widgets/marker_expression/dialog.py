@@ -1025,8 +1025,15 @@ class MarkerExpressionDialog(QDialog):
             self._render_empty_canvas(f"No clustered cells found for selection: {ds}")
             return
 
-        # Aggregate expression across phenotypes by mean
-        raw_matrix = df_work.groupby(ct_col, observed=True)[col_names].mean().fillna(0)
+        # Aggregate expression across phenotypes using sample-balanced means
+        if img_col is not None and img_col in df_work.columns and img_col != ct_col:
+            per_sample = (
+                df_work.groupby([img_col, ct_col], observed=True)[col_names]
+                .mean()
+            )
+            raw_matrix = per_sample.groupby(level=1, observed=True).mean().fillna(0)
+        else:
+            raw_matrix = df_work.groupby(ct_col, observed=True)[col_names].mean().fillna(0)
         raw_matrix.columns = valid_markers
         raw_matrix.index = raw_matrix.index.astype(str)
 

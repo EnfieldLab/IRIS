@@ -92,7 +92,7 @@ ThemeType = Literal[
     "Minimal Grid",
 ]
 GridModeType = Literal["None", "Y-Axis", "X-Axis", "Both"]
-PDisplayModeType = Literal["stars", "p_value", "q_value"]
+PDisplayModeType = Literal["stars", "stars_p", "p_value", "q_value"]
 
 _LEGACY_THEME_ALIASES: Dict[str, str] = {
     "Publication White (Nature)": "Classic White",
@@ -115,7 +115,7 @@ FONT_FAMILIES: Tuple[str, ...] = (
 DPI_OPTIONS: Tuple[int, ...] = (150, 300, 600, 1200)
 GRID_MODES: Tuple[GridModeType, ...] = ("None", "Y-Axis", "X-Axis", "Both")
 GRID_LINESTYLES: Tuple[str, ...] = ("--", "-", ":", "-.")
-P_DISPLAY_MODES: Tuple[PDisplayModeType, ...] = ("stars", "p_value", "q_value")
+P_DISPLAY_MODES: Tuple[PDisplayModeType, ...] = ("stars", "stars_p", "p_value", "q_value")
 
 SIZE_PRESETS: Dict[str, Optional[Tuple[float, float]]] = {
     "Single Column (89 mm)": (89.0, 70.0),
@@ -317,6 +317,7 @@ class PlotStyleConfig:
     size_preset: str = "Double Column (183 mm)"
     dpi: int = 300
     transparent: bool = False
+    show_stats_brackets: bool = True
     hide_ns: bool = True
     p_display_mode: PDisplayModeType = "stars"
 
@@ -1213,19 +1214,34 @@ def format_significance_label(
     q_value: Optional[float] = None,
     mode: PDisplayModeType = "stars",
 ) -> str:
-    """Format a p-value or q-value into significance stars or numeric text."""
+    """Format a q-value or p-value into significance stars or numeric text.
+
+    Default ``"stars"`` mode evaluates FDR-adjusted *q_value* when finite
+    (falling back to *p_value* only when *q_value* is ``None`` or non-finite),
+    matching :attr:`StatTestResult.significance_label`. Explicit ``"stars_p"``
+    evaluates raw *p_value* stars.
+    """
+    q_finite = _to_float_or_none(q_value)
+    p_finite = _to_float_or_none(p_value)
+
     if mode == "q_value":
-        val = q_value if q_value is not None else p_value
+        val = q_finite if q_finite is not None else p_finite
         prefix = "q"
+    elif mode == "stars":
+        val = q_finite if q_finite is not None else p_finite
+        prefix = "q"
+    elif mode == "stars_p":
+        val = p_finite if p_finite is not None else q_finite
+        prefix = "p"
     else:
-        val = p_value if p_value is not None else q_value
+        val = p_finite if p_finite is not None else q_finite
         prefix = "p"
 
     if val is None or not np.isfinite(float(val)):
         return "ns"
 
     v = float(val)
-    if mode == "stars":
+    if mode in ("stars", "stars_p"):
         if v < 0.0001:
             return "****"
         if v < 0.001:
@@ -1267,7 +1283,7 @@ def _resolve_group_lookup(
 def _extract_comparisons(
     comparisons: Union[Sequence[Any], pd.DataFrame],
 ) -> List[Tuple[Any, Any, Optional[float], Optional[float], Optional[str]]]:
-    """Normalize tuple, dict, or DataFrame comparison specs into standard tuples."""
+    """Normalize tuple, dict, StatTestResult, or DataFrame comparison specs into standard tuples."""
     records: List[Dict[str, Any]] = []
     if isinstance(comparisons, pd.DataFrame):
         records = comparisons.to_dict(orient="records")
@@ -1275,6 +1291,8 @@ def _extract_comparisons(
         for item in comparisons:
             if isinstance(item, dict):
                 records.append(item)
+            elif hasattr(item, "to_dict") and callable(item.to_dict):
+                records.append(item.to_dict())
             elif isinstance(item, (tuple, list)):
                 if len(item) < 3:
                     raise ValueError(
@@ -1349,6 +1367,8 @@ def draw_significance_brackets(
 ) -> List[Dict[str, Any]]:
     """Draw collision-free stacked significance brackets above compared groups."""
     cfg = config or PlotStyleConfig()
+    if not getattr(cfg, "show_stats_brackets", True):
+        return []
     effective_font, _ = _resolve_font_chain(cfg.font_family)
     effective_hide_ns = cfg.hide_ns if hide_ns is None else bool(hide_ns)
     effective_mode = cfg.p_display_mode if p_display_mode is None else p_display_mode
@@ -1384,7 +1404,10 @@ def draw_significance_brackets(
 
     candidates: List[Dict[str, Any]] = []
     for ga, gb, p_val, q_val, custom_str in parsed:
-        stat_for_ns = q_val if (effective_mode == "q_value" and q_val is not None) else p_val
+        if effective_mode in ("q_value", "stars"):
+            stat_for_ns = q_val if q_val is not None else p_val
+        else:
+            stat_for_ns = p_val if p_val is not None else q_val
         if effective_hide_ns and stat_for_ns is not None and stat_for_ns >= 0.05:
             continue
 
@@ -2076,6 +2099,11 @@ class PublicationStyleSidebar(QWidget):
         form = QFormLayout()
         form.setSpacing(6)
 
+        self.chk_show_stats_brackets = QCheckBox("Show Significance Brackets")
+        self.chk_show_stats_brackets.setChecked(True)
+        self.chk_show_stats_brackets.toggled.connect(self._on_control_changed)
+        form.addRow("", self.chk_show_stats_brackets)
+
         self.chk_hide_ns = QCheckBox("Hide Non-Significant (ns)")
         self.chk_hide_ns.toggled.connect(self._on_control_changed)
         form.addRow("", self.chk_hide_ns)
@@ -2465,6 +2493,7 @@ class PublicationStyleSidebar(QWidget):
             size_preset=self.combo_size_preset.currentText(),
             dpi=int(self.combo_dpi.currentText()),
             transparent=self.chk_transparent.isChecked(),
+            show_stats_brackets=self.chk_show_stats_brackets.isChecked(),
             hide_ns=self.chk_hide_ns.isChecked(),
             p_display_mode=self.combo_p_mode.currentText(),  # type: ignore[arg-type]
         )
@@ -2530,6 +2559,7 @@ class PublicationStyleSidebar(QWidget):
             self.spin_height_mm.setValue(float(cfg.height_mm))
             self.combo_dpi.setCurrentText(str(int(cfg.dpi)))
             self.chk_transparent.setChecked(bool(cfg.transparent))
+            self.chk_show_stats_brackets.setChecked(bool(getattr(cfg, "show_stats_brackets", True)))
             self.chk_hide_ns.setChecked(bool(cfg.hide_ns))
             self.combo_p_mode.setCurrentText(cfg.p_display_mode)
             self._sync_category_widgets_from_config()
@@ -2747,6 +2777,7 @@ class PublicationPlotStudioDialog(QDialog):
         config: Optional[PlotStyleConfig] = None,
         title: str = "IRIS Figure Studio",
         metadata: Optional[Dict[str, Any]] = None,
+        extra_sheets: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -2760,6 +2791,7 @@ class PublicationPlotStudioDialog(QDialog):
         self.replicates_df = replicates_df
         self.stats_df = stats_df
         self.metadata = dict(metadata or {})
+        self.extra_sheets: Dict[str, Optional[pd.DataFrame]] = dict(extra_sheets or {})
         self.config: PlotStyleConfig = config.copy() if config is not None else PlotStyleConfig()
         self._categories_explicit = categories is not None
         self._categories: List[str] = list(categories) if categories is not None else []
@@ -2983,6 +3015,7 @@ class PublicationPlotStudioDialog(QDialog):
         stats_df: Optional[pd.DataFrame] = None,
         categories: Optional[Sequence[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        extra_sheets: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
     ) -> None:
         """Update plot callback or Source Data tables and re-render."""
         if plot_fn is not None:
@@ -3000,6 +3033,8 @@ class PublicationPlotStudioDialog(QDialog):
             self.sidebar.set_categories(self._categories)
         if metadata is not None:
             self.metadata = dict(metadata)
+        if extra_sheets is not None:
+            self.extra_sheets = dict(extra_sheets)
         self.render_plot()
 
     def copy_to_clipboard(self) -> bool:
@@ -3048,6 +3083,8 @@ class PublicationPlotStudioDialog(QDialog):
             stats_df=self.stats_df,
             metadata=meta,
         )
+        if self.extra_sheets:
+            append_excel_sheets(out, self.extra_sheets)
         self.lbl_status.setText(f"Exported Source Data workbook to {out.name}.")
         return out
 

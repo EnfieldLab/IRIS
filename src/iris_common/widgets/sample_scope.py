@@ -6,8 +6,13 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Sequence
+import threading
+import weakref
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
@@ -39,10 +44,12 @@ _SCOPE_MODE_ALIASES: Dict[str, str] = {
     "active sample": SCOPE_ACTIVE,
     "active samples": SCOPE_ACTIVE,
     "active sample(s)": SCOPE_ACTIVE,
+    "single sample": SCOPE_ACTIVE,
     SCOPE_SELECTED: SCOPE_SELECTED,
     "selected": SCOPE_SELECTED,
     "selected sample": SCOPE_SELECTED,
     "selected samples": SCOPE_SELECTED,
+    "checked subset": SCOPE_SELECTED,
     SCOPE_ALL: SCOPE_ALL,
     "all": SCOPE_ALL,
     "all sample": SCOPE_ALL,
@@ -79,6 +86,103 @@ def _normalize_sample_name(value: object) -> str:
     text = _SAMPLE_EXT_RE.sub("", text)
     text = _SAMPLE_ROLE_RE.sub("", text)
     return text
+
+
+@dataclass
+class _SampleIndexEntry:
+    """Cached per-sample positional row index arrays for O(1)/O(k) DataFrame filtering."""
+
+    df_ref: Any
+    col_sig: Tuple[Any, ...]
+    group_arrays: List[np.ndarray]
+    exact_to_gids: Dict[str, List[int]]
+    norm_to_gids: Dict[str, List[int]]
+
+
+_SAMPLE_INDEX_CACHE: OrderedDict[Tuple[int, int, str, Any], _SampleIndexEntry] = OrderedDict()
+_SAMPLE_INDEX_CACHE_LOCK = threading.RLock()
+_MAX_SAMPLE_INDEX_CACHE_ENTRIES = 16
+
+
+def _series_array_signature(series: pd.Series) -> Tuple[Any, ...]:
+    """Return a cheap O(1) structural signature for column reassignment detection."""
+    vals = getattr(series, "_values", None)
+    if isinstance(vals, pd.Categorical):
+        return (pd.Categorical, id(vals.codes), len(vals.categories))
+    if isinstance(vals, np.ndarray):
+        return (np.ndarray, int(vals.ctypes.data), vals.shape, str(vals.dtype))
+    return (type(vals), id(vals))
+
+
+def _evict_sample_index_key(
+    key: Tuple[int, int, str, Any],
+    ref: Any,
+) -> None:
+    """Remove *key* from cache only if its stored weakref still matches *ref*."""
+    with _SAMPLE_INDEX_CACHE_LOCK:
+        entry = _SAMPLE_INDEX_CACHE.get(key)
+        if entry is not None and entry.df_ref is ref:
+            _SAMPLE_INDEX_CACHE.pop(key, None)
+
+
+def _get_or_build_sample_index(
+    df: pd.DataFrame,
+    col: str,
+) -> Optional[_SampleIndexEntry]:
+    """Fetch or construct cached ``groupby(observed=True).indices`` lookup tables."""
+    key = (id(df), len(df), col, getattr(df, "_iris_rev", None))
+    col_sig = _series_array_signature(df[col])
+    with _SAMPLE_INDEX_CACHE_LOCK:
+        entry = _SAMPLE_INDEX_CACHE.get(key)
+        if entry is not None and entry.df_ref() is df and entry.col_sig == col_sig:
+            _SAMPLE_INDEX_CACHE.move_to_end(key)
+            return entry
+
+    try:
+        raw_indices = df.groupby(col, observed=True, sort=False, dropna=True).indices
+    except TypeError:
+        return None
+
+    group_arrays: List[np.ndarray] = []
+    exact_to_gids: Dict[str, List[int]] = {}
+    norm_to_gids: Dict[str, List[int]] = {}
+
+    for raw_key, pos_arr in raw_indices.items():
+        if raw_key is None:
+            continue
+        try:
+            if pd.isna(raw_key):  # type: ignore[arg-type]
+                continue
+        except (TypeError, ValueError):
+            pass
+        arr = np.asarray(pos_arr, dtype=np.intp)
+        if arr.size == 0:
+            continue
+        gid = len(group_arrays)
+        group_arrays.append(arr)
+        exact_key = str(raw_key).strip()
+        exact_to_gids.setdefault(exact_key, []).append(gid)
+        norm_key = _normalize_sample_name(exact_key)
+        if norm_key:
+            norm_to_gids.setdefault(norm_key, []).append(gid)
+
+    def _on_gc(_ref: Any, cache_key: Tuple[int, int, str, Any] = key) -> None:
+        _evict_sample_index_key(cache_key, _ref)
+
+    df_ref = weakref.ref(df, _on_gc)
+    new_entry = _SampleIndexEntry(
+        df_ref=df_ref,
+        col_sig=col_sig,
+        group_arrays=group_arrays,
+        exact_to_gids=exact_to_gids,
+        norm_to_gids=norm_to_gids,
+    )
+    with _SAMPLE_INDEX_CACHE_LOCK:
+        _SAMPLE_INDEX_CACHE[key] = new_entry
+        _SAMPLE_INDEX_CACHE.move_to_end(key)
+        while len(_SAMPLE_INDEX_CACHE) > _MAX_SAMPLE_INDEX_CACHE_ENTRIES:
+            _SAMPLE_INDEX_CACHE.popitem(last=False)
+    return new_entry
 
 
 def _dedupe_names(names: Sequence[str]) -> List[str]:
@@ -463,6 +567,30 @@ class SampleScopeBar(QWidget):
         norm_targets = {
             _normalize_sample_name(t) for t in targets if _normalize_sample_name(t)
         }
+
+        index_entry = _get_or_build_sample_index(df, col)
+        if index_entry is not None:
+            matched_gids: List[int] = []
+            seen_gids: set[int] = set()
+            for tgt in exact_targets:
+                for gid in index_entry.exact_to_gids.get(tgt, ()):
+                    if gid not in seen_gids:
+                        seen_gids.add(gid)
+                        matched_gids.append(gid)
+            for ntgt in norm_targets:
+                for gid in index_entry.norm_to_gids.get(ntgt, ()):
+                    if gid not in seen_gids:
+                        seen_gids.add(gid)
+                        matched_gids.append(gid)
+            if not matched_gids:
+                return df.iloc[0:0].copy()
+            if len(matched_gids) == 1:
+                pos = index_entry.group_arrays[matched_gids[0]]
+            else:
+                pos = np.sort(
+                    np.concatenate([index_entry.group_arrays[g] for g in matched_gids])
+                )
+            return df.iloc[pos].copy()
 
         col_series = df[col]
         non_null = col_series.notna()

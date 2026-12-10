@@ -7,7 +7,7 @@ Provides:
   - Direct integration with GatingStudioDialog and SampleImpactDialog
 """
 
-from typing import List, Optional
+from typing import List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,9 @@ from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
     SCOPE_SELECTED,
+    SampleScopeBar,
     _normalize_sample_name,
+    _normalize_scope_mode,
 )
 from iris_common.widgets.theme import (
     BUTTON_CTA,
@@ -96,7 +98,10 @@ class ManualGatingWidget(QWidget):
         self.ctx = ctx
         self.setStyleSheet(SHARED_DARK_THEME)
         self.available_markers: List[str] = []
+        self._df: Optional[pd.DataFrame] = None
         self._scoped_samples: List[str] = []
+        self._active_samples_override: List[str] = []
+        self._syncing_scope: bool = False
         self.popup_dialog: Optional[GatingStudioDialog] = None
         self.impact_dialog: Optional[SampleImpactDialog] = None
         self._user_selected_mode: bool = False
@@ -136,6 +141,13 @@ class ManualGatingWidget(QWidget):
         )
 
         # Sample Scope & Selection Row
+        self.scope_bar = SampleScopeBar(self, default_mode=SCOPE_ALL, label="")
+        self.scope_bar.hide()
+        self.scope_bar.scopeChanged.connect(self._on_scope_bar_changed)
+        self.scope_bar.combo_scope.currentTextChanged.connect(
+            self._on_scope_bar_combo_changed
+        )
+
         row_scope = QHBoxLayout()
         row_scope.addWidget(QLabel("Scope:"))
         self.combo_scope = _ScopeComboBox()
@@ -425,6 +437,66 @@ class ManualGatingWidget(QWidget):
         self._preview_render_key = None
         self._on_params_changed()
 
+    @staticmethod
+    def _coerce_scope_mode(mode: str) -> str:
+        """Normalize canonical, alias, or legacy scope mode strings."""
+        try:
+            return _normalize_scope_mode(mode)
+        except ValueError:
+            mapped = _ScopeComboBox._normalize_label(mode)
+            if mapped != mode:
+                return _normalize_scope_mode(mapped)
+            raise
+
+    def _sync_combo_sample_selection(self, sample_name: Optional[str]) -> None:
+        if not sample_name or not hasattr(self, "combo_sample"):
+            return
+        idx = self.combo_sample.findText(sample_name)
+        if idx >= 0:
+            self.combo_sample.blockSignals(True)
+            self.combo_sample.setCurrentIndex(idx)
+            self.combo_sample.blockSignals(False)
+
+    def _on_scope_bar_combo_changed(self, canonical_mode: str) -> None:
+        if self._syncing_scope or not hasattr(self, "combo_scope"):
+            return
+        self._syncing_scope = True
+        try:
+            self.combo_scope.blockSignals(True)
+            self.combo_scope.setCurrentText(canonical_mode)
+            self.combo_scope.blockSignals(False)
+            if hasattr(self, "combo_sample"):
+                self.combo_sample.setEnabled(canonical_mode.startswith("Selected"))
+        finally:
+            self._syncing_scope = False
+        self._on_params_changed()
+
+    def _on_scope_bar_changed(self, mode: str, resolved_samples: List[str]) -> None:
+        if self._syncing_scope:
+            return
+        self._syncing_scope = True
+        try:
+            cleaned = [str(s).strip() for s in resolved_samples if str(s).strip()]
+            if mode == SCOPE_SELECTED:
+                self._scoped_samples = cleaned
+                if cleaned:
+                    self._sync_combo_sample_selection(cleaned[0])
+            elif mode == SCOPE_ACTIVE:
+                if self.ctx is not None:
+                    self._active_samples_override = cleaned
+                if cleaned:
+                    self._sync_combo_sample_selection(cleaned[0])
+            if hasattr(self, "combo_scope"):
+                self.combo_scope.blockSignals(True)
+                self.combo_scope.setCurrentText(mode)
+                self.combo_scope.blockSignals(False)
+            if hasattr(self, "combo_sample"):
+                self.combo_sample.setEnabled(mode.startswith("Selected"))
+        finally:
+            self._syncing_scope = False
+        self.scopeChanged.emit(mode)
+        self._on_params_changed()
+
     def _on_scope_changed(self):
         scope = self.combo_scope.currentText()
         if hasattr(self, "combo_sample"):
@@ -434,13 +506,15 @@ class ManualGatingWidget(QWidget):
                 self.combo_sample.setEnabled(False)
                 act = self._get_active_sample()
                 if act:
-                    idx = self.combo_sample.findText(act)
-                    if idx != -1:
-                        self.combo_sample.blockSignals(True)
-                        self.combo_sample.setCurrentIndex(idx)
-                        self.combo_sample.blockSignals(False)
+                    self._sync_combo_sample_selection(act)
             else:
                 self.combo_sample.setEnabled(False)
+        if not self._syncing_scope and hasattr(self, "scope_bar"):
+            self._syncing_scope = True
+            try:
+                self.scope_bar.set_scope_mode(scope, emit=False)
+            finally:
+                self._syncing_scope = False
         self.scopeChanged.emit(scope)
         self._on_params_changed()
 
@@ -449,41 +523,112 @@ class ManualGatingWidget(QWidget):
         sel = self.combo_sample.currentText().strip()
         if sel:
             self._scoped_samples = [sel]
-        if not scope.startswith("Selected"):
+        mode_changed = not scope.startswith("Selected")
+        if mode_changed:
             self.combo_scope.blockSignals(True)
             self.combo_scope.setCurrentText(SCOPE_SELECTED)
             self.combo_scope.blockSignals(False)
             if hasattr(self, "combo_sample"):
                 self.combo_sample.setEnabled(True)
+        if not self._syncing_scope and hasattr(self, "scope_bar"):
+            self._syncing_scope = True
+            try:
+                if sel:
+                    known = list(self.scope_bar._all_samples)
+                    if sel not in known:
+                        known.append(sel)
+                        self.scope_bar.set_samples(known, emit=False)
+                    self.scope_bar.set_checked_samples([sel], emit=False)
+                self.scope_bar.set_scope_mode(SCOPE_SELECTED, emit=False)
+            finally:
+                self._syncing_scope = False
+        if mode_changed:
             self.scopeChanged.emit(SCOPE_SELECTED)
         self._on_params_changed()
 
     def set_scope_samples(
-        self, mode: str, samples: Optional[List[str]] = None, *, emit: bool = False
+        self,
+        mode: Union[str, Sequence[str], set[str]],
+        samples: Optional[Sequence[str]] = None,
+        emit: bool = True,
     ) -> None:
-        """Synchronize scope mode and multi-sample selection from PhenotyperPanelWidget.
+        """Synchronize scope mode and multi-sample selection.
 
-        Args:
-            mode: Target scope mode string (All, Selected, or Active).
-            samples: Optional list of selected sample names.
-            emit: Whether to emit ``scopeChanged`` after updating controls.
+        Accepts either ``(mode, samples, emit=...)`` or a collection of sample
+        names as the first argument (``set_scope_samples(["S1", "S2"])``).
         """
-        if samples is not None:
-            self._scoped_samples = [str(s).strip() for s in samples if str(s).strip()]
-            if self._scoped_samples and hasattr(self, "combo_sample"):
-                idx = self.combo_sample.findText(self._scoped_samples[0])
-                if idx >= 0:
-                    self.combo_sample.blockSignals(True)
-                    self.combo_sample.setCurrentIndex(idx)
-                    self.combo_sample.blockSignals(False)
-        self.combo_scope.blockSignals(True)
-        self.combo_scope.setCurrentText(mode)
-        self.combo_scope.blockSignals(False)
-        if hasattr(self, "combo_sample"):
-            self.combo_sample.setEnabled(self.combo_scope.currentText().startswith("Selected"))
+        if isinstance(mode, (list, tuple, set)):
+            resolved_samples = [str(s).strip() for s in mode if str(s).strip()]
+            target_mode = (
+                SCOPE_SELECTED if resolved_samples else self.combo_scope.currentText()
+            )
+            samples_provided = True
+        else:
+            target_mode = self._coerce_scope_mode(mode)
+            samples_provided = samples is not None
+            resolved_samples = (
+                [str(s).strip() for s in samples if str(s).strip()]
+                if samples is not None
+                else []
+            )
+
+        self._syncing_scope = True
+        try:
+            if samples_provided:
+                self._scoped_samples = list(resolved_samples)
+                if target_mode == SCOPE_ACTIVE and resolved_samples and self.ctx is None:
+                    self._active_samples_override = list(resolved_samples)
+                elif target_mode != SCOPE_ACTIVE or self.ctx is not None:
+                    self._active_samples_override = []
+                if self._scoped_samples:
+                    self._sync_combo_sample_selection(self._scoped_samples[0])
+            elif target_mode != SCOPE_ACTIVE or self.ctx is not None:
+                self._active_samples_override = []
+
+            self.combo_scope.blockSignals(True)
+            self.combo_scope.setCurrentText(target_mode)
+            self.combo_scope.blockSignals(False)
+            if hasattr(self, "combo_sample"):
+                self.combo_sample.setEnabled(
+                    self.combo_scope.currentText().startswith("Selected")
+                )
+
+            if hasattr(self, "scope_bar"):
+                known = list(self.scope_bar._all_samples)
+                missing = [s for s in resolved_samples if s not in known]
+                if missing:
+                    self.scope_bar.set_samples(known + missing, emit=False)
+                if samples_provided:
+                    if target_mode == SCOPE_ACTIVE and resolved_samples:
+                        self.scope_bar.set_active_samples(resolved_samples, emit=False)
+                    else:
+                        self.scope_bar.set_checked_samples(resolved_samples, emit=False)
+                self.scope_bar.set_scope_mode(target_mode, emit=False)
+        finally:
+            self._syncing_scope = False
+
         if emit:
             self.scopeChanged.emit(self.combo_scope.currentText())
         self._on_params_changed()
+
+    def _collect_known_samples(self, df: Optional[pd.DataFrame] = None) -> List[str]:
+        samples: List[str] = []
+        raw_df = df if df is not None else self.get_active_dataframe()
+        if raw_df is not None and not raw_df.empty:
+            scol = find_sample_column(raw_df)
+            if scol:
+                samples = [
+                    str(s).strip()
+                    for s in raw_df[scol].dropna().unique()
+                    if str(s).strip()
+                ]
+        if not samples and self.ctx and hasattr(self.ctx, "state") and self.ctx.state:
+            samples = [
+                str(s).strip()
+                for s in self.ctx.state.sample_layers_map.keys()
+                if str(s).strip()
+            ]
+        return samples
 
     def _refresh_sample_list(self):
         if not hasattr(self, "combo_sample"):
@@ -491,14 +636,7 @@ class ManualGatingWidget(QWidget):
         curr = self.combo_sample.currentText()
         self.combo_sample.blockSignals(True)
         self.combo_sample.clear()
-        samples = []
-        raw_df = self.get_active_dataframe()
-        if raw_df is not None and not raw_df.empty:
-            scol = find_sample_column(raw_df)
-            if scol:
-                samples = [str(s) for s in raw_df[scol].unique()]
-        if not samples and self.ctx and hasattr(self.ctx, "state") and self.ctx.state:
-            samples = list(self.ctx.state.sample_layers_map.keys())
+        samples = self._collect_known_samples()
         if not samples:
             samples = ["Sample_1"]
         self.combo_sample.addItems(samples)
@@ -534,6 +672,8 @@ class ManualGatingWidget(QWidget):
         return []
 
     def _get_active_samples(self) -> List[str]:
+        if getattr(self, "_active_samples_override", None):
+            return list(self._active_samples_override)
         if self.ctx and hasattr(self.ctx, "state") and self.ctx.state:
             smap = getattr(self.ctx.state, "sample_layers_map", None) or {}
             if smap:
@@ -541,6 +681,11 @@ class ManualGatingWidget(QWidget):
             cur = getattr(self.ctx.state, "current_sample_name", None)
             if cur:
                 return [str(cur)]
+        if getattr(self, "scope_bar", None) is not None:
+            if self.scope_bar._active_samples:
+                return list(self.scope_bar._active_samples)
+            if self.scope_bar._all_samples:
+                return [self.scope_bar._all_samples[0]]
         return []
 
     def _get_active_sample(self) -> Optional[str]:
@@ -571,6 +716,8 @@ class ManualGatingWidget(QWidget):
                 self.combo_z.setCurrentIndex(2)
 
         if df is not None:
+            self._df = df
+            self._active_samples_override = []
             self.hierarchy_root = GatingHierarchyNode(
                 "Root (All Cells)",
                 total_cells_count=len(df),
@@ -580,6 +727,17 @@ class ManualGatingWidget(QWidget):
             self._ensure_auto_mode_for_df(df)
             self._refresh_parent_combo()
             self._refresh_sample_list()
+            if hasattr(self, "scope_bar"):
+                known_samples = self._collect_known_samples(df)
+                self._syncing_scope = True
+                try:
+                    self.scope_bar.set_samples(
+                        known_samples,
+                        self._get_active_samples() or None,
+                        emit=False,
+                    )
+                finally:
+                    self._syncing_scope = False
         else:
             self._ensure_auto_mode_for_df(self.get_active_dataframe())
 
@@ -623,7 +781,7 @@ class ManualGatingWidget(QWidget):
         self._refresh_parent_combo()
 
     def get_active_dataframe(self) -> Optional[pd.DataFrame]:
-        """Return the highest-priority non-empty cell DataFrame from viewer state.
+        """Return the highest-priority non-empty cell DataFrame from state or local cache.
 
         Returns:
             Active pandas DataFrame, or ``None`` if no dataset is loaded.
@@ -638,7 +796,16 @@ class ManualGatingWidget(QWidget):
                 return self.ctx.state.current_mapped_df
             if self.ctx.state.features_df is not None and not self.ctx.state.features_df.empty:
                 return self.ctx.state.features_df
+        if getattr(self, "_df", None) is not None and not self._df.empty:
+            return self._df
         return None
+
+    def get_scoped_dataframe(self) -> Optional[pd.DataFrame]:
+        """Return a copy of the active DataFrame filtered to the current sample scope."""
+        df = self.get_active_dataframe()
+        if df is None or df.empty:
+            return df
+        return df.loc[self._scope_row_mask(df)].copy()
 
     def _build_scope_key(self) -> tuple:
         if not hasattr(self, "combo_scope"):
@@ -683,7 +850,7 @@ class ManualGatingWidget(QWidget):
 
         exact = {str(t).strip() for t in targets}
         norms = {_normalize_sample_name(t) for t in targets if _normalize_sample_name(t)}
-        vals = df[scol].astype(str).str.strip()
+        vals = df[scol].where(df[scol].notna(), "").astype(str).str.strip()
         return (vals.isin(exact) | vals.map(_normalize_sample_name).isin(norms)).to_numpy()
 
     def _get_filtered_parent_data(self) -> Optional[pd.DataFrame]:
@@ -1119,14 +1286,16 @@ class ManualGatingWidget(QWidget):
             return
 
         vx, vy = self._get_cached_full_vectors(raw_df, col_x, col_y)
+        scope_mask = self._scope_row_mask(raw_df)
         parent_mask, p_node = self._parent_row_mask(raw_df)
         has_child_parent = (
             p_node is not None
             and p_node.parent is not None
             and len(parent_mask) == len(raw_df)
         )
+        eff_parent_mask = (parent_mask & scope_mask) if has_child_parent else scope_mask
         tx = self.spin_tx.value()
-        vx_eval = vx[parent_mask] if (has_child_parent and np.any(parent_mask)) else vx
+        vx_eval = vx[eff_parent_mask] if np.any(eff_parent_mask) else vx[scope_mask]
         lbl_q, color_hex, score = assess_gating_quality(vx_eval, tx)
         self.lbl_sep_quality.setText(f"{lbl_q} (Score: {score:.1f})")
         self.lbl_sep_quality.setStyleSheet(
@@ -1136,10 +1305,10 @@ class ManualGatingWidget(QWidget):
         ty = self.spin_ty.value()
         target_pop = self.combo_target_pop.currentText()
         raw_mask = self._compute_dock_gate_mask(vx, vy, tx, ty, target_pop)
-        mask = raw_mask & parent_mask if has_child_parent else raw_mask
+        mask = raw_mask & eff_parent_mask
 
         pos_cnt = int(np.count_nonzero(mask))
-        tot_cnt = int(np.count_nonzero(parent_mask)) if has_child_parent else len(raw_df)
+        tot_cnt = int(np.count_nonzero(eff_parent_mask))
         pct = (pos_cnt / tot_cnt) * 100.0 if tot_cnt > 0 else 0.0
         self.lbl_cohort_summary.setText(
             f"Cohort Impact: {pos_cnt:,} / {tot_cnt:,} cells ({pct:.1f}%)"
@@ -1149,16 +1318,13 @@ class ManualGatingWidget(QWidget):
         if sample_col:
             sample_info = self._get_cached_sample_codes(raw_df, sample_col)
             if sample_info is not None:
-                codes, n_samples, sample_totals, valid_sample_mask = sample_info
-                if has_child_parent:
-                    w_parent = (
-                        parent_mask[valid_sample_mask]
-                        if valid_sample_mask is not None
-                        else parent_mask
-                    )
-                    eff_totals = np.bincount(codes, weights=w_parent, minlength=n_samples)
-                else:
-                    eff_totals = sample_totals
+                codes, n_samples, _sample_totals, valid_sample_mask = sample_info
+                w_parent = (
+                    eff_parent_mask[valid_sample_mask]
+                    if valid_sample_mask is not None
+                    else eff_parent_mask
+                )
+                eff_totals = np.bincount(codes, weights=w_parent, minlength=n_samples)
                 w_mask = mask[valid_sample_mask] if valid_sample_mask is not None else mask
                 pos_counts = np.bincount(codes, weights=w_mask, minlength=n_samples)
                 nonzero = eff_totals > 0
@@ -1167,7 +1333,7 @@ class ManualGatingWidget(QWidget):
                     mn_p = float(np.min(core_pcts))
                     mx_p = float(np.max(core_pcts))
                     mean_p = float(np.mean(core_pcts))
-                    std_p = float(np.std(core_pcts))
+                    std_p = float(np.std(core_pcts, ddof=1)) if core_pcts.size > 1 else 0.0
                     outliers = int(
                         np.count_nonzero(np.abs(core_pcts - mean_p) > 2.0 * max(std_p, 1e-4))
                     )
@@ -1409,19 +1575,19 @@ class ManualGatingWidget(QWidget):
                 and p_node.parent is not None
                 and len(parent_mask) == len(raw_df)
             )
-            df_impact = raw_df.loc[parent_mask] if has_child_parent else raw_df
-            mask_impact = mask[parent_mask] if has_child_parent else mask
+            mask_impact = mask & parent_mask if has_child_parent else mask
             parent_lbl = p_node.get_path_string() if has_child_parent else None
 
             lbl = self.txt_phenotype_name.text().strip() or target_pop
             self.impact_dialog.update_distribution(
-                df=df_impact,
+                df=raw_df,
                 positive_mask=mask_impact,
                 gate_label=lbl,
                 mx=mx,
                 my=my,
                 selected_samples=self._get_selected_samples(),
                 active_sample=self._get_active_sample(),
+                parent_mask=parent_mask if has_child_parent else None,
                 parent_label=parent_lbl,
             )
 

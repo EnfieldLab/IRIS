@@ -51,6 +51,7 @@ class ViewerAppState:
         self.markers: List[str] = []
         self.current_sample_name: Optional[str] = None
         self.raw_image: Optional[np.ndarray] = None        # (C, H, W)
+        self.raw_image_pyramid: List[Any] = []
         self.channel_contrast_limits: Dict[str, list] = {} # marker -> [lo, hi]
         # Persistent Marker & Cell-Type Color Maps
         self.channel_colors: Dict[str, str] = {}            # marker_name -> hex_color
@@ -90,6 +91,10 @@ class ViewerAppState:
         self.current_mapped_df: Optional[pd.DataFrame] = None
         # IrisDataAdapter instance (set by MultiSampleService)
         self._data_adapter = None
+        self.tma_canvas_mode: str = "auto"
+        self.virtual_mosaic_threshold: int = 16
+        self.mosaic_core_slots: Dict[str, Dict[str, Any]] = {}
+        self.mosaic_id_ranges: List[Tuple[int, int, str]] = []
 
         # Annotation Master File
         self.master_df: Optional[pd.DataFrame] = None
@@ -209,6 +214,9 @@ class ViewerAppState:
     def reset_sample_state(self) -> None:
         """Reset per-sample volatile data while preserving global config."""
         self.raw_image = None
+        self.raw_image_pyramid.clear()
+        self.mosaic_core_slots.clear()
+        self.mosaic_id_ranges.clear()
         self.channel_contrast_limits.clear()
         self.segmentation_results.clear()
         self.segmentation_status.clear()

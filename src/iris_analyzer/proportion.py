@@ -45,7 +45,7 @@ _UNASSIGNED_TOKENS = frozenset({"", "unassigned", "nan", "none", "<na>"})
 def _unassigned_label_mask(series: pd.Series) -> np.ndarray:
     """Return boolean mask identifying missing, blank, or ``'Unassigned'`` cell labels."""
     isna = series.isna().to_numpy(dtype=bool)
-    lowered = series.fillna("").astype(str).str.strip().str.lower()
+    lowered = series.where(series.notna(), "").astype(str).str.strip().str.lower()
     return isna | lowered.isin(_UNASSIGNED_TOKENS).to_numpy(dtype=bool)
 
 _DENOMINATOR_ALIASES: Dict[str, str] = {
@@ -228,6 +228,79 @@ def _compute_diversity_stats(
     return pd.DataFrame(rows)
 
 
+def aggregate_sample_proportion_rows(
+    replicates_df: pd.DataFrame,
+    pseudocount: float = 1e-4,
+    cell_types: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Pool multi-ROI proportion replicates to sample-level ``sum(count) / sum(denominator_count)``."""
+    cols = [
+        COL_SAMPLE,
+        "Sample",
+        "Group",
+        "cell_type",
+        "count",
+        "denominator_count",
+        "proportion",
+        "percentage",
+        "clr",
+    ]
+    if replicates_df is None or replicates_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    work = replicates_df.copy()
+    work["proportion"] = pd.to_numeric(work["proportion"], errors="coerce")
+    work["count"] = pd.to_numeric(work["count"], errors="coerce").fillna(0.0)
+    work["denominator_count"] = pd.to_numeric(work["denominator_count"], errors="coerce").fillna(0.0)
+    work = work[
+        np.isfinite(work["proportion"].to_numpy(dtype=float))
+        & (work["denominator_count"].to_numpy(dtype=float) > 0.0)
+    ]
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+
+    eps = float(pseudocount) if (np.isfinite(float(pseudocount)) and float(pseudocount) > 0.0) else 1e-4
+    cts = (
+        [str(c) for c in cell_types]
+        if cell_types is not None
+        else list(dict.fromkeys(work["cell_type"].astype(str).tolist()))
+    )
+    if not cts:
+        return pd.DataFrame(columns=cols)
+
+    s_col = COL_SAMPLE if COL_SAMPLE in work.columns else "Sample"
+    has_group = "Group" in work.columns
+    rows: List[Dict[str, Any]] = []
+    for sample_name, sub_s in work.groupby(s_col, observed=True, sort=False):
+        grp = str(sub_s["Group"].iloc[0]) if has_group else "All"
+        first_ct = str(sub_s["cell_type"].iloc[0])
+        denom_sum = float(sub_s.loc[sub_s["cell_type"].astype(str) == first_ct, "denominator_count"].sum())
+        if denom_sum <= 0.0:
+            continue
+        ct_counts = sub_s.groupby("cell_type", observed=True)["count"].sum().to_dict()
+        counts_vec = np.array([float(ct_counts.get(ct, 0.0)) for ct in cts], dtype=float)
+        props_vec = counts_vec / denom_sum
+        pcts_vec = props_vec * 100.0
+        p_bayes = (counts_vec + eps) / (denom_sum + eps * float(len(cts)))
+        log_p = np.log(p_bayes)
+        clr_vec = log_p - float(np.mean(log_p))
+        for idx, ct in enumerate(cts):
+            rows.append(
+                {
+                    COL_SAMPLE: sample_name,
+                    "Sample": sample_name,
+                    "Group": grp,
+                    "cell_type": ct,
+                    "count": int(round(counts_vec[idx])),
+                    "denominator_count": int(round(denom_sum)),
+                    "proportion": float(props_vec[idx]),
+                    "percentage": float(pcts_vec[idx]),
+                    "clr": float(clr_vec[idx]),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def compute_cell_proportions(
     df: Union[pd.DataFrame, Any],
     cell_type_col: str = "cell_type",
@@ -351,7 +424,9 @@ def compute_cell_proportions(
             )
             units.append((sample_name, "Whole Sample", sub_eval, sub_denom))
 
-    eps = float(pseudocount) if pseudocount > 0.0 else 1e-4
+    eps = float(pseudocount)
+    if not np.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"pseudocount must be positive and finite, got {pseudocount!r}.")
     rep_rows: List[Dict[str, Any]] = []
     clr_rows: List[Dict[str, Any]] = []
 
@@ -365,7 +440,7 @@ def compute_cell_proportions(
             pcts_vec = props_vec * 100.0
             n_ct = len(cell_types)
             if n_ct > 0:
-                p_bayes = (counts_vec + 0.5) / (float(denom) + 0.5 * float(n_ct))
+                p_bayes = (counts_vec + eps) / (float(denom) + eps * float(n_ct))
                 log_p = np.log(p_bayes)
                 clr_vec = log_p - float(np.mean(log_p))
             else:
@@ -409,35 +484,38 @@ def compute_cell_proportions(
         include_unassigned=include_unassigned,
     )
 
+    sample_pooled_df = aggregate_sample_proportion_rows(
+        replicates_df,
+        pseudocount=eps,
+        cell_types=cell_types,
+    )
+
     summary_rows: List[Dict[str, Any]] = []
-    if not replicates_df.empty:
-        groups_order = list(dict.fromkeys(replicates_df["Group"].tolist()))
+    if not sample_pooled_df.empty:
+        groups_order = list(dict.fromkeys(sample_pooled_df["Group"].tolist()))
         for grp in groups_order:
             for ct in cell_types:
-                sub_rep = replicates_df[
-                    (replicates_df["Group"] == grp) & (replicates_df["cell_type"] == ct)
+                sub_sample = sample_pooled_df[
+                    (sample_pooled_df["Group"] == grp) & (sample_pooled_df["cell_type"] == ct)
                 ]
-                if sub_rep.empty:
+                if sub_sample.empty:
                     continue
-                finite_rep = sub_rep[
-                    np.isfinite(
-                        pd.to_numeric(sub_rep["proportion"], errors="coerce").to_numpy(dtype=float)
-                    )
-                ]
-                if finite_rep.empty:
-                    continue
-                sample_agg = finite_rep.groupby(COL_SAMPLE, observed=True)[
-                    ["proportion", "percentage", "clr"]
-                ].mean()
-                p_vals = sample_agg["proportion"].to_numpy(dtype=float)
+                p_vals = pd.to_numeric(sub_sample["proportion"], errors="coerce").to_numpy(dtype=float)
                 p_vals = p_vals[np.isfinite(p_vals)]
-                pct_vals = sample_agg["percentage"].to_numpy(dtype=float)
+                pct_vals = pd.to_numeric(sub_sample["percentage"], errors="coerce").to_numpy(dtype=float)
                 pct_vals = pct_vals[np.isfinite(pct_vals)]
-                clr_vals = sample_agg["clr"].to_numpy(dtype=float)
+                clr_vals = pd.to_numeric(sub_sample["clr"], errors="coerce").to_numpy(dtype=float)
                 clr_vals = clr_vals[np.isfinite(clr_vals)]
                 n_samples = int(len(p_vals))
                 if n_samples == 0:
                     continue
+                finite_rep_units = replicates_df[
+                    (replicates_df["Group"] == grp)
+                    & (replicates_df["cell_type"] == ct)
+                    & np.isfinite(
+                        pd.to_numeric(replicates_df["proportion"], errors="coerce").to_numpy(dtype=float)
+                    )
+                ]
                 sd_p = float(np.std(p_vals, ddof=1)) if n_samples > 1 else 0.0
                 sem_p = sd_p / float(np.sqrt(n_samples)) if n_samples > 0 else 0.0
                 sd_pct = float(np.std(pct_vals, ddof=1)) if n_samples > 1 else 0.0
@@ -447,8 +525,8 @@ def compute_cell_proportions(
                         "Group": grp,
                         "cell_type": ct,
                         "N_Samples": n_samples,
-                        "N_Units": int(len(finite_rep)),
-                        "Total_Count": int(finite_rep["count"].sum()),
+                        "N_Units": int(len(finite_rep_units)),
+                        "Total_Count": int(sub_sample["count"].sum()),
                         "Mean_Proportion": float(np.mean(p_vals)),
                         "SD_Proportion": sd_p,
                         "SEM_Proportion": sem_p,
@@ -457,13 +535,13 @@ def compute_cell_proportions(
                         "SD_Percentage": sd_pct,
                         "SEM_Percentage": sem_pct,
                         "Median_Percentage": float(np.median(pct_vals)),
-                        "Mean_CLR": float(np.mean(clr_vals)),
+                        "Mean_CLR": float(np.mean(clr_vals)) if clr_vals.size else float(np.nan),
                     }
                 )
     summary_df = pd.DataFrame(summary_rows)
 
     stats_df = _compute_group_stats_table(
-        replicates_df=replicates_df,
+        replicates_df=sample_pooled_df,
         value_col="proportion",
         categories=cell_types,
         group_map=norm_group_map,
@@ -548,7 +626,7 @@ def compute_local_shannon_diversity(
         )
     unassigned_mask = _unassigned_label_mask(ct_series)
     ct_labels = (
-        ct_series.fillna("Unassigned")
+        ct_series.where(ct_series.notna(), "Unassigned")
         .astype(str)
         .str.strip()
         .replace("", "Unassigned")
@@ -570,7 +648,13 @@ def compute_local_shannon_diversity(
             if resolved_s_col in work_input.columns
             else work[resolved_s_col]
         )
-        s_vals = raw_s.fillna("Sample_1").astype(str).str.strip().replace("", "Sample_1").to_numpy()
+        s_vals = (
+            raw_s.where(raw_s.notna(), "Sample_1")
+            .astype(str)
+            .str.strip()
+            .replace("", "Sample_1")
+            .to_numpy()
+        )
         sample_names = list(dict.fromkeys(s_vals.tolist()))
         sample_slices = [np.flatnonzero(s_vals == sn) for sn in sample_names]
     else:
@@ -653,6 +737,7 @@ def compute_local_shannon_diversity(
 
 __all__ = [
     "ProportionResult",
+    "aggregate_sample_proportion_rows",
     "compute_sample_diversity",
     "compute_local_shannon_diversity",
     "compute_cell_proportions",

@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import shapely
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
@@ -35,6 +36,7 @@ from iris_common.schema import (
 )
 
 VALID_GRAPH_MODES: Tuple[str, ...] = ("delaunay", "knn", "knn_radius", "radius")
+VORONOI_RASTER_THRESHOLD: int = 15_000
 
 _MODE_ALIASES: Dict[str, Tuple[str, Optional[int]]] = {
     "delaunay": ("delaunay", None),
@@ -371,6 +373,9 @@ class VoronoiTessellationResult:
     local_density: np.ndarray
     sample_slices: Dict[str, np.ndarray]
     unit_label: str
+    geometries_yx: Optional[List[Optional[BaseGeometry]]] = None
+    hole_polygons_yx: Optional[List[List[np.ndarray]]] = None
+    polygon_parts_yx: Optional[List[List[Tuple[np.ndarray, List[np.ndarray]]]]] = None
 
 
 @dataclass
@@ -1092,15 +1097,26 @@ def _jitter_coincident_points_xy(
     return out
 
 
+def _swap_geom_axes(geom: BaseGeometry) -> BaseGeometry:
+    """Swap 2D Shapely coordinates ``(a, b) -> (b, a)`` while preserving interior holes."""
+    return shapely.transform(geom, lambda coords: np.column_stack([coords[:, 1], coords[:, 0]]))
+
+
 def _extract_polygons_xy_list(
-    raw_polys: Optional[Sequence[np.ndarray]],
+    raw_polys: Optional[Sequence[Any]],
 ) -> List[BaseGeometry]:
-    """Convert ``(K, 2)`` ``(Y, X)`` polygon arrays into valid positive-area ``(X, Y)`` Shapely polygons."""
+    """Convert ``(K, 2)`` ``(Y, X)`` arrays or Shapely geometries into ``(X, Y)`` polygons."""
     out: List[BaseGeometry] = []
     if raw_polys is None:
         return out
     for poly_yx in raw_polys:
         if poly_yx is None:
+            continue
+        if isinstance(poly_yx, BaseGeometry):
+            geom = _swap_geom_axes(poly_yx)
+            if not geom.is_valid:
+                geom = geom.buffer(0)
+            out.extend(_extract_polygon_parts(geom))
             continue
         arr = np.asarray(poly_yx, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[1] < 2:
@@ -1240,14 +1256,305 @@ def _select_cell_polygon_xy(
     return poly  # type: ignore[return-value]
 
 
-def _polygon_xy_to_yx_array(poly: Polygon) -> Optional[np.ndarray]:
-    """Convert a Shapely Polygon exterior ring into open ``(V, 2)`` ``(Y, X)`` coordinates."""
-    coords_xy = np.asarray(poly.exterior.coords, dtype=np.float64)[:, :2]
+def _ring_xy_to_yx_array(ring: Any) -> Optional[np.ndarray]:
+    """Convert a Shapely LinearRing in ``(X, Y)`` into open ``(V, 2)`` ``(Y, X)`` coords."""
+    coords_xy = np.asarray(ring.coords, dtype=np.float64)[:, :2]
     if len(coords_xy) > 3 and np.allclose(coords_xy[0], coords_xy[-1]):
         coords_xy = coords_xy[:-1]
     if len(coords_xy) < 3 or not np.all(np.isfinite(coords_xy)):
         return None
     return coords_xy[:, [1, 0]].copy()
+
+
+def _polygon_xy_to_yx_array(poly: Polygon) -> Optional[np.ndarray]:
+    """Convert a Shapely Polygon exterior ring into open ``(V, 2)`` ``(Y, X)`` coordinates."""
+    return _ring_xy_to_yx_array(poly.exterior)
+
+
+def _extract_cell_rings_yx(
+    parts: List[Polygon],
+) -> Tuple[List[np.ndarray], List[Tuple[np.ndarray, List[np.ndarray]]]]:
+    """Extract all ``(Y, X)`` hole rings and ``(exterior, holes)`` parts from polygons."""
+    all_holes: List[np.ndarray] = []
+    ring_parts: List[Tuple[np.ndarray, List[np.ndarray]]] = []
+    for part in parts:
+        ext_yx = _ring_xy_to_yx_array(part.exterior)
+        if ext_yx is None:
+            continue
+        part_holes: List[np.ndarray] = []
+        for interior in part.interiors:
+            hole_yx = _ring_xy_to_yx_array(interior)
+            if hole_yx is not None:
+                part_holes.append(hole_yx)
+                all_holes.append(hole_yx)
+        ring_parts.append((ext_yx, part_holes))
+    return all_holes, ring_parts
+
+
+def _compute_sample_voronoi_geoms_xy(
+    orig_xy: np.ndarray,
+    clip_geom: BaseGeometry,
+    r_px: Optional[float],
+    pad_px: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute clipped ``(X, Y)`` Voronoi geometries for one sample's coordinates."""
+    m = len(orig_xy)
+    jitter_xy = _jitter_coincident_points_xy(orig_xy)
+    orig_pts = shapely.points(orig_xy)
+    jitter_pts = shapely.points(jitter_xy)
+
+    cell_geoms: Optional[np.ndarray] = None
+    if m >= 2:
+        try:
+            vor = shapely.voronoi_polygons(
+                shapely.multipoints(jitter_xy),
+                extend_to=clip_geom,
+                ordered=True,
+            )
+            raw_geoms = np.asarray(vor.geoms, dtype=object)
+            if raw_geoms.shape[0] == m:
+                clipped = shapely.intersection(raw_geoms, clip_geom)
+                if r_px is not None:
+                    disks = shapely.buffer(orig_pts, r_px, quad_segs=12)
+                    clipped = shapely.intersection(clipped, disks)
+                cell_geoms = clipped
+        except Exception:
+            cell_geoms = None
+
+    if cell_geoms is None:
+        buf_rad = r_px if r_px is not None else pad_px
+        disks = shapely.buffer(orig_pts, buf_rad, quad_segs=12)
+        cell_geoms = shapely.intersection(disks, clip_geom)
+
+    return cell_geoms, orig_pts, jitter_pts
+
+
+def _clean_cell_geom_xy(geom_k: Optional[BaseGeometry]) -> Tuple[Optional[BaseGeometry], List[Polygon], float]:
+    """Repair *geom_k* if needed and extract positive-area Polygon parts and net area."""
+    if geom_k is None or geom_k.is_empty:
+        return None, [], 0.0
+    if not geom_k.is_valid:
+        geom_k = geom_k.buffer(0)
+        if geom_k is None or geom_k.is_empty:
+            return None, [], 0.0
+    parts = _extract_polygon_parts(geom_k)
+    if not parts:
+        return None, [], 0.0
+    clean_geom: BaseGeometry = parts[0] if len(parts) == 1 else shapely.multipolygons(parts)
+    area_px = float(sum(p.area for p in parts))
+    return clean_geom, parts, area_px
+
+
+def build_bounded_voronoi_polygons(
+    coords_yx: np.ndarray,
+    max_radius_px: Optional[float] = 50.0,
+    *,
+    clip_polygons_yx: Optional[Any] = None,
+    exclusion_polygons_yx: Optional[Sequence[Any]] = None,
+    image_shape_hw: Optional[Tuple[int, int]] = None,
+    pixel_size_um: float = 1.0,
+    calibrated: bool = False,
+) -> Tuple[List[Optional[BaseGeometry]], np.ndarray, np.ndarray]:
+    """Build exact vector Shapely Voronoi polygons in ``(Y, X)`` preserving interior holes.
+
+    Returns ``(geometries_yx, areas_px2, areas_um2)`` with interior exclusion holes
+    subtracted from area and preserved on each returned Shapely geometry.
+    """
+    coords_arr = np.asarray(coords_yx, dtype=np.float64)
+    if coords_arr.size == 0:
+        empty_f = np.empty(0, dtype=np.float64)
+        return [], empty_f, empty_f.copy()
+    if coords_arr.ndim != 2 or coords_arr.shape[1] < 2:
+        raise ValueError(f"Expected (N, 2) coords_yx array, got shape {coords_arr.shape}.")
+
+    n_cells = len(coords_arr)
+    geometries_yx: List[Optional[BaseGeometry]] = [None] * n_cells
+    areas_px2 = np.full(n_cells, np.nan, dtype=np.float64)
+    areas_um2 = np.full(n_cells, np.nan, dtype=np.float64)
+
+    finite_mask = np.isfinite(coords_arr[:, 0]) & np.isfinite(coords_arr[:, 1])
+    if not np.any(finite_mask):
+        return geometries_yx, areas_px2, areas_um2
+
+    valid_idx = np.flatnonzero(finite_mask)
+    orig_xy = coords_arr[valid_idx][:, [1, 0]].astype(np.float64, copy=False)
+    r_px = (
+        float(max_radius_px)
+        if (max_radius_px is not None and np.isfinite(max_radius_px) and float(max_radius_px) > 0.0)
+        else None
+    )
+    pad_px = _estimate_sample_pad_px(orig_xy, r_px)
+    clip_geom = _build_sample_clip_geometry_xy(
+        orig_xy,
+        clip_polygons_yx,
+        image_shape_hw,
+        pad_px,
+        exclusion_polygons_yx=exclusion_polygons_yx,
+    )
+    if clip_geom is None:
+        return geometries_yx, areas_px2, areas_um2
+
+    cell_geoms, _, _ = _compute_sample_voronoi_geoms_xy(orig_xy, clip_geom, r_px, pad_px)
+    scale_um = float(pixel_size_um) if (calibrated and np.isfinite(pixel_size_um) and float(pixel_size_um) > 0.0) else 1.0
+    um2_factor = scale_um ** 2
+
+    for k, g_idx in enumerate(valid_idx):
+        clean_xy, _, area_px = _clean_cell_geom_xy(cell_geoms[k])
+        if clean_xy is None or area_px <= 0.0:
+            continue
+        geom_yx = _swap_geom_axes(clean_xy)
+        geometries_yx[int(g_idx)] = geom_yx
+        areas_px2[int(g_idx)] = area_px
+        areas_um2[int(g_idx)] = area_px * um2_factor
+
+    return geometries_yx, areas_px2, areas_um2
+
+
+def _downsample_bool_mask(
+    mask: np.ndarray,
+    full_hw: Tuple[int, int],
+    grid_hw: Tuple[int, int],
+    sample_y: Optional[np.ndarray],
+    sample_x: Optional[np.ndarray],
+    name: str,
+) -> np.ndarray:
+    """Validate and optionally downsample a 2D boolean mask onto ``grid_hw``."""
+    arr = np.asarray(mask)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D {name}, got shape {arr.shape}.")
+    if arr.shape == grid_hw:
+        return arr > 0
+    if arr.shape == full_hw:
+        if sample_y is None or sample_x is None:
+            return arr > 0
+        return arr[np.ix_(sample_y, sample_x)] > 0
+    raise ValueError(
+        f"{name} shape {arr.shape} does not match full shape {full_hw} or grid shape {grid_hw}."
+    )
+
+
+def build_bounded_voronoi_raster(
+    coords_yx: np.ndarray,
+    seed_ids: Optional[np.ndarray],
+    shape_hw: Tuple[int, int],
+    max_radius_px: Optional[float] = 50.0,
+    roi_mask: Optional[np.ndarray] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
+    max_grid_dim: int = 2048,
+) -> Tuple[np.ndarray, Tuple[float, float], Tuple[float, float]]:
+    """Rasterize bounded Voronoi territories via fast EDT on an adaptive grid.
+
+    Returns ``(label_raster, scale_yx, translate_yx)`` aligned to full-res ``shape_hw``.
+    """
+    h = int(shape_hw[0])
+    w = int(shape_hw[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"shape_hw dimensions must be positive, got {shape_hw}.")
+
+    grid_cap = int(max_grid_dim)
+    max_dim = max(h, w)
+    if grid_cap > 0 and max_dim > grid_cap:
+        ds = float(max_dim) / float(grid_cap)
+        gh = max(1, min(grid_cap, int(round(h / ds))))
+        gw = max(1, min(grid_cap, int(round(w / ds))))
+        sy = float(h) / float(gh)
+        sx = float(w) / float(gw)
+        ty = 0.5 * (sy - 1.0)
+        tx = 0.5 * (sx - 1.0)
+        sample_y = np.clip(np.round(ty + np.arange(gh, dtype=np.float64) * sy).astype(np.int64), 0, h - 1)
+        sample_x = np.clip(np.round(tx + np.arange(gw, dtype=np.float64) * sx).astype(np.int64), 0, w - 1)
+    else:
+        gh, gw = h, w
+        sy, sx = 1.0, 1.0
+        ty, tx = 0.0, 0.0
+        sample_y = None
+        sample_x = None
+
+    scale_yx = (float(sy), float(sx))
+    translate_yx = (float(ty), float(tx))
+
+    coords_arr = np.asarray(coords_yx, dtype=np.float64)
+    if coords_arr.size == 0:
+        return np.zeros((gh, gw), dtype=np.int32), scale_yx, translate_yx
+    if coords_arr.ndim != 2 or coords_arr.shape[1] < 2:
+        raise ValueError(f"Expected (N, 2) coords_yx array, got shape {coords_arr.shape}.")
+
+    n_pts = len(coords_arr)
+    if seed_ids is None:
+        ids_arr = np.arange(1, n_pts + 1, dtype=np.int64)
+    else:
+        ids_arr = np.asarray(seed_ids, dtype=np.int64).ravel()
+        if ids_arr.size != n_pts:
+            raise ValueError(
+                f"seed_ids length ({ids_arr.size}) must match coords_yx length ({n_pts})."
+            )
+
+    max_id = int(np.max(ids_arr)) if ids_arr.size > 0 else 0
+    out_dtype = np.int32 if max_id <= 2_147_483_647 else np.int64
+
+    r_limit: Optional[float] = None
+    if max_radius_px is not None:
+        r_val = float(max_radius_px)
+        if np.isfinite(r_val):
+            if r_val < 0.0:
+                return np.zeros((gh, gw), dtype=out_dtype), scale_yx, translate_yx
+            r_limit = r_val
+
+    y_v = coords_arr[:, 0]
+    x_v = coords_arr[:, 1]
+    valid = (
+        np.isfinite(y_v)
+        & np.isfinite(x_v)
+        & (y_v >= -0.5)
+        & (y_v <= float(h))
+        & (x_v >= -0.5)
+        & (x_v <= float(w))
+        & (ids_arr > 0)
+    )
+    if not np.any(valid):
+        return np.zeros((gh, gw), dtype=out_dtype), scale_yx, translate_yx
+
+    roi_grid: Optional[np.ndarray] = None
+    if roi_mask is not None:
+        roi_grid = _downsample_bool_mask(roi_mask, (h, w), (gh, gw), sample_y, sample_x, "roi_mask")
+        if not np.any(roi_grid):
+            return np.zeros((gh, gw), dtype=out_dtype), scale_yx, translate_yx
+
+    excl_grid: Optional[np.ndarray] = None
+    if exclusion_mask is not None:
+        excl_grid = _downsample_bool_mask(
+            exclusion_mask, (h, w), (gh, gw), sample_y, sample_x, "exclusion_mask"
+        )
+
+    gy = np.clip(np.round((y_v[valid] - ty) / sy).astype(np.int64), 0, gh - 1)
+    gx = np.clip(np.round((x_v[valid] - tx) / sx).astype(np.int64), 0, gw - 1)
+    seed_grid = np.zeros((gh, gw), dtype=out_dtype)
+    seed_grid[gy, gx] = ids_arr[valid].astype(out_dtype, copy=False)
+
+    if r_limit is not None:
+        dists, (nr, nc) = distance_transform_edt(
+            seed_grid == 0,
+            sampling=(sy, sx),
+            return_distances=True,
+            return_indices=True,
+        )
+        raster = seed_grid[nr, nc]
+        raster[dists > r_limit] = 0
+    else:
+        nr, nc = distance_transform_edt(
+            seed_grid == 0,
+            sampling=(sy, sx),
+            return_distances=False,
+            return_indices=True,
+        )
+        raster = seed_grid[nr, nc]
+
+    if roi_grid is not None:
+        raster[~roi_grid] = 0
+    if excl_grid is not None:
+        raster[excl_grid] = 0
+
+    return raster, scale_yx, translate_yx
 
 
 def _estimate_sample_pad_px(pts_xy: np.ndarray, r_px: Optional[float]) -> float:
@@ -1315,6 +1622,9 @@ def compute_clipped_voronoi_cells(
             local_density=np.empty(0, dtype=np.float64),
             sample_slices={},
             unit_label=unit_label,
+            geometries_yx=[],
+            hole_polygons_yx=[],
+            polygon_parts_yx=[],
         )
 
     x_px, y_px = _resolve_df_xy_pixels(work_df, x_col, y_col)
@@ -1332,6 +1642,9 @@ def compute_clipped_voronoi_cells(
     )
 
     polygons_yx: List[Optional[np.ndarray]] = [None] * n_cells
+    geometries_yx: List[Optional[BaseGeometry]] = [None] * n_cells
+    hole_polygons_yx: List[List[np.ndarray]] = [[] for _ in range(n_cells)]
+    polygon_parts_yx: List[List[Tuple[np.ndarray, List[np.ndarray]]]] = [[] for _ in range(n_cells)]
     areas_px2 = np.full(n_cells, np.nan, dtype=np.float64)
     areas_unit = np.full(n_cells, np.nan, dtype=np.float64)
     local_density = np.full(n_cells, np.nan, dtype=np.float64)
@@ -1374,7 +1687,7 @@ def compute_clipped_voronoi_cells(
                 clip_polys = list(base_incl) + roi_incl
                 excl_polys = list(base_excl) + roi_excl
             elif roi_excl:
-                _, base_excl = _unpack_clip_and_exclusion_polys(None, excl_polys)
+                _, base_excl = _unpack_clip_and_exclusion_polys(clip_polys, excl_polys)
                 excl_polys = list(base_excl) + roi_excl
 
         img_shape = _lookup_sample_entry(image_shapes_by_sample, s_name)
@@ -1388,46 +1701,15 @@ def compute_clipped_voronoi_cells(
         if clip_geom is None:
             continue
 
-        jitter_xy = _jitter_coincident_points_xy(orig_xy)
-        orig_pts = shapely.points(orig_xy)
-        jitter_pts = shapely.points(jitter_xy)
-
-        cell_geoms: Optional[np.ndarray] = None
-        if m >= 2:
-            try:
-                vor = shapely.voronoi_polygons(
-                    shapely.multipoints(jitter_xy),
-                    extend_to=clip_geom,
-                    ordered=True,
-                )
-                raw_geoms = np.asarray(vor.geoms, dtype=object)
-                if raw_geoms.shape[0] == m:
-                    clipped = shapely.intersection(raw_geoms, clip_geom)
-                    if r_px is not None:
-                        disks = shapely.buffer(orig_pts, r_px, quad_segs=12)
-                        clipped = shapely.intersection(clipped, disks)
-                    cell_geoms = clipped
-            except Exception:
-                cell_geoms = None
-
-        if cell_geoms is None:
-            buf_rad = r_px if r_px is not None else pad_px
-            disks = shapely.buffer(orig_pts, buf_rad, quad_segs=12)
-            cell_geoms = shapely.intersection(disks, clip_geom)
+        cell_geoms, orig_pts, jitter_pts = _compute_sample_voronoi_geoms_xy(
+            orig_xy, clip_geom, r_px, pad_px
+        )
 
         for k in range(m):
-            geom_k = cell_geoms[k]
-            if geom_k is None or geom_k.is_empty:
+            clean_xy, parts, area_px = _clean_cell_geom_xy(cell_geoms[k])
+            if clean_xy is None or not parts:
                 continue
-            if not geom_k.is_valid:
-                geom_k = geom_k.buffer(0)
-                if geom_k.is_empty:
-                    continue
-            parts = _extract_polygon_parts(geom_k)
-            if not parts:
-                continue
-            area_px = float(sum(p.area for p in parts))
-            poly = _select_cell_polygon_xy(geom_k, orig_pts[k], jitter_pts[k])
+            poly = _select_cell_polygon_xy(clean_xy, orig_pts[k], jitter_pts[k])
             if poly is None:
                 continue
             poly_yx = _polygon_xy_to_yx_array(poly)
@@ -1436,7 +1718,11 @@ def compute_clipped_voronoi_cells(
             area_u = area_px * unit_factor
             if area_px > 0.0 and area_u > 0.0 and np.isfinite(area_u):
                 g_idx = int(valid_global[k])
+                holes_yx, ring_parts = _extract_cell_rings_yx(parts)
                 polygons_yx[g_idx] = poly_yx
+                geometries_yx[g_idx] = _swap_geom_axes(clean_xy)
+                hole_polygons_yx[g_idx] = holes_yx
+                polygon_parts_yx[g_idx] = ring_parts
                 areas_px2[g_idx] = area_px
                 areas_unit[g_idx] = area_u
                 local_density[g_idx] = 1.0 / area_u
@@ -1448,6 +1734,9 @@ def compute_clipped_voronoi_cells(
         local_density=local_density,
         sample_slices=sample_slices,
         unit_label=unit_label,
+        geometries_yx=geometries_yx,
+        hole_polygons_yx=hole_polygons_yx,
+        polygon_parts_yx=polygon_parts_yx,
     )
 
 
@@ -1796,7 +2085,10 @@ __all__ = [
     "ConcentricLayerResult",
     "SpatialGraphResult",
     "VALID_GRAPH_MODES",
+    "VORONOI_RASTER_THRESHOLD",
     "VoronoiTessellationResult",
+    "build_bounded_voronoi_polygons",
+    "build_bounded_voronoi_raster",
     "build_spatial_graph",
     "compute_clipped_voronoi_cells",
     "compute_concentric_neighbor_layers",

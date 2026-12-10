@@ -238,23 +238,298 @@ def is_anndata(obj: Any) -> bool:
 
 _SENTINEL_INT_NA_COLS: frozenset[str] = frozenset({"Cellular_Neighborhood_ID", "CN_ID"})
 
+_CATEGORICAL_PREFERRED_COLS_LOWER: frozenset[str] = frozenset(
+    {
+        "image",
+        "sample",
+        "sample_id",
+        "sample_name",
+        "core",
+        "core_id",
+        "tma_core",
+        "slide",
+        "roi",
+        "region",
+        "cell_type",
+        "celltype",
+        "phenotype",
+        "cluster",
+        "leiden",
+        "louvain",
+        "final_phenotype",
+        "gating_phenotype",
+        "predicted_phenotype",
+        "group",
+        "condition",
+        "patient",
+        "patient_id",
+        "batch",
+        "cohort",
+        "tissue",
+        "domain",
+        "split",
+        "sample_group",
+    }
+)
 
-def _clean_sample_series(series: pd.Series, *, clean_suffixes: bool = True) -> pd.Series:
-    """Convert sample identifiers to stripped strings while preserving missing entries."""
-    raw_obj = series.astype(object)
-    vals: List[Any] = []
-    for item in raw_obj.tolist():
+
+def _index_as_str_list_fast(idx: pd.Index) -> pd.Index:
+    """Convert an index to unique-preserving string dtype without an N-row Python loop."""
+    if len(idx) == 0:
+        return pd.Index([], dtype=object, name=None)
+    if isinstance(idx, pd.RangeIndex):
+        return pd.Index(idx.astype(str), dtype=object, name=None)
+    if idx.dtype == object or isinstance(idx.dtype, pd.StringDtype):
+        if not idx.hasnans:
+            try:
+                converted = idx.astype(str)
+                converted.name = None
+                return converted
+            except Exception:
+                pass
+    return pd.Index([str(val) for val in idx], dtype=object, name=None)
+
+
+def _build_categorical_from_mapped_cats(
+    codes: np.ndarray,
+    mapped_vals: Sequence[Optional[str]],
+    *,
+    ordered: bool = False,
+) -> pd.Categorical:
+    """Assemble a deduplicated ``pd.Categorical`` from integer codes and mapped categories."""
+    n_cats = len(mapped_vals)
+    new_cats: List[str] = []
+    cat_to_idx: Dict[str, int] = {}
+    remap = np.full(n_cats, -1, dtype=np.int32)
+    for old_idx, val in enumerate(mapped_vals):
+        if val is None:
+            remap[old_idx] = -1
+            continue
+        new_idx = cat_to_idx.get(val)
+        if new_idx is None:
+            new_idx = len(new_cats)
+            cat_to_idx[val] = new_idx
+            new_cats.append(val)
+        remap[old_idx] = new_idx
+    new_codes = np.where(codes >= 0, remap[codes], -1) if n_cats > 0 else np.full(len(codes), -1, dtype=np.int32)
+    return pd.Categorical.from_codes(
+        new_codes,
+        categories=pd.Index(new_cats, dtype=object),
+        ordered=ordered,
+    )
+
+
+def _expand_codes_to_object(
+    codes: np.ndarray,
+    mapped_vals: Sequence[Optional[str]],
+    *,
+    missing_value: Any,
+    index: pd.Index,
+) -> pd.Series:
+    """Expand deduplicated category lookup codes into an ``object`` Series in C."""
+    cat_arr = _build_categorical_from_mapped_cats(codes, mapped_vals, ordered=False)
+    cats_list = cat_arr.categories.tolist()
+    lookup = np.array([*cats_list, missing_value], dtype=object)
+    out_arr = lookup[cat_arr.codes]
+    return pd.Series(out_arr, index=index, dtype=object)
+
+
+def _normalize_categorical_series(
+    series: pd.Series,
+    *,
+    strip: bool = False,
+    empty_or_na_word_to_nan: bool = False,
+    clean_sample_suffixes: bool = False,
+) -> pd.Series:
+    """Normalize categorical levels in O(K) categories while preserving NaN codes (-1)."""
+    cat = series.array
+    if not isinstance(cat, pd.Categorical):
+        cat = pd.Categorical(series)
+    cats = cat.categories
+    codes = np.asarray(cat.codes)
+    ordered = bool(cat.ordered)
+    n_cats = len(cats)
+    if n_cats == 0:
+        return pd.Series(
+            pd.Categorical.from_codes(codes, categories=pd.Index([], dtype=object), ordered=ordered),
+            index=series.index,
+        )
+
+    mapped_vals: List[Optional[str]] = []
+    changed = cats.dtype != object
+    for item in cats.tolist():
         if item is None or pd.isna(item):
-            vals.append(np.nan)
+            mapped_vals.append(None)
+            changed = True
             continue
-        txt = str(item).strip()
-        if not txt or txt.lower() in {"nan", "none", "<na>"}:
-            vals.append(np.nan)
+        txt = str(item)
+        if not isinstance(item, str):
+            changed = True
+        if strip:
+            stripped = txt.strip()
+            if stripped != txt:
+                changed = True
+            txt = stripped
+        if empty_or_na_word_to_nan and (not txt or txt.lower() in {"nan", "none", "<na>"}):
+            mapped_vals.append(None)
+            changed = True
             continue
-        if clean_suffixes:
+        if clean_sample_suffixes:
+            norm = normalize_sample_id(txt)
+            if norm != txt:
+                changed = True
+            txt = norm
+            if empty_or_na_word_to_nan and not txt:
+                mapped_vals.append(None)
+                changed = True
+                continue
+        mapped_vals.append(txt)
+
+    if not changed and len(set(mapped_vals)) == n_cats:
+        return series
+
+    cat_arr = _build_categorical_from_mapped_cats(codes, mapped_vals, ordered=ordered)
+    return pd.Series(cat_arr, index=series.index)
+
+
+def _normalize_string_items(
+    items: Iterable[Any],
+    *,
+    strip: bool,
+    empty_or_na_word_to_nan: bool,
+    clean_sample_suffixes: bool,
+    missing_value: Any,
+) -> List[Any]:
+    """Normalize arbitrary scalar values to clean strings or ``missing_value``."""
+    out: List[Any] = []
+    for item in items:
+        if item is None or pd.isna(item):
+            out.append(missing_value)
+            continue
+        txt = str(item).strip() if strip else str(item)
+        if empty_or_na_word_to_nan and (not txt or txt.lower() in {"nan", "none", "<na>"}):
+            out.append(missing_value)
+            continue
+        if clean_sample_suffixes:
             txt = normalize_sample_id(txt)
-        vals.append(txt if txt else np.nan)
-    return pd.Series(vals, index=series.index, dtype=object)
+            if empty_or_na_word_to_nan and not txt:
+                out.append(missing_value)
+                continue
+        out.append(txt)
+    return out
+
+
+def _transform_string_series_fast(
+    series: pd.Series,
+    col_name: str = "",
+    *,
+    strip: bool = False,
+    empty_or_na_word_to_nan: bool = False,
+    clean_sample_suffixes: bool = False,
+    na_to_empty_if_object: bool = False,
+    force_preserve_categorical: bool = False,
+) -> pd.Series:
+    """Normalize string/categorical column in O(K) uniques, preserving low-cardinality Categoricals."""
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        return _normalize_categorical_series(
+            series,
+            strip=strip,
+            empty_or_na_word_to_nan=empty_or_na_word_to_nan,
+            clean_sample_suffixes=clean_sample_suffixes,
+        )
+
+    n_rows = len(series)
+    col_lower = col_name.strip().lower()
+    is_preferred = force_preserve_categorical or (col_lower in _CATEGORICAL_PREFERRED_COLS_LOWER)
+    if n_rows == 0:
+        if is_preferred:
+            return pd.Series(
+                pd.Categorical([], categories=pd.Index([], dtype=object)),
+                index=series.index,
+            )
+        return pd.Series([], index=series.index, dtype=object)
+
+    missing_fill = "" if na_to_empty_if_object else np.nan
+    if not is_preferred and n_rows > 2048:
+        try:
+            sample_nunique = int(series.iloc[:1024].nunique(dropna=True))
+        except TypeError:
+            sample_nunique = n_rows
+        if sample_nunique > 512:
+            if (
+                isinstance(series.dtype, pd.StringDtype)
+                and not (strip or empty_or_na_word_to_nan or clean_sample_suffixes)
+                and not bool(series.isna().any())
+            ):
+                return pd.Series(series.to_numpy(dtype=object, copy=False), index=series.index, dtype=object)
+            vals = _normalize_string_items(
+                series.tolist(),
+                strip=strip,
+                empty_or_na_word_to_nan=empty_or_na_word_to_nan,
+                clean_sample_suffixes=clean_sample_suffixes,
+                missing_value=missing_fill,
+            )
+            return pd.Series(vals, index=series.index, dtype=object)
+
+    try:
+        codes, uniques = pd.factorize(series, use_na_sentinel=True)
+    except TypeError:
+        vals_fb = _normalize_string_items(
+            series.tolist(),
+            strip=strip,
+            empty_or_na_word_to_nan=empty_or_na_word_to_nan,
+            clean_sample_suffixes=clean_sample_suffixes,
+            missing_value=missing_fill,
+        )
+        return pd.Series(vals_fb, index=series.index, dtype=object)
+
+    n_uniques = len(uniques)
+    mapped_vals = _normalize_string_items(
+        uniques.tolist(),
+        strip=strip,
+        empty_or_na_word_to_nan=empty_or_na_word_to_nan,
+        clean_sample_suffixes=clean_sample_suffixes,
+        missing_value=None,
+    )
+    has_empty = "" in mapped_vals
+
+    has_na = bool(np.any(codes < 0)) or any(v is None for v in mapped_vals)
+    if is_preferred:
+        use_cat = n_uniques <= max(1024, n_rows // 2)
+    else:
+        use_cat = (n_rows >= 256 and n_uniques <= min(256, max(16, n_rows // 4))) or (
+            na_to_empty_if_object and has_empty and has_na
+        )
+
+    if use_cat:
+        cat_arr = _build_categorical_from_mapped_cats(codes, mapped_vals, ordered=False)
+        return pd.Series(cat_arr, index=series.index)
+
+    missing_fill = "" if na_to_empty_if_object else np.nan
+    return _expand_codes_to_object(
+        codes,
+        mapped_vals,
+        missing_value=missing_fill,
+        index=series.index,
+    )
+
+
+def _clean_sample_series(
+    series: pd.Series,
+    *,
+    clean_suffixes: bool = True,
+    preserve_categorical: bool = True,
+) -> pd.Series:
+    """Convert sample identifiers to stripped strings while preserving missing entries."""
+    return _transform_string_series_fast(
+        series,
+        col_name=COL_SAMPLE,
+        strip=True,
+        empty_or_na_word_to_nan=True,
+        clean_sample_suffixes=clean_suffixes,
+        na_to_empty_if_object=False,
+        force_preserve_categorical=preserve_categorical,
+    )
 
 
 def _find_df_col(
@@ -400,8 +675,8 @@ def sanitize_df_for_h5ad(df: pd.DataFrame) -> pd.DataFrame:
     Handles categoricals, nullable booleans, nullable/NaN integers, floats,
     and string/mixed object columns without modifying the input DataFrame.
     """
-    clean = df.copy()
-    clean.index = pd.Index([str(idx) for idx in clean.index], name=None)
+    clean = df.copy(deep=False)
+    clean.index = _index_as_str_list_fast(clean.index)
     clean.columns = [str(c) for c in clean.columns]
 
     for col in clean.columns:
@@ -409,11 +684,11 @@ def sanitize_df_for_h5ad(df: pd.DataFrame) -> pd.DataFrame:
         if isinstance(s.dtype, pd.BooleanDtype) or pd.api.types.is_bool_dtype(s.dtype):
             clean[col] = s.fillna(False).astype(bool)
         elif isinstance(s.dtype, pd.CategoricalDtype):
-            obj_vals = s.astype(object).tolist()
-            clean[col] = pd.Series(
-                ["" if (v is None or pd.isna(v)) else str(v) for v in obj_vals],
-                index=clean.index,
-                dtype=object,
+            clean[col] = _normalize_categorical_series(
+                s,
+                strip=False,
+                empty_or_na_word_to_nan=False,
+                clean_sample_suffixes=False,
             )
         elif pd.api.types.is_integer_dtype(s.dtype):
             if s.isna().any():
@@ -421,16 +696,20 @@ def sanitize_df_for_h5ad(df: pd.DataFrame) -> pd.DataFrame:
                     clean[col] = s.fillna(-1).astype(np.int64)
                 else:
                     clean[col] = pd.to_numeric(s, errors="coerce").astype(np.float64)
-            else:
+            elif s.dtype != np.int64:
                 clean[col] = s.astype(np.int64)
         elif pd.api.types.is_float_dtype(s.dtype):
-            clean[col] = pd.to_numeric(s, errors="coerce").astype(np.float64)
+            if s.dtype != np.float64:
+                clean[col] = pd.to_numeric(s, errors="coerce").astype(np.float64)
         else:
-            obj_vals = s.astype(object).tolist()
-            clean[col] = pd.Series(
-                ["" if (v is None or pd.isna(v)) else str(v) for v in obj_vals],
-                index=clean.index,
-                dtype=object,
+            clean[col] = _transform_string_series_fast(
+                s,
+                col_name=col,
+                strip=False,
+                empty_or_na_word_to_nan=False,
+                clean_sample_suffixes=False,
+                na_to_empty_if_object=True,
+                force_preserve_categorical=False,
             )
     return clean
 
@@ -597,20 +876,25 @@ def anndata_to_dataframe(
         col_name = str(col)
         series = adata.obs[col]
         if isinstance(series.dtype, pd.CategoricalDtype):
-            obj_vals = series.astype(object).tolist()
-            out[col_name] = pd.Series(
-                [np.nan if (v is None or pd.isna(v)) else v for v in obj_vals],
-                index=out.index,
-                dtype=object,
+            norm_cat = _normalize_categorical_series(
+                series,
+                strip=False,
+                empty_or_na_word_to_nan=False,
+                clean_sample_suffixes=False,
             )
+            out[col_name] = norm_cat.array
         elif isinstance(series.dtype, pd.BooleanDtype):
             out[col_name] = series.fillna(False).to_numpy(dtype=bool)
-        elif isinstance(series.dtype, pd.StringDtype):
-            obj_vals = series.astype(object).tolist()
-            out[col_name] = pd.Series(
-                [np.nan if (v is None or pd.isna(v)) else str(v) for v in obj_vals],
-                index=out.index,
-                dtype=object,
+        elif isinstance(series.dtype, pd.StringDtype) or series.dtype == object:
+            pos_ser = pd.Series(series.array, index=out.index)
+            out[col_name] = _transform_string_series_fast(
+                pos_ser,
+                col_name=col_name,
+                strip=False,
+                empty_or_na_word_to_nan=False,
+                clean_sample_suffixes=False,
+                na_to_empty_if_object=False,
+                force_preserve_categorical=False,
             )
         else:
             out[col_name] = series.to_numpy()
@@ -667,16 +951,14 @@ def anndata_to_dataframe(
             ct_src = _find_df_col(out, _CLUSTER_CELLTYPE_ALIASES, numeric_only=None)
         if ct_src is not None:
             raw_ct = out[ct_src]
-            obj_vals = raw_ct.astype(object).tolist()
-            out[COL_CELL_TYPE] = pd.Series(
-                [
-                    np.nan
-                    if (v is None or pd.isna(v) or not str(v).strip())
-                    else str(v).strip()
-                    for v in obj_vals
-                ],
-                index=out.index,
-                dtype=object,
+            out[COL_CELL_TYPE] = _transform_string_series_fast(
+                raw_ct,
+                col_name=COL_CELL_TYPE,
+                strip=True,
+                empty_or_na_word_to_nan=True,
+                clean_sample_suffixes=False,
+                na_to_empty_if_object=False,
+                force_preserve_categorical=True,
             )
 
     if isinstance(iris_uns, Mapping):
@@ -761,11 +1043,15 @@ def _build_unique_obs_names(df: pd.DataFrame) -> pd.Index:
     if n_rows == 0:
         return pd.Index([], dtype=object, name=None)
     if not isinstance(df.index, pd.RangeIndex):
-        str_vals = [str(x).strip() for x in df.index.tolist()]
-        idx = pd.Index(str_vals, dtype=object, name=None)
-        if idx.is_unique and all(bool(v) for v in str_vals):
-            return idx
-    return pd.Index([str(i) for i in range(n_rows)], dtype=object, name=None)
+        try:
+            has_na = bool(df.index.hasnans)
+            if not has_na:
+                stripped = pd.Index(df.index.astype(str).str.strip(), dtype=object, name=None)
+                if stripped.is_unique and not bool((stripped == "").any()):
+                    return stripped
+        except Exception:
+            pass
+    return pd.Index(pd.RangeIndex(n_rows).astype(str), dtype=object, name=None)
 
 
 def dataframe_to_anndata(
@@ -809,11 +1095,18 @@ def dataframe_to_anndata(
 
     if selected_markers:
         mat_cols = [source_map[m] for m in selected_markers]
-        x_dense = (
-            df[mat_cols]
-            .apply(pd.to_numeric, errors="coerce")
-            .to_numpy(dtype=np.float32, copy=True)
-        )
+        if all(
+            pd.api.types.is_numeric_dtype(df[c].dtype)
+            and not pd.api.types.is_bool_dtype(df[c].dtype)
+            for c in mat_cols
+        ):
+            x_dense = df[mat_cols].to_numpy(dtype=np.float32, copy=True)
+        else:
+            x_dense = (
+                df[mat_cols]
+                .apply(pd.to_numeric, errors="coerce")
+                .to_numpy(dtype=np.float32, copy=True)
+            )
         if sparse_x:
             x_mat: Any = sp.csr_matrix(np.nan_to_num(x_dense, nan=0.0), dtype=np.float32)
         else:
@@ -836,9 +1129,16 @@ def dataframe_to_anndata(
             measured_markers: List[str] = []
             for j, (marker_name, comp_col) in enumerate(zip(selected_markers, comp_cols)):
                 if comp_col in col_set:
-                    vals = pd.to_numeric(df[comp_col], errors="coerce").to_numpy(
-                        dtype=np.float32
-                    )
+                    s_comp = df[comp_col]
+                    if (
+                        pd.api.types.is_numeric_dtype(s_comp.dtype)
+                        and not pd.api.types.is_bool_dtype(s_comp.dtype)
+                    ):
+                        vals = s_comp.to_numpy(dtype=np.float32, copy=False)
+                    else:
+                        vals = pd.to_numeric(s_comp, errors="coerce").to_numpy(
+                            dtype=np.float32
+                        )
                     comp_arr[:, j] = vals
                     if n_obs == 0 or not np.all(np.isnan(vals)):
                         measured_markers.append(marker_name)
@@ -851,7 +1151,7 @@ def dataframe_to_anndata(
                 layers[comp_layer] = comp_arr
 
     obs_cols = [str(c) for c in df.columns if str(c) not in consumed_cols]
-    obs_raw = df[obs_cols].copy()
+    obs_raw = df[obs_cols].copy(deep=False)
     obs_raw.columns = [str(c) for c in obs_raw.columns]
 
     if COL_SAMPLE not in obs_raw.columns and resolved_sample is not None:
@@ -877,13 +1177,14 @@ def dataframe_to_anndata(
 
     if COL_CELL_TYPE not in obs_raw.columns and resolved_ct is not None:
         raw_ct = df[resolved_ct]
-        obs_raw[COL_CELL_TYPE] = pd.Series(
-            [
-                "" if (v is None or pd.isna(v) or not str(v).strip()) else str(v).strip()
-                for v in raw_ct.astype(object).tolist()
-            ],
-            index=obs_raw.index,
-            dtype=object,
+        obs_raw[COL_CELL_TYPE] = _transform_string_series_fast(
+            raw_ct,
+            col_name=COL_CELL_TYPE,
+            strip=True,
+            empty_or_na_word_to_nan=False,
+            clean_sample_suffixes=False,
+            na_to_empty_if_object=False,
+            force_preserve_categorical=True,
         )
 
     obs_raw.index = _build_unique_obs_names(df)
@@ -970,12 +1271,17 @@ def sync_dataframe_to_anndata(
         for _layer_name, suffix in _COMPARTMENT_LAYER_SUFFIXES:
             skip_cols.add(f"{m}{suffix}")
 
-    obs_updated = adata.obs.copy()
+    obs_updated = adata.obs.copy(deep=False)
     for col in df.columns:
         col_str = str(col)
         if col_str in skip_cols:
             continue
-        obs_updated[col_str] = df[col].to_numpy()
+        col_ser = df[col]
+        obs_updated[col_str] = (
+            col_ser.array
+            if isinstance(col_ser.dtype, pd.CategoricalDtype)
+            else col_ser.to_numpy()
+        )
 
     if COL_CELL_ID in obs_updated.columns:
         sample_ser = obs_updated[COL_SAMPLE] if COL_SAMPLE in obs_updated.columns else None
@@ -991,7 +1297,7 @@ def sync_dataframe_to_anndata(
         obs_updated[COL_Y] = py
         adata.obsm["spatial"] = np.column_stack([px, py]).astype(np.float64)
 
-    orig_names = pd.Index([str(x) for x in adata.obs_names], dtype=object, name=None)
+    orig_names = _index_as_str_list_fast(adata.obs_names)
     obs_clean = sanitize_df_for_h5ad(obs_updated)
     obs_clean.index = orig_names
     adata.obs = obs_clean
@@ -1092,8 +1398,8 @@ def write_spatial_anndata(
 
     if is_anndata(data):
         to_save = data.copy()
-        orig_obs_names = pd.Index([str(x) for x in to_save.obs_names], dtype=object, name=None)
-        orig_var_names = pd.Index([str(x) for x in to_save.var_names], dtype=object, name=None)
+        orig_obs_names = _index_as_str_list_fast(to_save.obs_names)
+        orig_var_names = _index_as_str_list_fast(to_save.var_names)
         obs_clean = sanitize_df_for_h5ad(to_save.obs)
         obs_clean.index = orig_obs_names
         var_clean = sanitize_df_for_h5ad(to_save.var)

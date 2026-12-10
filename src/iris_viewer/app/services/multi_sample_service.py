@@ -6,11 +6,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import types
+import weakref
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import dask.array as da
 import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
@@ -19,6 +24,7 @@ from napari.qt import thread_worker
 from napari.utils.colormaps import Colormap
 from qtpy.QtWidgets import QMessageBox
 
+import iris_viewer.io.loaders as _iris_loaders
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.annotation_service import AnnotationService
 from iris_viewer.app.services.color_service import ColorService
@@ -28,10 +34,15 @@ from iris_viewer.app.services.image_service import (
 )
 from iris_viewer.core.layers import (
     bind_napari_layer_property_sync,
+    build_phenotype_direct_colormap,
     get_layer_base_name,
     get_layer_sample_name,
     get_layer_type,
+    get_viewer_layer_index,
+    hex_to_rgba_tuple,
+    is_phenotype_labels_layer,
     layer_prop_differs,
+    update_phenotype_labels_colormap,
 )
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
@@ -229,30 +240,98 @@ def _is_single_sample_master_df(df: Optional[pd.DataFrame]) -> bool:
     return len(non_empty) <= 1
 
 
+_SAMPLE_DF_INDEX_CACHE: Dict[int, Dict[str, Any]] = {}
+
+
+def _get_df_sample_index_entry(df: pd.DataFrame) -> Dict[str, Any]:
+    """Return cached groupby exact/clean sample iloc indices for *df*."""
+    key = id(df)
+    img_col = df["Image"]
+    col_id = id(getattr(img_col, "array", img_col))
+    rev = getattr(df, "_iris_rev", None)
+    cached = _SAMPLE_DF_INDEX_CACHE.get(key)
+    if (
+        cached is not None
+        and cached.get("ref")() is df
+        and cached.get("len") == len(df)
+        and cached.get("col_id") == col_id
+        and cached.get("rev") == rev
+    ):
+        return cached
+
+    raw_groups: Dict[str, List[np.ndarray]] = {}
+    clean_groups_list: Dict[str, List[np.ndarray]] = {}
+    grp_indices = df.groupby("Image", observed=True, sort=False).indices
+    for raw_k, idxs in grp_indices.items():
+        if raw_k is None or (isinstance(raw_k, float) and np.isnan(raw_k)):
+            continue
+        raw_s = str(raw_k).strip()
+        if not raw_s or raw_s.lower() in {"nan", "none", "<na>"}:
+            continue
+        arr_idx = np.asarray(idxs, dtype=np.intp)
+        if arr_idx.size == 0:
+            continue
+        raw_groups.setdefault(raw_s, []).append(arr_idx)
+        clean_k = _clean_sample_identifier(raw_s)
+        if clean_k:
+            clean_groups_list.setdefault(clean_k, []).append(arr_idx)
+
+    exact_groups: Dict[str, np.ndarray] = {}
+    for k, parts in raw_groups.items():
+        exact_groups[k] = parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+
+    clean_groups: Dict[str, np.ndarray] = {}
+    for k, parts in clean_groups_list.items():
+        clean_groups[k] = parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+
+    entry = {
+        "ref": weakref.ref(df, lambda _ref, k=key: _SAMPLE_DF_INDEX_CACHE.pop(k, None)),
+        "len": len(df),
+        "col_id": col_id,
+        "rev": rev,
+        "exact_groups": exact_groups,
+        "clean_groups": clean_groups,
+        "resolved": {},
+    }
+    _SAMPLE_DF_INDEX_CACHE[key] = entry
+    return entry
+
+
 def get_sample_sub_df(df: pd.DataFrame, sample_name: str) -> pd.DataFrame:
-    """Extract rows belonging to *sample_name* using exact, clean, or token matching."""
+    """Extract rows belonging to *sample_name* in O(1) after first DF index build."""
     if df is None or df.empty:
         return pd.DataFrame()
     res = pd.DataFrame()
     if "Image" not in df.columns:
         res = df.copy()
     else:
-        raw_series = df["Image"].where(df["Image"].notna(), "").astype(str).str.strip()
-        m = raw_series == str(sample_name).strip()
-        if m.any():
-            res = df[m].copy()
-        else:
-            target_clean = _clean_sample_identifier(sample_name)
-            col_clean = df["Image"].map(_clean_sample_identifier)
-            m2 = (col_clean == target_clean) & (col_clean != "")
-            if m2.any():
-                res = df[m2].copy()
-            else:
-                m3 = col_clean.map(
-                    lambda x: _sample_names_token_match(x, target_clean)
-                )
-                if m3.any():
-                    res = df[m3].copy()
+        idx_entry = _get_df_sample_index_entry(df)
+        s_key = str(sample_name).strip()
+        resolved_cache = idx_entry["resolved"]
+        matched_iloc = resolved_cache.get(s_key)
+        if matched_iloc is None:
+            matched_iloc = idx_entry["exact_groups"].get(s_key)
+            if matched_iloc is None or matched_iloc.size == 0:
+                target_clean = _clean_sample_identifier(s_key)
+                if target_clean:
+                    matched_iloc = idx_entry["clean_groups"].get(target_clean)
+                    if matched_iloc is None or matched_iloc.size == 0:
+                        token_parts = [
+                            idxs
+                            for cand_clean, idxs in idx_entry["clean_groups"].items()
+                            if _sample_names_token_match(cand_clean, target_clean)
+                        ]
+                        if token_parts:
+                            matched_iloc = (
+                                token_parts[0]
+                                if len(token_parts) == 1
+                                else np.sort(np.concatenate(token_parts))
+                            )
+            if matched_iloc is None:
+                matched_iloc = np.empty(0, dtype=np.intp)
+            resolved_cache[s_key] = matched_iloc
+        if matched_iloc.size > 0:
+            res = df.iloc[matched_iloc].copy()
 
     if not res.empty:
         try:
@@ -261,6 +340,154 @@ def get_sample_sub_df(df: pd.DataFrame, sample_name: str) -> pd.DataFrame:
             pass
 
     return res
+
+
+def _is_dask_array(arr: Any) -> bool:
+    return arr is not None and hasattr(arr, "compute") and hasattr(arr, "chunks")
+
+
+def _ensure_dask_2d(arr: Any, chunk_size: int = 1024) -> da.Array:
+    if _is_dask_array(arr):
+        return arr
+    np_arr = np.asarray(arr)
+    return da.from_array(np_arr, chunks=(chunk_size, chunk_size))
+
+
+def _apply_lut_block(block: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    """Vectorized block remap from uint32 global/local cell IDs to uint16 type codes."""
+    arr = np.asarray(block)
+    out = np.zeros(arr.shape, dtype=np.uint16)
+    valid = (arr > 0) & (arr < lut.shape[0])
+    if np.any(valid):
+        out[valid] = lut[arr[valid]]
+    return out
+
+
+def _offset_mask_block(block: np.ndarray, offset: int) -> np.ndarray:
+    """Shift non-zero label IDs by *offset* inside a uint32 Dask chunk."""
+    arr = np.asarray(block)
+    out = arr.astype(np.uint32, copy=True)
+    if offset:
+        nz = out > 0
+        if np.any(nz):
+            out[nz] += np.uint32(offset)
+    return out
+
+
+def _pad_or_crop_dask_yx(
+    arr: Any,
+    *,
+    pad_top: int,
+    pad_left: int,
+    target_h: int,
+    target_w: int,
+    fill_dtype: Any = None,
+    chunk_hw: int = 1024,
+) -> da.Array:
+    """Place a 2D or 3D (C, H, W) array at (pad_top, pad_left) inside a lazy target canvas."""
+    d_arr = _ensure_dask_2d(arr, chunk_hw) if arr.ndim == 2 else (
+        arr if _is_dask_array(arr) else da.from_array(np.asarray(arr), chunks=(1, chunk_hw, chunk_hw))
+    )
+    h_in, w_in = int(d_arr.shape[-2]), int(d_arr.shape[-1])
+    avail_h = max(0, target_h - pad_top)
+    avail_w = max(0, target_w - pad_left)
+    crop_h = min(h_in, avail_h)
+    crop_w = min(w_in, avail_w)
+    if crop_h != h_in or crop_w != w_in:
+        if d_arr.ndim == 2:
+            d_arr = d_arr[:crop_h, :crop_w]
+        else:
+            d_arr = d_arr[:, :crop_h, :crop_w]
+    pad_bot = max(0, target_h - pad_top - crop_h)
+    pad_right = max(0, target_w - pad_left - crop_w)
+    if fill_dtype is not None and d_arr.dtype != np.dtype(fill_dtype):
+        d_arr = d_arr.astype(fill_dtype)
+    if pad_top == 0 and pad_bot == 0 and pad_left == 0 and pad_right == 0:
+        return d_arr
+    if d_arr.ndim == 2:
+        pad_width = ((pad_top, pad_bot), (pad_left, pad_right))
+    else:
+        pad_width = ((0, 0), (pad_top, pad_bot), (pad_left, pad_right))
+    return da.pad(d_arr, pad_width, mode="constant", constant_values=0)
+
+
+def _compute_fast_mask_max_id(mask_arr: Any, sub_df: Optional[pd.DataFrame] = None) -> int:
+    """Compute an upper bound on cell IDs cleanly from sub_df + mask without full unique."""
+    max_df = 0
+    if sub_df is not None and not sub_df.empty and "ObjectNumber" in sub_df.columns:
+        oid_num = pd.to_numeric(sub_df["ObjectNumber"], errors="coerce")
+        m_val = oid_num.max()
+        if pd.notna(m_val):
+            max_df = int(m_val)
+    if mask_arr is None or getattr(mask_arr, "size", 0) == 0:
+        return max_df
+    if max_df > 0:
+        # Verify mask doesn't contain IDs beyond sub_df quickly when non-Dask or small
+        if not _is_dask_array(mask_arr):
+            return max(max_df, int(np.asarray(mask_arr).max()))
+        raw_max = mask_arr.max().compute()
+        return max(max_df, int(raw_max))
+    raw_max = mask_arr.max()
+    if hasattr(raw_max, "compute"):
+        raw_max = raw_max.compute()
+    return int(raw_max)
+
+
+def _fast_mask_nonzero_bounds(mask_arr: Any, pad: int = 40) -> Tuple[int, int, int, int]:
+    """Compute bounding box via 1D axis projections (no O(H*W) np.nonzero allocs)."""
+    arr = mask_arr[0] if isinstance(mask_arr, (list, tuple)) else mask_arr
+    if arr is None or not hasattr(arr, "shape") or len(arr.shape) < 2:
+        return 0, 0, 2000, 2000
+    h, w = int(arr.shape[-2]), int(arr.shape[-1])
+    if _is_dask_array(arr) or max(h, w) > 2048:
+        return 0, 0, h, w
+    np_arr = np.asarray(arr)
+    row_any = np.any(np_arr > 0, axis=1)
+    if not np.any(row_any):
+        return 0, 0, h, w
+    col_any = np.any(np_arr > 0, axis=0)
+    ys = np.flatnonzero(row_any)
+    xs = np.flatnonzero(col_any)
+    return (
+        max(0, int(ys[0]) - pad),
+        max(0, int(xs[0]) - pad),
+        min(h, int(ys[-1]) + pad),
+        min(w, int(xs[-1]) + pad),
+    )
+
+
+def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 5) -> List[Any]:
+    """Build multiscale label pyramid via loaders helper with clean fallback."""
+    if mask_arr is None:
+        return []
+    if isinstance(mask_arr, (list, tuple)):
+        return list(mask_arr)
+    pyr_fn = getattr(_iris_loaders, "build_multiscale_labels_pyramid", None)
+    if callable(pyr_fn):
+        try:
+            pyr = pyr_fn(mask_arr, num_levels=num_levels)
+            if pyr:
+                return list(pyr)
+        except Exception:
+            pass
+    h, w = int(mask_arr.shape[-2]), int(mask_arr.shape[-1])
+    if max(h, w) <= 2048 or num_levels <= 1:
+        return [mask_arr]
+    levels: List[Any] = [mask_arr]
+    cur = mask_arr
+    for _ in range(1, num_levels):
+        if min(int(cur.shape[-2]), int(cur.shape[-1])) <= 256:
+            break
+        cur = cur[::2, ::2]
+        levels.append(cur)
+    return levels
+
+
+def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return ``(nuclear, cytoplasm)`` masks from a pipeline dict or raw mask array."""
+    if isinstance(entry, dict):
+        return entry.get("nuclear"), entry.get("cytoplasm")
+    return entry, None
 
 
 class MultiSampleService:
@@ -280,8 +507,16 @@ class MultiSampleService:
         self._syncing_contour    = False
         self._syncing_blending   = False
         self._suppress_global_vis_sync: bool = False
+        self._mosaic_row_tops: List[float] = []
+        self._mosaic_col_lefts: List[float] = []
+        self._mosaic_slot_grid: Dict[Tuple[int, int], str] = {}
+        self._mosaic_slot_count: int = 0
         self._annotation_svc = getattr(ctx, "annotation_svc", None) or AnnotationService(ctx)
-        self._color_svc = getattr(ctx, "color_svc", None) or ColorService(ctx)
+        self._color_svc = (
+            getattr(ctx, "color_svc", None)
+            or getattr(ctx, "color_service", None)
+            or ColorService(ctx)
+        )
         # Colour maps — shared references with centralized ColorService
         self.CELLTYPE_COLORS: Dict[str, str] = self._color_svc.celltype_colors
         self.DEFAULT_COLORS: Dict[str, str] = self._color_svc.default_colors
@@ -341,9 +576,11 @@ class MultiSampleService:
             ctx.state.celltype_colors[t_low] = hex_color
         self.CELLTYPE_COLORS[t_clean] = hex_color
         self.CELLTYPE_COLORS[t_low] = hex_color
-        if hasattr(ctx, "color_svc") and ctx.color_svc is not None:
-            ctx.color_svc.celltype_colors[t_clean] = hex_color
-            ctx.color_svc.celltype_colors[t_low] = hex_color
+        for attr in ("color_svc", "color_service"):
+            svc = getattr(ctx, attr, None)
+            if svc is not None and hasattr(svc, "celltype_colors"):
+                svc.celltype_colors[t_clean] = hex_color
+                svc.celltype_colors[t_low] = hex_color
         return hex_color
 
     @staticmethod
@@ -769,18 +1006,492 @@ class MultiSampleService:
             getattr(ctx.state, "centroid_point_size", 6),
         )
 
+    def _should_use_virtual_mosaic(self, total_samples: int) -> bool:
+        """Return True when TMA cores should be composited as a Virtual Dask Mosaic."""
+        state = self.ctx.state
+        mode = str(getattr(state, "tma_canvas_mode", "auto") or "auto").strip().lower()
+        if mode == "virtual_mosaic":
+            return True
+        if mode == "per_sample":
+            return False
+        threshold = int(getattr(state, "virtual_mosaic_threshold", 16) or 16)
+        return int(total_samples) > threshold
+
+    def resolve_mosaic_point(
+        self, world_y: float, world_x: float
+    ) -> Optional[Tuple[str, float, float]]:
+        """Map mosaic world *(y, x)* to *(sample_name, local_y, local_x)* in O(1)/O(log N)."""
+        slots = getattr(self.ctx.state, "mosaic_core_slots", None) or {}
+        if not slots:
+            return None
+        scale_val = self._get_effective_scale()
+        scale_val = scale_val if scale_val > 0 else 1.0
+        py = float(world_y) / scale_val
+        px = float(world_x) / scale_val
+
+        if (
+            self._mosaic_row_tops
+            and self._mosaic_col_lefts
+            and self._mosaic_slot_count == len(slots)
+        ):
+            ri = bisect_right(self._mosaic_row_tops, py) - 1
+            ci = bisect_right(self._mosaic_col_lefts, px) - 1
+            if ri < 0 or ci < 0:
+                return None
+            cand_name = self._mosaic_slot_grid.get((ri, ci))
+            if cand_name is None:
+                return None
+            slot = slots.get(cand_name)
+            if not isinstance(slot, dict):
+                return None
+            ty = float(slot.get("ty", 0.0))
+            tx = float(slot.get("tx", 0.0))
+            h = float(slot.get("h", 0.0))
+            w = float(slot.get("w", 0.0))
+            if ty <= py < ty + h and tx <= px < tx + w:
+                return cand_name, py - ty, px - tx
+            return None
+
+        for s_name, slot in slots.items():
+            if not isinstance(slot, dict):
+                continue
+            ty = float(slot.get("ty", 0.0))
+            tx = float(slot.get("tx", 0.0))
+            h = float(slot.get("h", 0.0))
+            w = float(slot.get("w", 0.0))
+            if ty <= py < ty + h and tx <= px < tx + w:
+                return str(s_name), py - ty, px - tx
+        return None
+
+    def resolve_mosaic_label_id(
+        self, global_id: int
+    ) -> Optional[Tuple[str, int]]:
+        """Resolve a global shifted mosaic label ID to *(sample_name, local_id)* in O(log N)."""
+        ranges = getattr(self.ctx.state, "mosaic_id_ranges", None) or []
+        gid = int(global_id)
+        if gid <= 0 or not ranges:
+            return None
+        idx = bisect_right(ranges, (gid, 1 << 62, "")) - 1
+        if idx < 0:
+            return None
+        start_gid, end_gid, sample_name = ranges[idx]
+        if int(start_gid) <= gid <= int(end_gid):
+            return str(sample_name), gid - (int(start_gid) - 1)
+        return None
+
+    @staticmethod
+    def _compute_grid_slots_from_dims(
+        core_dims: List[Dict[str, Any]],
+        *,
+        gap: int,
+        align_step: int = 1,
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[float], List[float], Dict[Tuple[int, int], str], int, int]:
+        """Compute proportional TMA grid layout upfront before layer creation."""
+        if not core_dims:
+            return {}, [], [], {}, 0, 0
+        parsed: List[Dict[str, Any]] = []
+        has_any_tma_coord = False
+        unmatched = 0
+        for entry in core_dims:
+            s_name = str(entry["name"])
+            h = max(1, int(entry["h"]))
+            w = max(1, int(entry["w"]))
+            match = re.search(r"_r(\d+)c(\d+)", s_name, re.IGNORECASE)
+            if match:
+                has_any_tma_coord = True
+                r, c = int(match.group(1)), int(match.group(2))
+            else:
+                r = -1
+                c = unmatched
+                unmatched += 1
+            parsed.append({"name": s_name, "r": r, "c": c, "h": h, "w": w})
+
+        if has_any_tma_coord:
+            extra_row = 0
+            for item in parsed:
+                if item["r"] < 0:
+                    item["r"] = 999 + extra_row
+                    item["c"] = 0
+                    extra_row += 1
+        elif len(parsed) > 4:
+            n_cols = max(1, int(math.ceil(math.sqrt(len(parsed)))))
+            for idx, item in enumerate(parsed):
+                item["r"] = idx // n_cols
+                item["c"] = idx % n_cols
+        else:
+            for idx, item in enumerate(parsed):
+                item["r"] = 999 + idx
+                item["c"] = 0
+
+        unique_rows = sorted({item["r"] for item in parsed})
+        unique_cols = sorted({item["c"] for item in parsed})
+
+        def _round_up(val: int, step: int) -> int:
+            if step <= 1:
+                return val
+            return ((int(val) + step - 1) // step) * step
+
+        row_heights = {
+            r: _round_up(max(item["h"] for item in parsed if item["r"] == r), align_step)
+            for r in unique_rows
+        }
+        col_widths = {
+            c: _round_up(max(item["w"] for item in parsed if item["c"] == c), align_step)
+            for c in unique_cols
+        }
+        gap_aligned = _round_up(max(0, int(gap)), align_step) if align_step > 1 else max(0, int(gap))
+
+        row_tops: List[float] = []
+        row_to_idx: Dict[int, int] = {}
+        cur_y = 0
+        for ri, r in enumerate(unique_rows):
+            row_to_idx[r] = ri
+            row_tops.append(float(cur_y))
+            cur_y += row_heights[r] + (gap_aligned if ri < len(unique_rows) - 1 else 0)
+        total_h = max(1, cur_y)
+
+        col_lefts: List[float] = []
+        col_to_idx: Dict[int, int] = {}
+        cur_x = 0
+        for ci, c in enumerate(unique_cols):
+            col_to_idx[c] = ci
+            col_lefts.append(float(cur_x))
+            cur_x += col_widths[c] + (gap_aligned if ci < len(unique_cols) - 1 else 0)
+        total_w = max(1, cur_x)
+
+        slots: Dict[str, Dict[str, Any]] = {}
+        slot_grid: Dict[Tuple[int, int], str] = {}
+        for item in parsed:
+            ri = row_to_idx[item["r"]]
+            ci = col_to_idx[item["c"]]
+            pad_top = ((row_heights[item["r"]] - item["h"]) // 2)
+            pad_left = ((col_widths[item["c"]] - item["w"]) // 2)
+            if align_step > 1:
+                pad_top = (pad_top // align_step) * align_step
+                pad_left = (pad_left // align_step) * align_step
+            ty = int(row_tops[ri]) + max(0, pad_top)
+            tx = int(col_lefts[ci]) + max(0, pad_left)
+            slots[item["name"]] = {
+                "ty": float(ty),
+                "tx": float(tx),
+                "h": float(item["h"]),
+                "w": float(item["w"]),
+                "row": item["r"],
+                "col": item["c"],
+                "ri": ri,
+                "ci": ci,
+                "row_h": row_heights[item["r"]],
+                "col_w": col_widths[item["c"]],
+                "cell_h": row_heights[item["r"]] + (gap_aligned if ri < len(unique_rows) - 1 else 0),
+                "cell_w": col_widths[item["c"]] + (gap_aligned if ci < len(unique_cols) - 1 else 0),
+                "pad_top": max(0, pad_top),
+                "pad_left": max(0, pad_left),
+            }
+            slot_grid[(ri, ci)] = item["name"]
+
+        return slots, row_tops, col_lefts, slot_grid, total_h, total_w
+
+    def _add_consolidated_phenotype_layer(
+        self,
+        *,
+        mask_or_pyramid: Any,
+        df: pd.DataFrame,
+        ref_col: str,
+        type_colors: Dict[str, str],
+        scale_val: float,
+        layer_name: str,
+        sample_name: Optional[str] = None,
+        translation: Optional[Tuple[float, float]] = None,
+        max_id_bound: Optional[int] = None,
+        mosaic: bool = False,
+        id_already_resolved: bool = False,
+    ) -> Tuple[Optional[Any], pd.DataFrame, Dict[str, str]]:
+        """Build ONE zero-copy DirectLabelColormap / lazy 1D-LUT Phenotypes Labels layer."""
+        ctx = self.ctx
+        levels = _build_label_pyramid_levels(mask_or_pyramid)
+        if not levels:
+            return None, df.copy(), {}
+        mask_0 = levels[0]
+
+        if id_already_resolved:
+            resolved_df = df.copy()
+        else:
+            mapper = IrisPhenotypeMapper(
+                mask_0,
+                df,
+                target_col=ref_col,
+                max_id_bound=max_id_bound,
+            )
+            resolved_df = mapper.resolve_ids()
+            if max_id_bound is None:
+                max_id_bound = mapper._get_max_id_bound()
+
+        if ref_col not in resolved_df.columns or "ObjectNumber" not in resolved_df.columns:
+            return None, resolved_df, {}
+
+        oids = pd.to_numeric(resolved_df["ObjectNumber"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+        cts_raw = resolved_df[ref_col]
+        cts_arr = cts_raw.astype(object).where(cts_raw.notna(), "").astype(str).str.strip().to_numpy()
+
+        cell_to_type: Dict[int, str] = {}
+        type_hex_map: Dict[str, str] = {}
+        for cid_raw, ct_val in zip(oids, cts_arr):
+            cid = int(cid_raw)
+            if cid <= 0 or not ct_val or ct_val.lower() in _NULL_STRINGS:
+                continue
+            cell_to_type[cid] = ct_val
+            if ct_val not in type_hex_map:
+                type_hex_map[ct_val] = (
+                    type_colors.get(ct_val)
+                    or self._resolve_celltype_hex(ct_val, fallback_idx=len(type_hex_map))
+                )
+
+        if not cell_to_type:
+            return None, resolved_df, {}
+
+        eff_max_id = max(int(max_id_bound or 0), max(cell_to_type.keys(), default=0))
+        type_to_rgba: Dict[str, Tuple[float, float, float, float]] = {
+            ct: hex_to_rgba_tuple(hx) for ct, hx in type_hex_map.items()
+        }
+
+        existing_vis: Dict[str, bool] = {}
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None and hasattr(lw, "ref_ct_rows"):
+            for row in lw.ref_ct_rows:
+                existing_vis[str(getattr(row, "name", ""))] = bool(
+                    row.checkbox.isChecked()
+                )
+        phenotype_visible: Dict[str, bool] = {
+            ct: existing_vis.get(
+                ct,
+                bool(ctx.state.persistent_settings.get(ct, {}).get("visible", True)),
+            )
+            for ct in type_hex_map
+        }
+
+        meta: Dict[str, Any] = {
+            "layer_kind": "phenotype_labels",
+            "layer_type": "phenotype",
+            "base_name": "Phenotypes",
+            "sample_name": sample_name,
+            "mosaic": bool(mosaic),
+            "cell_to_type": cell_to_type,
+            "type_to_rgba": type_to_rgba,
+            "phenotype_visible": phenotype_visible,
+        }
+
+        if eff_max_id < 65535:
+            meta["id_mode"] = "direct"
+            data_levels = levels
+            data_dtype = getattr(mask_0, "dtype", None)
+        else:
+            meta["id_mode"] = "lut"
+            sorted_types = sorted(type_hex_map.keys())
+            type_to_code = {ct: idx for idx, ct in enumerate(sorted_types, start=1)}
+            lut_arr = np.zeros(eff_max_id + 1, dtype=np.uint16)
+            cid_arr = np.fromiter(cell_to_type.keys(), dtype=np.intp, count=len(cell_to_type))
+            code_arr = np.fromiter(
+                (type_to_code[ct] for ct in cell_to_type.values()),
+                dtype=np.uint16,
+                count=len(cell_to_type),
+            )
+            in_lut = (cid_arr > 0) & (cid_arr <= eff_max_id)
+            if np.any(in_lut):
+                lut_arr[cid_arr[in_lut]] = code_arr[in_lut]
+            meta["type_to_code"] = type_to_code
+            meta["lut_arr"] = lut_arr
+            data_levels = [
+                da.map_blocks(
+                    _apply_lut_block,
+                    _ensure_dask_2d(lvl),
+                    lut=lut_arr,
+                    dtype=np.uint16,
+                    meta=np.empty((0, 0), dtype=np.uint16),
+                )
+                for lvl in levels
+            ]
+            data_dtype = np.uint16
+
+        cmap = build_phenotype_direct_colormap(meta, data_dtype=data_dtype)
+        is_ms = len(data_levels) > 1
+        data_arg = data_levels if is_ms else data_levels[0]
+        layer_visible = any(phenotype_visible.values())
+        add_kwargs: Dict[str, Any] = {
+            "name": layer_name,
+            "opacity": 0.8,
+            "visible": layer_visible,
+            "blending": "translucent",
+            "scale": (scale_val, scale_val),
+            "metadata": meta,
+        }
+        if is_ms:
+            add_kwargs["multiscale"] = True
+        if translation is not None:
+            add_kwargs["translate"] = translation
+        if DirectLabelColormap is not None:
+            add_kwargs["colormap"] = cmap
+        else:
+            add_kwargs["color"] = cmap
+
+        lyr = ctx.viewer.add_labels(data_arg, **add_kwargs)
+        try:
+            lyr.contour = 0
+        except Exception:
+            pass
+        update_phenotype_labels_colormap(lyr, sync_visibility=True)
+        return lyr, resolved_df, type_hex_map
+
+    def _register_phenotype_legend_rows(
+        self,
+        pheno_layers: List[Any],
+        type_hex_map: Dict[str, str],
+    ) -> None:
+        """Create or update shared Legend phenotype rows referencing consolidated Labels layers."""
+        ctx = self.ctx
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is None or not type_hex_map or not pheno_layers:
+            return
+        rep_lyr = pheno_layers[0]
+        existing_rows = {
+            getattr(r, "name", ""): r
+            for r in getattr(lw, "ref_ct_rows", ())
+        }
+        for ct_name in sorted(type_hex_map.keys()):
+            hex_c = type_hex_map[ct_name]
+            if ct_name not in existing_rows:
+                if hasattr(lw, "add_ref_ct_row"):
+                    lw.add_ref_ct_row(rep_lyr, ct_name, hex_c, layers=pheno_layers)
+                self._added_master_legends.add(ct_name)
+            else:
+                row = existing_rows[ct_name]
+                bound = list(getattr(row, "_bound_layers", ()) or ())
+                seen = {id(l) for l in bound}
+                for p_lyr in pheno_layers:
+                    if id(p_lyr) not in seen:
+                        bound.append(p_lyr)
+                        seen.add(id(p_lyr))
+                row._bound_layers = bound
+                row._explicit_layers = True
+
+    def _update_mosaic_phenotypes_on_canvas(self) -> None:
+        """Refresh global Virtual Mosaic Phenotypes Labels layer from ``master_df``."""
+        ctx = self.ctx
+        if ctx.state.master_df is None or ctx.state.master_df.empty:
+            return
+        slots = getattr(ctx.state, "mosaic_core_slots", None) or {}
+        if not slots:
+            return
+
+        ref_col = (
+            self._get_combo_ref_text("").strip()
+            or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+            or "cell_type"
+        )
+        scale_val = self._get_effective_scale()
+
+        # Remove old phenotype layers in viewer
+        old_phenos: List[Any] = []
+        old_names: set[str] = set()
+        for lyr in list(getattr(ctx.viewer, "layers", [])):
+            if is_phenotype_labels_layer(lyr) or get_layer_type(lyr) == "phenotype":
+                old_phenos.append(lyr)
+                meta = getattr(lyr, "metadata", None) or {}
+                if is_phenotype_labels_layer(lyr):
+                    old_names.update((meta.get("type_to_rgba") or {}).keys())
+                else:
+                    old_names.add(get_layer_base_name(lyr))
+        for lyr in old_phenos:
+            if lyr in ctx.viewer.layers:
+                ctx.viewer.layers.remove(lyr)
+
+        # Find global Nuclear Mask layer data
+        nuc_lyr = next(
+            (
+                lyr
+                for lyr in getattr(ctx.viewer, "layers", [])
+                if (getattr(lyr, "metadata", None) or {}).get("mosaic")
+                and get_layer_type(lyr) == "segmentation"
+                and "nuclear" in str(getattr(lyr, "name", "")).lower()
+            ),
+            None,
+        )
+        global_dfs: List[pd.DataFrame] = []
+        eff_ref_col = ref_col
+        all_type_colors: Dict[str, str] = {}
+        max_global_id = 0
+
+        for s_name, slot in slots.items():
+            sub_df = get_sample_sub_df(ctx.state.master_df, s_name)
+            if sub_df.empty:
+                continue
+            eff_ref_col, s_colors = self._resolve_sample_phenotype_palette(sub_df, ref_col)
+            all_type_colors.update(s_colors)
+            mask = ctx.state.masks_map.get(s_name)
+            id_off = int(slot.get("id_offset", 0))
+            max_loc = int(slot.get("max_local_id", 0))
+            if mask is not None:
+                mapper = IrisPhenotypeMapper(mask, sub_df, target_col=eff_ref_col, max_id_bound=max_loc or None)
+                res_df = mapper.resolve_ids()
+            else:
+                res_df = sub_df.copy()
+            res_df["Image"] = s_name
+            ctx.state.resolved_dfs[s_name] = res_df
+            if nuc_lyr is not None and "ObjectNumber" in res_df.columns:
+                g_df = res_df.copy()
+                g_oids = pd.to_numeric(g_df["ObjectNumber"], errors="coerce").fillna(0).astype(np.int64)
+                g_df["ObjectNumber"] = np.where(g_oids > 0, g_oids + id_off, 0)
+                if g_oids.gt(0).any():
+                    max_global_id = max(max_global_id, id_off + max(max_loc, int(g_oids.max())))
+                global_dfs.append(g_df)
+
+        new_names: set[str] = set()
+        if nuc_lyr is not None and global_dfs:
+            combined_g_df = pd.concat(global_dfs, ignore_index=True)
+            p_lyr, _, hex_map = self._add_consolidated_phenotype_layer(
+                mask_or_pyramid=nuc_lyr.data,
+                df=combined_g_df,
+                ref_col=eff_ref_col,
+                type_colors=all_type_colors,
+                scale_val=scale_val,
+                layer_name="Phenotypes",
+                sample_name=None,
+                translation=None,
+                max_id_bound=max_global_id,
+                mosaic=True,
+                id_already_resolved=True,
+            )
+            if p_lyr is not None:
+                self._register_layer(p_lyr, "Phenotypes")
+                new_names = set(hex_map.keys())
+                lw = getattr(ctx, "legend_widget", None)
+                if lw is not None and hasattr(lw, "suspend_refresh"):
+                    with lw.suspend_refresh():
+                        for obs in sorted(old_names - new_names):
+                            lw.remove_row(obs)
+                            self._added_master_legends.discard(obs)
+                        self._register_phenotype_legend_rows([p_lyr], hex_map)
+                else:
+                    self._register_phenotype_legend_rows([p_lyr], hex_map)
+
+        all_dfs = [ctx.state.resolved_dfs[sn] for sn in slots.keys() if sn in ctx.state.resolved_dfs]
+        if all_dfs:
+            ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
+        self._sync_centroid_legend_mode()
+
     def update_phenotypes_on_canvas(self) -> None:
         """Refresh phenotype overlay layers across canvas samples from ``master_df``."""
         ctx = self.ctx
         if ctx.state.master_df is None or ctx.state.master_df.empty:
             return
+        if getattr(ctx.state, "mosaic_core_slots", None):
+            self._update_mosaic_phenotypes_on_canvas()
+            return
 
-        cw = getattr(ctx, "control_widget", None)
         ref_col = (
-            cw.combo_ref.currentText().strip()
-            if cw is not None and hasattr(cw, "combo_ref")
-            else ""
-        ) or getattr(ctx.state, "selected_phenotype_col", "cell_type") or "cell_type"
+            self._get_combo_ref_text("").strip()
+            or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+            or "cell_type"
+        )
         scale_val = self._get_effective_scale()
         removed_pheno_names: set[str] = set()
         removed_any_centroids = False
@@ -879,88 +1590,76 @@ class MultiSampleService:
 
             # Remove only phenotype layers for this sample; defer shared legend cleanup
             layers_to_remove = [
-                l for l in list(sample_layers) if get_layer_type(l) == "phenotype"
+                l
+                for l in list(sample_layers)
+                if get_layer_type(l) == "phenotype" or is_phenotype_labels_layer(l)
             ]
             for l in layers_to_remove:
-                l_base = get_layer_base_name(l)
-                if l_base:
-                    removed_pheno_names.add(l_base)
+                if is_phenotype_labels_layer(l):
+                    p_meta = getattr(l, "metadata", None) or {}
+                    removed_pheno_names.update((p_meta.get("type_to_rgba") or {}).keys())
+                else:
+                    l_base = get_layer_base_name(l)
+                    if l_base:
+                        removed_pheno_names.add(l_base)
                 if l in ctx.viewer.layers:
                     ctx.viewer.layers.remove(l)
                 if l in sample_layers:
                     sample_layers.remove(l)
 
-            # Check and add Cell Phenotypes via IrisPhenotypeMapper
-            mapper = IrisPhenotypeMapper(mask, sub_df, target_col=eff_ref_col)
-            layer_data_ref = mapper.get_masks_by_type()
-
-            iris_log(
-                "IRIS-Viewer",
-                "TMA",
-                f"Mapped {len(layer_data_ref)} phenotype layer(s) for '{sample_name}'.",
+            # Check and add consolidated Phenotypes Labels layer via IrisPhenotypeMapper
+            p_lyr, resolved_df, hex_map = self._add_consolidated_phenotype_layer(
+                mask_or_pyramid=mask,
+                df=sub_df,
+                ref_col=eff_ref_col,
+                type_colors=type_colors,
+                scale_val=scale_val,
+                layer_name=f"[{sample_name}] Phenotypes",
+                sample_name=sample_name,
+                translation=translation,
             )
-
-            for idx, type_name in enumerate(sorted(layer_data_ref.keys())):
-                # Skip if a layer with this phenotype name already exists in this sample's group
-                if any(get_layer_base_name(l) == type_name for l in sample_layers):
-                    continue
-
-                mask_bin, _mapper_hex = layer_data_ref[type_name]
-                hex_color = type_colors.get(type_name) or self._resolve_celltype_hex(
-                    type_name, fallback_idx=idx
+            if p_lyr is not None:
+                sample_layers.append(p_lyr)
+                self._register_layer(p_lyr, "Phenotypes")
+                all_p_lyrs = [
+                    l
+                    for s_lyrs in ctx.state.sample_layers_map.values()
+                    for l in s_lyrs
+                    if is_phenotype_labels_layer(l)
+                ]
+                if p_lyr not in all_p_lyrs:
+                    all_p_lyrs.append(p_lyr)
+                self._register_phenotype_legend_rows(all_p_lyrs, hex_map)
+                iris_log(
+                    "IRIS-Viewer",
+                    "TMA",
+                    f"Mapped {len(hex_map)} phenotype(s) into consolidated Labels layer for '{sample_name}'.",
                 )
-
-                colors = np.array([[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1]])
-                lyr = ctx.viewer.add_image(
-                    mask_bin, name=type_name, opacity=0.8, visible=True,
-                    blending="translucent", colormap=Colormap(colors),
-                    contrast_limits=[0, 1], scale=(scale_val, scale_val),
-                    metadata={"sample_name": sample_name, "cell_type": type_name, "layer_type": "phenotype"},
-                )
-                lyr.translate = translation
-                sample_layers.append(lyr)
-                self._register_layer(lyr, type_name)
-
-                try:
-                    actual_rgba = (
-                        lyr.colormap.colors[-1]
-                        if hasattr(lyr.colormap, "colors") and lyr.colormap.colors is not None
-                        else lyr.colormap.map([1.0])[0]
-                    )
-                    actual_hex = mcolors.to_hex(actual_rgba)
-                except Exception:
-                    actual_hex = hex_color
-
-                has_pheno_legend = False
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "ref_ct_rows"):
-                    has_pheno_legend = any(r.name == type_name for r in ctx.legend_widget.ref_ct_rows)
-                else:
-                    has_pheno_legend = type_name in self._added_master_legends
-
-                if not has_pheno_legend:
-                    ctx.legend_widget.add_ref_ct_row(lyr, type_name, actual_hex)
-                    self._added_master_legends.add(type_name)
 
             # Update the resolved dataframes cache for analytics/export
-            resolved_df = mapper.df.copy() if mapper is not None else sub_df.copy()
             resolved_df["Image"] = sample_name
             ctx.state.resolved_dfs[sample_name] = resolved_df
 
         # Remove shared legend rows only if no remaining sample still renders that phenotype
         if removed_pheno_names:
-            active_phenotypes = {
-                get_layer_base_name(l)
-                for layers in ctx.state.sample_layers_map.values()
-                for l in layers
-                if get_layer_type(l) == "phenotype"
-            }
+            active_phenotypes: set[str] = set()
+            for layers in ctx.state.sample_layers_map.values():
+                for l in layers:
+                    if is_phenotype_labels_layer(l):
+                        active_phenotypes.update(
+                            ((getattr(l, "metadata", None) or {}).get("type_to_rgba") or {}).keys()
+                        )
+                    elif get_layer_type(l) == "phenotype":
+                        active_phenotypes.add(get_layer_base_name(l))
+            lw = getattr(ctx, "legend_widget", None)
+            added = getattr(ctx, "added_legend_entries", None)
             for obs_name in sorted(removed_pheno_names - active_phenotypes):
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
-                    ctx.legend_widget.remove_row(obs_name)
+                if lw is not None and hasattr(lw, "remove_row"):
+                    lw.remove_row(obs_name)
                 if hasattr(self, "_added_master_legends"):
                     self._added_master_legends.discard(obs_name)
-                if hasattr(ctx, "added_legend_entries"):
-                    ctx.added_legend_entries.discard(obs_name)
+                if added is not None and hasattr(added, "discard"):
+                    added.discard(obs_name)
 
         if removed_any_centroids:
             still_has_centroids = any(
@@ -969,8 +1668,9 @@ class MultiSampleService:
                 for l in layers
             )
             if not still_has_centroids:
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "remove_row"):
-                    ctx.legend_widget.remove_row("Centroids")
+                lw = getattr(ctx, "legend_widget", None)
+                if lw is not None and hasattr(lw, "remove_row"):
+                    lw.remove_row("Centroids")
                 self._added_master_legends.discard("Centroids")
 
         self._sync_centroid_legend_mode()
@@ -979,7 +1679,11 @@ class MultiSampleService:
         ):
             ctx.refresh_outer_contours()
 
-        color_svc = getattr(ctx, "color_svc", None) or self._color_svc
+        color_svc = (
+            getattr(ctx, "color_svc", None)
+            or getattr(ctx, "color_service", None)
+            or self._color_svc
+        )
         if color_svc is not None and hasattr(color_svc, "refresh_phenotype_linked_layers"):
             color_svc.refresh_phenotype_linked_layers()
 
@@ -1034,8 +1738,7 @@ class MultiSampleService:
         """
         ctx = self.ctx
         if not sample_names:
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
+            self._finish_comparison_loading()
             return
 
         transitioning_from_single = (
@@ -1048,8 +1751,7 @@ class MultiSampleService:
             # Skip samples that are already loaded on canvas
             pending_names = [sn for sn in sample_names if sn not in ctx.state.sample_layers_map]
             if not pending_names:
-                if hasattr(ctx, "comparison_widget"):
-                    ctx.comparison_widget.set_loading_done()
+                self._finish_comparison_loading()
                 return
             names_to_check = list(ctx.state.sample_layers_map.keys()) + pending_names
 
@@ -1071,18 +1773,14 @@ class MultiSampleService:
         if sources_to_check:
             conflict = validate_directory_sample_sources(sources_to_check)
             if conflict is not None:
-                if hasattr(ctx, "comparison_widget"):
-                    ctx.comparison_widget.set_loading_done()
+                self._finish_comparison_loading()
                 _show_source_conflict_warning(ctx, conflict)
                 return
 
         # Transition cleanly from Single-Sample browse mode into Multi-Sample TMA mode
         if transitioning_from_single:
             ctx.viewer.layers.clear()
-            ctx.legend_widget.clear()
-            if hasattr(ctx, "added_legend_entries"):
-                ctx.added_legend_entries.clear()
-            self._added_master_legends.clear()
+            self._clear_legend_entries()
             ctx.state.sample_layers_map.clear()
             ctx.state.masks_map.clear()
             ctx.state.segmentation_results.clear()
@@ -1091,18 +1789,26 @@ class MultiSampleService:
             ctx.state.disagreement_heatmap = None
             ctx.state.preview_roi_bbox = None
             ctx.state.raw_image = None
+            ctx.state.raw_image_pyramid.clear()
+            ctx.state.mosaic_core_slots.clear()
+            ctx.state.mosaic_id_ranges.clear()
+            self._mosaic_row_tops.clear()
+            self._mosaic_col_lefts.clear()
+            self._mosaic_slot_grid.clear()
+            self._mosaic_slot_count = 0
             ctx.state.current_mask = None
             ctx.state.cytoplasm_mask = None
 
         sample_names = pending_names
 
         scale_val = self._get_effective_scale()
+        use_mosaic = self._should_use_virtual_mosaic(len(names_to_check))
+        lazy_inactive = use_mosaic or len(sample_names) > 4
 
         # Snapshot everything the worker needs to avoid Qt calls in the thread
         master_df_snap = ctx.state.master_df.copy() if ctx.state.master_df is not None else None
         markers_snap   = list(ctx.state.markers)
-        ref_col = getattr(ctx.control_widget, "combo_ref", None)
-        ref_col_text = ref_col.currentText() if ref_col else "cell_type"
+        ref_col_text = self._get_combo_ref_text()
         saved_mask_index_snap = {
             str(k): dict(v)
             for k, v in (getattr(ctx.state, "saved_mask_index", {}) or {}).items()
@@ -1111,16 +1817,28 @@ class MultiSampleService:
         image_dir_snap = getattr(ctx.state, "image_dir", None)
         saved_masks_dir_snap = getattr(ctx.state, "saved_masks_dir", None)
         active_method_snap = getattr(ctx.state, "active_segmentation_method", None)
+        use_custom_loader = load_multichannel_tiff is not _iris_loaders.load_multichannel_tiff
+        pyr_loader_fn = (
+            None
+            if use_custom_loader
+            else getattr(_iris_loaders, "load_multichannel_tiff_pyramid", None)
+        )
 
         @thread_worker
         def _load_all():
-            results = []
-            for sample_name in sample_names:
+            n_total = len(sample_names)
+            rep_indices = (
+                set(range(n_total))
+                if n_total <= 3
+                else {0, n_total // 2, n_total - 1}
+            )
+
+            def _load_one(idx_and_name):
+                idx, sample_name = idx_and_name
                 img_path = file_map_snap.get(sample_name)
                 if img_path is None:
-                    continue
+                    return None
 
-                # Sub-DataFrame
                 sub_df = get_sample_sub_df(master_df_snap, sample_name)
                 if (
                     sub_df.empty
@@ -1134,24 +1852,41 @@ class MultiSampleService:
                     except (ValueError, KeyError):
                         pass
 
-                # Image (lazy Dask/Zarr + strided subsample for contrast limits)
                 img_data = []
                 raw = None
+                pyr = None
                 if img_path.exists():
-                    raw, _n_ch = load_multichannel_tiff(img_path)
+                    if callable(pyr_loader_fn):
+                        try:
+                            pyr, _ch_names = pyr_loader_fn(img_path, max_virtual_levels=5)
+                            if pyr:
+                                raw = pyr[0]
+                        except Exception:
+                            pyr = None
+                    if raw is None:
+                        raw, _n_ch = load_multichannel_tiff(img_path)
+                        pyr = [raw]
+
+                    h0, w0 = int(raw.shape[-2]), int(raw.shape[-1])
+                    use_ms_chan = bool(pyr is not None and len(pyr) > 1 and max(h0, w0) > 2048)
+                    top_lvl = pyr[-1] if pyr else raw
+                    is_rep = idx in rep_indices
 
                     for i, m in enumerate(markers_snap):
                         if i >= raw.shape[0]:
                             break
-                        chan = raw[i]
-                        step_h = max(1, int(chan.shape[0]) // 500)
-                        step_w = max(1, int(chan.shape[1]) // 500)
-                        small_chan = chan[::step_h, ::step_w]
-                        if hasattr(small_chan, "compute"):
-                            small_chan = small_chan.compute()
-                        img_data.append((m, chan, compute_channel_contrast_limits(small_chan)))
+                        chan_data = [lvl[i] for lvl in pyr] if use_ms_chan else raw[i]
+                        clims = None
+                        if is_rep:
+                            sample_src = top_lvl[i]
+                            step_h = max(1, int(sample_src.shape[0]) // 500)
+                            step_w = max(1, int(sample_src.shape[1]) // 500)
+                            small_chan = sample_src[::step_h, ::step_w]
+                            if hasattr(small_chan, "compute"):
+                                small_chan = small_chan.compute()
+                            clims = compute_channel_contrast_limits(small_chan)
+                        img_data.append((m, chan_data, clims))
 
-                # Masks (iris_masks + companion <sample>_mask.tiff + artifact QC masks/annotations)
                 (
                     mask_channels,
                     merged_pipelines,
@@ -1165,38 +1900,66 @@ class MultiSampleService:
                     saved_masks_dir=saved_masks_dir_snap,
                     saved_mask_index=saved_mask_index_snap,
                     active_method=active_method_snap,
+                    load_inactive_pipelines=not lazy_inactive,
+                )
+                if pyr is not None and isinstance(qc_bundle, dict):
+                    qc_bundle["image_pyramid"] = pyr
+
+                return (
+                    sample_name,
+                    img_data,
+                    mask_channels,
+                    sub_df,
+                    ref_col_text,
+                    raw,
+                    merged_pipelines,
+                    excl_mask,
+                    cls_map,
+                    qc_bundle,
                 )
 
-                results.append(
-                    (
-                        sample_name,
-                        img_data,
-                        mask_channels,
-                        sub_df,
-                        ref_col_text,
-                        raw,
-                        merged_pipelines,
-                        excl_mask,
-                        cls_map,
-                        qc_bundle,
-                    )
-                )
+            max_workers = min(8, max(1, len(sample_names)))
+            if max_workers <= 1:
+                loaded_list = [_load_one((0, sample_names[0]))]
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    loaded_list = list(pool.map(_load_one, enumerate(sample_names)))
+
+            results = [item for item in loaded_list if item is not None]
+
+            # Share representative contrast limits computed across <= 3 cores to remaining cores
+            shared_clims: Dict[str, List[float]] = {}
+            for item in results:
+                for m, _c_data, clims in item[1]:
+                    if clims is None or len(clims) < 2:
+                        continue
+                    lo, hi = float(clims[0]), float(clims[1])
+                    if m not in shared_clims:
+                        shared_clims[m] = [lo, hi]
+                    else:
+                        shared_clims[m][0] = min(shared_clims[m][0], lo)
+                        shared_clims[m][1] = max(shared_clims[m][1], hi)
+            for item in results:
+                img_list = item[1]
+                for idx_c, (m, c_data, clims) in enumerate(img_list):
+                    if clims is None:
+                        img_list[idx_c] = (m, c_data, list(shared_clims.get(m, [0.0, 255.0])))
+
             return results
 
         def _on_loaded(results):
             self._on_samples_loaded(results, sample_names, scale_val)
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
+            self._finish_comparison_loading()
 
         def _on_error(exc: Exception):
             log_error("IRIS-Viewer", "TMA", f"Failed to load multi-sample canvas: {exc}")
-            if hasattr(ctx, "comparison_widget"):
-                ctx.comparison_widget.set_loading_done()
-            if hasattr(ctx, "control_widget"):
+            self._finish_comparison_loading()
+            cw = getattr(ctx, "control_widget", None)
+            if cw is not None:
                 QMessageBox.critical(
-                    ctx.control_widget,
+                    cw,
                     "Multi-Sample Load Error",
-                    f"Failed to load multi-sample canvas:\n{exc}"
+                    f"Failed to load multi-sample canvas:\n{exc}",
                 )
 
         worker = _load_all()
@@ -1210,8 +1973,9 @@ class MultiSampleService:
             )
         else:
             worker.errored.connect(_on_error)
-            if hasattr(ctx, "active_workers"):
-                ctx.active_workers.append(worker)
+            active_workers = getattr(ctx, "active_workers", None)
+            if active_workers is not None:
+                active_workers.append(worker)
         worker.start()
 
     @staticmethod
@@ -1235,6 +1999,7 @@ class MultiSampleService:
         saved_masks_dir: Optional[Path],
         saved_mask_index: Dict[str, Dict[str, Path]],
         active_method: Optional[str],
+        load_inactive_pipelines: bool = True,
     ) -> tuple[
         list,
         Dict[str, Dict[str, Optional[np.ndarray]]],
@@ -1290,7 +2055,18 @@ class MultiSampleService:
             if not sample_entries:
                 discovered = discover_saved_masks_in_directory(base_dir, mask_root=mask_root)
                 sample_entries = dict(discovered.get(sample_name, {}))
+            preferred_pipeline = (
+                active_method
+                if (active_method and active_method in sample_entries)
+                else (
+                    FINAL_CURATED_MASK_NAME
+                    if FINAL_CURATED_MASK_NAME in sample_entries
+                    else None
+                )
+            )
             for p_name, p_path in sample_entries.items():
+                if not load_inactive_pipelines and p_name != preferred_pipeline and loaded_seg:
+                    continue
                 if p_name not in loaded_seg and p_path is not None and Path(p_path).is_file():
                     res = load_saved_pipeline_mask(Path(p_path))
                     if res.get("nuclear") is not None or res.get("cytoplasm") is not None:
@@ -1298,8 +2074,13 @@ class MultiSampleService:
 
             store_saved_mask = loaded_seg.pop("Saved Mask", None)
             for p_name, p_res in loaded_seg.items():
-                if p_res.get("nuclear") is not None or p_res.get("cytoplasm") is not None:
-                    named_pipelines[p_name] = p_res
+                nuc_res, cyto_res = _unpack_mask_entry(p_res)
+                if nuc_res is not None or cyto_res is not None:
+                    named_pipelines[p_name] = (
+                        p_res
+                        if isinstance(p_res, dict)
+                        else {"nuclear": nuc_res, "cytoplasm": cyto_res}
+                    )
 
             excl_mask, cls_map = load_exclusion_mask_for_sample(
                 base_dir, sample_name, mask_root=mask_root
@@ -1394,31 +2175,33 @@ class MultiSampleService:
 
         merged_pipelines: Dict[str, Dict[str, Optional[np.ndarray]]] = dict(named_pipelines)
         if companion_entry is not None:
-            comp_nuc = companion_entry.get("nuclear")
-            comp_cyto = companion_entry.get("cytoplasm")
+            comp_nuc, comp_cyto = _unpack_mask_entry(companion_entry)
             if comp_nuc is not None or comp_cyto is not None:
                 is_dup = False
                 if comp_nuc is not None:
                     for p_entry in merged_pipelines.values():
-                        p_nuc = p_entry.get("nuclear")
+                        p_nuc, _ = _unpack_mask_entry(p_entry)
                         if p_nuc is not None and np.array_equal(p_nuc, comp_nuc):
                             is_dup = True
                             break
                 elif comp_cyto is not None:
                     for p_entry in merged_pipelines.values():
-                        p_cyto = p_entry.get("cytoplasm")
+                        _, p_cyto = _unpack_mask_entry(p_entry)
                         if p_cyto is not None and np.array_equal(p_cyto, comp_cyto):
                             is_dup = True
                             break
                 if not is_dup:
-                    merged_pipelines["Saved Mask"] = companion_entry
+                    merged_pipelines["Saved Mask"] = (
+                        companion_entry
+                        if isinstance(companion_entry, dict)
+                        else {"nuclear": comp_nuc, "cytoplasm": comp_cyto}
+                    )
 
         mask_channels: list = []
         chosen_name = self._select_active_pipeline_name(merged_pipelines, active_method)
         if chosen_name is not None:
             chosen = merged_pipelines[chosen_name]
-            nuc_c = chosen.get("nuclear")
-            cyto_c = chosen.get("cytoplasm")
+            nuc_c, cyto_c = _unpack_mask_entry(chosen)
             has_nuc = _has_positive_labels(nuc_c)
             has_cyto = _has_positive_labels(cyto_c)
             if has_nuc:
@@ -1524,8 +2307,7 @@ class MultiSampleService:
 
         chosen = loaded_seg[chosen_name]
         mask_channels: list = []
-        nuc_c = chosen.get("nuclear")
-        cyto_c = chosen.get("cytoplasm")
+        nuc_c, cyto_c = _unpack_mask_entry(chosen)
         has_nuc = _has_positive_labels(nuc_c)
         has_cyto = _has_positive_labels(cyto_c)
         if has_nuc:
@@ -1541,611 +2323,187 @@ class MultiSampleService:
 
     # On-load: build napari layers
 
-    def _on_samples_loaded(
-        self,
-        loaded_results: list,
-        target_sample_names: List[str],
-        scale_val: float,
-    ) -> None:
-        ctx = self.ctx
-        loaded_pipeline_samples: List[str] = []
+    @staticmethod
+    def _unpack_loaded_item(item: Any) -> tuple:
+        """Normalize 6-, 7-, 9-, or 10-tuple sample loader payloads."""
+        qc_bundle: Dict[str, Any] = {}
+        if len(item) >= 10:
+            (
+                sample_name,
+                img_data,
+                mask_channels,
+                sub_df,
+                ref_col_text,
+                raw,
+                saved_seg_dict,
+                excl_mask,
+                cls_map,
+                qc_bundle,
+            ) = item[:10]
+        elif len(item) >= 9:
+            (
+                sample_name,
+                img_data,
+                mask_channels,
+                sub_df,
+                ref_col_text,
+                raw,
+                saved_seg_dict,
+                excl_mask,
+                cls_map,
+            ) = item[:9]
+        elif len(item) >= 7:
+            (
+                sample_name,
+                img_data,
+                mask_channels,
+                sub_df,
+                ref_col_text,
+                raw,
+                saved_seg_dict,
+            ) = item[:7]
+            excl_mask = None
+            cls_map = None
+        else:
+            sample_name, img_data, mask_channels, sub_df, ref_col_text, raw = item[:6]
+            saved_seg_dict = {}
+            excl_mask = None
+            cls_map = None
 
-        for item in loaded_results:
-            qc_bundle: Dict[str, Any] = {}
-            if len(item) >= 10:
-                (
-                    sample_name,
-                    img_data,
-                    mask_channels,
-                    sub_df,
-                    ref_col_text,
-                    raw,
-                    saved_seg_dict,
-                    excl_mask,
-                    cls_map,
-                    qc_bundle,
-                ) = item[:10]
-            elif len(item) >= 9:
-                (
-                    sample_name,
-                    img_data,
-                    mask_channels,
-                    sub_df,
-                    ref_col_text,
-                    raw,
-                    saved_seg_dict,
-                    excl_mask,
-                    cls_map,
-                ) = item[:9]
-            elif len(item) >= 7:
-                (
-                    sample_name,
-                    img_data,
-                    mask_channels,
-                    sub_df,
-                    ref_col_text,
-                    raw,
-                    saved_seg_dict,
-                ) = item[:7]
-                excl_mask = None
-                cls_map = None
+        if isinstance(img_data, (np.ndarray, da.Array)) or (
+            not isinstance(img_data, (list, tuple))
+            and hasattr(img_data, "ndim")
+            and hasattr(img_data, "shape")
+        ):
+            raw_arr = img_data
+            if int(getattr(raw_arr, "ndim", 0)) == 2:
+                raw_arr = raw_arr[None, ...]
+            if raw is None:
+                raw = raw_arr
+            if (
+                isinstance(mask_channels, (list, tuple))
+                and mask_channels
+                and all(isinstance(ch, str) for ch in mask_channels)
+            ):
+                ch_names = [str(ch) for ch in mask_channels]
+                mask_channels = []
             else:
-                sample_name, img_data, mask_channels, sub_df, ref_col_text, raw = item[:6]
-                saved_seg_dict = {}
-                excl_mask = None
-                cls_map = None
-
-            ctx.state.resolved_dfs[sample_name] = sub_df
-            ctx.state.multi_sample_images[sample_name] = raw
-            if saved_seg_dict:
-                ctx.state.batch_results[sample_name] = dict(saved_seg_dict)
-                loaded_pipeline_samples.append(sample_name)
-            sample_layers = []
-            sample_h, sample_w = 2000, 2000
-
-            loaded_qc_classes = qc_bundle.get("region_classes") if isinstance(qc_bundle, dict) else None
-            loaded_region_anns = (
-                qc_bundle.get("region_annotations") if isinstance(qc_bundle, dict) else None
-            )
-            loaded_ann_mask = qc_bundle.get("annotated_mask") if isinstance(qc_bundle, dict) else None
-            merged_specs = _merge_region_classes_into_ctx(
-                ctx, loaded_qc_classes, annotations=loaded_region_anns
-            )
-            if loaded_region_anns and hasattr(ctx.state, "artifact_annotations"):
-                norm_anns: List[Dict[str, Any]] = []
-                for entry in loaded_region_anns:
-                    if not isinstance(entry, dict):
-                        continue
-                    raw_cls = str(entry.get("qc_class") or entry.get("class_name") or "")
-                    norm_cls = normalize_qc_class_name(raw_cls, merged_specs)
-                    poly = entry.get("polygon_yx")
-                    if not norm_cls or poly is None:
-                        continue
-                    norm_anns.append(
-                        {
-                            "sample_name": str(entry.get("sample_name") or sample_name),
-                            "qc_class": norm_cls,
-                            "class_name": norm_cls,
-                            "polygon_yx": np.asarray(poly, dtype=np.float64),
-                        }
-                    )
-                if norm_anns:
-                    ctx.state.artifact_annotations[sample_name] = norm_anns
-
-            # Image channels
-            for m, chan_data, clims in img_data:
-                sample_h, sample_w = chan_data.shape
-                cname = self.get_marker_color(m)
-                cmap = self._get_layer_colormap(cname, m)
-                is_vis = m.upper() in ("DAPI", "HOECHST", "CK", "PANCK", "ASMA", "SMA", "CD45")
-                layer = ctx.viewer.add_image(
-                    chan_data, name=m, colormap=cmap, blending="additive",
-                    visible=is_vis, contrast_limits=clims, scale=(scale_val, scale_val),
-                    metadata={"sample_name": sample_name, "marker": m, "layer_type": "channel"},
+                ch_names = [f"Ch_{idx + 1}" for idx in range(int(raw_arr.shape[0]))]
+            converted_img_data = []
+            h_img, w_img = int(raw_arr.shape[-2]), int(raw_arr.shape[-1])
+            step_h = max(1, h_img // 500)
+            step_w = max(1, w_img // 500)
+            for ch_idx in range(int(raw_arr.shape[0])):
+                ch_name = ch_names[ch_idx] if ch_idx < len(ch_names) else f"Ch_{ch_idx + 1}"
+                ch_2d = raw_arr[ch_idx]
+                sample_2d = ch_2d[::step_h, ::step_w]
+                if hasattr(sample_2d, "compute"):
+                    sample_2d = sample_2d.compute()
+                converted_img_data.append(
+                    (ch_name, ch_2d, compute_channel_contrast_limits(sample_2d))
                 )
-                sample_layers.append(layer)
-                self._register_layer(layer, m)
-                has_chan_legend = False
-                if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "channel_rows"):
-                    has_chan_legend = any(r.name == m for r in ctx.legend_widget.channel_rows)
-                else:
-                    has_chan_legend = m in self._added_master_legends
+            img_data = converted_img_data
 
-                if not has_chan_legend:
-                    try:
-                        if isinstance(cname, str) and (cname.startswith("#") or mcolors.is_color_like(cname)):
-                            init_color = mcolors.to_hex(cname)
-                        else:
-                            mapped = layer.colormap.map([1.0])[0]
-                            init_color = mcolors.to_hex(mapped) if not isinstance(mapped, str) or not mapped.startswith("#") else mapped
-                    except Exception:
-                        init_color = "#FFFFFF"
-                    ctx.legend_widget.add_grouped_channel_row(layer, m, init_color, "Channels")
-                    self._added_master_legends.add(m)
+        return (
+            sample_name,
+            img_data,
+            mask_channels,
+            sub_df,
+            ref_col_text,
+            raw,
+            saved_seg_dict or {},
+            excl_mask,
+            cls_map,
+            qc_bundle if isinstance(qc_bundle, dict) else {},
+        )
 
-            # Segmentation masks
-            active_mask_list: list = []
-            if saved_seg_dict:
-                active_pipeline = self._select_active_pipeline_name(
-                    saved_seg_dict, getattr(ctx.state, "active_segmentation_method", None)
-                )
-                assert active_pipeline is not None
-                active_entry = saved_seg_dict[active_pipeline]
-                raw_nuc = active_entry.get("nuclear")
-                raw_cyto = active_entry.get("cytoplasm")
+    @staticmethod
+    def _resolve_active_masks_for_item(
+        saved_seg_dict: Dict[str, Any],
+        mask_channels: list,
+        active_method: Optional[str],
+    ) -> Tuple[Optional[Any], Optional[Any], Optional[str], list]:
+        """Resolve active (nuclear, cytoplasm, active_pipeline_name, mask_list)."""
+        if saved_seg_dict:
+            chosen_name = MultiSampleService._select_active_pipeline_name(
+                saved_seg_dict, active_method
+            )
+            if chosen_name is not None:
+                entry = saved_seg_dict[chosen_name]
+                raw_nuc, raw_cyto = _unpack_mask_entry(entry)
                 has_nuc = _has_positive_labels(raw_nuc)
                 has_cyto = _has_positive_labels(raw_cyto)
                 active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
                 active_cyto = raw_cyto if has_nuc else None
+                m_list: list = []
                 if active_nuc is not None:
-                    sample_h, sample_w = active_nuc.shape[-2:]
-                    ctx.state.masks_map[sample_name] = active_nuc
-                    active_mask_list.append(active_nuc)
+                    m_list.append(active_nuc)
                     if active_cyto is not None:
-                        active_mask_list.append(active_cyto)
-                    if ctx.state.current_mask is None:
-                        ctx.state.cytoplasm_mask = (
-                            active_cyto if active_cyto is not None else active_nuc
-                        )
-                    ctx.state.current_mask = active_nuc
+                        m_list.append(active_cyto)
+                return active_nuc, active_cyto, chosen_name, m_list
+        if mask_channels:
+            active_nuc = mask_channels[0]
+            active_cyto = mask_channels[1] if len(mask_channels) > 1 else None
+            return active_nuc, active_cyto, None, list(mask_channels)
+        return None, None, None, []
 
-                is_legacy_saved_only = (
-                    list(saved_seg_dict.keys()) == ["Saved Mask"]
-                    and saved_seg_dict["Saved Mask"].get("cytoplasm") is None
+    def _sync_qc_bundle_and_state(
+        self,
+        sample_name: str,
+        sub_df: pd.DataFrame,
+        raw: Any,
+        saved_seg_dict: Dict[str, Any],
+        qc_bundle: Dict[str, Any],
+        loaded_pipeline_samples: List[str],
+    ) -> Tuple[Optional[Any], Optional[Any]]:
+        """Persist DF, images, pipeline dict, and QC region annotations into ctx.state."""
+        ctx = self.ctx
+        ctx.state.resolved_dfs[sample_name] = sub_df
+        ctx.state.multi_sample_images[sample_name] = raw
+        if saved_seg_dict:
+            ctx.state.batch_results[sample_name] = {
+                p_name: (
+                    p_val
+                    if isinstance(p_val, dict)
+                    else {"nuclear": p_val, "cytoplasm": None}
                 )
-                if is_legacy_saved_only:
-                    nuc_arr = saved_seg_dict["Saved Mask"].get("nuclear")
-                    if nuc_arr is not None:
-                        seg_lyr = ctx.viewer.add_labels(
-                            nuc_arr,
-                            name=f"Nuclear Segmentation - {sample_name}",
-                            opacity=0.8,
-                            visible=True,
-                            scale=(scale_val, scale_val),
-                            metadata={
-                                "sample_name": sample_name,
-                                "segmentation_name": "Nuclear Segmentation",
-                                "base_name": "Nuclear Segmentation",
-                                "layer_type": "segmentation",
-                                "pipeline_name": "Saved Mask",
-                            },
-                        )
-                        try:
-                            seg_lyr.contour = 0
-                        except Exception:
-                            pass
-                        sample_layers.append(seg_lyr)
-                        self._register_layer(seg_lyr, "Nuclear Segmentation")
-                        seg_lyr.opacity = 0.8
-                        ctx.state.persistent_settings.setdefault("Nuclear Segmentation", {})[
-                            "opacity"
-                        ] = 0.8
-                        self._add_seg_legend_row(
-                            ctx,
-                            sample_name,
-                            seg_lyr,
-                            seg_lyr.name,
-                            "Nuclear Segmentation",
-                            "#888888",
-                        )
-                else:
-                    for p_name, entry in saved_seg_dict.items():
-                        is_active = p_name == active_pipeline
-                        nuc_arr = entry.get("nuclear")
-                        cyto_arr = entry.get("cytoplasm")
-                        if nuc_arr is not None:
-                            nuc_base = f"{p_name} Nuclear Mask"
-                            nuc_lyr = ctx.viewer.add_labels(
-                                nuc_arr,
-                                name=f"{nuc_base} - {sample_name}",
-                                opacity=0.8,
-                                visible=is_active,
-                                scale=(scale_val, scale_val),
-                                metadata={
-                                    "sample_name": sample_name,
-                                    "base_name": nuc_base,
-                                    "layer_type": "segmentation",
-                                    "pipeline_name": p_name,
-                                },
-                            )
-                            try:
-                                nuc_lyr.contour = 0
-                            except Exception:
-                                pass
-                            sample_layers.append(nuc_lyr)
-                            self._register_layer(nuc_lyr, nuc_base)
-                            nuc_lyr.opacity = 0.8
-                            nuc_lyr.visible = is_active
-                            ctx.state.persistent_settings.setdefault(nuc_base, {})[
-                                "opacity"
-                            ] = 0.8
-                            self._add_seg_legend_row(
-                                ctx,
-                                sample_name,
-                                nuc_lyr,
-                                nuc_lyr.name,
-                                nuc_base,
-                                "#888888",
-                            )
-                        if cyto_arr is not None:
-                            cyto_base = f"{p_name} Cyto Mask"
-                            cyto_lyr = ctx.viewer.add_labels(
-                                cyto_arr,
-                                name=f"{cyto_base} - {sample_name}",
-                                opacity=0.5,
-                                visible=is_active,
-                                scale=(scale_val, scale_val),
-                                metadata={
-                                    "sample_name": sample_name,
-                                    "base_name": cyto_base,
-                                    "layer_type": "segmentation",
-                                    "pipeline_name": p_name,
-                                },
-                            )
-                            try:
-                                cyto_lyr.contour = 0
-                            except Exception:
-                                pass
-                            sample_layers.append(cyto_lyr)
-                            self._register_layer(cyto_lyr, cyto_base)
-                            cyto_lyr.opacity = 0.5
-                            cyto_lyr.visible = is_active
-                            ctx.state.persistent_settings.setdefault(cyto_base, {})[
-                                "opacity"
-                            ] = 0.5
-                            self._add_seg_legend_row(
-                                ctx,
-                                sample_name,
-                                cyto_lyr,
-                                cyto_lyr.name,
-                                cyto_base,
-                                "#888888",
-                            )
-            elif mask_channels:
-                active_mask_list = list(mask_channels)
-                sample_h, sample_w = mask_channels[0].shape
-                ctx.state.masks_map[sample_name] = mask_channels[0]
-                for i, m_chan in enumerate(mask_channels):
-                    if i == 0:
-                        lname = "Nuclear Segmentation"
-                        seg_opacity = 0.8
-                    elif i == 1:
-                        lname = "Cytoplasm Segmentation"
-                        seg_opacity = 0.5
-                    else:
-                        lname = f"Segmentation Ch{i}"
-                        seg_opacity = 0.5
-                    seg_lyr = ctx.viewer.add_labels(
-                        m_chan,
-                        name=lname,
-                        opacity=seg_opacity,
-                        visible=(i == 0),
-                        scale=(scale_val, scale_val),
-                        metadata={
-                            "sample_name": sample_name,
-                            "segmentation_name": lname,
-                            "base_name": lname,
-                            "layer_type": "segmentation",
-                        },
-                    )
-                    try:
-                        seg_lyr.contour = 0
-                    except Exception:
-                        pass
-                    sample_layers.append(seg_lyr)
-                    self._register_layer(seg_lyr, lname)
-                    seg_lyr.opacity = seg_opacity
-                    ctx.state.persistent_settings.setdefault(lname, {})["opacity"] = seg_opacity
-                    has_seg_legend = False
-                    if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "seg_rows"):
-                        has_seg_legend = any(r.name == lname for r in ctx.legend_widget.seg_rows)
-                    else:
-                        has_seg_legend = lname in self._added_master_legends
+                for p_name, p_val in saved_seg_dict.items()
+            }
+            loaded_pipeline_samples.append(sample_name)
 
-                    if not has_seg_legend:
-                        ctx.legend_widget.add_ref_row(seg_lyr, lname, "#888888")
-                        self._added_master_legends.add(lname)
-                    elif hasattr(ctx.legend_widget, "register_sample_mask_layer"):
-                        ctx.legend_widget.register_sample_mask_layer(
-                            sample_name,
-                            seg_lyr,
-                            lname,
-                            "#888888",
-                            layer_type="labels",
-                        )
-
-                if ctx.state.current_mask is None:
-                    ctx.state.cytoplasm_mask = (
-                        mask_channels[1] if len(mask_channels) > 1 else mask_channels[0]
-                    )
-                ctx.state.current_mask = mask_channels[0]
-
-            # Annotated Regions Mask layer (starts hidden so green Valid Tissue does not tint raw markers)
-            if loaded_ann_mask is not None and np.any(np.asarray(loaded_ann_mask) > 0):
-                ann_disp = np.asarray(loaded_ann_mask, dtype=np.uint8)
-                if hasattr(ctx.state, "annotated_region_masks"):
-                    ctx.state.annotated_region_masks[sample_name] = ann_disp
-                ann_cmap = _build_annotated_regions_colormap(
-                    getattr(ctx.state, "region_classes", None)
-                )
-                ann_kwargs: Dict[str, Any] = {
-                    "name": f"Annotated Regions Mask - {sample_name}",
-                    "opacity": 0.45,
-                    "visible": False,
-                    "scale": (scale_val, scale_val),
-                    "metadata": {
-                        "sample_name": sample_name,
-                        "base_name": "Annotated Regions Mask",
-                        "layer_type": "annotated_regions",
-                        "selection_scope": "global",
-                    },
-                }
-                if DirectLabelColormap is not None:
-                    ann_kwargs["colormap"] = ann_cmap
-                else:
-                    ann_kwargs["color"] = ann_cmap
-                ann_lyr = ctx.viewer.add_labels(ann_disp, **ann_kwargs)
-                try:
-                    ann_lyr.contour = 0
-                except Exception:
-                    pass
-                sample_layers.append(ann_lyr)
-                ctx.state.persistent_settings.setdefault("Annotated Regions Mask", {})[
-                    "opacity"
-                ] = 0.45
-                self._register_layer(ann_lyr, "Annotated Regions Mask")
-                ann_lyr.opacity = 0.45
-                ann_lyr.visible = False
-                self._add_seg_legend_row(
-                    ctx,
-                    sample_name,
-                    ann_lyr,
-                    ann_lyr.name,
-                    "Annotated Regions Mask",
-                    "#888888",
-                )
-
-            # Artifact exclusion mask layer (per-excluded-class Red/Amber colormap)
-            if excl_mask is not None:
-                if cls_map is not None:
-                    disp = np.asarray(cls_map, dtype=np.uint8).copy()
-                    excl_b = np.asarray(excl_mask) > 0
-                    disp = np.where((disp == 0) & excl_b, np.uint8(2), disp)
-                else:
-                    disp = np.where(
-                        np.asarray(excl_mask) > 0, np.uint8(2), np.uint8(0)
-                    ).astype(np.uint8)
-                if np.any(disp > 0):
-                    if hasattr(ctx.state, "exclusion_masks"):
-                        ctx.state.exclusion_masks[sample_name] = excl_mask
-                    if cls_map is not None and hasattr(ctx.state, "artifact_class_maps"):
-                        ctx.state.artifact_class_maps[sample_name] = cls_map
-                    excl_cmap = _build_artifact_exclusion_colormap(
-                        getattr(ctx.state, "region_classes", None)
-                    )
-                    excl_kwargs: Dict[str, Any] = {
-                        "name": f"Artifact Exclusion Mask - {sample_name}",
-                        "opacity": 0.45,
-                        "visible": True,
-                        "scale": (scale_val, scale_val),
-                        "metadata": {
-                            "sample_name": sample_name,
-                            "base_name": "Artifact Exclusion Mask",
-                            "layer_type": "artifact_exclusion",
-                            "selection_scope": "global",
-                        },
+        loaded_qc_classes = qc_bundle.get("region_classes") if qc_bundle else None
+        loaded_region_anns = qc_bundle.get("region_annotations") if qc_bundle else None
+        loaded_ann_mask = qc_bundle.get("annotated_mask") if qc_bundle else None
+        merged_specs = _merge_region_classes_into_ctx(
+            ctx, loaded_qc_classes, annotations=loaded_region_anns
+        )
+        if loaded_region_anns and hasattr(ctx.state, "artifact_annotations"):
+            norm_anns: List[Dict[str, Any]] = []
+            for entry in loaded_region_anns:
+                if not isinstance(entry, dict):
+                    continue
+                raw_cls = str(entry.get("qc_class") or entry.get("class_name") or "")
+                norm_cls = normalize_qc_class_name(raw_cls, merged_specs)
+                poly = entry.get("polygon_yx")
+                if not norm_cls or poly is None:
+                    continue
+                norm_anns.append(
+                    {
+                        "sample_name": str(entry.get("sample_name") or sample_name),
+                        "qc_class": norm_cls,
+                        "class_name": norm_cls,
+                        "polygon_yx": np.asarray(poly, dtype=np.float64),
                     }
-                    if DirectLabelColormap is not None:
-                        excl_kwargs["colormap"] = excl_cmap
-                    else:
-                        excl_kwargs["color"] = excl_cmap
-                    excl_lyr = ctx.viewer.add_labels(disp, **excl_kwargs)
-                    try:
-                        excl_lyr.contour = 0
-                    except Exception:
-                        pass
-                    sample_layers.append(excl_lyr)
-                    ctx.state.persistent_settings.setdefault("Artifact Exclusion Mask", {})[
-                        "opacity"
-                    ] = 0.45
-                    self._register_layer(excl_lyr, "Artifact Exclusion Mask")
-                    excl_lyr.opacity = 0.45
-                    excl_lyr.visible = True
-                    self._add_seg_legend_row(
-                        ctx,
-                        sample_name,
-                        excl_lyr,
-                        excl_lyr.name,
-                        "Artifact Exclusion Mask",
-                        "#888888",
-                    )
-
-            has_positive_mask = bool(
-                active_mask_list and _has_positive_labels(active_mask_list[0])
-            )
-
-            # Cell type overlays & masked-mode Centroids
-            eff_ref_col = (
-                (ref_col_text or "").strip()
-                or getattr(ctx.state, "selected_phenotype_col", "cell_type")
-                or "cell_type"
-            )
-            eff_ref_col, type_colors = self._resolve_sample_phenotype_palette(
-                sub_df, eff_ref_col
-            )
-            if (
-                has_positive_mask
-                and not sub_df.empty
-                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
-            ):
-                self._upsert_masked_centroids_layer(
-                    sample_name,
-                    sample_layers,
-                    sub_df,
-                    eff_ref_col,
-                    type_colors,
-                    scale_val,
-                    translation=None,
-                    register_sample_mask=True,
                 )
+            if norm_anns:
+                ctx.state.artifact_annotations[sample_name] = norm_anns
+        return loaded_ann_mask, loaded_region_anns
 
-            if not sub_df.empty and has_positive_mask:
-                mapper = IrisPhenotypeMapper(
-                    active_mask_list[0], sub_df, target_col=eff_ref_col
-                )
-                layer_data_ref = mapper.get_masks_by_type()
-
-                for idx, type_name in enumerate(sorted(layer_data_ref.keys())):
-                    mask_bin, _mapper_hex = layer_data_ref[type_name]
-                    hex_color = type_colors.get(type_name) or self._resolve_celltype_hex(
-                        type_name, fallback_idx=idx
-                    )
-                    colors = np.array(
-                        [[0, 0, 0, 0], list(mcolors.to_rgb(hex_color)) + [1]]
-                    )
-                    lyr = ctx.viewer.add_image(
-                        mask_bin, name=type_name, opacity=0.8, visible=True,
-                        blending="translucent", colormap=Colormap(colors),
-                        contrast_limits=[0, 1], scale=(scale_val, scale_val),
-                        metadata={"sample_name": sample_name, "cell_type": type_name, "layer_type": "phenotype"},
-                    )
-                    sample_layers.append(lyr)
-                    self._register_layer(lyr, type_name)
-                    try:
-                        actual_rgba = (
-                            lyr.colormap.colors[-1]
-                            if hasattr(lyr.colormap, "colors") and lyr.colormap.colors is not None
-                            else lyr.colormap.map([1.0])[0]
-                        )
-                        actual_hex = mcolors.to_hex(actual_rgba)
-                    except Exception:
-                        actual_hex = hex_color
-                    has_pheno_legend = False
-                    if hasattr(ctx, "legend_widget") and hasattr(ctx.legend_widget, "ref_ct_rows"):
-                        has_pheno_legend = any(r.name == type_name for r in ctx.legend_widget.ref_ct_rows)
-                    else:
-                        has_pheno_legend = type_name in self._added_master_legends
-
-                    if not has_pheno_legend:
-                        ctx.legend_widget.add_ref_ct_row(lyr, type_name, actual_hex)
-                        self._added_master_legends.add(type_name)
-            elif (
-                not has_positive_mask
-                and not sub_df.empty
-                and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
-                and eff_ref_col in sub_df.columns
-            ):
-                resolved_df = self._render_centroid_phenotypes_for_sample(
-                    sample_name,
-                    sample_layers,
-                    sub_df,
-                    eff_ref_col,
-                    scale_val,
-                    (0.0, 0.0),
-                )
-                ctx.state.resolved_dfs[sample_name] = resolved_df
-
-            # Bounding box
-            pad = 40
-            if not has_positive_mask and img_data:
-                min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
-            elif not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
-                min_y = sub_df["Pos_Y"].min() - pad
-                max_y = sub_df["Pos_Y"].max() + pad
-                min_x = sub_df["Pos_X"].min() - pad
-                max_x = sub_df["Pos_X"].max() + pad
-            elif active_mask_list:
-                ys, xs = np.nonzero(active_mask_list[0])
-                if len(ys):
-                    min_y, max_y = ys.min() - pad, ys.max() + pad
-                    min_x, max_x = xs.min() - pad, xs.max() + pad
-                else:
-                    min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
-            else:
-                min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
-
-            min_y = max(0, min_y)
-            min_x = max(0, min_x)
-
-            bbox_verts = np.array([
-                [min_y, min_x], [min_y, max_x],
-                [max_y, max_x], [max_y, min_x],
-            ])
-            bbox_name = f"Bounds - {sample_name}"
-            bbox_lyr = ctx.viewer.add_shapes(
-                [bbox_verts], shape_type="polygon",
-                edge_width=5, edge_color="yellow", face_color="transparent",
-                name=bbox_name,
-                features={"name": [sample_name]},
-                text={"string": "{name}", "color": "white",
-                      "size": 12, "anchor": "upper_left"},
-                scale=(scale_val, scale_val),
-                metadata={
-                    "sample_name": sample_name,
-                    "layer_type": "bounds",
-                    "base_name": "Sample Bounds",
-                },
-            )
-            ctx.legend_widget.add_ref_row(
-                bbox_lyr, bbox_name, "yellow", layer_type="shapes"
-            )
-            self._register_layer(bbox_lyr, "Sample Bounds")
-            sample_layers.append(bbox_lyr)
-            ctx.state.sample_layers_map[sample_name] = sample_layers
-
-            # Bind bbox translate → sync all sibling layers
-            @bbox_lyr.events.translate.connect
-            def _on_translate(event, bl=bbox_lyr, sl=sample_layers):
-                t = tuple(bl.translate)
-                for lyr in sl:
-                    if lyr in ctx.viewer.layers and lyr is not bl:
-                        lyr.translate = t
-
-            # Auto-load saved boundary
-            boundary_path = ctx.state.file_map.get(sample_name)
-            if not boundary_path and ctx.state.image_dir:
-                boundary_path = Path(ctx.state.image_dir) / f"{sample_name}_image.tiff"
-            if boundary_path:
-                self._try_load_saved_boundary(
-                    sample_name, boundary_path, active_mask_list, scale_val, sample_layers
-                )
-
-        if getattr(ctx.state, "channel_groups", None) and hasattr(
-            ctx.legend_widget, "set_channel_groups"
-        ):
-            ctx.legend_widget.set_channel_groups(ctx.state.channel_groups, emit=False)
-
-        # Refresh region & exclusion colormaps across all samples using final merged region_classes
-        final_region_classes = getattr(ctx.state, "region_classes", None)
-        final_ann_cmap = _build_annotated_regions_colormap(final_region_classes)
-        final_excl_cmap = _build_artifact_exclusion_colormap(final_region_classes)
-        for lyr in getattr(ctx.viewer, "layers", []):
-            ltype = get_layer_type(lyr)
-            lbase = get_layer_base_name(lyr)
-            if ltype == "annotated_regions" or lbase == "Annotated Regions Mask":
-                try:
-                    lyr.colormap = final_ann_cmap
-                except Exception:
-                    pass
-                try:
-                    lyr.visible = False
-                except Exception:
-                    pass
-            elif ltype == "artifact_exclusion" or lbase == "Artifact Exclusion Mask":
-                try:
-                    lyr.colormap = final_excl_cmap
-                except Exception:
-                    pass
-
-        # Align and finalise
-        self._finalize_canvas(target_sample_names)
-        self._sync_centroid_legend_mode()
-        if getattr(ctx.state, "outer_contour_enabled", False) and callable(
-            getattr(ctx, "refresh_outer_contours", None)
-        ):
-            ctx.refresh_outer_contours()
-
-        # Sync active sample segmentation pipelines into Disagreement & Feature panels
+    def _sync_loaded_pipeline_panels(
+        self, loaded_pipeline_samples: List[str]
+    ) -> None:
+        """Sync active sample segmentation pipelines into Disagreement and Seg panels."""
+        ctx = self.ctx
         if loaded_pipeline_samples:
             active_sample = getattr(ctx.state, "current_sample_name", None)
             if (
@@ -2182,8 +2540,7 @@ class MultiSampleService:
             methods = [
                 m
                 for m, r in ctx.state.segmentation_results.items()
-                if isinstance(r, dict)
-                and (r.get("nuclear") is not None or r.get("cytoplasm") is not None)
+                if any(arr is not None for arr in _unpack_mask_entry(r))
             ]
             dp = getattr(ctx, "disagreement_panel", None)
             if dp is not None:
@@ -2197,12 +2554,1203 @@ class MultiSampleService:
             if callable(sync_seg_fn):
                 sync_seg_fn()
 
-        if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
+        seg_panel = getattr(ctx, "segmentation_panel", None)
+        if seg_panel is not None and hasattr(seg_panel, "sync_sample_scope"):
             all_s = sorted(
                 set(ctx.state.file_map.keys()) | set(ctx.state.sample_layers_map.keys())
             )
             active_s = list(ctx.state.sample_layers_map.keys())
-            ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=active_s)
+            seg_panel.sync_sample_scope(all_s, active_samples=active_s)
+
+    def _on_samples_loaded_virtual_mosaic(
+        self,
+        unpacked_items: List[tuple],
+        target_sample_names: List[str],
+        scale_val: float,
+    ) -> None:
+        """Assemble all TMA cores into a <=50-layer Hybrid Virtual Dask Mosaic."""
+        ctx = self.ctx
+        if not hasattr(self, "_mosaic_cached_cores"):
+            self._mosaic_cached_cores: Dict[str, Dict[str, Any]] = {}
+
+        loaded_pipeline_samples: List[str] = []
+        active_method = getattr(ctx.state, "active_segmentation_method", None)
+
+        for item in unpacked_items:
+            (
+                sample_name,
+                img_data,
+                mask_channels,
+                sub_df,
+                ref_col_text,
+                raw,
+                saved_seg_dict,
+                excl_mask,
+                cls_map,
+                qc_bundle,
+            ) = item
+            loaded_ann_mask, _ = self._sync_qc_bundle_and_state(
+                sample_name, sub_df, raw, saved_seg_dict, qc_bundle, loaded_pipeline_samples
+            )
+            active_nuc, active_cyto, _chosen_name, _mask_list = self._resolve_active_masks_for_item(
+                saved_seg_dict, mask_channels, active_method
+            )
+
+            img_pyr = qc_bundle.get("image_pyramid") if isinstance(qc_bundle, dict) else None
+            if not img_pyr:
+                if raw is not None and getattr(raw, "ndim", 0) >= 3:
+                    img_pyr = [raw]
+                elif img_data:
+                    first_c = img_data[0][1]
+                    if isinstance(first_c, (list, tuple)):
+                        n_l = len(first_c)
+                        img_pyr = [
+                            da.stack([_ensure_dask_2d(c[l]) for _m, c, _cl in img_data], axis=0)
+                            for l in range(n_l)
+                        ]
+                    else:
+                        img_pyr = [
+                            da.stack([_ensure_dask_2d(c) for _m, c, _cl in img_data], axis=0)
+                        ]
+
+            sample_h = sample_w = 2000
+            if img_pyr:
+                sample_h, sample_w = int(img_pyr[0].shape[-2]), int(img_pyr[0].shape[-1])
+            elif active_nuc is not None:
+                sample_h, sample_w = int(active_nuc.shape[-2]), int(active_nuc.shape[-1])
+
+            if excl_mask is not None:
+                if hasattr(ctx.state, "exclusion_masks"):
+                    ctx.state.exclusion_masks[sample_name] = excl_mask
+                if cls_map is not None and hasattr(ctx.state, "artifact_class_maps"):
+                    ctx.state.artifact_class_maps[sample_name] = cls_map
+
+            self._mosaic_cached_cores[sample_name] = {
+                "name": sample_name,
+                "img_data": img_data,
+                "img_pyr": img_pyr,
+                "sub_df": sub_df,
+                "ref_col_text": ref_col_text,
+                "nuc_mask": active_nuc,
+                "cyto_mask": active_cyto,
+                "ann_mask": loaded_ann_mask,
+                "excl_mask": excl_mask,
+                "cls_map": cls_map,
+                "h": sample_h,
+                "w": sample_w,
+            }
+
+        core_list = list(self._mosaic_cached_cores.values())
+        if not core_list:
+            return
+
+        # Clear canvas before building unified mosaic layers
+        ctx.viewer.layers.clear()
+        lw = getattr(ctx, "legend_widget", None)
+        self._clear_legend_entries()
+        ctx.state.sample_layers_map.clear()
+
+        gap = self._get_comparison_gap()
+
+        # Determine unified multiscale pyramid depth & power-of-2 cell alignment
+        avail_pyrs = [len(c["img_pyr"]) for c in core_list if c["img_pyr"]]
+        max_core_dim = max(max(c["h"], c["w"]) for c in core_list)
+        if avail_pyrs and min(avail_pyrs) > 1 and max_core_dim > 256:
+            n_levels = min(5, min(avail_pyrs))
+        elif max_core_dim > 2048:
+            n_levels = min(5, max(1, int(math.floor(math.log2(max_core_dim))) - 7))
+        else:
+            n_levels = 1
+        align_step = 1 << (n_levels - 1) if n_levels > 1 else 1
+
+        core_dims = [{"name": c["name"], "h": c["h"], "w": c["w"]} for c in core_list]
+        slots, row_tops, col_lefts, slot_grid, _tot_h, _tot_w = self._compute_grid_slots_from_dims(
+            core_dims, gap=gap, align_step=align_step
+        )
+        self._mosaic_row_tops = row_tops
+        self._mosaic_col_lefts = col_lefts
+        self._mosaic_slot_grid = slot_grid
+        self._mosaic_slot_count = len(slots)
+
+        cores_by_name = {c["name"]: c for c in core_list}
+        n_rows = len(row_tops)
+        n_cols = len(col_lefts)
+
+        row_cell_h: Dict[int, int] = {}
+        col_cell_w: Dict[int, int] = {}
+        for slot in slots.values():
+            row_cell_h[slot["ri"]] = int(slot["cell_h"])
+            col_cell_w[slot["ci"]] = int(slot["cell_w"])
+
+        # Assign cell ID offsets sequentially across segmented cores
+        ctx.state.mosaic_core_slots.clear()
+        ctx.state.mosaic_id_ranges.clear()
+        running_offset = 0
+        any_nuc_mask = False
+        any_cyto_mask = False
+
+        for ri in range(n_rows):
+            for ci in range(n_cols):
+                s_name = slot_grid.get((ri, ci))
+                if s_name is None:
+                    continue
+                core = cores_by_name[s_name]
+                slot = slots[s_name]
+                nuc_m = core["nuc_mask"]
+                cyto_m = core["cyto_mask"]
+                max_local = 0
+                if nuc_m is not None or cyto_m is not None:
+                    max_local = _compute_fast_mask_max_id(
+                        nuc_m if nuc_m is not None else cyto_m, core["sub_df"]
+                    )
+                if nuc_m is not None:
+                    any_nuc_mask = True
+                if cyto_m is not None:
+                    any_cyto_mask = True
+                id_off = running_offset
+                if max_local > 0:
+                    running_offset += max_local + 1
+                    ctx.state.mosaic_id_ranges.append((id_off + 1, id_off + max_local, s_name))
+                ctx.state.mosaic_core_slots[s_name] = {
+                    "ty": float(slot["ty"]),
+                    "tx": float(slot["tx"]),
+                    "h": float(slot["h"]),
+                    "w": float(slot["w"]),
+                    "id_offset": int(id_off),
+                    "max_local_id": int(max_local),
+                    "row": int(slot["row"]),
+                    "col": int(slot["col"]),
+                }
+                primary_m = nuc_m if nuc_m is not None else cyto_m
+                if primary_m is not None:
+                    ctx.state.masks_map[s_name] = primary_m
+                    if ctx.state.current_mask is None:
+                        ctx.state.current_mask = primary_m
+                        ctx.state.cytoplasm_mask = cyto_m if cyto_m is not None else primary_m
+
+        # Determine channel metadata from cores with image data
+        rep_core = next((c for c in core_list if c["img_data"]), None)
+        marker_meta: List[Tuple[str, Any]] = []
+        if rep_core is not None:
+            marker_meta = [(m, clims) for m, _c_data, clims in rep_core["img_data"]]
+            ref_pyr_0 = rep_core["img_pyr"][0]
+            n_ch = int(ref_pyr_0.shape[0])
+            ref_dtype = ref_pyr_0.dtype
+        else:
+            n_ch = 0
+            ref_dtype = np.uint16
+
+        # Build lazy multiscale Virtual Dask Mosaic image pyramid (C, H_grid, W_grid)
+        mosaic_img_pyr: List[da.Array] = []
+        if n_ch > 0:
+            for lvl_idx in range(n_levels):
+                s_pow = 1 << lvl_idx
+                block_rows: List[List[da.Array]] = []
+                for ri in range(n_rows):
+                    ch_k = max(1, row_cell_h[ri] // s_pow)
+                    row_blocks: List[da.Array] = []
+                    for ci in range(n_cols):
+                        cw_k = max(1, col_cell_w[ci] // s_pow)
+                        s_name = slot_grid.get((ri, ci))
+                        if s_name is not None and cores_by_name[s_name]["img_pyr"]:
+                            c_pyr = cores_by_name[s_name]["img_pyr"]
+                            if lvl_idx < len(c_pyr):
+                                src_lvl = c_pyr[lvl_idx]
+                            else:
+                                src_lvl = c_pyr[0][:, ::s_pow, ::s_pow]
+                            d_lvl = (
+                                src_lvl
+                                if _is_dask_array(src_lvl)
+                                else da.from_array(np.asarray(src_lvl), chunks=(1, 1024, 1024))
+                            )
+                            if d_lvl.ndim == 3 and max(d_lvl.chunks[0]) > 1:
+                                d_lvl = d_lvl.rechunk({0: 1})
+                            c_slot = slots[s_name]
+                            blk = _pad_or_crop_dask_yx(
+                                d_lvl[:n_ch],
+                                pad_top=int(c_slot["pad_top"]) // s_pow,
+                                pad_left=int(c_slot["pad_left"]) // s_pow,
+                                target_h=ch_k,
+                                target_w=cw_k,
+                                fill_dtype=ref_dtype,
+                            )
+                        else:
+                            blk = da.zeros(
+                                (n_ch, ch_k, cw_k),
+                                chunks=(1, 1024, 1024),
+                                dtype=ref_dtype,
+                            )
+                        row_blocks.append(blk)
+                    block_rows.append(row_blocks)
+                mosaic_img_pyr.append(da.block(block_rows))
+        ctx.state.raw_image_pyramid = mosaic_img_pyr
+
+        def _assemble_2d_label_mosaic_pyr(mask_key: str, *, apply_id_offset: bool) -> List[da.Array]:
+            out_pyr: List[da.Array] = []
+            for lvl_idx in range(n_levels):
+                s_pow = 1 << lvl_idx
+                b_rows: List[List[da.Array]] = []
+                for ri in range(n_rows):
+                    ch_k = max(1, row_cell_h[ri] // s_pow)
+                    r_blks: List[da.Array] = []
+                    for ci in range(n_cols):
+                        cw_k = max(1, col_cell_w[ci] // s_pow)
+                        s_name = slot_grid.get((ri, ci))
+                        m_arr = cores_by_name[s_name][mask_key] if s_name else None
+                        if m_arr is not None:
+                            m_2d = m_arr[0] if getattr(m_arr, "ndim", 2) > 2 else m_arr
+                            m_lvl = m_2d[::s_pow, ::s_pow] if s_pow > 1 else m_2d
+                            d_m = _ensure_dask_2d(m_lvl)
+                            if apply_id_offset:
+                                id_off = int(ctx.state.mosaic_core_slots[s_name]["id_offset"])
+                                if id_off > 0 or d_m.dtype != np.dtype(np.uint32):
+                                    d_m = da.map_blocks(
+                                        _offset_mask_block,
+                                        d_m,
+                                        offset=id_off,
+                                        dtype=np.uint32,
+                                        meta=np.empty((0, 0), dtype=np.uint32),
+                                    )
+                            c_slot = slots[s_name]
+                            blk = _pad_or_crop_dask_yx(
+                                d_m,
+                                pad_top=int(c_slot["pad_top"]) // s_pow,
+                                pad_left=int(c_slot["pad_left"]) // s_pow,
+                                target_h=ch_k,
+                                target_w=cw_k,
+                                fill_dtype=(np.uint32 if apply_id_offset else np.uint8),
+                            )
+                        else:
+                            blk = da.zeros(
+                                (ch_k, cw_k),
+                                chunks=(1024, 1024),
+                                dtype=(np.uint32 if apply_id_offset else np.uint8),
+                            )
+                        r_blks.append(blk)
+                    b_rows.append(r_blks)
+                out_pyr.append(da.block(b_rows))
+            return out_pyr
+
+        global_layers: List[Any] = []
+        nuc_mosaic_pyr = (
+            _assemble_2d_label_mosaic_pyr("nuc_mask", apply_id_offset=True)
+            if any_nuc_mask
+            else []
+        )
+        cyto_mosaic_pyr = (
+            _assemble_2d_label_mosaic_pyr("cyto_mask", apply_id_offset=True)
+            if any_cyto_mask
+            else []
+        )
+
+        # Precompute shared contrast limits across marker channels
+        shared_clims: Dict[str, List[float]] = {}
+        for c_item in core_list:
+            for m, _cd, clims in c_item["img_data"]:
+                if clims is None or len(clims) < 2:
+                    continue
+                lo, hi = float(clims[0]), float(clims[1])
+                if m not in shared_clims:
+                    shared_clims[m] = [lo, hi]
+                else:
+                    shared_clims[m][0] = min(shared_clims[m][0], lo)
+                    shared_clims[m][1] = max(shared_clims[m][1], hi)
+
+        def _add_mosaic_layers_impl() -> None:
+            # 1. C global marker channel Image layers
+            for ch_idx, (m_name, raw_clims) in enumerate(marker_meta):
+                if ch_idx >= n_ch:
+                    break
+                chan_pyr = [lvl[ch_idx] for lvl in mosaic_img_pyr]
+                is_ms = len(chan_pyr) > 1
+                data_arg = chan_pyr if is_ms else chan_pyr[0]
+                cname = self.get_marker_color(m_name)
+                cmap = self._get_layer_colormap(cname, m_name)
+                is_vis = m_name.upper() in ("DAPI", "HOECHST", "CK", "PANCK", "ASMA", "SMA", "CD45")
+                clims = shared_clims.get(m_name, raw_clims)
+                add_kw: Dict[str, Any] = {
+                    "name": m_name,
+                    "colormap": cmap,
+                    "blending": "additive",
+                    "visible": is_vis,
+                    "contrast_limits": clims,
+                    "scale": (scale_val, scale_val),
+                    "metadata": {"marker": m_name, "base_name": m_name, "layer_type": "channel", "mosaic": True},
+                }
+                if is_ms:
+                    add_kw["multiscale"] = True
+                lyr = ctx.viewer.add_image(data_arg, **add_kw)
+                global_layers.append(lyr)
+                self._register_layer(lyr, m_name)
+                if lw is not None and m_name not in self._added_master_legends:
+                    try:
+                        if isinstance(cname, str) and (cname.startswith("#") or mcolors.is_color_like(cname)):
+                            init_c = mcolors.to_hex(cname)
+                        else:
+                            mapped = lyr.colormap.map([1.0])[0]
+                            init_c = mcolors.to_hex(mapped) if not isinstance(mapped, str) or not mapped.startswith("#") else mapped
+                    except Exception:
+                        init_c = "#FFFFFF"
+                    lw.add_grouped_channel_row(lyr, m_name, init_c, "Channels")
+                    self._added_master_legends.add(m_name)
+
+            # 2. Global Nuclear Mask and optional Whole-Cell Mask Labels layers
+            if nuc_mosaic_pyr:
+                is_ms_n = len(nuc_mosaic_pyr) > 1
+                n_kw: Dict[str, Any] = {
+                    "name": "Nuclear Mask",
+                    "opacity": 0.8,
+                    "visible": True,
+                    "scale": (scale_val, scale_val),
+                    "metadata": {
+                        "base_name": "Nuclear Mask",
+                        "segmentation_name": "Nuclear Mask",
+                        "layer_type": "segmentation",
+                        "mosaic": True,
+                    },
+                }
+                if is_ms_n:
+                    n_kw["multiscale"] = True
+                nuc_lyr = ctx.viewer.add_labels(
+                    nuc_mosaic_pyr if is_ms_n else nuc_mosaic_pyr[0], **n_kw
+                )
+                try:
+                    nuc_lyr.contour = 0
+                except Exception:
+                    pass
+                global_layers.append(nuc_lyr)
+                self._register_layer(nuc_lyr, "Nuclear Mask")
+                if lw is not None and "Nuclear Mask" not in self._added_master_legends:
+                    lw.add_ref_row(nuc_lyr, "Nuclear Mask", "#888888")
+                    self._added_master_legends.add("Nuclear Mask")
+
+            if cyto_mosaic_pyr:
+                is_ms_c = len(cyto_mosaic_pyr) > 1
+                c_kw: Dict[str, Any] = {
+                    "name": "Whole-Cell Mask",
+                    "opacity": 0.5,
+                    "visible": False,
+                    "scale": (scale_val, scale_val),
+                    "metadata": {
+                        "base_name": "Whole-Cell Mask",
+                        "segmentation_name": "Whole-Cell Mask",
+                        "layer_type": "segmentation",
+                        "mosaic": True,
+                    },
+                }
+                if is_ms_c:
+                    c_kw["multiscale"] = True
+                cyto_lyr = ctx.viewer.add_labels(
+                    cyto_mosaic_pyr if is_ms_c else cyto_mosaic_pyr[0], **c_kw
+                )
+                try:
+                    cyto_lyr.contour = 0
+                except Exception:
+                    pass
+                global_layers.append(cyto_lyr)
+                self._register_layer(cyto_lyr, "Whole-Cell Mask")
+                if lw is not None and "Whole-Cell Mask" not in self._added_master_legends:
+                    lw.add_ref_row(cyto_lyr, "Whole-Cell Mask", "#888888")
+                    self._added_master_legends.add("Whole-Cell Mask")
+
+            # 3. Single global Phenotypes Labels layer + optional global maskless Centroids
+            all_global_dfs: List[pd.DataFrame] = []
+            all_type_colors: Dict[str, str] = {}
+            eff_ref_col = "cell_type"
+            centroid_pts_list: List[np.ndarray] = []
+            centroid_rgba_list: List[np.ndarray] = []
+            centroid_pheno_list: List[str] = []
+
+            for c_item in core_list:
+                s_name = c_item["name"]
+                sub_df = c_item["sub_df"]
+                if sub_df is None or sub_df.empty:
+                    continue
+                m_slot = ctx.state.mosaic_core_slots[s_name]
+                id_off = int(m_slot["id_offset"])
+                max_loc = int(m_slot["max_local_id"])
+                core_ref_col = (
+                    (c_item["ref_col_text"] or "").strip()
+                    or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+                    or "cell_type"
+                )
+                eff_ref_col, s_colors = self._resolve_sample_phenotype_palette(sub_df, core_ref_col)
+                all_type_colors.update(s_colors)
+                core_mask = c_item["nuc_mask"] if c_item["nuc_mask"] is not None else c_item["cyto_mask"]
+                if core_mask is not None:
+                    mapper = IrisPhenotypeMapper(
+                        core_mask,
+                        sub_df,
+                        target_col=eff_ref_col,
+                        max_id_bound=max_loc or None,
+                    )
+                    res_df = mapper.resolve_ids()
+                    ctx.state.resolved_dfs[s_name] = res_df
+                    if "ObjectNumber" in res_df.columns:
+                        g_df = res_df.copy()
+                        g_oids = pd.to_numeric(g_df["ObjectNumber"], errors="coerce").fillna(0).astype(np.int64)
+                        g_df["ObjectNumber"] = np.where(g_oids > 0, g_oids + id_off, 0)
+                        all_global_dfs.append(g_df)
+                elif {"Pos_X", "Pos_Y"}.issubset(sub_df.columns) and eff_ref_col in sub_df.columns:
+                    xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+                    ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+                    valid = np.isfinite(xs) & np.isfinite(ys)
+                    if np.any(valid):
+                        pts = np.column_stack([ys[valid] + float(m_slot["ty"]), xs[valid] + float(m_slot["tx"])])
+                        centroid_pts_list.append(pts)
+                        cts = sub_df[eff_ref_col].astype(object).where(sub_df[eff_ref_col].notna(), "Unassigned").astype(str).to_numpy()[valid]
+                        rgba_arr = np.array([hex_to_rgba_tuple(s_colors.get(ct, "#CCCCCC"), 0.7) for ct in cts], dtype=np.float32)
+                        centroid_rgba_list.append(rgba_arr)
+                        centroid_pheno_list.extend(cts.tolist())
+
+            if nuc_mosaic_pyr and all_global_dfs:
+                combined_g_df = pd.concat(all_global_dfs, ignore_index=True)
+                p_lyr, _res_g_df, hex_map = self._add_consolidated_phenotype_layer(
+                    mask_or_pyramid=nuc_mosaic_pyr,
+                    df=combined_g_df,
+                    ref_col=eff_ref_col,
+                    type_colors=all_type_colors,
+                    scale_val=scale_val,
+                    layer_name="Phenotypes",
+                    sample_name=None,
+                    translation=None,
+                    max_id_bound=running_offset,
+                    mosaic=True,
+                    id_already_resolved=True,
+                )
+                if p_lyr is not None:
+                    global_layers.append(p_lyr)
+                    self._register_layer(p_lyr, "Phenotypes")
+                    self._register_phenotype_legend_rows([p_lyr], hex_map)
+
+            if centroid_pts_list:
+                c_pts = np.vstack(centroid_pts_list)
+                c_rgba = np.vstack(centroid_rgba_list)
+                pt_sz = int(getattr(ctx.state, "centroid_point_size", 6) or 6)
+                c_lyr = ctx.viewer.add_points(
+                    c_pts,
+                    name="Centroids",
+                    size=pt_sz,
+                    face_color=c_rgba,
+                    border_width=0,
+                    visible=True,
+                    scale=(scale_val, scale_val),
+                    metadata={
+                        "base_name": "Centroids",
+                        "layer_type": "centroids",
+                        "cell_phenotypes": centroid_pheno_list,
+                        "mosaic": True,
+                    },
+                )
+                global_layers.append(c_lyr)
+                self._register_layer(c_lyr, "Centroids")
+
+            # 4. Single global Sample Bounds Shapes layer + lightweight Zoom headers
+            bounds_polys: List[np.ndarray] = []
+            bounds_names: List[str] = []
+            for s_name, m_slot in ctx.state.mosaic_core_slots.items():
+                ty, tx = float(m_slot["ty"]), float(m_slot["tx"])
+                h, w = float(m_slot["h"]), float(m_slot["w"])
+                bounds_polys.append(
+                    np.array([[ty, tx], [ty, tx + w], [ty + h, tx + w], [ty + h, tx]], dtype=np.float64)
+                )
+                bounds_names.append(s_name)
+                if lw is not None and hasattr(lw, "register_mosaic_sample"):
+                    lw.register_mosaic_sample(s_name)
+
+            if bounds_polys:
+                bounds_lyr = ctx.viewer.add_shapes(
+                    bounds_polys,
+                    shape_type="polygon",
+                    edge_width=5,
+                    edge_color="yellow",
+                    face_color="transparent",
+                    name="Sample Bounds",
+                    features={"name": bounds_names},
+                    text={"string": "{name}", "color": "white", "size": 12, "anchor": "upper_left"},
+                    scale=(scale_val, scale_val),
+                    metadata={
+                        "layer_type": "bounds",
+                        "base_name": "Sample Bounds",
+                        "mosaic": True,
+                    },
+                )
+                global_layers.append(bounds_lyr)
+                self._register_layer(bounds_lyr, "Sample Bounds")
+                if lw is not None and "Sample Bounds" not in self._added_master_legends:
+                    lw.add_ref_row(bounds_lyr, "Sample Bounds", "yellow", layer_type="shapes")
+                    self._added_master_legends.add("Sample Bounds")
+                for s_name in bounds_names:
+                    ctx.state.sample_layers_map[s_name] = [bounds_lyr]
+            else:
+                for s_name in ctx.state.mosaic_core_slots.keys():
+                    ctx.state.sample_layers_map[s_name] = []
+
+        if lw is not None and hasattr(lw, "suspend_refresh"):
+            with lw.suspend_refresh():
+                _add_mosaic_layers_impl()
+        else:
+            _add_mosaic_layers_impl()
+
+        if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(lw, "set_channel_groups"):
+            lw.set_channel_groups(ctx.state.channel_groups, emit=False)
+
+        self._finalize_canvas(target_sample_names, skip_align=True)
+        self._sync_centroid_legend_mode()
+        self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
+        iris_log(
+            "IRIS-Viewer",
+            "TMA",
+            f"Assembled Virtual Dask Mosaic ({len(core_list)} cores, {len(ctx.viewer.layers)} total layers).",
+        )
+
+    def _on_samples_loaded(
+        self,
+        loaded_results: list,
+        target_sample_names: List[str],
+        scale_val: float,
+    ) -> None:
+        ctx = self.ctx
+        if not loaded_results:
+            return
+
+        unpacked_items = [self._unpack_loaded_item(item) for item in loaded_results]
+        total_samples = len(ctx.state.sample_layers_map) + len(
+            [it for it in unpacked_items if it[0] not in ctx.state.sample_layers_map]
+        )
+        if self._should_use_virtual_mosaic(total_samples):
+            self._on_samples_loaded_virtual_mosaic(
+                unpacked_items, target_sample_names, scale_val
+            )
+            return
+
+        loaded_pipeline_samples: List[str] = []
+        lw = getattr(ctx, "legend_widget", None)
+        can_prealign = not ctx.state.sample_layers_map
+        pre_slots: Dict[str, Dict[str, Any]] = {}
+        active_method = getattr(ctx.state, "active_segmentation_method", None)
+        max_dim = 0
+
+        if can_prealign:
+            core_dims: List[Dict[str, Any]] = []
+            for it in unpacked_items:
+                sn, img_d, m_chans, _df, _rc, raw_arr, saved_d, _em, _cm, _qb = it
+                sh = sw = 2000
+                if img_d:
+                    c0 = img_d[0][1]
+                    c0_arr = c0[0] if isinstance(c0, (list, tuple)) else c0
+                    sh, sw = int(c0_arr.shape[-2]), int(c0_arr.shape[-1])
+                elif raw_arr is not None:
+                    sh, sw = int(raw_arr.shape[-2]), int(raw_arr.shape[-1])
+                else:
+                    nuc_a, _, _, _ = self._resolve_active_masks_for_item(saved_d, m_chans, active_method)
+                    if nuc_a is not None:
+                        sh, sw = int(nuc_a.shape[-2]), int(nuc_a.shape[-1])
+                max_dim = max(max_dim, sh, sw)
+                core_dims.append({"name": sn, "h": sh, "w": sw})
+            gap = self._get_comparison_gap()
+            pre_slots, *_rest = self._compute_grid_slots_from_dims(core_dims, gap=gap, align_step=1)
+        else:
+            for it in unpacked_items:
+                if it[1]:
+                    c0 = it[1][0][1]
+                    c0_arr = c0[0] if isinstance(c0, (list, tuple)) else c0
+                    max_dim = max(max_dim, int(c0_arr.shape[-2]), int(c0_arr.shape[-1]))
+
+        lazy_inactive = len(unpacked_items) > 4 or max_dim > 2048
+        all_created_pheno_layers: List[Any] = []
+        merged_pheno_hex_map: Dict[str, str] = {}
+
+        def _render_per_sample_items() -> None:
+            for item in unpacked_items:
+                (
+                    sample_name,
+                    img_data,
+                    mask_channels,
+                    sub_df,
+                    ref_col_text,
+                    raw,
+                    saved_seg_dict,
+                    excl_mask,
+                    cls_map,
+                    qc_bundle,
+                ) = item
+
+                loaded_ann_mask, _ = self._sync_qc_bundle_and_state(
+                    sample_name, sub_df, raw, saved_seg_dict, qc_bundle, loaded_pipeline_samples
+                )
+                sample_layers: List[Any] = []
+                sample_h, sample_w = 2000, 2000
+                pre_slot = pre_slots.get(sample_name)
+                pre_tr = (
+                    (float(pre_slot["ty"]) * scale_val, float(pre_slot["tx"]) * scale_val)
+                    if pre_slot is not None
+                    else None
+                )
+
+                # Image channels
+                for m, chan_data, clims in img_data:
+                    is_ms = isinstance(chan_data, (list, tuple))
+                    lvl0 = chan_data[0] if is_ms else chan_data
+                    sample_h, sample_w = int(lvl0.shape[-2]), int(lvl0.shape[-1])
+                    cname = self.get_marker_color(m)
+                    cmap = self._get_layer_colormap(cname, m)
+                    is_vis = m.upper() in ("DAPI", "HOECHST", "CK", "PANCK", "ASMA", "SMA", "CD45")
+                    add_kw: Dict[str, Any] = {
+                        "name": m,
+                        "colormap": cmap,
+                        "blending": "additive",
+                        "visible": is_vis,
+                        "contrast_limits": clims,
+                        "scale": (scale_val, scale_val),
+                        "metadata": {"sample_name": sample_name, "marker": m, "layer_type": "channel"},
+                    }
+                    if is_ms and len(chan_data) > 1:
+                        add_kw["multiscale"] = True
+                        img_arg = list(chan_data)
+                    else:
+                        img_arg = lvl0
+                    if pre_tr is not None:
+                        add_kw["translate"] = pre_tr
+                    layer = ctx.viewer.add_image(img_arg, **add_kw)
+                    sample_layers.append(layer)
+                    self._register_layer(layer, m)
+                    has_chan_legend = False
+                    if lw is not None and hasattr(lw, "channel_rows"):
+                        has_chan_legend = any(r.name == m for r in lw.channel_rows)
+                    else:
+                        has_chan_legend = m in self._added_master_legends
+
+                    if not has_chan_legend and lw is not None:
+                        try:
+                            if isinstance(cname, str) and (cname.startswith("#") or mcolors.is_color_like(cname)):
+                                init_color = mcolors.to_hex(cname)
+                            else:
+                                mapped = layer.colormap.map([1.0])[0]
+                                init_color = mcolors.to_hex(mapped) if not isinstance(mapped, str) or not mapped.startswith("#") else mapped
+                        except Exception:
+                            init_color = "#FFFFFF"
+                        lw.add_grouped_channel_row(layer, m, init_color, "Channels")
+                        self._added_master_legends.add(m)
+
+                # Segmentation masks
+                active_mask_list: list = []
+                if saved_seg_dict:
+                    active_pipeline = self._select_active_pipeline_name(
+                        saved_seg_dict, getattr(ctx.state, "active_segmentation_method", None)
+                    )
+                    assert active_pipeline is not None
+                    active_entry = saved_seg_dict[active_pipeline]
+                    raw_nuc, raw_cyto = _unpack_mask_entry(active_entry)
+                    has_nuc = _has_positive_labels(raw_nuc)
+                    has_cyto = _has_positive_labels(raw_cyto)
+                    active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
+                    active_cyto = raw_cyto if has_nuc else None
+                    if active_nuc is not None:
+                        sample_h, sample_w = active_nuc.shape[-2:]
+                        ctx.state.masks_map[sample_name] = active_nuc
+                        active_mask_list.append(active_nuc)
+                        if active_cyto is not None:
+                            active_mask_list.append(active_cyto)
+                        if ctx.state.current_mask is None:
+                            ctx.state.cytoplasm_mask = (
+                                active_cyto if active_cyto is not None else active_nuc
+                            )
+                        ctx.state.current_mask = active_nuc
+
+                    saved_mask_nuc, saved_mask_cyto = _unpack_mask_entry(
+                        saved_seg_dict.get("Saved Mask")
+                    )
+                    is_legacy_saved_only = (
+                        list(saved_seg_dict.keys()) == ["Saved Mask"]
+                        and saved_mask_cyto is None
+                    )
+                    if is_legacy_saved_only:
+                        nuc_arr = saved_mask_nuc
+                        if nuc_arr is not None:
+                            nuc_pyr = _build_label_pyramid_levels(nuc_arr)
+                            is_ms_n = len(nuc_pyr) > 1
+                            s_kw: Dict[str, Any] = {
+                                "name": f"Nuclear Segmentation - {sample_name}",
+                                "opacity": 0.8,
+                                "visible": True,
+                                "scale": (scale_val, scale_val),
+                                "metadata": {
+                                    "sample_name": sample_name,
+                                    "segmentation_name": "Nuclear Segmentation",
+                                    "base_name": "Nuclear Segmentation",
+                                    "layer_type": "segmentation",
+                                    "pipeline_name": "Saved Mask",
+                                },
+                            }
+                            if is_ms_n:
+                                s_kw["multiscale"] = True
+                            if pre_tr is not None:
+                                s_kw["translate"] = pre_tr
+                            seg_lyr = ctx.viewer.add_labels(
+                                nuc_pyr if is_ms_n else nuc_pyr[0], **s_kw
+                            )
+                            try:
+                                seg_lyr.contour = 0
+                            except Exception:
+                                pass
+                            sample_layers.append(seg_lyr)
+                            self._register_layer(seg_lyr, "Nuclear Segmentation")
+                            seg_lyr.opacity = 0.8
+                            ctx.state.persistent_settings.setdefault("Nuclear Segmentation", {})[
+                                "opacity"
+                            ] = 0.8
+                            self._add_seg_legend_row(
+                                ctx,
+                                sample_name,
+                                seg_lyr,
+                                seg_lyr.name,
+                                "Nuclear Segmentation",
+                                "#888888",
+                            )
+                    else:
+                        for p_name, entry in saved_seg_dict.items():
+                            is_active = p_name == active_pipeline
+                            if lazy_inactive and not is_active:
+                                continue
+                            nuc_arr, cyto_arr = _unpack_mask_entry(entry)
+                            if nuc_arr is not None:
+                                nuc_base = f"{p_name} Nuclear Mask"
+                                nuc_pyr = _build_label_pyramid_levels(nuc_arr)
+                                is_ms_n = len(nuc_pyr) > 1
+                                n_kw: Dict[str, Any] = {
+                                    "name": f"{nuc_base} - {sample_name}",
+                                    "opacity": 0.8,
+                                    "visible": is_active,
+                                    "scale": (scale_val, scale_val),
+                                    "metadata": {
+                                        "sample_name": sample_name,
+                                        "base_name": nuc_base,
+                                        "layer_type": "segmentation",
+                                        "pipeline_name": p_name,
+                                    },
+                                }
+                                if is_ms_n:
+                                    n_kw["multiscale"] = True
+                                if pre_tr is not None:
+                                    n_kw["translate"] = pre_tr
+                                nuc_lyr = ctx.viewer.add_labels(
+                                    nuc_pyr if is_ms_n else nuc_pyr[0], **n_kw
+                                )
+                                try:
+                                    nuc_lyr.contour = 0
+                                except Exception:
+                                    pass
+                                sample_layers.append(nuc_lyr)
+                                self._register_layer(nuc_lyr, nuc_base)
+                                nuc_lyr.opacity = 0.8
+                                nuc_lyr.visible = is_active
+                                ctx.state.persistent_settings.setdefault(nuc_base, {})[
+                                    "opacity"
+                                ] = 0.8
+                                self._add_seg_legend_row(
+                                    ctx,
+                                    sample_name,
+                                    nuc_lyr,
+                                    nuc_lyr.name,
+                                    nuc_base,
+                                    "#888888",
+                                )
+                            if cyto_arr is not None:
+                                cyto_base = f"{p_name} Cyto Mask"
+                                cyto_pyr = _build_label_pyramid_levels(cyto_arr)
+                                is_ms_c = len(cyto_pyr) > 1
+                                c_kw: Dict[str, Any] = {
+                                    "name": f"{cyto_base} - {sample_name}",
+                                    "opacity": 0.5,
+                                    "visible": is_active,
+                                    "scale": (scale_val, scale_val),
+                                    "metadata": {
+                                        "sample_name": sample_name,
+                                        "base_name": cyto_base,
+                                        "layer_type": "segmentation",
+                                        "pipeline_name": p_name,
+                                    },
+                                }
+                                if is_ms_c:
+                                    c_kw["multiscale"] = True
+                                if pre_tr is not None:
+                                    c_kw["translate"] = pre_tr
+                                cyto_lyr = ctx.viewer.add_labels(
+                                    cyto_pyr if is_ms_c else cyto_pyr[0], **c_kw
+                                )
+                                try:
+                                    cyto_lyr.contour = 0
+                                except Exception:
+                                    pass
+                                sample_layers.append(cyto_lyr)
+                                self._register_layer(cyto_lyr, cyto_base)
+                                cyto_lyr.opacity = 0.5
+                                cyto_lyr.visible = is_active
+                                ctx.state.persistent_settings.setdefault(cyto_base, {})[
+                                    "opacity"
+                                ] = 0.5
+                                self._add_seg_legend_row(
+                                    ctx,
+                                    sample_name,
+                                    cyto_lyr,
+                                    cyto_lyr.name,
+                                    cyto_base,
+                                    "#888888",
+                                )
+                elif mask_channels:
+                    active_mask_list = list(mask_channels)
+                    sample_h, sample_w = mask_channels[0].shape
+                    ctx.state.masks_map[sample_name] = mask_channels[0]
+                    for i, m_chan in enumerate(mask_channels):
+                        if i == 0:
+                            lname = "Nuclear Segmentation"
+                            seg_opacity = 0.8
+                        elif i == 1:
+                            lname = "Cytoplasm Segmentation"
+                            seg_opacity = 0.5
+                        else:
+                            lname = f"Segmentation Ch{i}"
+                            seg_opacity = 0.5
+                        m_pyr = _build_label_pyramid_levels(m_chan)
+                        is_ms_m = len(m_pyr) > 1
+                        m_kw: Dict[str, Any] = {
+                            "name": lname,
+                            "opacity": seg_opacity,
+                            "visible": (i == 0),
+                            "scale": (scale_val, scale_val),
+                            "metadata": {
+                                "sample_name": sample_name,
+                                "segmentation_name": lname,
+                                "base_name": lname,
+                                "layer_type": "segmentation",
+                            },
+                        }
+                        if is_ms_m:
+                            m_kw["multiscale"] = True
+                        if pre_tr is not None:
+                            m_kw["translate"] = pre_tr
+                        seg_lyr = ctx.viewer.add_labels(
+                            m_pyr if is_ms_m else m_pyr[0], **m_kw
+                        )
+                        try:
+                            seg_lyr.contour = 0
+                        except Exception:
+                            pass
+                        sample_layers.append(seg_lyr)
+                        self._register_layer(seg_lyr, lname)
+                        seg_lyr.opacity = seg_opacity
+                        ctx.state.persistent_settings.setdefault(lname, {})["opacity"] = seg_opacity
+                        has_seg_legend = False
+                        if lw is not None and hasattr(lw, "seg_rows"):
+                            has_seg_legend = any(r.name == lname for r in lw.seg_rows)
+                        else:
+                            has_seg_legend = lname in self._added_master_legends
+
+                        if not has_seg_legend and lw is not None:
+                            lw.add_ref_row(seg_lyr, lname, "#888888")
+                            self._added_master_legends.add(lname)
+                        elif lw is not None and hasattr(lw, "register_sample_mask_layer"):
+                            lw.register_sample_mask_layer(
+                                sample_name,
+                                seg_lyr,
+                                lname,
+                                "#888888",
+                                layer_type="labels",
+                            )
+
+                    if ctx.state.current_mask is None:
+                        ctx.state.cytoplasm_mask = (
+                            mask_channels[1] if len(mask_channels) > 1 else mask_channels[0]
+                        )
+                    ctx.state.current_mask = mask_channels[0]
+
+                # Annotated Regions Mask layer
+                if loaded_ann_mask is not None and np.any(np.asarray(loaded_ann_mask) > 0):
+                    ann_disp = np.asarray(loaded_ann_mask, dtype=np.uint8)
+                    if hasattr(ctx.state, "annotated_region_masks"):
+                        ctx.state.annotated_region_masks[sample_name] = ann_disp
+                    ann_cmap = _build_annotated_regions_colormap(
+                        getattr(ctx.state, "region_classes", None)
+                    )
+                    ann_kwargs: Dict[str, Any] = {
+                        "name": f"Annotated Regions Mask - {sample_name}",
+                        "opacity": 0.45,
+                        "visible": False,
+                        "scale": (scale_val, scale_val),
+                        "metadata": {
+                            "sample_name": sample_name,
+                            "base_name": "Annotated Regions Mask",
+                            "layer_type": "annotated_regions",
+                            "selection_scope": "global",
+                        },
+                    }
+                    if pre_tr is not None:
+                        ann_kwargs["translate"] = pre_tr
+                    if DirectLabelColormap is not None:
+                        ann_kwargs["colormap"] = ann_cmap
+                    else:
+                        ann_kwargs["color"] = ann_cmap
+                    ann_lyr = ctx.viewer.add_labels(ann_disp, **ann_kwargs)
+                    try:
+                        ann_lyr.contour = 0
+                    except Exception:
+                        pass
+                    sample_layers.append(ann_lyr)
+                    ctx.state.persistent_settings.setdefault("Annotated Regions Mask", {})[
+                        "opacity"
+                    ] = 0.45
+                    self._register_layer(ann_lyr, "Annotated Regions Mask")
+                    ann_lyr.opacity = 0.45
+                    ann_lyr.visible = False
+                    self._add_seg_legend_row(
+                        ctx,
+                        sample_name,
+                        ann_lyr,
+                        ann_lyr.name,
+                        "Annotated Regions Mask",
+                        "#888888",
+                    )
+
+                # Artifact exclusion mask layer
+                if excl_mask is not None:
+                    if cls_map is not None:
+                        disp = np.asarray(cls_map, dtype=np.uint8).copy()
+                        excl_b = np.asarray(excl_mask) > 0
+                        disp = np.where((disp == 0) & excl_b, np.uint8(2), disp)
+                    else:
+                        disp = np.where(
+                            np.asarray(excl_mask) > 0, np.uint8(2), np.uint8(0)
+                        ).astype(np.uint8)
+                    if np.any(disp > 0):
+                        if hasattr(ctx.state, "exclusion_masks"):
+                            ctx.state.exclusion_masks[sample_name] = excl_mask
+                        if cls_map is not None and hasattr(ctx.state, "artifact_class_maps"):
+                            ctx.state.artifact_class_maps[sample_name] = cls_map
+                        excl_cmap = _build_artifact_exclusion_colormap(
+                            getattr(ctx.state, "region_classes", None)
+                        )
+                        excl_kwargs: Dict[str, Any] = {
+                            "name": f"Artifact Exclusion Mask - {sample_name}",
+                            "opacity": 0.45,
+                            "visible": True,
+                            "scale": (scale_val, scale_val),
+                            "metadata": {
+                                "sample_name": sample_name,
+                                "base_name": "Artifact Exclusion Mask",
+                                "layer_type": "artifact_exclusion",
+                                "selection_scope": "global",
+                            },
+                        }
+                        if pre_tr is not None:
+                            excl_kwargs["translate"] = pre_tr
+                        if DirectLabelColormap is not None:
+                            excl_kwargs["colormap"] = excl_cmap
+                        else:
+                            excl_kwargs["color"] = excl_cmap
+                        excl_lyr = ctx.viewer.add_labels(disp, **excl_kwargs)
+                        try:
+                            excl_lyr.contour = 0
+                        except Exception:
+                            pass
+                        sample_layers.append(excl_lyr)
+                        ctx.state.persistent_settings.setdefault("Artifact Exclusion Mask", {})[
+                            "opacity"
+                        ] = 0.45
+                        self._register_layer(excl_lyr, "Artifact Exclusion Mask")
+                        excl_lyr.opacity = 0.45
+                        excl_lyr.visible = True
+                        self._add_seg_legend_row(
+                            ctx,
+                            sample_name,
+                            excl_lyr,
+                            excl_lyr.name,
+                            "Artifact Exclusion Mask",
+                            "#888888",
+                        )
+
+                has_positive_mask = bool(
+                    active_mask_list and _has_positive_labels(active_mask_list[0])
+                )
+
+                # Cell type overlays & masked-mode Centroids
+                eff_ref_col = (
+                    (ref_col_text or "").strip()
+                    or getattr(ctx.state, "selected_phenotype_col", "cell_type")
+                    or "cell_type"
+                )
+                eff_ref_col, type_colors = self._resolve_sample_phenotype_palette(
+                    sub_df, eff_ref_col
+                )
+                if (
+                    has_positive_mask
+                    and not sub_df.empty
+                    and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+                ):
+                    self._upsert_masked_centroids_layer(
+                        sample_name,
+                        sample_layers,
+                        sub_df,
+                        eff_ref_col,
+                        type_colors,
+                        scale_val,
+                        translation=pre_tr,
+                        register_sample_mask=True,
+                    )
+
+                if not sub_df.empty and has_positive_mask:
+                    p_lyr, resolved_p_df, s_hex_map = self._add_consolidated_phenotype_layer(
+                        mask_or_pyramid=active_mask_list[0],
+                        df=sub_df,
+                        ref_col=eff_ref_col,
+                        type_colors=type_colors,
+                        scale_val=scale_val,
+                        layer_name=f"[{sample_name}] Phenotypes",
+                        sample_name=sample_name,
+                        translation=pre_tr,
+                    )
+                    ctx.state.resolved_dfs[sample_name] = resolved_p_df
+                    if p_lyr is not None:
+                        sample_layers.append(p_lyr)
+                        self._register_layer(p_lyr, "Phenotypes")
+                        all_created_pheno_layers.append(p_lyr)
+                        merged_pheno_hex_map.update(s_hex_map)
+                elif (
+                    not has_positive_mask
+                    and not sub_df.empty
+                    and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+                    and eff_ref_col in sub_df.columns
+                ):
+                    resolved_df = self._render_centroid_phenotypes_for_sample(
+                        sample_name,
+                        sample_layers,
+                        sub_df,
+                        eff_ref_col,
+                        scale_val,
+                        pre_tr or (0.0, 0.0),
+                    )
+                    ctx.state.resolved_dfs[sample_name] = resolved_df
+
+                # Bounding box
+                pad = 40
+                if not has_positive_mask and img_data:
+                    min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
+                elif not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
+                    min_y = sub_df["Pos_Y"].min() - pad
+                    max_y = sub_df["Pos_Y"].max() + pad
+                    min_x = sub_df["Pos_X"].min() - pad
+                    max_x = sub_df["Pos_X"].max() + pad
+                elif active_mask_list:
+                    min_y, min_x, max_y, max_x = _fast_mask_nonzero_bounds(
+                        active_mask_list[0], pad=pad
+                    )
+                else:
+                    min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
+
+                min_y = max(0, min_y)
+                min_x = max(0, min_x)
+
+                bbox_verts = np.array([
+                    [min_y, min_x], [min_y, max_x],
+                    [max_y, max_x], [max_y, min_x],
+                ])
+                bbox_name = f"Bounds - {sample_name}"
+                b_kw: Dict[str, Any] = {
+                    "shape_type": "polygon",
+                    "edge_width": 5,
+                    "edge_color": "yellow",
+                    "face_color": "transparent",
+                    "name": bbox_name,
+                    "features": {"name": [sample_name]},
+                    "text": {"string": "{name}", "color": "white", "size": 12, "anchor": "upper_left"},
+                    "scale": (scale_val, scale_val),
+                    "metadata": {
+                        "sample_name": sample_name,
+                        "layer_type": "bounds",
+                        "base_name": "Sample Bounds",
+                    },
+                }
+                if pre_tr is not None:
+                    b_kw["translate"] = pre_tr
+                bbox_lyr = ctx.viewer.add_shapes([bbox_verts], **b_kw)
+                if lw is not None:
+                    lw.add_ref_row(bbox_lyr, bbox_name, "yellow", layer_type="shapes")
+                self._register_layer(bbox_lyr, "Sample Bounds")
+                sample_layers.append(bbox_lyr)
+                ctx.state.sample_layers_map[sample_name] = sample_layers
+
+                @bbox_lyr.events.translate.connect
+                def _on_translate(event, bl=bbox_lyr, sl=sample_layers):
+                    t = tuple(bl.translate)
+                    for lyr in sl:
+                        if lyr in ctx.viewer.layers and lyr is not bl:
+                            lyr.translate = t
+
+                boundary_path = ctx.state.file_map.get(sample_name)
+                if not boundary_path and ctx.state.image_dir:
+                    boundary_path = Path(ctx.state.image_dir) / f"{sample_name}_image.tiff"
+                if boundary_path:
+                    self._try_load_saved_boundary(
+                        sample_name, boundary_path, active_mask_list, scale_val, sample_layers
+                    )
+                    if pre_tr is not None:
+                        for b_lyr in sample_layers:
+                            if getattr(b_lyr, "name", "").startswith("Boundary -"):
+                                b_lyr.translate = pre_tr
+
+            if all_created_pheno_layers and merged_pheno_hex_map:
+                existing_all_p = [
+                    lyr
+                    for lyr in getattr(ctx.viewer, "layers", [])
+                    if is_phenotype_labels_layer(lyr)
+                ]
+                self._register_phenotype_legend_rows(
+                    existing_all_p or all_created_pheno_layers,
+                    merged_pheno_hex_map,
+                )
+
+        if lw is not None and hasattr(lw, "suspend_refresh"):
+            with lw.suspend_refresh():
+                _render_per_sample_items()
+        else:
+            _render_per_sample_items()
+
+        if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(
+            lw, "set_channel_groups"
+        ):
+            lw.set_channel_groups(ctx.state.channel_groups, emit=False)
+
+        # Refresh region & exclusion colormaps across all samples using final merged region_classes
+        final_region_classes = getattr(ctx.state, "region_classes", None)
+        final_ann_cmap = _build_annotated_regions_colormap(final_region_classes)
+        final_excl_cmap = _build_artifact_exclusion_colormap(final_region_classes)
+        for lyr in getattr(ctx.viewer, "layers", []):
+            ltype = get_layer_type(lyr)
+            lbase = get_layer_base_name(lyr)
+            if ltype == "annotated_regions" or lbase == "Annotated Regions Mask":
+                try:
+                    lyr.colormap = final_ann_cmap
+                except Exception:
+                    pass
+                try:
+                    lyr.visible = False
+                except Exception:
+                    pass
+            elif ltype == "artifact_exclusion" or lbase == "Artifact Exclusion Mask":
+                try:
+                    lyr.colormap = final_excl_cmap
+                except Exception:
+                    pass
+
+        # Finalise without triggering redundant post-hoc align redraws when pre-aligned
+        self._finalize_canvas(target_sample_names, skip_align=can_prealign)
+        self._sync_centroid_legend_mode()
+        if getattr(ctx.state, "outer_contour_enabled", False) and callable(
+            getattr(ctx, "refresh_outer_contours", None)
+        ):
+            ctx.refresh_outer_contours()
+
+        self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
         refresh_oc = getattr(ctx, "refresh_outer_contours", None)
         if callable(refresh_oc):
             refresh_oc()
@@ -2220,11 +3768,7 @@ class MultiSampleService:
         """Translate samples onto a proportionally spaced TMA ``_rxcx_`` grid."""
         ctx = self.ctx
         if gap is None:
-            gap = (
-                ctx.comparison_widget.get_gap()
-                if hasattr(ctx, "comparison_widget")
-                else 50
-            )
+            gap = self._get_comparison_gap()
 
         parsed = []
         unmatched = 0
@@ -2310,29 +3854,34 @@ class MultiSampleService:
         """Remove all layers and legend entries, then reset per-sample state."""
         ctx = self.ctx
         ctx.viewer.layers.clear()
-        ctx.legend_widget.clear()
-        self._added_master_legends.clear()
-        if hasattr(ctx, "added_legend_entries"):
-            ctx.added_legend_entries.clear()
+        self._clear_legend_entries()
+        self._mosaic_row_tops.clear()
+        self._mosaic_col_lefts.clear()
+        self._mosaic_slot_grid.clear()
+        self._mosaic_slot_count = 0
+        if hasattr(self, "_mosaic_cached_cores"):
+            self._mosaic_cached_cores.clear()
         ctx.state.sample_layers_map.clear()
         if hasattr(ctx.state, "multi_sample_images"):
             ctx.state.multi_sample_images.clear()
         ctx.state.reset_sample_state()
         ctx.state.areas_map.clear()
         ctx.state.current_mapped_df = None
-        if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
+        seg_panel = getattr(ctx, "segmentation_panel", None)
+        if seg_panel is not None and hasattr(seg_panel, "sync_sample_scope"):
             all_s = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else []
-            ctx.segmentation_panel.sync_sample_scope(all_s, active_samples=[])
+            seg_panel.sync_sample_scope(all_s, active_samples=[])
         sync_fn = getattr(ctx, "sync_welcome_overlay", None)
         if callable(sync_fn):
             sync_fn()
 
     # Finalise canvas
 
-    def _finalize_canvas(self, sample_names: List[str]) -> None:
+    def _finalize_canvas(self, sample_names: List[str], *, skip_align: bool = False) -> None:
         ctx = self.ctx
         all_loaded = list(ctx.state.sample_layers_map.keys())
-        self.align_samples_on_canvas(all_loaded)
+        if not skip_align and not getattr(ctx.state, "mosaic_core_slots", None):
+            self.align_samples_on_canvas(all_loaded)
 
         all_dfs = []
         for sn in all_loaded:
@@ -2350,36 +3899,34 @@ class MultiSampleService:
         if all_dfs:
             ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
 
-        if hasattr(ctx, "expression_widget"):
-            ref_col = ctx.control_widget.combo_ref.currentText() if hasattr(ctx, "control_widget") and hasattr(ctx.control_widget, "combo_ref") else "cell_type"
-            active_df = (
-                ctx.state.master_df
-                if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
-                else ctx.state.current_mapped_df
-            )
-            selected_s = (
-                list(ctx.state.sample_layers_map.keys())
-                or ([ctx.state.current_sample_name] if ctx.state.current_sample_name else [])
-            )
-            if active_df is not None and not active_df.empty:
-                ctx.expression_widget.set_data(
+        active_df = (
+            ctx.state.master_df
+            if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
+            else ctx.state.current_mapped_df
+        )
+        if active_df is not None and not active_df.empty:
+            ref_col = self._get_combo_ref_text()
+            expr_w = getattr(ctx, "expression_widget", None)
+            if expr_w is not None and hasattr(expr_w, "set_data"):
+                selected_s = (
+                    list(ctx.state.sample_layers_map.keys())
+                    or ([ctx.state.current_sample_name] if ctx.state.current_sample_name else [])
+                )
+                expr_w.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                     celltype_col=ref_col,
                     selected_samples=selected_s,
                 )
-            if hasattr(ctx, "phenotyper_panel") and active_df is not None and not active_df.empty:
-                ctx.phenotyper_panel.set_data(
+            pheno_p = getattr(ctx, "phenotyper_panel", None)
+            if pheno_p is not None and hasattr(pheno_p, "set_data"):
+                pheno_p.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                 )
-            if (
-                getattr(ctx, "analyzer_panel", None) is not None
-                and hasattr(ctx.analyzer_panel, "set_data")
-                and active_df is not None
-                and not active_df.empty
-            ):
-                ctx.analyzer_panel.set_data(
+            analyzer_p = getattr(ctx, "analyzer_panel", None)
+            if analyzer_p is not None and hasattr(analyzer_p, "set_data"):
+                analyzer_p.set_data(
                     df=active_df,
                     markers=ctx.state.markers,
                     celltype_col=ref_col,
@@ -2417,7 +3964,9 @@ class MultiSampleService:
             )
             if bounds_lyr is not None:
                 t_lyr.translate = bounds_lyr.translate
-            ctx.legend_widget.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
+            lw = getattr(ctx, "legend_widget", None)
+            if lw is not None and hasattr(lw, "add_ref_row"):
+                lw.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
             self._register_layer(t_lyr, "Tissue Boundaries")
             if t_lyr not in sample_layers:
                 sample_layers.append(t_lyr)
@@ -2459,20 +4008,25 @@ class MultiSampleService:
 
         scale_val = self._get_effective_scale()
 
-        bounds_lyr = None
-        for lyr in getattr(viewer, "layers", []):
-            if getattr(lyr, "name", "") == f"Bounds - {sample_name}" or (
-                get_layer_type(lyr) == "bounds"
-                and get_layer_sample_name(lyr) == sample_name
-            ):
-                bounds_lyr = lyr
-                break
+        y_min = x_min = y_max = x_max = None
+        mosaic_slots = getattr(ctx.state, "mosaic_core_slots", None) or {}
+        if sample_name in mosaic_slots:
+            m_slot = mosaic_slots[sample_name]
+            sv = scale_val if scale_val > 0 else 1.0
+            y_min = float(m_slot.get("ty", 0.0)) * sv
+            x_min = float(m_slot.get("tx", 0.0)) * sv
+            y_max = (float(m_slot.get("ty", 0.0)) + float(m_slot.get("h", 0.0))) * sv
+            x_max = (float(m_slot.get("tx", 0.0)) + float(m_slot.get("w", 0.0))) * sv
 
-        sample_layers = list(
-            getattr(ctx.state, "sample_layers_map", {}).get(sample_name, [])
-        )
-        if bounds_lyr is None:
-            for lyr in sample_layers:
+        bounds_lyr = None
+        if y_min is None:
+            layer_idx = get_viewer_layer_index(viewer)
+            bounds_candidates = (
+                layer_idx.get_by_sample(sample_name)
+                if layer_idx is not None
+                else list(getattr(viewer, "layers", []))
+            )
+            for lyr in bounds_candidates:
                 if getattr(lyr, "name", "") == f"Bounds - {sample_name}" or (
                     get_layer_type(lyr) == "bounds"
                     and get_layer_sample_name(lyr) == sample_name
@@ -2480,7 +4034,17 @@ class MultiSampleService:
                     bounds_lyr = lyr
                     break
 
-        y_min = x_min = y_max = x_max = None
+        sample_layers = list(
+            getattr(ctx.state, "sample_layers_map", {}).get(sample_name, [])
+        )
+        if y_min is None and bounds_lyr is None:
+            for lyr in sample_layers:
+                if getattr(lyr, "name", "") == f"Bounds - {sample_name}" or (
+                    get_layer_type(lyr) == "bounds"
+                    and get_layer_sample_name(lyr) == sample_name
+                ):
+                    bounds_lyr = lyr
+                    break
 
         if bounds_lyr is not None and getattr(bounds_lyr, "data", None):
             try:
@@ -2631,6 +4195,74 @@ class MultiSampleService:
         if cl is not None and hasattr(cl, "refresh"):
             cl.refresh()
 
+    def _clear_legend_entries(self) -> None:
+        """Clear legend widget rows and tracked legend entry sets if attached."""
+        ctx = self.ctx
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None and hasattr(lw, "clear"):
+            lw.clear()
+        self._added_master_legends.clear()
+        added = getattr(ctx, "added_legend_entries", None)
+        if added is not None and hasattr(added, "clear"):
+            added.clear()
+
+    def _finish_comparison_loading(self) -> None:
+        """Notify comparison widget that canvas loading has finished if attached."""
+        comp_w = getattr(self.ctx, "comparison_widget", None)
+        if comp_w is not None and hasattr(comp_w, "set_loading_done"):
+            comp_w.set_loading_done()
+
+    def _get_comparison_gap(self, default: int = 50) -> int:
+        """Return tile gap from comparison widget if attached, else *default*."""
+        comp_w = getattr(self.ctx, "comparison_widget", None)
+        if comp_w is not None and hasattr(comp_w, "get_gap"):
+            return comp_w.get_gap()
+        return default
+
+    def _get_combo_ref_text(self, default: str = "cell_type") -> str:
+        """Return selected reference column from control_widget.combo_ref if attached."""
+        cw = getattr(self.ctx, "control_widget", None)
+        combo_ref = getattr(cw, "combo_ref", None) if cw is not None else None
+        if combo_ref is not None and hasattr(combo_ref, "currentText"):
+            return combo_ref.currentText()
+        return default
+
+    def _iter_sibling_layers(self, base_name: str, exclude_layer: Any = None) -> List[Any]:
+        """Return viewer layers sharing *base_name* in O(1) via ViewerLayerIndex."""
+        viewer = getattr(self.ctx, "viewer", None)
+        if viewer is None:
+            return []
+        layer_idx = get_viewer_layer_index(viewer)
+        if layer_idx is not None:
+            candidates = layer_idx.get_by_base_name(base_name)
+            if not candidates and base_name in ("Sample Bounds", "Tissue Boundaries"):
+                candidates = list(getattr(viewer, "layers", []))
+        else:
+            candidates = list(getattr(viewer, "layers", []))
+        return [
+            lyr
+            for lyr in candidates
+            if lyr is not exclude_layer and self._matches_base_name(lyr, base_name)
+        ]
+
+    def _sync_sibling_prop(
+        self, layer: Any, base_name: str, prop_name: str, val: Any
+    ) -> None:
+        """Apply *prop_name* = *val* to every indexed sibling layer sharing *base_name*."""
+        for lyr in self._iter_sibling_layers(base_name, exclude_layer=layer):
+            if not layer_prop_differs(lyr, prop_name, val):
+                continue
+            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
+            lyr._iris_prop_syncing = True
+            lyr._iris_ms_syncing = True
+            try:
+                setattr(lyr, prop_name, val)
+            except Exception:
+                pass
+            finally:
+                lyr._iris_ms_syncing = False
+                lyr._iris_prop_syncing = prev_sib
+
     def _register_layer(self, layer, base_name: str) -> None:
         """Attach visibility / colormap / opacity / contrast / contour / blending sync callbacks."""
         if layer is None or getattr(layer, "_iris_ms_registered", False):
@@ -2638,6 +4270,9 @@ class MultiSampleService:
         layer._iris_ms_registered = True
 
         ctx = self.ctx
+        layer_idx = get_viewer_layer_index(getattr(ctx, "viewer", None))
+        if layer_idx is not None:
+            layer_idx.refresh_layer(layer)
         settings = ctx.state.persistent_settings
         meta = getattr(layer, "metadata", None)
         is_analyzer_overlay = isinstance(meta, dict) and bool(
@@ -2664,7 +4299,7 @@ class MultiSampleService:
                     layer.visible = cfg["visible"]
                 if "opacity" in cfg and layer_prop_differs(layer, "opacity", cfg["opacity"]):
                     layer.opacity = cfg["opacity"]
-                if hasattr(layer, "colormap"):
+                if hasattr(layer, "colormap") and not is_phenotype_labels_layer(layer):
                     if is_analyzer_overlay:
                         cfg["colormap"] = layer.colormap
                     elif "colormap" in cfg and layer_prop_differs(
@@ -2718,17 +4353,7 @@ class MultiSampleService:
             try:
                 is_vis = layer.visible
                 settings.setdefault(base_name, {})["visible"] = is_vis
-                for lyr in ctx.viewer.layers:
-                    if (
-                        self._matches_base_name(lyr, base_name)
-                        and lyr is not layer
-                        and layer_prop_differs(lyr, "visible", is_vis)
-                    ):
-                        lyr._iris_ms_syncing = True
-                        try:
-                            lyr.visible = is_vis
-                        finally:
-                            lyr._iris_ms_syncing = False
+                self._sync_sibling_prop(layer, base_name, "visible", is_vis)
                 self._sync_legend_checkbox(base_name, is_vis)
                 self._refresh_canvas_legend()
             finally:
@@ -2760,20 +4385,8 @@ class MultiSampleService:
                             self.DEFAULT_COLORS[base_name.upper()] = hex_c
                     except Exception:
                         pass
-                    for lyr in ctx.viewer.layers:
-                        if (
-                            self._matches_base_name(lyr, base_name)
-                            and lyr is not layer
-                            and layer_prop_differs(lyr, "colormap", cmap)
-                        ):
-                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
-                            lyr._iris_prop_syncing = True
-                            lyr._iris_ms_syncing = True
-                            try:
-                                lyr.colormap = cmap
-                            finally:
-                                lyr._iris_ms_syncing = False
-                                lyr._iris_prop_syncing = prev_sib
+                    if not is_phenotype_labels_layer(layer):
+                        self._sync_sibling_prop(layer, base_name, "colormap", cmap)
                     self._refresh_canvas_legend()
                 finally:
                     self._syncing_colormap = False
@@ -2787,20 +4400,7 @@ class MultiSampleService:
                 try:
                     op = layer.opacity
                     settings.setdefault(base_name, {})["opacity"] = op
-                    for lyr in ctx.viewer.layers:
-                        if (
-                            self._matches_base_name(lyr, base_name)
-                            and lyr is not layer
-                            and layer_prop_differs(lyr, "opacity", op)
-                        ):
-                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
-                            lyr._iris_prop_syncing = True
-                            lyr._iris_ms_syncing = True
-                            try:
-                                lyr.opacity = op
-                            finally:
-                                lyr._iris_ms_syncing = False
-                                lyr._iris_prop_syncing = prev_sib
+                    self._sync_sibling_prop(layer, base_name, "opacity", op)
                     self._refresh_canvas_legend()
                 finally:
                     self._syncing_opacity = False
@@ -2814,20 +4414,7 @@ class MultiSampleService:
                 try:
                     clims = layer.contrast_limits
                     settings.setdefault(base_name, {})["contrast_limits"] = clims
-                    for lyr in ctx.viewer.layers:
-                        if (
-                            self._matches_base_name(lyr, base_name)
-                            and lyr is not layer
-                            and layer_prop_differs(lyr, "contrast_limits", clims)
-                        ):
-                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
-                            lyr._iris_prop_syncing = True
-                            lyr._iris_ms_syncing = True
-                            try:
-                                lyr.contrast_limits = clims
-                            finally:
-                                lyr._iris_ms_syncing = False
-                                lyr._iris_prop_syncing = prev_sib
+                    self._sync_sibling_prop(layer, base_name, "contrast_limits", clims)
                     self._refresh_canvas_legend()
                 except Exception:
                     pass
@@ -2843,20 +4430,7 @@ class MultiSampleService:
                 try:
                     cval = layer.contour
                     settings.setdefault(base_name, {})["contour"] = cval
-                    for lyr in ctx.viewer.layers:
-                        if (
-                            self._matches_base_name(lyr, base_name)
-                            and lyr is not layer
-                            and layer_prop_differs(lyr, "contour", cval)
-                        ):
-                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
-                            lyr._iris_prop_syncing = True
-                            lyr._iris_ms_syncing = True
-                            try:
-                                lyr.contour = cval
-                            finally:
-                                lyr._iris_ms_syncing = False
-                                lyr._iris_prop_syncing = prev_sib
+                    self._sync_sibling_prop(layer, base_name, "contour", cval)
                     self._refresh_canvas_legend()
                 finally:
                     self._syncing_contour = False
@@ -2870,26 +4444,15 @@ class MultiSampleService:
                 try:
                     bval = layer.blending
                     settings.setdefault(base_name, {})["blending"] = bval
-                    for lyr in ctx.viewer.layers:
-                        if (
-                            self._matches_base_name(lyr, base_name)
-                            and lyr is not layer
-                            and layer_prop_differs(lyr, "blending", bval)
-                        ):
-                            prev_sib = getattr(lyr, "_iris_prop_syncing", False)
-                            lyr._iris_prop_syncing = True
-                            lyr._iris_ms_syncing = True
-                            try:
-                                lyr.blending = bval
-                            finally:
-                                lyr._iris_ms_syncing = False
-                                lyr._iris_prop_syncing = prev_sib
+                    self._sync_sibling_prop(layer, base_name, "blending", bval)
                     self._refresh_canvas_legend()
                 finally:
                     self._syncing_blending = False
 
     def _sync_legend_checkbox(self, base_name: str, is_vis: bool) -> None:
-        lw = self.ctx.legend_widget
+        lw = getattr(self.ctx, "legend_widget", None)
+        if lw is None:
+            return
         for r_list in [
             getattr(lw, "seg_rows", []),
             getattr(lw, "ref_rows", []),
