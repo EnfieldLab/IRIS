@@ -145,7 +145,7 @@ def _find_cellpose_cached_weights(default_model: str = "cpsam_v2") -> Optional[s
     )
     for d in dirs:
         cand = d / default_model
-        if cand.is_file():
+        if cand.is_file() and cand.stat().st_size > 0:
             return str(cand)
     return None
 
@@ -155,46 +155,53 @@ def _find_instanseg_cached_weights(
 ) -> Optional[str]:
     """Locate cached or bundled InstanSeg TorchScript checkpoint without importing instanseg."""
     env_dir = os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", "").strip()
+    model_dir_env = os.environ.get("INSTANSEG_MODEL_PATH", "").strip()
     pkg_bio = _find_package_subdir("instanseg", "bioimageio_models")
     dirs = _dedup_paths(
         [
             Path(os.path.expanduser(env_dir)) if env_dir else None,
+            Path(os.path.expanduser(model_dir_env)) if model_dir_env else None,
             pkg_bio,
         ]
     )
     for d in dirs:
         model_root = d / default_model
         direct = model_root / "instanseg.pt"
-        if direct.is_file():
+        if direct.is_file() and direct.stat().st_size > 0:
             return str(direct)
         if model_root.is_dir():
-            nested = sorted(model_root.rglob("instanseg.pt"))
+            nested = sorted(
+                p
+                for p in model_root.rglob("instanseg.pt")
+                if p.is_file() and p.stat().st_size > 0
+            )
             if nested:
-                return str(nested[0])
+                return str(nested[-1])
     return None
 
 
+def _is_valid_stardist_cache_dir(model_dir: Path) -> bool:
+    """Return True when *model_dir* contains non-empty ``config.json`` and ``*.h5`` weights."""
+    cfg_file = model_dir / "config.json"
+    if not (cfg_file.is_file() and cfg_file.stat().st_size > 0):
+        return False
+    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.h5"))
+
+
 def _find_stardist_cached_weights(default_model: str = "2D_versatile_fluo") -> Optional[str]:
-    """Locate cached StarDist2D ``config.json`` across ``KERAS_HOME`` and ``~/.keras``."""
+    """Locate cached StarDist2D ``config.json`` in ``KERAS_HOME`` or ``~/.keras``."""
     keras_env = os.environ.get("KERAS_HOME", "").strip()
-    dirs = _dedup_paths(
-        [
-            Path(os.path.expanduser(keras_env)) if keras_env else None,
-            Path.home() / ".keras",
-        ]
-    )
+    dirs = [Path(os.path.expanduser(keras_env))] if keras_env else [Path.home() / ".keras"]
     for kh in dirs:
         sd_root = kh / "models" / "StarDist2D" / default_model
-        preferred = sd_root / default_model / "config.json"
-        if preferred.is_file():
-            return str(preferred)
-        direct = sd_root / "config.json"
-        if direct.is_file():
-            return str(direct)
-        if sd_root.is_dir():
-            nested = sorted(sd_root.rglob("config.json"))
-            if nested:
-                return str(nested[0])
+        preferred = sd_root / default_model
+        if _is_valid_stardist_cache_dir(preferred):
+            return str(preferred / "config.json")
+        if _is_valid_stardist_cache_dir(sd_root):
+            return str(sd_root / "config.json")
+        extracted = sd_root / f"{default_model}_extracted"
+        if _is_valid_stardist_cache_dir(extracted):
+            return str(extracted / "config.json")
     return None
 
 
@@ -407,6 +414,8 @@ def _main() -> int:
     }
 
     try:
+        import iris_common  # noqa: F401
+
         if backend_key in ("cellpose", "instanseg"):
             try:
                 import torch
@@ -479,9 +488,21 @@ def _main() -> int:
                     )
                     result["device"] = resolved_cp_dev
                     default_mt = diag_before["default_model"] if is_v4 else "cyto3"
-                    cp_model = cp_backend._build_model(
-                        cp_models, torch_device, use_gpu, default_mt, is_v4
-                    )
+                    try:
+                        cp_model = cp_backend._build_model(
+                            cp_models, torch_device, use_gpu, default_mt, is_v4
+                        )
+                    except Exception:
+                        if resolved_cp_dev == "mps":
+                            torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
+                                torch, "cpu"
+                            )
+                            result["device"] = resolved_cp_dev
+                            cp_model = cp_backend._build_model(
+                                cp_models, torch_device, use_gpu, default_mt, is_v4
+                            )
+                        else:
+                            raise
                     del cp_model
                 elif backend_key == "instanseg":
                     import torch

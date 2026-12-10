@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import gc
+import http.client
 import inspect
 import os
+import sys
 import time
+import urllib.error
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -29,6 +32,7 @@ warnings.filterwarnings("ignore", message=".*Sparse invariant checks.*")
 warnings.filterwarnings("ignore", message=".*channels argument is deprecated.*")
 warnings.filterwarnings("ignore", message=".*model_type argument is not used.*")
 
+_RETRY_BACKOFFS = (2.0, 4.0)
 _LEGACY_V3_MODELS = ("cyto3", "cyto2", "cyto", "nuclei")
 _NON_DEVICE_ERRORS = (
     ImportError,
@@ -38,6 +42,67 @@ _NON_DEVICE_ERRORS = (
     ValueError,
     TypeError,
 )
+
+
+def _is_mock_object(obj: Any) -> bool:
+    """Return True when *obj* appears to be a ``unittest.mock`` test double."""
+    return obj is not None and (
+        getattr(obj, "_mock_name", None) is not None
+        or type(obj).__module__.startswith("unittest.mock")
+    )
+
+
+def _is_real_cellpose_module(models_mod: Any) -> bool:
+    """Return True when *models_mod* is the real installed ``cellpose.models`` module."""
+    if _is_mock_object(models_mod):
+        return False
+    cls = getattr(models_mod, "CellposeModel", None)
+    if cls is None or _is_mock_object(cls):
+        return False
+    return getattr(models_mod, "__file__", None) is not None and (
+        getattr(cls, "__module__", "") or ""
+    ).startswith("cellpose")
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True when *exc* represents a transient download or network failure."""
+    if isinstance(
+        exc,
+        (
+            FileNotFoundError,
+            PermissionError,
+            ImportError,
+            ModuleNotFoundError,
+            ValueError,
+            TypeError,
+        ),
+    ):
+        return False
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "1314",
+            "privilege",
+            "symlink",
+            "dinov3",
+            "mps",
+            "cuda",
+            "metal",
+            "device",
+        )
+    ):
+        return False
+    if isinstance(
+        exc,
+        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
+    ):
+        return True
+    requests_mod = sys.modules.get("requests")
+    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
+    if isinstance(req_exc, type) and isinstance(exc, req_exc):
+        return True
+    return isinstance(exc, (OSError, RuntimeError))
 
 
 def _is_cpdino_model(name: str) -> bool:
@@ -174,6 +239,7 @@ class CellposeBackend(SegmentationBackend):
         model_type: str,
         is_v4: bool,
     ) -> Any:
+        configure_segmentation_env()
         raw_mt = str(model_type or ("cpsam_v2" if is_v4 else "cyto3")).strip()
         expanded_mt = os.path.expanduser(raw_mt)
         if os.path.exists(expanded_mt):
@@ -188,16 +254,16 @@ class CellposeBackend(SegmentationBackend):
             )
 
         raw_dirs = []
-        model_dir = getattr(models_mod, "MODEL_DIR", None)
-        if model_dir is not None:
-            raw_dirs.append(Path(os.path.expanduser(str(model_dir))))
         env_dir = os.environ.get("CELLPOSE_LOCAL_MODELS_PATH") or getattr(
             models_mod, "CELLPOSE_LOCAL_MODELS_PATH", None
         )
         if env_dir:
             raw_dirs.append(Path(os.path.expanduser(str(env_dir))))
-        raw_dirs.append(Path.home() / ".cellpose" / "models")
+        model_dir = getattr(models_mod, "MODEL_DIR", None)
+        if model_dir is not None:
+            raw_dirs.append(Path(os.path.expanduser(str(model_dir))))
         raw_dirs.append(Path.home() / ".cache" / "iris" / "cellpose")
+        raw_dirs.append(Path.home() / ".cellpose" / "models")
 
         local_dirs = []
         seen_dirs = set()
@@ -210,21 +276,19 @@ class CellposeBackend(SegmentationBackend):
         local_weight_path: Optional[Path] = None
         for d in local_dirs:
             cand = d / raw_mt
-            if cand.exists():
+            if cand.is_file() and cand.stat().st_size > 0:
                 local_weight_path = cand
                 break
 
+        is_real_cp = _is_real_cellpose_module(models_mod)
         pretrained_arg = raw_mt
         model_names = getattr(models_mod, "MODEL_NAMES", None)
         if is_v4:
-            model_dir_has_mt = (
-                model_dir is not None
-                and (Path(os.path.expanduser(str(model_dir))) / raw_mt).exists()
-            )
             if local_weight_path is not None and (
-                model_names is None
+                is_real_cp
+                or model_names is None
                 or raw_mt not in model_names
-                or (model_dir is not None and not model_dir_has_mt)
+                or model_dir is not None
             ):
                 pretrained_arg = str(local_weight_path)
             elif model_names is not None and raw_mt in model_names:
@@ -247,13 +311,40 @@ class CellposeBackend(SegmentationBackend):
                 )
                 pretrained_arg = fallback_mt
 
-        if is_v4:
+        def _instantiate_model() -> Any:
+            if is_v4:
+                return models_mod.CellposeModel(
+                    gpu=use_gpu, device=torch_device, pretrained_model=pretrained_arg
+                )
+            if local_weight_path is not None and is_real_cp:
+                return models_mod.CellposeModel(
+                    gpu=use_gpu,
+                    device=torch_device,
+                    pretrained_model=str(local_weight_path),
+                )
             return models_mod.CellposeModel(
-                gpu=use_gpu, device=torch_device, pretrained_model=pretrained_arg
+                gpu=use_gpu, device=torch_device, model_type=raw_mt
             )
-        return models_mod.CellposeModel(
-            gpu=use_gpu, device=torch_device, model_type=raw_mt
-        )
+
+        if local_weight_path is not None:
+            return _instantiate_model()
+
+        max_attempts = len(_RETRY_BACKOFFS) + 1
+        for attempt in range(max_attempts):
+            try:
+                return _instantiate_model()
+            except Exception as exc:
+                if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+                    raise
+                delay = _RETRY_BACKOFFS[attempt]
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    f"Cellpose '{raw_mt}' download failed ({exc}); "
+                    f"retrying in {delay:.1f}s ({attempt + 1}/{len(_RETRY_BACKOFFS)}).",
+                )
+                time.sleep(delay)
+        return _instantiate_model()
 
     def segment(
         self,

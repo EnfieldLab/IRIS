@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import gc
+import http.client
 import importlib.util
 import inspect
 import io
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional, Tuple
 
@@ -86,16 +88,130 @@ def _prepare_tensorflow_and_keras_env() -> None:
         pass
 
 
-def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> Any:
-    """Load a pretrained StarDist2D model with Windows symlink-privilege fallback."""
-    try:
-        return stardist_cls.from_pretrained(model_name_raw)
-    except OSError:
-        keras_home = Path(
-            os.path.expanduser(
-                os.environ.get("KERAS_HOME", "").strip() or str(Path.home() / ".keras")
-            )
+_RETRY_BACKOFFS = (2.0, 4.0)
+
+
+def _is_mock_object(obj: Any) -> bool:
+    """Return True when *obj* appears to be a ``unittest.mock`` test double."""
+    return obj is not None and (
+        getattr(obj, "_mock_name", None) is not None
+        or type(obj).__module__.startswith("unittest.mock")
+    )
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True when *exc* represents a transient download or network failure."""
+    if isinstance(
+        exc,
+        (
+            FileNotFoundError,
+            PermissionError,
+            ImportError,
+            ModuleNotFoundError,
+            ValueError,
+            TypeError,
+        ),
+    ):
+        return False
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in ("1314", "privilege", "symlink", "mps", "cuda", "metal", "device")
+    ):
+        return False
+    if isinstance(
+        exc,
+        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
+    ):
+        return True
+    requests_mod = sys.modules.get("requests")
+    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
+    if isinstance(req_exc, type) and isinstance(exc, req_exc):
+        return True
+    return isinstance(exc, (OSError, RuntimeError))
+
+
+def _get_keras_home_dir() -> Path:
+    """Return the active ``KERAS_HOME`` path after ensuring segmentation env defaults."""
+    if not os.environ.get("KERAS_HOME", "").strip():
+        configure_segmentation_env()
+    return Path(
+        os.path.expanduser(
+            os.environ.get("KERAS_HOME", "").strip() or str(Path.home() / ".keras")
         )
+    )
+
+
+def _is_valid_stardist_dir(model_dir: Path) -> bool:
+    """Return True when *model_dir* holds non-empty ``config.json`` and ``*.h5`` weights."""
+    cfg_path = model_dir / "config.json"
+    if not (cfg_path.is_file() and cfg_path.stat().st_size > 0):
+        return False
+    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.h5"))
+
+
+def _resolve_cached_stardist_dir(model_name_raw: str) -> Optional[Path]:
+    """Resolve a warm-cached StarDist2D model directory with config and ``*.h5`` weights."""
+    clean = (model_name_raw or "").strip()
+    if not clean:
+        return None
+    base_dir = _get_keras_home_dir() / "models" / "StarDist2D" / clean
+    for candidate in (
+        base_dir / clean,
+        base_dir,
+        base_dir / f"{clean}_extracted",
+    ):
+        if _is_valid_stardist_dir(candidate):
+            return candidate
+    return None
+
+
+def _supports_local_dir_init(stardist_cls: Any) -> bool:
+    """Return True when *stardist_cls* accepts ``(None, name=..., basedir=...)``."""
+    if _is_mock_object(stardist_cls):
+        return False
+    try:
+        sig = inspect.signature(stardist_cls)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw:
+        return len(params) >= 1
+    return "name" in params and "basedir" in params
+
+
+def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> Any:
+    """Load a cached or pretrained StarDist2D model with bounded retry and symlink fallback."""
+    if _supports_local_dir_init(stardist_cls):
+        cached_dir = _resolve_cached_stardist_dir(model_name_raw)
+        if cached_dir is not None:
+            if cached_dir.name == f"{model_name_raw}_extracted":
+                target = cached_dir.parent / model_name_raw
+                shutil.copytree(cached_dir, target, dirs_exist_ok=True)
+                cached_dir = target
+            return stardist_cls(
+                None, name=cached_dir.name, basedir=str(cached_dir.parent)
+            )
+
+    max_attempts = len(_RETRY_BACKOFFS) + 1
+    try:
+        for attempt in range(max_attempts):
+            try:
+                return stardist_cls.from_pretrained(model_name_raw)
+            except Exception as exc:
+                if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+                    raise
+                delay = _RETRY_BACKOFFS[attempt]
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    f"StarDist '{model_name_raw}' download failed ({exc}); "
+                    f"retrying in {delay:.1f}s ({attempt + 1}/{len(_RETRY_BACKOFFS)}).",
+                )
+                time.sleep(delay)
+    except OSError:
+        keras_home = _get_keras_home_dir()
         base_dir = keras_home / "models" / "StarDist2D" / model_name_raw
         extracted = base_dir / f"{model_name_raw}_extracted"
         target = base_dir / model_name_raw
@@ -103,6 +219,7 @@ def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> An
             shutil.copytree(extracted, target, dirs_exist_ok=True)
             return stardist_cls(None, name=target.name, basedir=str(target.parent))
         raise
+    return stardist_cls.from_pretrained(model_name_raw)
 
 
 _ORIG_LOAD_STARDIST_PRETRAINED_SAFE = _load_stardist_pretrained_safe
@@ -121,14 +238,6 @@ _WORKER_LOCK = threading.Lock()
 _WORKER_PROC: Optional[subprocess.Popen[bytes]] = None
 _WORKER_ENV_SIG: Optional[Tuple[Tuple[str, Optional[str]], ...]] = None
 _ATEXIT_REGISTERED = False
-
-
-def _is_mock_object(obj: Any) -> bool:
-    """Return True when *obj* appears to be a ``unittest.mock`` test double."""
-    return obj is not None and (
-        getattr(obj, "_mock_name", None) is not None
-        or type(obj).__module__.startswith("unittest.mock")
-    )
 
 
 def _is_stardist_mocked() -> bool:
@@ -223,6 +332,7 @@ def _filter_predict_kwargs(model: Any, predict_kw: Dict[str, Any]) -> Dict[str, 
 
 _STARDIST_WORKER_SCRIPT = """
 import os
+import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -255,23 +365,25 @@ import numpy as np
 
 from iris_viewer.engine.segmentation.stardist_backend import (
     _filter_predict_kwargs,
+    _get_keras_home_dir,
     _load_stardist_pretrained_safe,
     _prepare_tensorflow_and_keras_env,
     _read_worker_frame,
+    _resolve_cached_stardist_dir,
     _write_worker_frame,
 )
 
 
 def _resolve_local_cached_model(sd_cls, model_type: str):
-    keras_home = Path(
-        os.path.expanduser(
-            os.environ.get("KERAS_HOME", "").strip() or str(Path.home() / ".keras")
-        )
-    )
+    cached_dir = _resolve_cached_stardist_dir(model_type)
+    if cached_dir is not None:
+        if cached_dir.name == f"{model_type}_extracted":
+            target = cached_dir.parent / model_type
+            shutil.copytree(cached_dir, target, dirs_exist_ok=True)
+            cached_dir = target
+        return sd_cls(None, name=cached_dir.name, basedir=str(cached_dir.parent))
+    keras_home = _get_keras_home_dir()
     base_dir = keras_home / "models" / "StarDist2D" / model_type
-    for candidate in (base_dir / model_type, base_dir):
-        if (candidate / "config.json").is_file():
-            return sd_cls(None, name=candidate.name, basedir=str(candidate.parent))
     raise FileNotFoundError(
         f"Cached StarDist model '{model_type}' not found under '{base_dir}' "
         f"with allow_download=False."

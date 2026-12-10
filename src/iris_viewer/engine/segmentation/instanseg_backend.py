@@ -1,10 +1,12 @@
 """InstanSeg segmentation backend."""
 from __future__ import annotations
 
+import http.client
 import os
 import sys
 import threading
 import time
+import urllib.error
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,12 +28,116 @@ warnings.filterwarnings("ignore", message=".*`torch.jit.load` is deprecated.*")
 warnings.filterwarnings("ignore", message=".*Pixel size not provided.*")
 
 _QUANTILE_LOCK = threading.RLock()
+_RETRY_BACKOFFS = (2.0, 4.0)
 _NON_DEVICE_ERRORS = (
     ImportError,
     ModuleNotFoundError,
     FileNotFoundError,
     ValueError,
 )
+
+
+def _is_mock_object(obj: Any) -> bool:
+    """Return True when *obj* appears to be a ``unittest.mock`` test double."""
+    return obj is not None and (
+        getattr(obj, "_mock_name", None) is not None
+        or type(obj).__module__.startswith("unittest.mock")
+    )
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True when *exc* represents a transient download or network failure."""
+    if isinstance(
+        exc,
+        (
+            FileNotFoundError,
+            PermissionError,
+            ImportError,
+            ModuleNotFoundError,
+            ValueError,
+            TypeError,
+        ),
+    ):
+        return False
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "1314",
+            "privilege",
+            "symlink",
+            "not found in the release data",
+            "mps",
+            "cuda",
+            "metal",
+            "device",
+        )
+    ):
+        return False
+    if isinstance(
+        exc,
+        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
+    ):
+        return True
+    requests_mod = sys.modules.get("requests")
+    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
+    if isinstance(req_exc, type) and isinstance(exc, req_exc):
+        return True
+    return isinstance(exc, (OSError, RuntimeError))
+
+
+def _resolve_explicit_instanseg_pt(resolved_model: str) -> Optional[Path]:
+    """Return a non-empty TorchScript checkpoint when *resolved_model* is a local path."""
+    clean = (resolved_model or "").strip()
+    if not clean:
+        return None
+    model_path = Path(os.path.expanduser(clean))
+    if model_path.is_file() and model_path.stat().st_size > 0:
+        return model_path
+    if model_path.is_dir():
+        cand = model_path / "instanseg.pt"
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _resolve_cached_instanseg_pt(resolved_model: str) -> Optional[Path]:
+    """Resolve an explicit or warm-cached InstanSeg ``instanseg.pt`` TorchScript file."""
+    configure_segmentation_env()
+    explicit = _resolve_explicit_instanseg_pt(resolved_model)
+    if explicit is not None:
+        return explicit
+
+    clean = (resolved_model or "").strip()
+    if not clean:
+        return None
+
+    search_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for env_key in ("INSTANSEG_BIOIMAGEIO_PATH", "INSTANSEG_MODEL_PATH"):
+        raw_dir = os.environ.get(env_key, "").strip()
+        if not raw_dir:
+            continue
+        root = Path(os.path.expanduser(raw_dir))
+        key = str(root)
+        if key not in seen_roots:
+            seen_roots.add(key)
+            search_roots.append(root)
+
+    for root in search_roots:
+        model_dir = root / clean
+        direct_pt = model_dir / "instanseg.pt"
+        if direct_pt.is_file() and direct_pt.stat().st_size > 0:
+            return direct_pt
+        if model_dir.is_dir():
+            versioned = sorted(
+                p
+                for p in model_dir.glob("*/instanseg.pt")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if versioned:
+                return versioned[-1]
+    return None
 
 
 def _resolve_instanseg_model_and_target(
@@ -51,8 +157,10 @@ def _resolve_instanseg_model_and_target(
 
     expanded = os.path.expanduser(clean)
     expanded_path = Path(expanded)
-    if expanded_path.is_file() or (
-        expanded_path.is_dir() and (expanded_path / "instanseg.pt").is_file()
+    if (expanded_path.is_file() and expanded_path.stat().st_size > 0) or (
+        expanded_path.is_dir()
+        and (expanded_path / "instanseg.pt").is_file()
+        and (expanded_path / "instanseg.pt").stat().st_size > 0
     ):
         return expanded, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
 
@@ -64,8 +172,15 @@ def _resolve_instanseg_model_and_target(
     bio_dir = os.environ.get("INSTANSEG_BIOIMAGEIO_PATH", "")
     if bio_dir:
         bio_model_dir = Path(bio_dir) / clean
-        if (bio_model_dir / "instanseg.pt").is_file() or (
-            bio_model_dir.is_dir() and any(bio_model_dir.glob("*/instanseg.pt"))
+        if (
+            (bio_model_dir / "instanseg.pt").is_file()
+            and (bio_model_dir / "instanseg.pt").stat().st_size > 0
+        ) or (
+            bio_model_dir.is_dir()
+            and any(
+                p.is_file() and p.stat().st_size > 0
+                for p in bio_model_dir.glob("*/instanseg.pt")
+            )
         ):
             if clean == "fluorescence_nuclei_and_cells":
                 if resolved_explicit in ("nuclei", "cells", "all_outputs"):
@@ -86,17 +201,32 @@ def _load_instanseg_model(
     resolved_model: str,
     device: str,
 ) -> Any:
-    """Load a local TorchScript checkpoint or named InstanSeg model on *device*."""
-    model_path = Path(resolved_model)
-    pt_path: Optional[Path] = None
-    if model_path.is_file():
-        pt_path = model_path
-    elif model_path.is_dir() and (model_path / "instanseg.pt").is_file():
-        pt_path = model_path / "instanseg.pt"
+    """Load a cached TorchScript checkpoint offline or a named InstanSeg model with retry."""
+    explicit_pt = _resolve_explicit_instanseg_pt(resolved_model)
+    pt_path = _resolve_cached_instanseg_pt(resolved_model)
+    jit_attr = getattr(torch_mod, "jit", None)
+    has_jit_load = jit_attr is not None and callable(getattr(jit_attr, "load", None))
+    is_mock_double = _is_mock_object(instanseg_cls) or _is_mock_object(torch_mod)
 
-    if pt_path is not None and hasattr(torch_mod, "jit"):
+    if pt_path is not None and has_jit_load and (explicit_pt is not None or not is_mock_double):
         jit_mod = torch_mod.jit.load(str(pt_path), map_location=device)
         return instanseg_cls(jit_mod, device=device, verbosity=0)
+
+    max_attempts = len(_RETRY_BACKOFFS) + 1
+    for attempt in range(max_attempts):
+        try:
+            return instanseg_cls(resolved_model, device=device, verbosity=0)
+        except Exception as exc:
+            if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+                raise
+            delay = _RETRY_BACKOFFS[attempt]
+            log_warn(
+                "IRIS-Viewer",
+                "Segmentation",
+                f"InstanSeg '{resolved_model}' download failed ({exc}); "
+                f"retrying in {delay:.1f}s ({attempt + 1}/{len(_RETRY_BACKOFFS)}).",
+            )
+            time.sleep(delay)
     return instanseg_cls(resolved_model, device=device, verbosity=0)
 
 

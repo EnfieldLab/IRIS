@@ -622,12 +622,34 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert "feat/**" in push_branches
     pr_branches = ci_on.get("pull_request", {}).get("branches", [])
     assert "main" in pr_branches
+    assert "workflow_dispatch" in ci_on
+
+    concurrency = ci_cfg.get("concurrency", {})
+    assert concurrency.get("cancel-in-progress") is True
+    assert "github.workflow" in str(concurrency.get("group", ""))
 
     jobs = ci_cfg["jobs"]
     lint_steps = "\n".join(step.get("run", "") for step in jobs["lint"]["steps"])
     assert "ruff check src tests scripts" in lint_steps
+    assert "Users/" in lint_steps
+
+    changes_job = jobs["changes"]
+    assert changes_job.get("runs-on") == "ubuntu-latest"
+    assert changes_job.get("outputs", {}).get("code") == "${{ steps.filter.outputs.code }}"
+    changes_steps = changes_job["steps"]
+    assert changes_steps[0].get("uses", "").startswith("actions/checkout@")
+    assert changes_steps[0].get("with", {}).get("fetch-depth") == 0
+    filter_steps = [step for step in changes_steps if step.get("id") == "filter"]
+    assert len(filter_steps) == 1
 
     test_job = jobs["test"]
+    test_needs = test_job.get("needs", [])
+    if isinstance(test_needs, str):
+        test_needs = [test_needs]
+    assert {"lint", "changes"}.issubset(set(test_needs))
+    test_if = str(test_job.get("if", ""))
+    assert "needs.changes.outputs.code" in test_if
+    assert "workflow_dispatch" in test_if
     matrix = test_job["strategy"]["matrix"]
     assert {"macos-latest", "windows-latest"}.issubset(matrix["os"])
     assert matrix["python-version"] == ["3.10"]
@@ -698,6 +720,112 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     )
     assert any(str(m).startswith("external_phenotyper:") for m in pytest_markers)
     assert any(str(m).startswith("slow_regression:") for m in pytest_markers)
+
+
+def test_ci_changes_filter_docs_only_vs_code(repo_root: Path, tmp_path: Path) -> None:
+    """Verify CI jobs.changes filter script and jobs.lint doc hygiene script directly."""
+    import textwrap
+
+    ci_cfg = yaml.safe_load((repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    filter_step = next(
+        s for s in ci_cfg["jobs"]["changes"]["steps"] if s.get("id") == "filter"
+    )
+    raw_run = filter_step["run"]
+    filter_py = textwrap.dedent(
+        raw_run.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    )
+
+    git_repo = tmp_path / "repo"
+    git_repo.mkdir()
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(git_repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init")
+    _git("config", "user.name", "IRIS CI Test")
+    _git("config", "user.email", "iris-ci@example.com")
+
+    (git_repo / "src").mkdir()
+    (git_repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (git_repo / "README.md").write_text("# IRIS\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "initial commit")
+    c1 = _git("rev-parse", "HEAD")
+
+    def _run_filter(
+        event_name: str,
+        *,
+        pr_base: str = "",
+        push_before: str = "",
+    ) -> str:
+        out_file = tmp_path / f"gh_out_{event_name}_{pr_base[:6]}_{push_before[:6]}.txt"
+        out_file.write_text("", encoding="utf-8")
+        env = dict(os.environ)
+        env["EVENT_NAME"] = event_name
+        env["PR_BASE_SHA"] = pr_base
+        env["PUSH_BEFORE_SHA"] = push_before
+        env["GITHUB_OUTPUT"] = str(out_file)
+        subprocess.run(
+            [sys.executable, "-c", filter_py],
+            cwd=str(git_repo),
+            env=env,
+            check=True,
+        )
+        lines = [ln.strip() for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert lines and lines[-1].startswith("code=")
+        return lines[-1].split("=", 1)[1]
+
+    # Root commit with no reachable before/HEAD~1 falls back safely to code=true
+    assert _run_filter("push", push_before="0" * 40) == "true"
+
+    # Docs-only push touching md, docs/, CITATION.cff, .gitignore, LICENSE* -> code=false
+    (git_repo / "docs" / "nested").mkdir(parents=True)
+    (git_repo / "docs" / "nested" / "notes.txt").write_text("notes\n", encoding="utf-8")
+    (git_repo / "README.md").write_text("# IRIS updated\n", encoding="utf-8")
+    (git_repo / "CITATION.cff").write_text("cff-version: 1.2.0\n", encoding="utf-8")
+    (git_repo / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    (git_repo / "LICENSE.txt").write_text("MIT\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "docs only update")
+    c2 = _git("rev-parse", "HEAD")
+    assert _run_filter("push", push_before=c1) == "false"
+    assert _run_filter("push", push_before="0" * 40) == "false"
+
+    # Mixed PR changing src/app.py and README.md -> code=true
+    (git_repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (git_repo / "README.md").write_text("# IRIS v2\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "code and docs update")
+    c3 = _git("rev-parse", "HEAD")
+    assert _run_filter("pull_request", pr_base=c2) == "true"
+
+    # Docs-only PR after code commit -> code=false, while workflow_dispatch -> code=true
+    (git_repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "pr docs only")
+    assert _run_filter("pull_request", pr_base=c3) == "false"
+    assert _run_filter("workflow_dispatch", pr_base=c3) == "true"
+
+    # Verify the lint Markdown/YAML hygiene step passes on the current repository
+    hygiene_step = next(
+        s for s in ci_cfg["jobs"]["lint"]["steps"] if "hygiene" in str(s.get("name", "")).lower()
+    )
+    hygiene_py = textwrap.dedent(
+        hygiene_step["run"].split("python - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    )
+    subprocess.run(
+        [sys.executable, "-c", hygiene_py],
+        cwd=str(repo_root),
+        check=True,
+    )
 
 
 def _verify_numba_and_hitl_omp_guards(

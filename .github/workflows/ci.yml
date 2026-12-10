@@ -5,6 +5,7 @@ on:
     branches: [main, "feat/**"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,10 +24,135 @@ jobs:
         run: python -m pip install --upgrade pip ruff
       - name: Run ruff check
         run: ruff check src tests scripts
+      - name: Check Markdown and YAML hygiene
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path(".")
+          user_re = re.compile(r"/" + r"Users/[A-Za-z0-9_.-]+")
+          rule_re = re.compile(r"^\s*(?:-{3,}|={3,}|~{3,})\s*$")
+          failures = []
+          paths = sorted(
+              list(root.rglob("*.md"))
+              + list(root.rglob("*.yml"))
+              + list(root.rglob("*.yaml"))
+          )
+          for path in paths:
+              if ".git" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8")
+              if user_re.search(text):
+                  failures.append(f"{path}: hardcoded local user path")
+              in_fence = False
+              is_md = path.suffix.lower() == ".md"
+              for lineno, line in enumerate(text.splitlines(), start=1):
+                  if is_md and line.strip().startswith("```"):
+                      in_fence = not in_fence
+                      continue
+                  if (not is_md or not in_fence) and rule_re.match(line):
+                      failures.append(f"{path}:{lineno}: disallowed horizontal rule or divider")
+          if failures:
+              raise SystemExit("\n".join(failures))
+          PY
+
+  changes:
+    name: Detect Code Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Filter docs-only changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+
+          def _commit_exists(rev: str) -> bool:
+              if not rev:
+                  return False
+              res = subprocess.run(
+                  ["git", "cat-file", "-e", f"{rev}^{{commit}}"],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              return res.returncode == 0
+
+
+          def _is_docs_only(rel_path: str) -> bool:
+              norm = rel_path.replace("\\", "/")
+              while norm.startswith("./"):
+                  norm = norm[2:]
+              if not norm:
+                  return True
+              if norm.lower().endswith(".md"):
+                  return True
+              if norm == "docs" or norm.startswith("docs/"):
+                  return True
+              if norm in ("CITATION.cff", ".gitignore"):
+                  return True
+              if "/" not in norm and norm.startswith("LICENSE"):
+                  return True
+              return False
+
+
+          def _detect_code_changes() -> str:
+              event_name = os.environ.get("EVENT_NAME", "").strip()
+              if event_name == "workflow_dispatch":
+                  return "true"
+
+              pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+              push_before = os.environ.get("PUSH_BEFORE_SHA", "").strip()
+
+              base_rev = ""
+              if pr_base and _commit_exists(pr_base):
+                  base_rev = pr_base
+              elif push_before and push_before.strip("0") and _commit_exists(push_before):
+                  base_rev = push_before
+              elif _commit_exists("HEAD~1"):
+                  base_rev = "HEAD~1"
+              else:
+                  return "true"
+
+              diff_proc = subprocess.run(
+                  ["git", "-c", "core.quotePath=false", "diff", "--name-only", base_rev, "HEAD"],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              if diff_proc.returncode != 0:
+                  return "true"
+
+              changed = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
+              if not changed:
+                  return "false"
+              return "false" if all(_is_docs_only(path) for path in changed) else "true"
+
+
+          code_flag = _detect_code_changes()
+          gh_output = os.environ.get("GITHUB_OUTPUT", "").strip()
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"code={code_flag}\n")
+          PY
 
   test:
     name: Pytest (${{ matrix.os }} / py${{ matrix.python-version }})
-    needs: lint
+    needs: [lint, changes]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

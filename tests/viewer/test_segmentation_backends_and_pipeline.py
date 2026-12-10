@@ -5603,3 +5603,236 @@ def test_round33_instanseg_headless_agg_mps_guard_and_temp_json_setup(
     assert "stdout crash context line" in ins_fail["error"]
     assert ins_fail["weights_cached"] is True
     assert ins_fail["weights_path"] == str(cached_pt)
+
+
+def test_warm_cache_offline_resolution_bounded_retries_and_setup_import_order(
+    monkeypatch, tmp_path: Path
+):
+    """Verify warm-cache offline loading, half-download rejection, retries, and iris_common order."""
+    import ast
+
+    import iris_viewer.engine.segmentation as seg_mod
+    import iris_viewer.engine.segmentation.cellpose_backend as cp_mod
+    import iris_viewer.engine.segmentation.instanseg_backend as ins_mod
+    import iris_viewer.engine.segmentation.stardist_backend as sd_mod
+
+    # (a) InstanSeg warm-cache TorchScript offline load + latest version + bounded retry
+    bio_root = tmp_path / "bioimageio"
+    ins_models_root = tmp_path / "instanseg_models"
+    ins_models_root.mkdir()
+    empty_ver = bio_root / "fluorescence_nuclei_and_cells" / "0.0.1"
+    empty_ver.mkdir(parents=True)
+    (empty_ver / "instanseg.pt").write_bytes(b"")
+
+    old_ver = bio_root / "fluorescence_nuclei_and_cells" / "0.1.0"
+    old_ver.mkdir(parents=True)
+    (old_ver / "instanseg.pt").write_bytes(b"old_jit")
+
+    new_ver = bio_root / "fluorescence_nuclei_and_cells" / "0.2.0"
+    new_ver.mkdir(parents=True)
+    new_pt = new_ver / "instanseg.pt"
+    new_pt.write_bytes(b"new_jit")
+
+    monkeypatch.setenv("INSTANSEG_BIOIMAGEIO_PATH", str(bio_root))
+    monkeypatch.setenv("INSTANSEG_MODEL_PATH", str(ins_models_root))
+    assert ins_mod._resolve_cached_instanseg_pt("fluorescence_nuclei_and_cells") == new_pt
+    assert seg_mod._find_instanseg_cached_weights("fluorescence_nuclei_and_cells") == str(new_pt)
+
+    jit_calls: List[tuple[str, Any]] = []
+    ins_init_args: List[Any] = []
+    sentinel_jit = object()
+    fake_torch_jit = types.ModuleType("torch")
+    fake_torch_jit.jit = SimpleNamespace(
+        load=lambda path, map_location="cpu": (
+            jit_calls.append((path, map_location)) or sentinel_jit
+        )
+    )
+
+    class _RecordingInstanSeg:
+        def __init__(self, model_arg, device="cpu", verbosity=0):
+            ins_init_args.append((model_arg, device, verbosity))
+            if isinstance(model_arg, str):
+                raise AssertionError("Network download should not run for warm cache")
+
+    loaded_ins = ins_mod._load_instanseg_model(
+        _RecordingInstanSeg,
+        fake_torch_jit,
+        "fluorescence_nuclei_and_cells",
+        "cpu",
+    )
+    assert isinstance(loaded_ins, _RecordingInstanSeg)
+    assert jit_calls == [(str(new_pt), "cpu")]
+    assert ins_init_args == [(sentinel_jit, "cpu", 0)]
+
+    ins_sleeps: List[float] = []
+    ins_attempts = {"n": 0}
+    monkeypatch.setattr(ins_mod.time, "sleep", lambda sec: ins_sleeps.append(sec))
+
+    class _RetryingInstanSeg:
+        def __init__(self, model_arg, device="cpu", verbosity=0):
+            ins_attempts["n"] += 1
+            if ins_attempts["n"] < 3:
+                raise ConnectionError(f"transient network error {ins_attempts['n']}")
+            self.model_arg = model_arg
+
+    recovered_ins = ins_mod._load_instanseg_model(
+        _RetryingInstanSeg,
+        fake_torch_jit,
+        "uncached_instanseg_model_xyz",
+        "cpu",
+    )
+    assert recovered_ins.model_arg == "uncached_instanseg_model_xyz"
+    assert ins_attempts["n"] == 3
+    assert ins_sleeps == [2.0, 4.0]
+
+    # (b) StarDist warm-cache offline load + incomplete cache rejection + bounded retry
+    keras_home = tmp_path / "keras_home"
+    monkeypatch.setenv("KERAS_HOME", str(keras_home))
+    sd_model_dir = keras_home / "models" / "StarDist2D" / "2D_versatile_fluo" / "2D_versatile_fluo"
+    sd_model_dir.mkdir(parents=True)
+    (sd_model_dir / "config.json").write_text('{"n_channel_in": 1}', encoding="utf-8")
+
+    # Missing *.h5 must NOT be mistaken for valid cached weights
+    assert sd_mod._resolve_cached_stardist_dir("2D_versatile_fluo") is None
+    assert seg_mod._find_stardist_cached_weights("2D_versatile_fluo") is None
+
+    (sd_model_dir / "weights_best.h5").write_bytes(b"")
+    assert sd_mod._resolve_cached_stardist_dir("2D_versatile_fluo") is None
+
+    (sd_model_dir / "weights_best.h5").write_bytes(b"valid_sd_weights")
+    assert sd_mod._resolve_cached_stardist_dir("2D_versatile_fluo") == sd_model_dir
+    assert seg_mod._find_stardist_cached_weights("2D_versatile_fluo") == str(
+        sd_model_dir / "config.json"
+    )
+
+    class _OfflineStarDist2D:
+        def __init__(self, config, name=None, basedir=None):
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, _name):
+            raise AssertionError("from_pretrained should not run for warm cache")
+
+    sd_offline = _load_stardist_pretrained_safe(_OfflineStarDist2D, "2D_versatile_fluo")
+    assert sd_offline.init_args == (None, "2D_versatile_fluo", str(sd_model_dir.parent))
+
+    sd_sleeps: List[float] = []
+    sd_attempts = {"n": 0}
+    monkeypatch.setattr(sd_mod.time, "sleep", lambda sec: sd_sleeps.append(sec))
+
+    class _RetryingStarDist2D:
+        def __init__(self, config, name=None, basedir=None):
+            self.init_args = (config, name, basedir)
+
+        @classmethod
+        def from_pretrained(cls, name):
+            sd_attempts["n"] += 1
+            if sd_attempts["n"] < 3:
+                raise TimeoutError(f"transient timeout {sd_attempts['n']}")
+            return cls(None, name=name, basedir=None)
+
+    sd_retried = _load_stardist_pretrained_safe(_RetryingStarDist2D, "2D_uncached_xyz")
+    assert sd_retried.init_args == (None, "2D_uncached_xyz", None)
+    assert sd_attempts["n"] == 3
+    assert sd_sleeps == [2.0, 4.0]
+
+    # (c) Cellpose warm-cache CELLPOSE_LOCAL_MODELS_PATH preference + bounded retry
+    cp_cache_dir = tmp_path / "cp_local_models"
+    cp_cache_dir.mkdir()
+    monkeypatch.setenv("CELLPOSE_LOCAL_MODELS_PATH", str(cp_cache_dir))
+
+    empty_cp = cp_cache_dir / "cpsam_v2"
+    empty_cp.write_bytes(b"")
+
+    cp_inits: List[Dict[str, Any]] = []
+    cp_fail_attempts = {"n": 0}
+
+    class _FakeRealCellposeModel:
+        __module__ = "cellpose.models"
+
+        def __init__(self, **kwargs):
+            cp_inits.append(dict(kwargs))
+            if kwargs.get("pretrained_model") == "uncached_cp_xyz":
+                cp_fail_attempts["n"] += 1
+                if cp_fail_attempts["n"] < 3:
+                    raise ConnectionError(f"transient cp net error {cp_fail_attempts['n']}")
+
+    fake_cp_models = types.ModuleType("cellpose.models")
+    fake_cp_models.__file__ = str(tmp_path / "cellpose" / "models.py")
+    fake_cp_models.CellposeModel = _FakeRealCellposeModel
+    fake_cp_models.MODEL_NAMES = ["cpsam_v2", "uncached_cp_xyz"]
+    fake_cp_models.MODEL_DIR = str(tmp_path / "default_cp_dir")
+
+    empty_cp.write_bytes(b"real_cp_weights")
+    cp_backend = CellposeBackend()
+    cp_backend._build_model(fake_cp_models, "cpu", False, "cpsam_v2", True)
+    assert cp_inits[-1]["pretrained_model"] == str(empty_cp)
+
+    cp_sleeps: List[float] = []
+    monkeypatch.setattr(cp_mod.time, "sleep", lambda sec: cp_sleeps.append(sec))
+    cp_backend._build_model(fake_cp_models, "cpu", False, "uncached_cp_xyz", True)
+    assert cp_fail_attempts["n"] == 3
+    assert cp_sleeps == [2.0, 4.0]
+
+    # (d) _SETUP_CHILD_SCRIPT imports iris_common prior to torch
+    child_ast = ast.parse(seg_mod._SETUP_CHILD_SCRIPT)
+    main_fn = next(
+        n for n in child_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_main"
+    )
+    import_order: List[str] = []
+    for node in ast.walk(main_fn):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ("iris_common", "torch"):
+                    import_order.append(alias.name)
+    assert "iris_common" in import_order and "torch" in import_order
+    assert import_order.index("iris_common") < import_order.index("torch")
+
+    fake_order_site = tmp_path / "fake_order_site"
+    (fake_order_site / "torch").mkdir(parents=True)
+    order_marker = tmp_path / "order_marker.txt"
+    (fake_order_site / "torch" / "__init__.py").write_text(
+        "\n".join(
+            [
+                "import os, sys",
+                "from pathlib import Path",
+                "assert 'iris_common' in sys.modules, 'iris_common must be imported before torch'",
+                "marker = os.environ.get('IRIS_ORDER_MARKER')",
+                "if marker:",
+                "    Path(marker).write_text('iris_common_before_torch', encoding='utf-8')",
+                "def set_num_threads(_n): pass",
+                "def set_num_interop_threads(_n): pass",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    order_env = seg_mod._build_setup_subprocess_env()
+    repo_src = str(Path(__file__).resolve().parents[2] / "src")
+    order_env["PYTHONPATH"] = os.pathsep.join([str(fake_order_site), repo_src])
+    order_env["IRIS_ORDER_MARKER"] = str(order_marker)
+    order_json = tmp_path / "order_out.json"
+    order_payload = {
+        "backend": "cellpose",
+        "download_weights": False,
+        "verify_inference": False,
+        "device": "cpu",
+        "src_root": repo_src,
+    }
+    order_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            seg_mod._SETUP_CHILD_SCRIPT,
+            json.dumps(order_payload),
+            str(order_json),
+        ],
+        env=order_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert order_proc.returncode == 0, f"STDOUT:\n{order_proc.stdout}\nSTDERR:\n{order_proc.stderr}"
+    assert order_marker.read_text(encoding="utf-8") == "iris_common_before_torch"
+    assert json.loads(order_json.read_text(encoding="utf-8"))["status"] == "ok"
