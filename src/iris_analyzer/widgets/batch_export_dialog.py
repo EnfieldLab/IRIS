@@ -35,6 +35,7 @@ from iris_common.widgets.theme import (
     BUTTON_SECONDARY,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
+    configure_dark_comboboxes,
     configure_independent_window,
     create_section_card,
     style_section_header,
@@ -104,17 +105,24 @@ class SpatialBatchExportDialog(QDialog):
         cn_coordination_method: str = "cozi",
         lda_n_topics: int = 6,
         lda_difference_penalty: float = 0.25,
-        lda_n_iters: int = 5,
+        lda_n_iters: Optional[int] = None,
+        lda_max_iters: int = 35,
         group_map: Optional[Dict[str, str]] = None,
+        donor_col: Optional[str] = None,
+        random_state: int = 42,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.data: Any = data
         self.ctx: Any = ctx
         self.cell_type_col: str = str(cell_type_col or "cell_type")
+        self.donor_col: Optional[str] = (
+            str(donor_col).strip() if (donor_col is not None and str(donor_col).strip()) else None
+        )
         self.scale_factor: float = float(scale_factor) if scale_factor and float(scale_factor) > 0 else 1.0
         self.scale_calibrated: bool = bool(scale_calibrated)
-        self.rois: Optional[Sequence[Any]] = list(rois) if rois is not None else None
+        self.rois: Optional[List[Any]] = list(rois) if rois else None
+        self.random_state: int = int(random_state)
         self.image_shapes: Optional[Dict[str, Tuple[int, int]]] = (
             dict(image_shapes) if image_shapes is not None else None
         )
@@ -156,7 +164,8 @@ class SpatialBatchExportDialog(QDialog):
         self.cn_coordination_method: str = str(cn_coordination_method or "cozi")
         self.lda_n_topics: int = int(lda_n_topics)
         self.lda_difference_penalty: float = float(lda_difference_penalty)
-        self.lda_n_iters: int = int(lda_n_iters)
+        self.lda_n_iters: Optional[int] = int(lda_n_iters) if lda_n_iters is not None else None
+        self.lda_max_iters: int = int(lda_max_iters)
         self.group_map: Optional[Dict[str, str]] = (
             dict(group_map)
             if group_map is not None
@@ -170,6 +179,7 @@ class SpatialBatchExportDialog(QDialog):
         self.resize(580, 640)
         self.setStyleSheet(SHARED_DARK_THEME)
         self._build_ui(default_output_dir)
+        configure_dark_comboboxes(self)
         self._sync_mode_controls()
 
     def _build_ui(self, default_output_dir: Optional[str]) -> None:
@@ -286,7 +296,7 @@ class SpatialBatchExportDialog(QDialog):
         dir_row.setSpacing(8)
         default_path = default_output_dir or str((Path.cwd() / "iris_spatial_export").resolve())
         self.edit_output_dir = QLineEdit(default_path)
-        self.btn_browse = QPushButton("Browse...")
+        self.btn_browse = QPushButton("Browse")
         self.btn_browse.setStyleSheet(BUTTON_SECONDARY)
         self.btn_browse.clicked.connect(self._choose_output_dir)
         dir_row.addWidget(self.edit_output_dir, 1)
@@ -385,15 +395,19 @@ class SpatialBatchExportDialog(QDialog):
         return SpatialBatchExportConfig(
             output_dir=out_dir,
             export_mode=self.current_export_mode(),
+            export_xlsx=bool(self.chk_xlsx.isChecked()),
+            export_csv=bool(self.chk_csv.isChecked()),
+            export_h5ad=bool(self.chk_h5ad.isChecked()),
             modules=mods,
             cell_type_col=self.cell_type_col,
+            donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
             group_map=self.group_map,
             density_unit=self.density_unit,
             alpha_ratio=self.alpha_ratio,
             area_mode=self.area_mode,
-            rois=self.rois,
+            rois=list(self.rois) if self.rois else None,
             image_shapes=self.image_shapes,
             proportion_mode=self.proportion_mode,
             parent_subset=self.parent_subset,
@@ -421,68 +435,21 @@ class SpatialBatchExportDialog(QDialog):
             lda_n_topics=self.lda_n_topics,
             lda_difference_penalty=self.lda_difference_penalty,
             lda_n_iters=self.lda_n_iters,
+            lda_max_iters=self.lda_max_iters,
             figure_formats=self.selected_figure_formats(),
             figure_theme=self.combo_theme.currentText() or "Classic White",
             figure_dpi=dpi,
             dataset_name=self.dataset_name,
+            random_state=int(self.random_state),
         )
-
-    def _apply_result_file_filters(
-        self,
-        res: SpatialBatchExportResult,
-        *,
-        keep_xlsx: bool,
-        keep_csv: bool,
-        keep_h5ad: bool,
-    ) -> SpatialBatchExportResult:
-        """Remove excluded output file types when individual result formats are unchecked."""
-        if not keep_xlsx and res.report_xlsx_path is not None:
-            if res.report_xlsx_path.exists():
-                res.report_xlsx_path.unlink(missing_ok=True)
-            res.report_xlsx_path = None
-        if not keep_csv:
-            kept_tables: List[Path] = []
-            for p in res.written_tables:
-                if p.suffix.lower() == ".csv":
-                    p.unlink(missing_ok=True)
-                else:
-                    kept_tables.append(p)
-            res.written_tables = kept_tables
-            kept_sc: List[Path] = []
-            for p in res.written_single_cell:
-                if p.suffix.lower() == ".csv":
-                    p.unlink(missing_ok=True)
-                else:
-                    kept_sc.append(p)
-            res.written_single_cell = kept_sc
-        if not keep_h5ad:
-            kept_sc = []
-            for p in res.written_single_cell:
-                if p.suffix.lower() == ".h5ad":
-                    p.unlink(missing_ok=True)
-                else:
-                    kept_sc.append(p)
-            res.written_single_cell = kept_sc
-        return res
 
     def _execute_export(
         self,
         cfg: SpatialBatchExportConfig,
         *,
-        keep_xlsx: bool,
-        keep_csv: bool,
-        keep_h5ad: bool,
         progress_cb: Optional[Callable[..., None]] = None,
     ) -> SpatialBatchExportResult:
-        res = run_spatial_batch_export(self.data, cfg, progress_callback=progress_cb)
-        if cfg.export_mode in ("results_only", "both"):
-            res = self._apply_result_file_filters(
-                res,
-                keep_xlsx=keep_xlsx,
-                keep_csv=keep_csv,
-                keep_h5ad=keep_h5ad,
-            )
-        return res
+        return run_spatial_batch_export(self.data, cfg, progress_callback=progress_cb)
 
     def run_export(self, *, sync: Optional[bool] = None) -> Optional[SpatialBatchExportResult]:
         """Run spatial batch export (async via Napari ``thread_worker`` when available)."""
@@ -500,10 +467,6 @@ class SpatialBatchExportDialog(QDialog):
             QMessageBox.warning(self, "Invalid Export Configuration", str(exc))
             return None
 
-        keep_xlsx = bool(self.chk_xlsx.isChecked())
-        keep_csv = bool(self.chk_csv.isChecked())
-        keep_h5ad = bool(self.chk_h5ad.isChecked())
-
         has_tracker = (
             self.ctx is not None
             and hasattr(self.ctx, "track_worker")
@@ -515,18 +478,13 @@ class SpatialBatchExportDialog(QDialog):
             from napari.qt import thread_worker
 
             self.btn_run.setEnabled(False)
-            self.btn_run.setText("Exporting...")
+            self.btn_run.setText("Exporting")
             self.progress_bar.setValue(0)
             self.lbl_status.setText("Running spatial batch export...")
 
             @thread_worker
             def _worker():
-                return self._execute_export(
-                    cfg,
-                    keep_xlsx=keep_xlsx,
-                    keep_csv=keep_csv,
-                    keep_h5ad=keep_h5ad,
-                )
+                return self._execute_export(cfg)
 
             worker = _worker()
             worker.returned.connect(self._on_export_complete)
@@ -545,9 +503,6 @@ class SpatialBatchExportDialog(QDialog):
         try:
             res = self._execute_export(
                 cfg,
-                keep_xlsx=keep_xlsx,
-                keep_csv=keep_csv,
-                keep_h5ad=keep_h5ad,
                 progress_cb=self._on_sync_progress,
             )
         except Exception as exc:

@@ -64,6 +64,9 @@ from iris_analyzer.widgets.density_widget import (
     _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
+    clear_stale_studio_dialog,
+    compute_dataset_fingerprint,
+    configure_dark_comboboxes,
     make_transparent_scroll_area,
     map_values_to_rgba,
     normalize_render_geometry,
@@ -85,6 +88,7 @@ from iris_common.schema import (
     COL_X,
     COL_Y,
     find_sample_column,
+    resolve_data_scale_calibration,
 )
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
@@ -296,6 +300,7 @@ def _extract_replicates_with_custom_names(
             rep_df = compute_cn_replicates_df(
                 result.updated_df,
                 sample_col=s_col_meta,
+                donor_col=result.metadata.get("donor_col"),
                 cn_names=result.metadata.get("cn_names"),
             )
         else:
@@ -303,7 +308,23 @@ def _extract_replicates_with_custom_names(
     else:
         rep_df = result.replicates_df.copy()
 
-    meta_names = (getattr(result, "metadata", None) or {}).get("cn_names")
+    meta_dict = getattr(result, "metadata", None) or {}
+    if not rep_df.empty and "Group" not in rep_df.columns and COL_SAMPLE in rep_df.columns:
+        gmap = meta_dict.get("group_map")
+        if not isinstance(gmap, dict) or not gmap:
+            upd_df = getattr(result, "updated_df", None)
+            if isinstance(upd_df, pd.DataFrame) and not upd_df.empty:
+                gmap = infer_sample_group_map(
+                    upd_df,
+                    sample_col=meta_dict.get("sample_col"),
+                )
+        if isinstance(gmap, dict) and gmap:
+            str_gmap = {str(k): str(v) for k, v in gmap.items() if v is not None}
+            mapped_grp = rep_df[COL_SAMPLE].astype(str).map(lambda s: str_gmap.get(s, ""))
+            if (mapped_grp != "").any():
+                rep_df["Group"] = mapped_grp
+
+    meta_names = meta_dict.get("cn_names")
 
     def _fallback_name(cid: int) -> str:
         if isinstance(meta_names, (list, tuple)) and 0 <= cid < len(meta_names):
@@ -809,11 +830,21 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
                 if self.niche_metadata
                 else None
             )
+            donor_meta = meta_dict.get("donor_col")
+            if not donor_meta or donor_meta not in self.result.updated_df.columns:
+                donor_meta = None
+            cal_meta = (
+                bool(meta_dict["calibrated"])
+                if meta_dict.get("calibrated") is not None
+                else None
+            )
             res_pair = compute_inter_cn_coordination(
                 self.result.updated_df,
                 cn_col="Cellular_Neighborhood_ID",
                 sample_col=s_col_meta,
+                donor_col=donor_meta,
                 microns_per_pixel=mpp_meta,
+                calibrated=cal_meta,
                 n_permutations=100,
                 cn_names=cn_names_meta,
                 max_edge_um=max_edge_meta,
@@ -1028,6 +1059,27 @@ class CellularNeighborhoodStudioDialog(TabbedPublicationStudioDialog):
             ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0, ncol=n_col)
             return [ax]
 
+        donor_col = (
+            str((getattr(self.result, "metadata", None) or {}).get("donor_col") or "").strip()
+            or None
+        )
+        if (
+            not rep_df.empty
+            and donor_col
+            and donor_col in rep_df.columns
+            and rep_df[donor_col].notna().any()
+        ):
+            rep_df = rep_df.dropna(subset=[donor_col]).copy()
+            rep_df["percentage"] = pd.to_numeric(rep_df["percentage"], errors="coerce")
+            donor_keys = [
+                c
+                for c in ("ROI", "Group", donor_col, "Cellular_Neighborhood")
+                if c in rep_df.columns
+            ]
+            rep_df = rep_df.groupby(donor_keys, observed=True, sort=False, as_index=False)[
+                "percentage"
+            ].mean()
+
         groups = (
             [
                 g
@@ -1232,6 +1284,8 @@ class CellularNeighborhoodsWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self._sample_col: Optional[str] = None
+        self.donor_col: Optional[str] = None
+        self._data_fingerprint: Optional[Tuple[Any, ...]] = None
         self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
         self.group_map: Optional[Dict[str, str]] = None
         self.phenotype_colors: Dict[str, str] = {}
@@ -1286,8 +1340,9 @@ class CellularNeighborhoodsWidget(QWidget):
         cfg_layout.addLayout(method_row)
 
         self.param_stack = QStackedWidget()
+        self.param_stack.setObjectName("irisParamStack")
         self.param_stack.setStyleSheet(
-            "QStackedWidget, QWidget#irisCardBody { background-color: transparent; }"
+            "QStackedWidget#irisParamStack, QWidget#irisCardBody { background-color: transparent; }"
         )
 
         mw_page = QWidget()
@@ -1382,9 +1437,9 @@ class CellularNeighborhoodsWidget(QWidget):
         lda_form.addRow(self.lbl_lda_k, self.spin_lda_k)
 
         self.spin_lda_iters = QSpinBox()
-        self.spin_lda_iters.setRange(1, 50)
-        self.spin_lda_iters.setValue(5)
-        lda_form.addRow("EM Iterations:", self.spin_lda_iters)
+        self.spin_lda_iters.setRange(1, 200)
+        self.spin_lda_iters.setValue(35)
+        lda_form.addRow("Max EM Iterations:", self.spin_lda_iters)
 
         self.param_stack.addWidget(lda_page)
 
@@ -1560,6 +1615,7 @@ class CellularNeighborhoodsWidget(QWidget):
         root.addWidget(plot_box, 1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
+        configure_dark_comboboxes(self)
 
     def set_method(self, method: str) -> None:
         """Select neighborhood extraction algorithm (accepting legacy aliases)."""
@@ -1759,6 +1815,7 @@ class CellularNeighborhoodsWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
         sample_col: Optional[str] = None,
+        donor_col: Optional[str] = None,
         image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
         group_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -1766,6 +1823,11 @@ class CellularNeighborhoodsWidget(QWidget):
         self._sample_col = (
             str(sample_col).strip()
             if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self.donor_col = (
+            str(donor_col).strip()
+            if (donor_col is not None and str(donor_col).strip())
             else None
         )
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
@@ -1782,38 +1844,62 @@ class CellularNeighborhoodsWidget(QWidget):
         if ctx is not None:
             self.ctx = ctx
 
-        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
-        if scale_factor is None:
-            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
-                sf = float(ctx_state.scale_factor)
-            else:
-                sf = float(self.scale_factor)
-        else:
-            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
-
-        if scale_calibrated is not None:
-            is_cal = bool(scale_calibrated)
-        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
-            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
-            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
-                is_cal = True
-            else:
-                is_cal = bool(ctx_state.scale_calibrated)
-        elif sf != 1.0:
-            is_cal = True
-        else:
-            is_cal = bool(self.scale_calibrated)
+        eff_ctx = ctx if ctx is not None else self.ctx
+        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
+        sf, is_cal, _ = resolve_data_scale_calibration(
+            df,
+            scale_factor=scale_factor,
+            scale_calibrated=scale_calibrated,
+        )
+        if not is_cal and scale_calibrated is None:
+            if scale_factor is None:
+                if ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+                    sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+                    is_cal = bool(ctx_state.scale_calibrated)
+                else:
+                    sf, is_cal = float(self.scale_factor), bool(self.scale_calibrated)
+            elif ctx_state is not None and bool(getattr(ctx_state, "scale_calibrated", False)):
+                if abs(sf - float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)) <= 1e-12:
+                    is_cal = True
 
         self.set_scale_calibration(sf, is_cal)
         self._refresh_phenotype_colors()
         self._auto_select_render_geometry()
 
         n_rows = len(self.df) if self.df is not None else 0
-        if self.last_result is not None and len(self.last_result.updated_df) != n_rows:
+        new_fp = compute_dataset_fingerprint(
+            self.df,
+            self.celltype_col,
+            sample_col=self._effective_sample_col(self.df),
+            donor_col=self.donor_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+        )
+        fp_changed = self._data_fingerprint is not None and new_fp != self._data_fingerprint
+        self._data_fingerprint = new_fp
+        if self.last_result is not None and (
+            self.df is None or fp_changed or len(self.last_result.updated_df) != n_rows
+        ):
             self.last_result = None
+            self.niche_metadata = {}
             self.figure.clear()
+            ax = self.figure.add_subplot(111)
+            ax.set_facecolor(COLOR_WELL_BG)
+            ax.text(
+                0.5,
+                0.5,
+                "Data updated — click 'Extract Neighborhoods' to recompute.",
+                color="#888888",
+                ha="center",
+                va="center",
+                fontsize=9.5,
+                wrap=True,
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
             self.figure.patch.set_facecolor(COLOR_WELL_BG)
             self.canvas.draw_idle()
+            clear_stale_studio_dialog(self.popup_dialog)
 
         self.lbl_status.setText(
             f"Ready: {n_rows} cells (phenotype col: {self.celltype_col})."
@@ -1845,12 +1931,17 @@ class CellularNeighborhoodsWidget(QWidget):
         raw_meta = getattr(self.last_result, "metadata", None) or {}
         max_edge_raw = raw_meta.get("max_edge_um")
         max_edge_um = float(max_edge_raw) if max_edge_raw is not None else None
+        donor_coord = raw_meta.get("donor_col") or self.donor_col
+        if not donor_coord or donor_coord not in self.last_result.updated_df.columns:
+            donor_coord = None
         try:
             res_pair = compute_inter_cn_coordination(
                 self.last_result.updated_df,
                 cn_col="Cellular_Neighborhood_ID",
                 sample_col=self._effective_sample_col(self.last_result.updated_df),
+                donor_col=donor_coord,
                 microns_per_pixel=self._effective_scale(),
+                calibrated=bool(self.scale_calibrated),
                 n_permutations=100,
                 cn_names=cn_names,
                 max_edge_um=max_edge_um,
@@ -1899,35 +1990,47 @@ class CellularNeighborhoodsWidget(QWidget):
             )
         )
 
+        eff_donor_col = (
+            self.donor_col if (self.donor_col and self.donor_col in df_snap.columns) else None
+        )
+
+        is_cal = bool(self.scale_calibrated)
+
         if canonical_method == METHOD_SPATIAL_LDA:
             n_topics = int(self.spin_lda_topics.value())
             penalty = float(self.spin_lda_penalty.value())
             feat_mode = "knn" if self.combo_lda_window.currentText() == "k-NN" else "radius"
             radius_um = float(self.spin_lda_radius.value())
             k_nn = int(self.spin_lda_k.value()) if feat_mode == "knn" else None
-            n_iters = int(self.spin_lda_iters.value())
+            max_iters = int(self.spin_lda_iters.value())
 
             def _run() -> NeighborhoodResult:
                 res = run_spatial_lda(
                     df_snap,
                     cell_type_col=ct_col,
                     sample_col=eff_sample_col,
+                    donor_col=eff_donor_col,
                     n_topics=n_topics,
                     difference_penalty=penalty,
                     radius_um=radius_um,
                     k_neighbors=k_nn,
                     featurization_mode=feat_mode,
                     microns_per_pixel=scale,
-                    n_iters=n_iters,
+                    calibrated=is_cal,
+                    n_iters=None,
+                    max_iters=max_iters,
+                    coordination_method=coord_method,
                 )
                 if isinstance(getattr(res, "metadata", None), dict):
                     res.metadata["coordination_method"] = coord_method
                     if eff_group_map is not None:
+                        res.metadata["group_map"] = dict(eff_group_map)
                         lda_rep = res.metadata.get("replicates_df")
                         if isinstance(lda_rep, pd.DataFrame) and not lda_rep.empty:
                             res.metadata["cohort_stats_df"] = compute_cn_cohort_stats(
                                 lda_rep,
                                 eff_group_map,
+                                donor_col=eff_donor_col,
                                 cn_names=res.metadata.get("cn_names"),
                             )
                 return res
@@ -1967,10 +2070,11 @@ class CellularNeighborhoodsWidget(QWidget):
             )
 
             def _run_cozi() -> NeighborhoodResult:
-                return run_cozi_neighborhood_cn(
+                res_cozi = run_cozi_neighborhood_cn(
                     df_snap,
                     cell_type_col=ct_col,
                     sample_col=eff_sample_col,
+                    donor_col=eff_donor_col,
                     window_mode=cozi_win_mode,
                     k_neighbors=cozi_k,
                     radius_um=cozi_rad,
@@ -1979,8 +2083,12 @@ class CellularNeighborhoodsWidget(QWidget):
                     leiden_resolution=cozi_res,
                     coordination_method=coord_method,
                     microns_per_pixel=scale,
+                    calibrated=is_cal,
                     group_map=eff_group_map,
                 )
+                if eff_group_map is not None and isinstance(getattr(res_cozi, "metadata", None), dict):
+                    res_cozi.metadata["group_map"] = dict(eff_group_map)
+                return res_cozi
 
             return _run_cozi
 
@@ -1994,10 +2102,11 @@ class CellularNeighborhoodsWidget(QWidget):
         do_coord = bool(self.chk_mw_coordination.isChecked())
 
         def _run_mw() -> NeighborhoodResult:
-            return run_moving_window_cn(
+            res_mw = run_moving_window_cn(
                 df_snap,
                 cell_type_col=ct_col,
                 sample_col=eff_sample_col,
+                donor_col=eff_donor_col,
                 window_mode=mw_mode,
                 k_neighbors=k_val,
                 radius_um=rad_val,
@@ -2006,11 +2115,15 @@ class CellularNeighborhoodsWidget(QWidget):
                 cluster_method=cluster_method,
                 resolution=resolution,
                 microns_per_pixel=scale,
+                calibrated=is_cal,
                 compute_coordination=do_coord,
                 coordination_method=coord_method,
                 compute_spatial_contexts=False,
                 group_map=eff_group_map,
             )
+            if eff_group_map is not None and isinstance(getattr(res_mw, "metadata", None), dict):
+                res_mw.metadata["group_map"] = dict(eff_group_map)
+            return res_mw
 
         return _run_mw
 
@@ -2556,6 +2669,19 @@ class CellularNeighborhoodsWidget(QWidget):
                         except Exception:
                             pass
                     elif (
+                        meta.get("iris_neighborhood_voronoi_raster")
+                        and "seed_cn_ids" in meta
+                        and DirectLabelColormap is not None
+                    ):
+                        rgba = self._build_discrete_voronoi_rgba(meta["seed_cn_ids"])
+                        lyr.colormap = DirectLabelColormap(
+                            color_dict={
+                                0: np.zeros(4, dtype=np.float32),
+                                None: np.zeros(4, dtype=np.float32),
+                                **{idx + 1: rgba[idx] for idx in range(len(rgba))},
+                            }
+                        )
+                    elif (
                         hasattr(lyr, "colormap")
                         and DirectLabelColormap is not None
                         and not hasattr(lyr, "contrast_limits")
@@ -2726,6 +2852,7 @@ class CellularNeighborhoodsWidget(QWidget):
             isinstance(meta_src, dict)
             and meta_src.get("iris_neighborhood_overlay")
             and meta_src.get("overlay_mode") == OVERLAY_DISCRETE
+            and not meta_src.get("iris_neighborhood_voronoi_raster")
         ):
             return
 
@@ -2795,6 +2922,19 @@ class CellularNeighborhoodsWidget(QWidget):
                         elif l_meta.get("iris_neighborhood_points") and "cell_cn_ids" in l_meta:
                             lyr.face_color = self._build_discrete_voronoi_rgba(
                                 l_meta["cell_cn_ids"], visible_alpha=0.92
+                            )
+                        elif (
+                            l_meta.get("iris_neighborhood_voronoi_raster")
+                            and "seed_cn_ids" in l_meta
+                            and DirectLabelColormap is not None
+                        ):
+                            r_rgba = self._build_discrete_voronoi_rgba(l_meta["seed_cn_ids"])
+                            lyr.colormap = DirectLabelColormap(
+                                color_dict={
+                                    0: np.zeros(4, dtype=np.float32),
+                                    None: np.zeros(4, dtype=np.float32),
+                                    **{idx + 1: r_rgba[idx] for idx in range(len(r_rgba))},
+                                }
                             )
                         elif hasattr(lyr, "contour") or hasattr(lyr, "selected_label"):
                             if src_cmap is not None and hasattr(lyr, "colormap"):
@@ -3289,6 +3429,13 @@ class CellularNeighborhoodsWidget(QWidget):
                             "layer_type": "niche",
                             "analyzer_tab": "neighborhoods",
                             "legend_color": leg_hex,
+                            "_iris_overlay": True,
+                            "_iris_colorbar_spec": {
+                                "title": clean_title,
+                                "vmin": 0.0,
+                                "vmax": 1.0,
+                                "cmap": cmap_name,
+                            },
                         },
                     )
                     if lyr is not None:
@@ -3550,6 +3697,13 @@ class CellularNeighborhoodsWidget(QWidget):
                         "vmin": 0.0,
                         "vmax": 1.0,
                         "cmap_name": cont_cmap_name,
+                        "_iris_overlay": True,
+                        "_iris_colorbar_spec": {
+                            "title": cont_title,
+                            "vmin": 0.0,
+                            "vmax": 1.0,
+                            "cmap": cont_cmap_name,
+                        },
                     },
                 )
                 self._register_overlay_layer(lyr, reg_sample, cont_title)
@@ -3700,6 +3854,7 @@ class CellularNeighborhoodsWidget(QWidget):
                         "iris_neighborhood_voronoi_raster": True,
                         "overlay_mode": mode,
                         "niche_colors": dict(niche_colors),
+                        "seed_cn_ids": cn_fin.tolist(),
                     }
                 else:
                     if mode == OVERLAY_TOPIC_PROB:
@@ -3740,6 +3895,13 @@ class CellularNeighborhoodsWidget(QWidget):
                         "vmin": 0.0,
                         "vmax": 1.0,
                         "cmap_name": cmap_name,
+                        "_iris_overlay": True,
+                        "_iris_colorbar_spec": {
+                            "title": base_name,
+                            "vmin": 0.0,
+                            "vmax": 1.0,
+                            "cmap": cmap_name,
+                        },
                     }
 
                 color_dict: Dict[Any, Any] = {
@@ -3914,6 +4076,13 @@ class CellularNeighborhoodsWidget(QWidget):
                         "vmin": 0.0,
                         "vmax": 1.0,
                         "cmap_name": cmap_name,
+                        "_iris_overlay": True,
+                        "_iris_colorbar_spec": {
+                            "title": base_name,
+                            "vmin": 0.0,
+                            "vmax": 1.0,
+                            "cmap": cmap_name,
+                        },
                     },
                 )
                 self._register_overlay_layer(lyr, reg_sample, base_name)
@@ -3958,6 +4127,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 ctx=self.ctx,
             )
 
+        configure_dark_comboboxes(self.popup_dialog)
         self.popup_dialog.show()
         self.popup_dialog.raise_()
         self.popup_dialog.activateWindow()

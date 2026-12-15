@@ -52,9 +52,13 @@ from iris_analyzer.widgets.density_widget import (
     _apply_auto_xtick_thinning,
     _coerce_df_input,
     _GeometryComboBox,
+    _LegacyComboShim,
     _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
+    clear_stale_studio_dialog,
+    compute_dataset_fingerprint,
+    configure_dark_comboboxes,
     extract_viewer_rois_by_sample,
     filter_rois_for_samples,
     make_transparent_scroll_area,
@@ -77,6 +81,7 @@ from iris_common.schema import (
     COL_X,
     COL_Y,
     find_sample_column,
+    resolve_data_scale_calibration,
 )
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
@@ -468,12 +473,38 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        eps = float((self.result.metadata or {}).get("pseudocount", 1e-4) or 1e-4)
+        meta = getattr(self.result, "metadata", None) or {}
+        eps = float(meta.get("pseudocount", 1e-4) or 1e-4)
+        donor_col = str(meta.get("donor_col") or "").strip() or None
+        is_compartment_mode = (
+            str(getattr(self.result, "denominator_mode", "") or "") == "roi_compartment"
+        )
+        include_other_res = bool(meta.get("clr_includes_other_residual", False))
         sample_df = aggregate_sample_proportion_rows(
             rep,
             pseudocount=eps,
             cell_types=ctypes,
+            group_by_roi=is_compartment_mode,
+            include_other_residual=include_other_res,
+            donor_col=donor_col,
         )
+        if (
+            not sample_df.empty
+            and donor_col
+            and donor_col in sample_df.columns
+            and sample_df[donor_col].notna().any()
+        ):
+            donor_keys = [
+                c for c in ("ROI", "Group", donor_col, "cell_type") if c in sample_df.columns
+            ]
+            metric_cols = [
+                c for c in ("proportion", "percentage", "clr") if c in sample_df.columns
+            ]
+            sample_df = (
+                sample_df.dropna(subset=[donor_col])
+                .groupby(donor_keys, observed=True, sort=False, as_index=False)[metric_cols]
+                .mean()
+            )
         if sample_df.empty:
             ax.text(0.5, 0.5, "No finite proportion data available.", ha="center", va="center")
             ax.set_xticks([])
@@ -894,6 +925,8 @@ class CellProportionWidget(QWidget):
         self.scale_calibrated: bool = False
         self.ctx: Any = None
         self._sample_col: Optional[str] = None
+        self.donor_col: Optional[str] = None
+        self._data_fingerprint: Optional[Tuple[Any, ...]] = None
         self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
         self.group_map: Optional[Dict[str, str]] = None
         self.rois: List[ROISpec] = []
@@ -1000,12 +1033,7 @@ class CellProportionWidget(QWidget):
         canvas_box, cv_layout = create_section_card("Canvas Visualization")
         cv_form = QFormLayout()
         cv_form.setSpacing(6)
-        self.combo_canvas_overlay = QComboBox()
-        self.combo_canvas_overlay.addItems(["Local Diversity (Shannon)"])
-        self.combo_canvas_overlay.setVisible(False)
-        cv_layout.addWidget(self.combo_canvas_overlay)
-        self.lbl_canvas_overlay_value = QLabel("Local Diversity (Shannon)")
-        cv_form.addRow("Overlay:", self.lbl_canvas_overlay_value)
+        self.combo_canvas_overlay = _LegacyComboShim(["Local Diversity (Shannon)"])
 
         self.combo_render_geometry = _GeometryComboBox()
         self.combo_render_geometry.addItems(list(RENDER_GEOMETRY_CHOICES))
@@ -1074,6 +1102,7 @@ class CellProportionWidget(QWidget):
         layout.addWidget(plot_box, 1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
+        configure_dark_comboboxes(self)
 
     def set_sample_scope(
         self,
@@ -1190,6 +1219,7 @@ class CellProportionWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
         sample_col: Optional[str] = None,
+        donor_col: Optional[str] = None,
         image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
         group_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -1199,6 +1229,11 @@ class CellProportionWidget(QWidget):
         self._sample_col = (
             str(sample_col).strip()
             if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self.donor_col = (
+            str(donor_col).strip()
+            if (donor_col is not None and str(donor_col).strip())
             else None
         )
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
@@ -1219,32 +1254,41 @@ class CellProportionWidget(QWidget):
         self.celltype_col = celltype_col or "cell_type"
 
         ctx_state = getattr(self.ctx, "state", None) if self.ctx is not None else None
-        if scale_factor is None:
-            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
-                sf = float(ctx_state.scale_factor)
-            else:
-                sf = float(self.scale_factor)
-        else:
-            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
-
-        if scale_calibrated is not None:
-            is_cal = bool(scale_calibrated)
-        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
-            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
-            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
-                is_cal = True
-            else:
-                is_cal = bool(ctx_state.scale_calibrated)
-        elif sf != 1.0:
-            is_cal = True
-        else:
-            is_cal = bool(self.scale_calibrated)
+        sf, is_cal, _ = resolve_data_scale_calibration(
+            df,
+            scale_factor=scale_factor,
+            scale_calibrated=scale_calibrated,
+        )
+        if not is_cal and scale_calibrated is None:
+            if scale_factor is None:
+                if ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+                    sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+                    is_cal = bool(ctx_state.scale_calibrated)
+                else:
+                    sf, is_cal = float(self.scale_factor), bool(self.scale_calibrated)
+            elif ctx_state is not None and bool(getattr(ctx_state, "scale_calibrated", False)):
+                if abs(sf - float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)) <= 1e-12:
+                    is_cal = True
 
         self.set_scale_calibration(sf, is_cal)
         self._populate_parent_types()
         self.sync_rois_from_context()
         self._update_roi_info_label()
         self._auto_select_render_geometry()
+
+        new_fp = compute_dataset_fingerprint(
+            self.df,
+            self.celltype_col,
+            sample_col=self._effective_sample_col(self.df),
+            donor_col=self.donor_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+        )
+        if self._data_fingerprint is not None and new_fp != self._data_fingerprint:
+            self.last_result = None
+            clear_stale_studio_dialog(self.popup_dialog)
+        self._data_fingerprint = new_fp
+
         self._render_preview()
 
     def _populate_parent_types(self) -> None:
@@ -1403,10 +1447,14 @@ class CellProportionWidget(QWidget):
                 cell_type_col=self.celltype_col,
             )
         )
+        eff_donor_col = (
+            self.donor_col if (self.donor_col and self.donor_col in self.df.columns) else None
+        )
         self.last_result = compute_cell_proportions(
             self.df,
             cell_type_col=self.celltype_col,
             sample_col=eff_sample_col,
+            donor_col=eff_donor_col,
             denominator_mode=mode,
             parent_subset=parent_subset,
             rois=effective_rois,
@@ -1773,6 +1821,7 @@ class CellProportionWidget(QWidget):
         else:
             self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
 
+        configure_dark_comboboxes(self.popup_dialog)
         self.popup_dialog.show()
         self.popup_dialog.raise_()
         self.popup_dialog.activateWindow()

@@ -29,6 +29,7 @@ from .density import (
     generate_intensity_tissue_mask_and_polygons,
     generate_intensity_tissue_polygons,
     generate_mask_roi_polygons,
+    load_boundary_json_rois,
     load_tissue_mask_bundle,
     rasterize_roi_polygons_to_mask,
     save_tissue_mask_bundle,
@@ -127,6 +128,7 @@ __all__ = [
     "rasterize_roi_polygons_to_mask",
     "save_tissue_mask_bundle",
     "load_tissue_mask_bundle",
+    "load_boundary_json_rois",
     "compute_cell_density",
     # Proportions & diversity
     "ProportionResult",

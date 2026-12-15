@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -21,6 +22,7 @@ from scipy.ndimage import binary_fill_holes
 from scipy.ndimage import label as _ndimage_label
 from scipy.spatial import ConvexHull, QhullError
 from shapely import MultiPoint, concave_hull, intersects_xy
+from shapely.affinity import scale as _shapely_scale
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
@@ -29,7 +31,10 @@ from skimage.draw import polygon as _draw_polygon
 
 from iris_analyzer.graph import (
     _coerce_analyzer_df,
+    _drop_missing_donors,
+    _extract_valid_donor_value,
     _is_anndata_obj,
+    _is_canonical_xy_in_um,
     _sanitize_df_for_h5ad_safe,
     _sanitize_uns_value,
 )
@@ -37,6 +42,7 @@ from iris_common.engine.statistics import (
     adjust_p_values,
     format_significance,
     run_group_comparison,
+    warn_missing_donor_col,
 )
 from iris_common.schema import (
     COL_CELL_TYPE,
@@ -130,14 +136,26 @@ def _normalize_polygon_list(
 class ROISpec:
     """Polygonal region of interest with optional exclusion holes in ``(Y, X)`` px."""
 
-    name: str
+    name: str = "ROI"
     sample: Optional[str] = None
     inclusion_polygons: List[np.ndarray] = field(default_factory=list)
     exclusion_polygons: List[np.ndarray] = field(default_factory=list)
     microns_per_pixel: Optional[float] = None
+    roi_id: Optional[str] = field(default=None, repr=False, compare=False)
+    inclusion_polygons_xy: Optional[List[np.ndarray]] = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
-        self.inclusion_polygons = _normalize_polygon_list(self.inclusion_polygons)
+        if self.roi_id is not None and self.name == "ROI":
+            self.name = str(self.roi_id)
+        self.roi_id = self.name
+        if not self.inclusion_polygons and self.inclusion_polygons_xy is not None:
+            xy_list = _normalize_polygon_list(self.inclusion_polygons_xy)
+            self.inclusion_polygons = [arr[:, [1, 0]] for arr in xy_list]
+        else:
+            self.inclusion_polygons = _normalize_polygon_list(self.inclusion_polygons)
+        self.inclusion_polygons_xy = [arr[:, [1, 0]] for arr in self.inclusion_polygons]
         self.exclusion_polygons = _normalize_polygon_list(self.exclusion_polygons)
         if self.microns_per_pixel is not None:
             val = float(self.microns_per_pixel)
@@ -146,6 +164,144 @@ class ROISpec:
                     f"microns_per_pixel must be positive and finite, got {self.microns_per_pixel!r}."
                 )
             self.microns_per_pixel = val
+
+
+_CORE_ALL_NM_RE = re.compile(r"_ALL_NM$", re.IGNORECASE)
+_BOUNDARY_STEM_RE = re.compile(r"_boundary$", re.IGNORECASE)
+_LEADING_ALPHA_RE = re.compile(r"^([A-Za-z]+)")
+
+
+def _normalize_core_id(sample_name: Any) -> str:
+    """Strip image/TIFF extensions and trailing ``_ALL_NM`` from a TMA core identifier."""
+    norm = normalize_sample_id(sample_name)
+    return _CORE_ALL_NM_RE.sub("", norm).strip()
+
+
+def load_boundary_json_rois(
+    boundary_paths_or_dirs: Union[str, Path, Sequence[Union[str, Path]]],
+    *,
+    sample_pixel_size_um: Optional[Mapping[str, float]] = None,
+    default_pixel_size_um: Optional[float] = None,
+) -> List[ROISpec]:
+    """Load curated ``*_boundary.json`` sidecar files into calibrated ``ROISpec`` objects.
+
+    Each JSON file has format ``{"sample_name": "<core>", "vertices": [[y, x], ...]}``.
+    When ``sample_pixel_size_um`` (matching exact sample name, normalized core ID such as
+    ``A1_r1c3``, or block prefix ``"A"``/``"B"``/``"C"``) or ``default_pixel_size_um`` is
+    provided, pixel vertices are scaled into micrometers and ``microns_per_pixel=1.0`` is
+    attached so downstream ``compute_cell_density`` never double-scales ROI areas.
+    """
+    if isinstance(boundary_paths_or_dirs, (str, Path)):
+        raw_items: List[Path] = [Path(boundary_paths_or_dirs)]
+    else:
+        raw_items = [Path(p) for p in boundary_paths_or_dirs]
+
+    json_files: List[Path] = []
+    seen_files: set[Path] = set()
+    for p in raw_items:
+        if p.is_dir():
+            candidates = sorted(
+                f
+                for f in p.rglob("*_boundary.json")
+                if f.is_file() and not f.name.startswith(".")
+            )
+            for cand in candidates:
+                resolved = cand.resolve()
+                if resolved not in seen_files:
+                    seen_files.add(resolved)
+                    json_files.append(cand)
+        elif p.is_file():
+            resolved = p.resolve()
+            if resolved not in seen_files:
+                seen_files.add(resolved)
+                json_files.append(p)
+        else:
+            raise FileNotFoundError(f"Boundary JSON path or directory not found: {p}")
+
+    exact_px: Dict[str, float] = {}
+    norm_buckets: Dict[str, List[float]] = {}
+    core_buckets: Dict[str, List[float]] = {}
+    if sample_pixel_size_um is not None:
+        for k, v in sample_pixel_size_um.items():
+            fval = float(v)
+            if not np.isfinite(fval) or fval <= 0.0:
+                raise ValueError(
+                    f"sample_pixel_size_um[{k!r}] must be positive and finite, got {v!r}."
+                )
+            k_str = str(k).strip()
+            exact_px[k_str] = fval
+            nid = normalize_sample_id(k_str)
+            if nid:
+                norm_buckets.setdefault(nid, []).append(fval)
+            cid = _normalize_core_id(k_str)
+            if cid:
+                core_buckets.setdefault(cid, []).append(fval)
+
+    norm_px = {k: vals[0] for k, vals in norm_buckets.items() if len(set(vals)) == 1}
+    core_px = {k: vals[0] for k, vals in core_buckets.items() if len(set(vals)) == 1}
+    if default_pixel_size_um is not None:
+        def_val = float(default_pixel_size_um)
+        if not np.isfinite(def_val) or def_val <= 0.0:
+            raise ValueError(
+                f"default_pixel_size_um must be positive and finite, got {default_pixel_size_um!r}."
+            )
+    else:
+        def_val = None
+
+    rois_out: List[ROISpec] = []
+    for jpath in json_files:
+        payload = json.loads(jpath.read_text(encoding="utf-8"))
+        if not isinstance(payload, Mapping):
+            continue
+        sample_name = str(payload.get("sample_name") or "").strip()
+        if not sample_name:
+            sample_name = _BOUNDARY_STEM_RE.sub("", jpath.stem).strip()
+        raw_verts = payload.get("vertices")
+        if raw_verts is None:
+            continue
+        arr_yx = np.asarray(raw_verts, dtype=np.float64)
+        if arr_yx.ndim != 2 or arr_yx.shape[1] < 2 or len(arr_yx) < 3:
+            continue
+        arr_yx = arr_yx[:, :2]
+
+        matched_um: Optional[float] = None
+        if exact_px:
+            norm_s = normalize_sample_id(sample_name)
+            core_s = _normalize_core_id(sample_name)
+            block_tok = core_s.split("_", 1)[0] if core_s else ""
+            m_alpha = _LEADING_ALPHA_RE.match(core_s) if core_s else None
+            alpha_tok = m_alpha.group(1) if m_alpha is not None else ""
+            for cand_key in (
+                sample_name,
+                norm_s,
+                core_s,
+                block_tok,
+                block_tok.upper(),
+                alpha_tok,
+                alpha_tok.upper(),
+            ):
+                if cand_key and cand_key in exact_px:
+                    matched_um = exact_px[cand_key]
+                    break
+            if matched_um is None and norm_s and norm_s in norm_px:
+                matched_um = norm_px[norm_s]
+            if matched_um is None and core_s and core_s in core_px:
+                matched_um = core_px[core_s]
+        if matched_um is None and def_val is not None:
+            matched_um = def_val
+
+        eff_um = matched_um if matched_um is not None else 1.0
+        roi_mpp: Optional[float] = 1.0 if matched_um is not None else None
+        pts_xy = np.column_stack([arr_yx[:, 1] * eff_um, arr_yx[:, 0] * eff_um])
+        rois_out.append(
+            ROISpec(
+                roi_id="Whole_Core",
+                sample=sample_name,
+                inclusion_polygons_xy=[pts_xy],
+                microns_per_pixel=roi_mpp,
+            )
+        )
+    return rois_out
 
 
 @dataclass
@@ -196,6 +352,45 @@ def _to_valid_polygon(vertices: np.ndarray) -> Optional[BaseGeometry]:
     return poly
 
 
+def _sort_polygons_by_nesting(
+    incl_arrays: Sequence[np.ndarray],
+    excl_arrays: Sequence[np.ndarray],
+) -> List[Tuple[BaseGeometry, np.ndarray, bool, int]]:
+    """Order inclusion/exclusion polygons by strict containment depth for nested island preservation."""
+    items: List[Tuple[BaseGeometry, np.ndarray, bool]] = []
+    for arr in incl_arrays:
+        poly = _to_valid_polygon(arr)
+        if poly is not None:
+            items.append((poly, arr, True))
+    for arr in excl_arrays:
+        poly = _to_valid_polygon(arr)
+        if poly is not None:
+            items.append((poly, arr, False))
+    if not items:
+        return []
+    if len(items) == 1:
+        g, a, is_inc = items[0]
+        return [(g, a, is_inc, 0)]
+
+    depths: List[int] = []
+    for idx, (g_i, _, _) in enumerate(items):
+        area_i = float(g_i.area)
+        depth = 0
+        for jdx, (g_j, _, _) in enumerate(items):
+            if jdx == idx or float(g_j.area) <= area_i * (1.0 + 1e-9):
+                continue
+            if g_j.contains(g_i) or g_j.intersection(g_i).area >= 0.99 * area_i:
+                depth += 1
+        depths.append(depth)
+
+    indexed = [
+        (depths[i], 0 if items[i][2] else 1, -float(items[i][0].area), items[i][0], items[i][1], items[i][2])
+        for i in range(len(items))
+    ]
+    indexed.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [(t[3], t[4], t[5], t[0]) for t in indexed]
+
+
 def _build_shapely_region_parts(
     inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
     exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
@@ -217,9 +412,18 @@ def _build_shapely_region_parts(
         excl_union = unary_union(excl_polys)
         if not excl_union.is_valid:
             excl_union = excl_union.buffer(0)
-        region = incl_union.difference(excl_union)
-        if not region.is_valid:
-            region = region.buffer(0)
+        ordered = _sort_polygons_by_nesting(incl_arrays, excl_arrays)
+        has_nested_island = any(is_inc and depth > 0 for _, _, is_inc, depth in ordered)
+        if has_nested_island:
+            region: BaseGeometry = Polygon()
+            for geom, _, is_inc, _ in ordered:
+                region = region.union(geom) if is_inc else region.difference(geom)
+                if not region.is_valid:
+                    region = region.buffer(0)
+        else:
+            region = incl_union.difference(excl_union)
+            if not region.is_valid:
+                region = region.buffer(0)
     else:
         region = incl_union
 
@@ -361,12 +565,14 @@ def _ring_coords(ring: Any) -> Optional[np.ndarray]:
 def generate_concave_hull_region(
     points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
     alpha_ratio: float = 0.3,
+    buffer_px: float = 0.0,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Compute concave hull inclusion islands and interior holes in ``(Y, X)`` px.
 
     Args:
         points_or_df: Single-cell DataFrame or ``(N, 2)`` coordinates in ``(Y, X)`` px.
         alpha_ratio: Concavity parameter in ``[0.0, 1.0]``.
+        buffer_px: Optional outward cell-radius margin in pixels applied to valid hulls.
 
     Returns:
         Tuple ``(inclusion_polygons, exclusion_polygons)`` ordered by descending island area.
@@ -374,104 +580,156 @@ def generate_concave_hull_region(
     unique_pts = _extract_unique_hull_points(points_or_df)
     if len(unique_pts) < 3:
         return [], []
+
+    pad_px = max(0.0, float(buffer_px)) if np.isfinite(buffer_px) else 0.0
+
+    def _extract_geom_rings(geom: BaseGeometry) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        if not geom.is_valid:
+            geom = geom.buffer(0)
+        if geom.is_empty or geom.area <= 0.0:
+            return [], []
+        if pad_px > 0.0:
+            geom = geom.buffer(pad_px)
+            if not geom.is_valid:
+                geom = geom.buffer(0)
+        if geom.geom_type == "Polygon":
+            poly_parts = [geom] if geom.area > 0.0 else []
+        elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+            poly_parts = [g for g in geom.geoms if g.geom_type == "Polygon" and g.area > 0.0]
+        else:
+            poly_parts = []
+        if not poly_parts:
+            return [], []
+        poly_parts.sort(key=lambda g: g.area, reverse=True)
+        incl_polys: List[np.ndarray] = []
+        excl_polys: List[np.ndarray] = []
+        for poly in poly_parts:
+            ext = _ring_coords(poly.exterior)
+            if ext is None or _to_valid_polygon(ext) is None:
+                continue
+            incl_polys.append(ext)
+            for interior in poly.interiors:
+                hole = _ring_coords(interior)
+                if hole is not None and _to_valid_polygon(hole) is not None:
+                    excl_polys.append(hole)
+        return incl_polys, excl_polys
+
     if len(unique_pts) == 3:
         tri = _convex_hull_vertices(unique_pts)
-        return ([tri], []) if _to_valid_polygon(tri) is not None else ([], [])
+        tri_poly = _to_valid_polygon(tri)
+        if tri_poly is None:
+            return [], []
+        return _extract_geom_rings(tri_poly)
 
     ratio = float(np.clip(alpha_ratio, 0.0, 1.0))
     try:
         hull_geom = concave_hull(MultiPoint(unique_pts), ratio=ratio, allow_holes=True)
-        if not hull_geom.is_valid:
-            hull_geom = hull_geom.buffer(0)
-        if hull_geom.geom_type == "Polygon":
-            poly_parts = [hull_geom] if hull_geom.area > 0.0 else []
-        elif hull_geom.geom_type in ("MultiPolygon", "GeometryCollection"):
-            poly_parts = [
-                g for g in hull_geom.geoms if g.geom_type == "Polygon" and g.area > 0.0
-            ]
-        else:
-            poly_parts = []
-
-        if poly_parts:
-            poly_parts.sort(key=lambda g: g.area, reverse=True)
-            incl_polys: List[np.ndarray] = []
-            excl_polys: List[np.ndarray] = []
-            for poly in poly_parts:
-                ext = _ring_coords(poly.exterior)
-                if ext is None or _to_valid_polygon(ext) is None:
-                    continue
-                incl_polys.append(ext)
-                for interior in poly.interiors:
-                    hole = _ring_coords(interior)
-                    if hole is not None and _to_valid_polygon(hole) is not None:
-                        excl_polys.append(hole)
-            if incl_polys:
-                return incl_polys, excl_polys
+        incl_polys, excl_polys = _extract_geom_rings(hull_geom)
+        if incl_polys:
+            return incl_polys, excl_polys
     except Exception:
         pass
 
     cv = _convex_hull_vertices(unique_pts)
-    return ([cv], []) if _to_valid_polygon(cv) is not None else ([], [])
+    cv_poly = _to_valid_polygon(cv)
+    if cv_poly is None:
+        return [], []
+    return _extract_geom_rings(cv_poly)
 
 
 def generate_concave_hull_polygon(
     points_or_df: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]]],
     alpha_ratio: float = 0.3,
+    buffer_px: float = 0.0,
 ) -> np.ndarray:
     """Compute the single largest concave hull ``(K, 2)`` polygon in ``(Y, X)`` px."""
     unique_pts = _extract_unique_hull_points(points_or_df)
     if len(unique_pts) == 0:
         return np.empty((0, 2), dtype=float)
     if len(unique_pts) < 4:
+        if len(unique_pts) == 3 and float(buffer_px) > 0.0:
+            incl_polys, _ = generate_concave_hull_region(
+                unique_pts, alpha_ratio=alpha_ratio, buffer_px=buffer_px
+            )
+            if incl_polys:
+                return incl_polys[0]
         return _convex_hull_vertices(unique_pts)
 
-    incl_polys, _ = generate_concave_hull_region(unique_pts, alpha_ratio=alpha_ratio)
+    incl_polys, _ = generate_concave_hull_region(
+        unique_pts, alpha_ratio=alpha_ratio, buffer_px=buffer_px
+    )
     if incl_polys:
         return incl_polys[0]
     return _convex_hull_vertices(unique_pts)
 
 
-def _extract_2d_channel(raw_image: np.ndarray, channel_idx: int) -> np.ndarray:
-    """Resolve a 2D intensity plane from ``(H, W)`` or ``(C, H, W)`` image data."""
-    arr = np.asarray(raw_image, dtype=float)
-    while arr.ndim > 3:
+def _resolve_2d_plane_lazy(raw_image: Any, channel_idx: int) -> Tuple[Any, Tuple[int, int]]:
+    """Slice a single 2D channel lazily without materializing a 3D ``(C, H, W)`` stack."""
+    arr: Any = (
+        raw_image
+        if (hasattr(raw_image, "ndim") and hasattr(raw_image, "shape"))
+        else np.asarray(raw_image)
+    )
+    while int(arr.ndim) > 3:
         arr = arr[0]
-    if arr.ndim == 2:
-        if int(channel_idx) != 0:
+    ndim = int(arr.ndim)
+    shape = tuple(int(d) for d in arr.shape)
+    idx = int(channel_idx)
+    if ndim == 2:
+        if idx != 0:
             raise IndexError(
-                f"channel_idx={channel_idx} out of range for 2D image shape {arr.shape}."
+                f"channel_idx={channel_idx} out of range for 2D image shape {shape}."
             )
-        img2d = arr
-    elif arr.ndim == 3:
-        is_hwc = arr.shape[2] <= 32 and arr.shape[0] > 32 and arr.shape[1] > 32
-        if is_hwc and 0 <= channel_idx < arr.shape[2]:
-            img2d = arr[:, :, channel_idx]
-        elif not is_hwc and 0 <= channel_idx < arr.shape[0]:
-            img2d = arr[channel_idx]
-        elif arr.shape[0] > 32 and 0 <= channel_idx < arr.shape[2]:
-            img2d = arr[:, :, channel_idx]
+        plane = arr
+    elif ndim == 3:
+        is_hwc = shape[2] <= 32 and shape[0] > 32 and shape[1] > 32
+        if is_hwc and 0 <= idx < shape[2]:
+            plane = arr[:, :, idx]
+        elif not is_hwc and 0 <= idx < shape[0]:
+            plane = arr[idx]
+        elif shape[0] > 32 and 0 <= idx < shape[2]:
+            plane = arr[:, :, idx]
         else:
             raise IndexError(
-                f"channel_idx={channel_idx} out of range for image shape {arr.shape}."
+                f"channel_idx={channel_idx} out of range for image shape {shape}."
             )
     else:
-        raise ValueError(f"Expected 2D or 3D image array, got shape {arr.shape}.")
+        raise ValueError(f"Expected 2D or 3D image array, got shape {shape}.")
+    return plane, (int(plane.shape[0]), int(plane.shape[1]))
 
+
+def _extract_2d_channel(
+    raw_image: Any,
+    channel_idx: int,
+    *,
+    max_working_dim: Optional[int] = None,
+) -> np.ndarray:
+    """Resolve a 2D ``float32`` intensity plane lazily from ``(H, W)`` or ``(C, H, W)`` data."""
+    plane, (full_h, full_w) = _resolve_2d_plane_lazy(raw_image, channel_idx)
+    if max_working_dim is not None and int(max_working_dim) > 0:
+        max_pre = int(max_working_dim) * 2
+        if max(full_h, full_w) > max_pre:
+            step = max(2, int(np.ceil(float(max(full_h, full_w)) / float(max_pre))))
+            plane = plane[::step, ::step]
+    if hasattr(plane, "compute"):
+        plane = plane.compute()
+    img2d = np.asarray(plane, dtype=np.float32)
     return np.nan_to_num(img2d, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _normalize_plane_percentile(plane: np.ndarray) -> np.ndarray:
-    """Robustly normalize a 2D plane to ``[0.0, 1.0]`` using ``[p1, p99.5]`` percentiles."""
-    clean = np.nan_to_num(np.asarray(plane, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    """Robustly normalize a 2D plane to ``[0.0, 1.0]`` using ``[p1, p99.5]`` over ``plane > 0``."""
+    clean = np.nan_to_num(np.asarray(plane, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if clean.size == 0:
         return clean
-    lo, hi = np.percentile(clean, [1.0, 99.5])
+    pos = clean[clean > 0.0]
+    lo, hi = np.percentile(pos if pos.size > 0 else clean, [1.0, 99.5])
     if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + 1e-12:
         lo = float(np.min(clean))
         hi = float(np.max(clean))
     if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo + 1e-12:
-        return np.zeros_like(clean, dtype=np.float64)
-    return np.clip((clean - float(lo)) / float(hi - lo), 0.0, 1.0)
+        return np.zeros_like(clean, dtype=np.float32)
+    return np.clip((clean - np.float32(lo)) / np.float32(hi - lo), np.float32(0.0), np.float32(1.0))
 
 
 def _extract_contours_from_binary(
@@ -708,25 +966,117 @@ def _apply_acellular_hole_filter(
     return fg_mask, filled_mask, holes_mask
 
 
+def _resolve_morph_params_px(
+    *,
+    microns_per_pixel: float = 1.0,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    gaussian_sigma: Optional[float] = None,
+    gaussian_sigma_um: Optional[float] = None,
+    min_area_px: Optional[int] = None,
+    min_area_um2: Optional[float] = None,
+    min_hole_area_px: Optional[int] = None,
+    min_hole_area_um2: Optional[float] = None,
+    simplify_tolerance: Optional[float] = None,
+    simplify_tolerance_um: Optional[float] = None,
+    cell_protection_radius_px: Optional[float] = None,
+    cell_protection_radius_um: Optional[float] = None,
+    default_gaussian_sigma_um: float = 2.0,
+    default_min_area_um2: float = 500.0,
+    default_min_hole_area_um2: float = 200.0,
+    default_simplify_tolerance_um: float = 1.5,
+    default_cell_protection_um: float = 8.0,
+) -> Tuple[float, float, int, int, float, float]:
+    """Resolve morphological thresholds in pixels from micron-scaled defaults or explicit overrides."""
+    raw_scale = (
+        scale_factor
+        if scale_factor is not None
+        else (pixel_size_um if pixel_size_um is not None else microns_per_pixel)
+    )
+    scale = float(raw_scale)
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"microns_per_pixel must be positive and finite, got {raw_scale!r}.")
+
+    area_factor = scale * scale
+    if gaussian_sigma_um is not None:
+        eff_gauss_px = float(gaussian_sigma_um) / scale
+    elif gaussian_sigma is not None:
+        eff_gauss_px = float(gaussian_sigma)
+    else:
+        eff_gauss_px = float(default_gaussian_sigma_um) / scale
+
+    if min_area_um2 is not None:
+        eff_min_area_px = max(0, int(round(float(min_area_um2) / area_factor)))
+    elif min_area_px is not None:
+        eff_min_area_px = int(min_area_px)
+    else:
+        eff_min_area_px = max(0, int(round(float(default_min_area_um2) / area_factor)))
+
+    if min_hole_area_um2 is not None:
+        eff_min_hole_px = max(0, int(round(float(min_hole_area_um2) / area_factor)))
+    elif min_hole_area_px is not None:
+        eff_min_hole_px = int(min_hole_area_px)
+    else:
+        eff_min_hole_px = max(0, int(round(float(default_min_hole_area_um2) / area_factor)))
+
+    if simplify_tolerance_um is not None:
+        eff_simp_px = float(simplify_tolerance_um) / scale
+    elif simplify_tolerance is not None:
+        eff_simp_px = float(simplify_tolerance)
+    else:
+        eff_simp_px = float(default_simplify_tolerance_um) / scale
+
+    if cell_protection_radius_um is not None:
+        eff_prot_px = float(cell_protection_radius_um) / scale
+    elif cell_protection_radius_px is not None:
+        eff_prot_px = float(cell_protection_radius_px)
+    else:
+        eff_prot_px = float(default_cell_protection_um) / scale
+
+    return scale, eff_gauss_px, eff_min_area_px, eff_min_hole_px, eff_simp_px, eff_prot_px
+
+
 def generate_mask_roi_polygons(
     mask: np.ndarray,
     *,
-    min_area_px: int = 10,
-    min_hole_area_px: int = 10,
-    simplify_tolerance: float = 1.5,
+    min_area_px: Optional[int] = None,
+    min_hole_area_px: Optional[int] = None,
+    simplify_tolerance: Optional[float] = None,
     subtract_holes: bool = True,
     cell_mask: Optional[np.ndarray] = None,
     cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
-    cell_protection_radius_px: float = 8.0,
+    cell_protection_radius_px: Optional[float] = None,
     exclude_cell_holes: bool = True,
+    microns_per_pixel: float = 1.0,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    min_area_um2: Optional[float] = None,
+    min_hole_area_um2: Optional[float] = None,
+    simplify_tolerance_um: Optional[float] = None,
+    cell_protection_radius_um: Optional[float] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Extract inclusion and strictly acellular exclusion hole polygons from a 2D mask."""
+    _, _, eff_min_area, eff_min_hole, eff_simp, eff_prot = _resolve_morph_params_px(
+        microns_per_pixel=microns_per_pixel,
+        scale_factor=scale_factor,
+        pixel_size_um=pixel_size_um,
+        min_area_px=min_area_px,
+        min_area_um2=min_area_um2,
+        min_hole_area_px=min_hole_area_px,
+        min_hole_area_um2=min_hole_area_um2,
+        simplify_tolerance=simplify_tolerance,
+        simplify_tolerance_um=simplify_tolerance_um,
+        cell_protection_radius_px=cell_protection_radius_px,
+        cell_protection_radius_um=cell_protection_radius_um,
+        default_min_area_um2=10.0,
+        default_min_hole_area_um2=10.0,
+    )
     fg_mask = _coerce_2d_binary_mask(mask)
     if fg_mask.size == 0 or not np.any(fg_mask):
         return [], []
 
-    if min_area_px > 0:
-        fg_mask = morphology.remove_small_objects(fg_mask, min_size=int(min_area_px))
+    if eff_min_area > 0:
+        fg_mask = morphology.remove_small_objects(fg_mask, min_size=int(eff_min_area))
     if not np.any(fg_mask):
         return [], []
 
@@ -734,28 +1084,28 @@ def generate_mask_roi_polygons(
         fg_mask,
         sy=1.0,
         sx=1.0,
-        eff_min_hole=int(min_hole_area_px) if int(min_hole_area_px) > 0 else 0,
+        eff_min_hole=int(eff_min_hole) if int(eff_min_hole) > 0 else 0,
         subtract_holes=subtract_holes,
         cell_mask=cell_mask,
         cell_coords_yx=cell_coords_yx,
-        cell_protection_radius_px=cell_protection_radius_px,
+        cell_protection_radius_px=eff_prot,
         exclude_cell_holes=exclude_cell_holes,
     )
 
-    min_incl_area = max(1.0, float(min_area_px) * 0.25) if min_area_px > 0 else 1.0
+    min_incl_area = max(1.0, float(eff_min_area) * 0.25) if eff_min_area > 0 else 1.0
     inclusion_polys = _extract_contours_from_binary(
         filled_mask,
         min_poly_area=min_incl_area,
-        simplify_tolerance=simplify_tolerance,
+        simplify_tolerance=eff_simp,
     )
 
     exclusion_polys: List[np.ndarray] = []
     if holes_mask is not None and np.any(holes_mask):
-        min_excl_area = max(1.0, float(min_hole_area_px) * 0.25) if min_hole_area_px > 0 else 1.0
+        min_excl_area = max(1.0, float(eff_min_hole) * 0.25) if eff_min_hole > 0 else 1.0
         exclusion_polys = _extract_contours_from_binary(
             holes_mask,
             min_poly_area=min_excl_area,
-            simplify_tolerance=simplify_tolerance,
+            simplify_tolerance=eff_simp,
         )
 
     return inclusion_polys, exclusion_polys
@@ -768,16 +1118,24 @@ def generate_intensity_tissue_mask_and_polygons(
     channel_indices: Optional[Sequence[int]] = None,
     method: str = "otsu",
     threshold_scale: float = 1.0,
-    gaussian_sigma: float = 2.0,
-    min_area_px: int = 500,
-    min_hole_area_px: int = 200,
-    simplify_tolerance: float = 1.5,
+    gaussian_sigma: Optional[float] = None,
+    min_area_px: Optional[int] = None,
+    min_hole_area_px: Optional[int] = None,
+    simplify_tolerance: Optional[float] = None,
     max_working_dim: Optional[int] = 1024,
     subtract_holes: bool = True,
     cell_mask: Optional[np.ndarray] = None,
     cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
-    cell_protection_radius_px: float = 8.0,
+    cell_protection_radius_px: Optional[float] = None,
     exclude_cell_holes: bool = True,
+    microns_per_pixel: float = 1.0,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    gaussian_sigma_um: Optional[float] = None,
+    min_area_um2: Optional[float] = None,
+    min_hole_area_um2: Optional[float] = None,
+    simplify_tolerance_um: Optional[float] = None,
+    cell_protection_radius_um: Optional[float] = None,
 ) -> Tuple[np.ndarray, List[np.ndarray], List[np.ndarray]]:
     """Extract multi-channel tissue mask and editable inclusion/exclusion polygons.
 
@@ -785,14 +1143,29 @@ def generate_intensity_tissue_mask_and_polygons(
     across channels, applies Gaussian smoothing, thresholds via Otsu/Triangle/Li scaled
     by ``threshold_scale``, filters small objects/holes, and returns
     ``(binary_mask_uint8_hw, inclusion_polygons_yx, exclusion_polygons_yx)``.
+    Morphological defaults are scaled in physical micrometers via ``microns_per_pixel``.
     """
+    scale, eff_gauss_px, eff_min_area_px, eff_min_hole_px, eff_simp_px, eff_prot_px = _resolve_morph_params_px(
+        microns_per_pixel=microns_per_pixel,
+        scale_factor=scale_factor,
+        pixel_size_um=pixel_size_um,
+        gaussian_sigma=gaussian_sigma,
+        gaussian_sigma_um=gaussian_sigma_um,
+        min_area_px=min_area_px,
+        min_area_um2=min_area_um2,
+        min_hole_area_px=min_hole_area_px,
+        min_hole_area_um2=min_hole_area_um2,
+        simplify_tolerance=simplify_tolerance,
+        simplify_tolerance_um=simplify_tolerance_um,
+        cell_protection_radius_px=cell_protection_radius_px,
+        cell_protection_radius_um=cell_protection_radius_um,
+    )
     selected = (
         list(dict.fromkeys(int(c) for c in channel_indices))
         if (channel_indices is not None and len(channel_indices) > 0)
         else [int(channel_idx)]
     )
-    planes = [_extract_2d_channel(image, c) for c in selected]
-    h, w = planes[0].shape
+    _, (h, w) = _resolve_2d_plane_lazy(image, selected[0])
     if h == 0 or w == 0:
         return np.zeros((0, 0), dtype=np.uint8), [], []
 
@@ -811,6 +1184,8 @@ def generate_intensity_tissue_mask_and_polygons(
     if not np.isfinite(t_scale) or t_scale < 0.0:
         raise ValueError(f"threshold_scale must be finite and >= 0, got {threshold_scale!r}.")
 
+    planes = [_extract_2d_channel(image, c, max_working_dim=max_working_dim) for c in selected]
+
     sy = 1.0
     sx = 1.0
     h_w, w_w = h, w
@@ -827,7 +1202,9 @@ def generate_intensity_tissue_mask_and_polygons(
                 order=1,
                 preserve_range=True,
                 anti_aliasing=True,
-            )
+            ).astype(np.float32, copy=False)
+            if p.shape != (h_w, w_w)
+            else p
             for p in planes
         ]
     else:
@@ -837,7 +1214,7 @@ def generate_intensity_tissue_mask_and_polygons(
     projected = norm_planes[0] if len(norm_planes) == 1 else np.maximum.reduce(norm_planes)
 
     dim_scale = max(1.0, 0.5 * (sy + sx))
-    eff_sigma = float(gaussian_sigma) / dim_scale if float(gaussian_sigma) > 0.0 else 0.0
+    eff_sigma = float(eff_gauss_px) / dim_scale if float(eff_gauss_px) > 0.0 else 0.0
     smoothed = (
         filters.gaussian(projected, sigma=eff_sigma, preserve_range=True)
         if eff_sigma > 0.0
@@ -852,13 +1229,28 @@ def generate_intensity_tissue_mask_and_polygons(
 
     area_scale = sy * sx
     eff_min_area = (
-        max(1, int(round(float(min_area_px) / area_scale))) if int(min_area_px) > 0 else 0
+        max(1, int(round(float(eff_min_area_px) / area_scale))) if int(eff_min_area_px) > 0 else 0
     )
     eff_min_hole = (
-        max(1, int(round(float(min_hole_area_px) / area_scale)))
-        if int(min_hole_area_px) > 0
+        max(1, int(round(float(eff_min_hole_px) / area_scale)))
+        if int(eff_min_hole_px) > 0
         else 0
     )
+
+    if np.any(fg_mask):
+        base_rad = int(np.clip(int(round(12.0 / (scale * dim_scale))), 2, 12))
+        lbl_pre, n_pre = _ndimage_label(fg_mask)
+        closing_rad = base_rad
+        if n_pre > 0:
+            comp_sz = np.bincount(lbl_pre.ravel())[1:]
+            small_lim = max(eff_min_area, 250)
+            n_small = int(np.count_nonzero(comp_sz < small_lim))
+            large_frac = float(comp_sz[comp_sz >= small_lim].sum()) / float(
+                max(1, int(comp_sz.sum()))
+            )
+            if n_small < 4 and large_frac >= 0.85:
+                closing_rad = 2
+        fg_mask = morphology.binary_closing(fg_mask, morphology.disk(closing_rad))
 
     if eff_min_area > 0:
         fg_mask = morphology.remove_small_objects(fg_mask, min_size=eff_min_area)
@@ -873,11 +1265,11 @@ def generate_intensity_tissue_mask_and_polygons(
         subtract_holes=subtract_holes,
         cell_mask=cell_mask,
         cell_coords_yx=cell_coords_yx,
-        cell_protection_radius_px=cell_protection_radius_px,
+        cell_protection_radius_px=eff_prot_px,
         exclude_cell_holes=exclude_cell_holes,
     )
 
-    tol_w = float(simplify_tolerance) / dim_scale if float(simplify_tolerance) > 0.0 else 0.0
+    tol_w = float(eff_simp_px) / dim_scale if float(eff_simp_px) > 0.0 else 0.0
     min_incl_area_w = max(1.0, float(eff_min_area) * 0.25) if eff_min_area > 0 else 1.0
     inclusion_polys = _extract_contours_from_binary(
         filled_mask,
@@ -909,14 +1301,21 @@ def generate_intensity_tissue_mask_and_polygons(
             scaled_excl.append(arr)
         inclusion_polys = scaled_incl
         exclusion_polys = scaled_excl
-        full_mask = transform.resize(
-            fg_mask.astype(np.uint8),
-            (h, w),
-            order=0,
-            preserve_range=True,
-            anti_aliasing=False,
+        yi = np.clip(
+            np.floor((np.arange(h, dtype=np.float64) + 0.5) * (float(h_w) / float(h))).astype(
+                np.intp
+            ),
+            0,
+            h_w - 1,
         )
-        binary_mask = (full_mask > 0).astype(np.uint8)
+        xi = np.clip(
+            np.floor((np.arange(w, dtype=np.float64) + 0.5) * (float(w_w) / float(w))).astype(
+                np.intp
+            ),
+            0,
+            w_w - 1,
+        )
+        binary_mask = fg_mask.astype(np.uint8)[yi[:, None], xi[None, :]]
     else:
         binary_mask = fg_mask.astype(np.uint8)
 
@@ -927,20 +1326,28 @@ def generate_intensity_tissue_polygons(
     raw_image: np.ndarray,
     channel_idx: int = 0,
     threshold_method: str = "otsu",
-    gaussian_sigma: float = 2.0,
-    min_area_px: int = 500,
+    gaussian_sigma: Optional[float] = None,
+    min_area_px: Optional[int] = None,
     subtract_holes: bool = True,
-    min_hole_area_px: int = 200,
+    min_hole_area_px: Optional[int] = None,
     *,
     channel_indices: Optional[Sequence[int]] = None,
     method: Optional[str] = None,
     threshold_scale: float = 1.0,
-    simplify_tolerance: float = 1.5,
+    simplify_tolerance: Optional[float] = None,
     max_working_dim: Optional[int] = 1024,
     cell_mask: Optional[np.ndarray] = None,
     cell_coords_yx: Optional[Union[np.ndarray, Sequence[Sequence[float]], pd.DataFrame, Any]] = None,
-    cell_protection_radius_px: float = 8.0,
+    cell_protection_radius_px: Optional[float] = None,
     exclude_cell_holes: bool = True,
+    microns_per_pixel: float = 1.0,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    gaussian_sigma_um: Optional[float] = None,
+    min_area_um2: Optional[float] = None,
+    min_hole_area_um2: Optional[float] = None,
+    simplify_tolerance_um: Optional[float] = None,
+    cell_protection_radius_um: Optional[float] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Extract outer tissue polygons and interior holes from ``(H, W)`` or ``(C, H, W)`` intensity.
 
@@ -964,6 +1371,14 @@ def generate_intensity_tissue_polygons(
         cell_coords_yx=cell_coords_yx,
         cell_protection_radius_px=cell_protection_radius_px,
         exclude_cell_holes=exclude_cell_holes,
+        microns_per_pixel=microns_per_pixel,
+        scale_factor=scale_factor,
+        pixel_size_um=pixel_size_um,
+        gaussian_sigma_um=gaussian_sigma_um,
+        min_area_um2=min_area_um2,
+        min_hole_area_um2=min_hole_area_um2,
+        simplify_tolerance_um=simplify_tolerance_um,
+        cell_protection_radius_um=cell_protection_radius_um,
     )
     return inclusion_polys, exclusion_polys
 
@@ -973,7 +1388,7 @@ def rasterize_roi_polygons_to_mask(
     inclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]],
     exclusion_polygons: Optional[Union[Sequence[np.ndarray], np.ndarray]] = None,
 ) -> np.ndarray:
-    """Rasterize ``(Y, X)`` inclusion polygons minus exclusion holes into a ``uint8`` binary mask."""
+    """Rasterize ``(Y, X)`` inclusion polygons minus exclusion holes, preserving nested viable islands."""
     if len(shape_hw) < 2:
         raise ValueError(f"shape_hw must contain at least (height, width), got {shape_hw!r}.")
     h, w = int(shape_hw[0]), int(shape_hw[1])
@@ -981,19 +1396,15 @@ def rasterize_roi_polygons_to_mask(
         raise ValueError(f"shape_hw dimensions must be positive, got {shape_hw!r}.")
 
     mask = np.zeros((h, w), dtype=np.uint8)
-    for poly in _normalize_polygon_list(inclusion_polygons):
-        finite = poly[np.all(np.isfinite(poly), axis=1)]
+    incl_list = _normalize_polygon_list(inclusion_polygons)
+    excl_list = _normalize_polygon_list(exclusion_polygons)
+    ordered = _sort_polygons_by_nesting(incl_list, excl_list)
+    for _, poly_arr, is_incl, _ in ordered:
+        finite = poly_arr[np.all(np.isfinite(poly_arr), axis=1)]
         if len(finite) < 3:
             continue
         rr, cc = _draw_polygon(finite[:, 0], finite[:, 1], shape=(h, w))
-        mask[rr, cc] = 1
-
-    for hole in _normalize_polygon_list(exclusion_polygons):
-        finite = hole[np.all(np.isfinite(hole), axis=1)]
-        if len(finite) < 3:
-            continue
-        rr, cc = _draw_polygon(finite[:, 0], finite[:, 1], shape=(h, w))
-        mask[rr, cc] = 0
+        mask[rr, cc] = 1 if is_incl else 0
 
     return mask
 
@@ -1323,15 +1734,18 @@ def _aggregate_sample_density_rows(
 
         if not np.isfinite(agg_density):
             continue
-        rows.append(
-            {
-                COL_SAMPLE: sample_val,
-                "Group": grp_val,
-                "Count": total_count,
-                "Area_um2": total_area,
-                "Density": agg_density,
-            }
-        )
+        row_out: Dict[str, Any] = {
+            COL_SAMPLE: sample_val,
+            "Group": grp_val,
+            "Count": total_count,
+            "Area_um2": total_area,
+            "Density": agg_density,
+        }
+        for col_extra in grp_df.columns:
+            if col_extra not in row_out and col_extra not in ("ROI", "Unit", "Area_mm2", "cell_type"):
+                non_null = grp_df[col_extra].dropna()
+                row_out[col_extra] = non_null.iloc[0] if not non_null.empty else np.nan
+        rows.append(row_out)
     return pd.DataFrame(rows)
 
 
@@ -1439,8 +1853,9 @@ def _compute_group_stats_table(
     p_adjust: str,
     *,
     include_all_cells: bool = False,
+    donor_col: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Run sample-aggregated group comparisons across categories with FDR adjustment."""
+    """Run sample- or donor-aggregated group comparisons across categories with FDR adjustment."""
     if replicates_df.empty or not group_map:
         return pd.DataFrame(columns=_STATS_COLUMNS)
 
@@ -1456,6 +1871,11 @@ def _compute_group_stats_table(
     all_rows: List[Dict[str, Any]] = []
     per_type_indices: List[int] = []
 
+    eff_donor_col = donor_col if (donor_col is not None and donor_col in valid_rep.columns) else None
+    if eff_donor_col is not None:
+        valid_rep = _drop_missing_donors(valid_rep, eff_donor_col)
+        if valid_rep.empty or valid_rep["Group"].nunique() < 2:
+            return pd.DataFrame(columns=_STATS_COLUMNS)
     for cat in test_targets:
         sub = valid_rep[valid_rep["cell_type"] == cat]
         if sub["Group"].nunique() < 2:
@@ -1474,9 +1894,11 @@ def _compute_group_stats_table(
             value_col=value_col,
             group_col="Group",
             sample_col=COL_SAMPLE,
+            donor_col=eff_donor_col,
             aggregate_by_sample=True,
             test=stat_test,
             correction=p_adjust,
+            _warn_donor=False,
         )
         for item in res_list:
             row = item.to_dict()
@@ -1492,10 +1914,16 @@ def _compute_group_stats_table(
         raw_ps = [all_rows[idx]["p_value"] for idx in per_type_indices]
         adj_qs = adjust_p_values(raw_ps, method=p_adjust)
         for idx, q_val in zip(per_type_indices, adj_qs):
-            q_clean = float(q_val) if np.isfinite(q_val) else 1.0
+            q_clean = float(q_val) if np.isfinite(q_val) else float(np.nan)
+            omn_p = all_rows[idx].get("omnibus_p_value")
+            omn_ok = omn_p is None or (np.isfinite(omn_p) and float(omn_p) < 0.05)
             all_rows[idx]["q_value"] = q_clean
-            all_rows[idx]["significant"] = bool(q_clean < 0.05)
-            all_rows[idx]["significance_label"] = format_significance(q_clean, mode="stars")
+            all_rows[idx]["significant"] = bool(np.isfinite(q_clean) and q_clean < 0.05 and omn_ok)
+            all_rows[idx]["significance_label"] = (
+                format_significance(q_clean, mode="stars")
+                if (not np.isfinite(q_clean) or omn_ok)
+                else "ns"
+            )
 
     stats_df = pd.DataFrame(all_rows)
     ordered_cols = [c for c in _STATS_COLUMNS if c in stats_df.columns]
@@ -1506,15 +1934,18 @@ def _compute_group_stats_table(
 def _auto_sample_area_px(
     sub_df: pd.DataFrame,
     alpha_ratio: float = 0.3,
+    buffer_px: float = 0.0,
 ) -> Tuple[float, str]:
-    """Estimate tissue area in px² via multi-island concave hull, returning NaN for <3 non-collinear cells."""
+    """Estimate tissue area in px² via multi-island concave hull, returning NaN when unmeasurable."""
     if COL_X in sub_df.columns and COL_Y in sub_df.columns and len(sub_df) >= 3:
-        incl_polys, excl_polys = generate_concave_hull_region(sub_df, alpha_ratio=alpha_ratio)
+        incl_polys, excl_polys = generate_concave_hull_region(
+            sub_df, alpha_ratio=alpha_ratio, buffer_px=buffer_px
+        )
         if incl_polys:
             _, px_area = build_shapely_region(incl_polys, excl_polys)
             if px_area > 0.0:
                 return float(px_area), "concave_hull"
-    return float(np.nan), "insufficient_cells"
+    return float(np.nan), "unmeasurable_no_tissue_boundary"
 
 
 def _extract_preserved_categorical_types(
@@ -1557,6 +1988,14 @@ def compute_cell_density(
     p_adjust: str = "fdr_bh",
     alpha_ratio: float = 0.3,
     area_mode: str = "auto_concave_hull",
+    *,
+    donor_col: Optional[str] = None,
+    cell_radius_um: float = 5.0,
+    fallback_unmatched_samples: bool = False,
+    celltype_col: Optional[str] = None,
+    microns_per_pixel: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    correction: Optional[str] = None,
 ) -> DensityResult:
     """Compute calibrated cell densities per ROI/sample, summaries, and cohort statistics.
 
@@ -1567,14 +2006,27 @@ def compute_cell_density(
         area_mode: Tissue area policy when *rois* is omitted (``"auto_concave_hull"``
             prioritizes concave hull over ``image_shapes``; ``"image_bounds"`` prioritizes
             ``image_shapes`` over concave hull).
+        donor_col: Optional donor column for two-stage TMA (core -> donor) statistical testing.
+        cell_radius_um: Outward half-cell boundary buffer in micrometers applied to auto concave hulls.
     """
+    if celltype_col is not None:
+        cell_type_col = celltype_col
+    if microns_per_pixel is not None:
+        scale_factor = float(microns_per_pixel)
+    elif pixel_size_um is not None:
+        scale_factor = float(pixel_size_um)
+    if correction is not None:
+        p_adjust = correction
+
     unit_label, _ = _resolve_density_unit(unit)
     scale = float(scale_factor)
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be positive and finite, got {scale_factor!r}.")
-
+    eff_cell_radius_um = float(cell_radius_um)
+    if not np.isfinite(eff_cell_radius_um) or eff_cell_radius_um < 0.0:
+        raise ValueError(f"cell_radius_um must be finite and >= 0, got {cell_radius_um!r}.")
     norm_area_mode = str(area_mode or "auto_concave_hull").strip().lower()
-    use_image_bounds = norm_area_mode in {"image_bounds", "image_shape", "bounds"}
+    use_image_bounds = norm_area_mode in {"image_bounds", "image_shape", "bounds", "full_image"}
     eff_area_mode = "image_bounds" if use_image_bounds else "auto_concave_hull"
     eff_alpha = float(np.clip(float(alpha_ratio), 0.0, 1.0))
 
@@ -1582,6 +2034,9 @@ def compute_cell_density(
     exact_shapes_map, shapes_norm_unique = _build_normalized_sample_lookup(image_shapes)
 
     work_input = _coerce_analyzer_df(df)
+    coords_in_um = _is_canonical_xy_in_um(df, work_input)
+    eff_scale = 1.0 if coords_in_um else scale
+    hull_buffer_px = eff_cell_radius_um / eff_scale
     preserved_cats = _extract_preserved_categorical_types(work_input, cell_type_col)
     if work_input.empty and not rois:
         return DensityResult(
@@ -1592,21 +2047,39 @@ def compute_cell_density(
             cell_types=preserved_cats,
             unit_label=unit_label,
             metadata={
-                "scale_factor": scale,
+                "scale_factor": eff_scale,
                 "unit": unit,
                 "unit_label": unit_label,
                 "alpha_ratio": eff_alpha,
+                "cell_radius_um": eff_cell_radius_um,
                 "area_mode": eff_area_mode,
+                "donor_col": donor_col,
                 "n_samples": 0,
                 "n_rois": 0,
                 "n_cells": 0,
             },
         )
 
+    if donor_col is not None and donor_col not in work_input.columns:
+        raise KeyError(f"Donor column {donor_col!r} not found in DataFrame.")
+
     work, s_col, ct_col = _resolve_sample_and_type_columns(work_input, cell_type_col, sample_col)
     observed_types = [str(c) for c in work[ct_col].unique().tolist() if str(c).strip()]
     cell_types = sorted(set(observed_types) | set(preserved_cats))
-    samples = list(dict.fromkeys(work[s_col].tolist()))
+    sample_frames: Dict[str, pd.DataFrame] = (
+        {str(k): v for k, v in dict(tuple(work.groupby(s_col, sort=False))).items()}
+        if not work.empty
+        else {}
+    )
+    samples = list(sample_frames.keys())
+
+    sample_to_donor: Dict[str, Any] = {}
+    if donor_col is not None and donor_col in work.columns:
+        for s_name, sub_s in sample_frames.items():
+            sample_to_donor[s_name] = _extract_valid_donor_value(sub_s[donor_col])
+
+    if norm_group_map is not None:
+        warn_missing_donor_col(samples, donor_col, context="compute_cell_density")
 
     def _resolve_group(sample_name: str) -> str:
         if norm_group_map is None:
@@ -1616,28 +2089,144 @@ def compute_cell_density(
         )
         return str(grp_val)
 
+    def _measure_whole_sample(
+        sample_name: str, sub: pd.DataFrame
+    ) -> Tuple[str, str, pd.DataFrame, float, float, float, float, str]:
+        found_shape, shape_val = _resolve_sample_lookup_value(
+            sample_name, exact_shapes_map, shapes_norm_unique
+        )
+        has_shape = bool(
+            found_shape
+            and shape_val is not None
+            and len(shape_val) >= 2
+            and float(shape_val[0]) > 0.0
+            and float(shape_val[1]) > 0.0
+        )
+        shape_px = (
+            float(shape_val[0]) * float(shape_val[1])
+            if has_shape and shape_val is not None
+            else float(np.nan)
+        )
+        if eff_area_mode == "image_bounds":
+            if has_shape:
+                pixel_area = shape_px
+                area_source = "image_shape"
+            else:
+                pixel_area, area_source = _auto_sample_area_px(
+                    sub, alpha_ratio=eff_alpha, buffer_px=hull_buffer_px
+                )
+        else:
+            pixel_area, area_source = _auto_sample_area_px(
+                sub, alpha_ratio=eff_alpha, buffer_px=hull_buffer_px
+            )
+            if (not np.isfinite(pixel_area) or pixel_area <= 0.0) and has_shape:
+                pixel_area = shape_px
+                area_source = "image_shape_fallback"
+
+        if not np.isfinite(pixel_area) or pixel_area <= 0.0:
+            pixel_area = float(np.nan)
+            area_um2 = float(np.nan)
+            area_mm2 = float(np.nan)
+            area_source = "unmeasurable_no_tissue_boundary"
+        else:
+            area_um2 = float(pixel_area) * (eff_scale ** 2)
+            area_mm2 = area_um2 / 1_000_000.0
+        return (
+            sample_name,
+            "Whole Sample",
+            sub,
+            pixel_area,
+            area_um2,
+            area_mm2,
+            eff_scale,
+            area_source,
+        )
+
+    sample_norm_buckets: Dict[str, List[str]] = {}
+    sample_core_buckets: Dict[str, List[str]] = {}
+    for s_name in samples:
+        nid = normalize_sample_id(s_name)
+        if nid:
+            sample_norm_buckets.setdefault(nid, []).append(s_name)
+        cid = _normalize_core_id(s_name)
+        if cid:
+            sample_core_buckets.setdefault(cid, []).append(s_name)
+    sample_by_norm = {k: v[0] for k, v in sample_norm_buckets.items() if len(v) == 1}
+    sample_by_core = {k: v[0] for k, v in sample_core_buckets.items() if len(v) == 1}
+
+    def _match_known_sample(raw_target: Optional[str]) -> Optional[str]:
+        if raw_target is None:
+            return None
+        key = str(raw_target)
+        if key in sample_frames:
+            return key
+        nid = normalize_sample_id(key)
+        if nid and nid in sample_by_norm:
+            return sample_by_norm[nid]
+        cid = _normalize_core_id(key)
+        if cid and cid in sample_by_core:
+            return sample_by_core[cid]
+        return None
+
     roi_units: List[Tuple[str, str, pd.DataFrame, float, float, float, float, str]] = []
+    sample_union_geoms_um: Dict[str, List[BaseGeometry]] = {}
+    sample_union_cell_indices: Dict[str, set[Any]] = {}
+    matched_roi_samples: set[str] = set()
     if rois:
         for roi in rois:
-            roi_scale = float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else scale
+            roi_scale = (
+                float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else eff_scale
+            )
             target_sample = roi.sample
             if target_sample is None and len(samples) == 1:
                 target_sample = samples[0]
 
-            filtered, area_um2, area_mm2 = compute_polygon_area_and_filter(
-                work,
-                roi.inclusion_polygons,
-                roi.exclusion_polygons,
-                scale_factor=roi_scale,
-                sample_col=s_col,
-                sample_name=target_sample,
+            known_sample = _match_known_sample(target_sample)
+            geom_px, _, _, px_geom_area = _build_shapely_region_parts(
+                roi.inclusion_polygons, roi.exclusion_polygons
             )
-            if target_sample is not None:
+            if known_sample is not None:
+                matched_roi_samples.add(known_sample)
+                sub_cand = sample_frames[known_sample]
+                area_um2 = float(px_geom_area) * (roi_scale ** 2)
+                area_mm2 = area_um2 / 1_000_000.0
+                if (
+                    sub_cand.empty
+                    or geom_px.is_empty
+                    or px_geom_area <= 0.0
+                    or COL_X not in sub_cand.columns
+                    or COL_Y not in sub_cand.columns
+                ):
+                    filtered = sub_cand.iloc[0:0].copy()
+                else:
+                    y_vals = pd.to_numeric(sub_cand[COL_Y], errors="coerce").to_numpy(dtype=float)
+                    x_vals = pd.to_numeric(sub_cand[COL_X], errors="coerce").to_numpy(dtype=float)
+                    fin = np.isfinite(y_vals) & np.isfinite(x_vals)
+                    inside = np.zeros(len(sub_cand), dtype=bool)
+                    if fin.any():
+                        inside[fin] = intersects_xy(geom_px, y_vals[fin], x_vals[fin])
+                    filtered = sub_cand.loc[inside].copy()
+                sample_label = known_sample
+            elif target_sample is not None:
+                area_um2 = float(px_geom_area) * (roi_scale ** 2)
+                area_mm2 = area_um2 / 1_000_000.0
+                filtered = work.iloc[0:0].copy()
                 sample_label = str(target_sample)
-            elif not filtered.empty and filtered[s_col].nunique() == 1:
-                sample_label = str(filtered[s_col].iloc[0])
             else:
-                sample_label = roi.name
+                filtered, area_um2, area_mm2 = compute_polygon_area_and_filter(
+                    work,
+                    roi.inclusion_polygons,
+                    roi.exclusion_polygons,
+                    scale_factor=roi_scale,
+                    sample_col=s_col,
+                    sample_name=None,
+                )
+                if not filtered.empty and filtered[s_col].nunique() == 1:
+                    sample_label = str(filtered[s_col].iloc[0])
+                    matched_roi_samples.add(sample_label)
+                else:
+                    sample_label = roi.name
+
             pixel_area = area_um2 / (roi_scale ** 2)
             roi_units.append(
                 (
@@ -1651,122 +2240,156 @@ def compute_cell_density(
                     "roi_polygon",
                 )
             )
-    else:
-        raw_samples: List[Tuple[str, pd.DataFrame, float, str]] = []
-        valid_cohort_px: List[float] = []
-        for sample_name in samples:
-            sub = work[work[s_col] == sample_name]
-            found_shape, shape_val = _resolve_sample_lookup_value(
-                sample_name, exact_shapes_map, shapes_norm_unique
-            )
-            has_shape = bool(
-                found_shape
-                and shape_val is not None
-                and len(shape_val) >= 2
-                and float(shape_val[0]) > 0.0
-                and float(shape_val[1]) > 0.0
-            )
-            shape_px = float(shape_val[0]) * float(shape_val[1]) if has_shape and shape_val is not None else float(np.nan)
-
-            if eff_area_mode == "image_bounds":
-                if has_shape:
-                    pixel_area = shape_px
-                    area_source = "image_shape"
-                else:
-                    pixel_area, area_source = _auto_sample_area_px(sub, alpha_ratio=eff_alpha)
-            else:
-                pixel_area, area_source = _auto_sample_area_px(sub, alpha_ratio=eff_alpha)
-                if (not np.isfinite(pixel_area) or pixel_area <= 0.0) and has_shape:
-                    pixel_area = shape_px
-                    area_source = "image_shape_fallback"
-
-            if np.isfinite(pixel_area) and pixel_area > 0.0:
-                valid_cohort_px.append(float(pixel_area))
-            raw_samples.append((sample_name, sub, float(pixel_area), area_source))
-
-        cohort_median_px = float(np.median(valid_cohort_px)) if valid_cohort_px else float(np.nan)
-        for sample_name, sub, pixel_area, area_source in raw_samples:
-            if (not np.isfinite(pixel_area) or pixel_area <= 0.0) and np.isfinite(cohort_median_px):
-                pixel_area = cohort_median_px
-                area_source = "cohort_median_fallback"
-            area_um2 = float(pixel_area) * (scale ** 2)
-            area_mm2 = area_um2 / 1_000_000.0
-            roi_units.append(
-                (
-                    sample_name,
-                    "Whole Sample",
-                    sub,
-                    pixel_area,
-                    area_um2,
-                    area_mm2,
-                    scale,
-                    area_source,
+            if not geom_px.is_empty and geom_px.area > 0.0:
+                geom_um = _shapely_scale(
+                    geom_px, xfact=roi_scale, yfact=roi_scale, origin=(0.0, 0.0)
                 )
-            )
+                sample_union_geoms_um.setdefault(sample_label, []).append(geom_um)
+                sample_union_cell_indices.setdefault(sample_label, set()).update(
+                    filtered.index.tolist()
+                )
+        if fallback_unmatched_samples:
+            for sample_name in samples:
+                if sample_name not in matched_roi_samples:
+                    roi_units.append(_measure_whole_sample(sample_name, sample_frames[sample_name]))
+    else:
+        for sample_name in samples:
+            roi_units.append(_measure_whole_sample(sample_name, sample_frames[sample_name]))
 
     area_rows: List[Dict[str, Any]] = []
     rep_rows: List[Dict[str, Any]] = []
     for sample_name, roi_name, sub_df, px_area, area_um2, area_mm2, r_scale, source in roi_units:
         grp = _resolve_group(sample_name)
         total_cells = int(len(sub_df))
-        area_rows.append(
-            {
-                "Sample": sample_name,
-                COL_SAMPLE: sample_name,
-                "ROI": roi_name,
-                "Group": grp,
-                "Total_Cells": total_cells,
-                "Pixel_Area": float(px_area),
-                "Area_um2": float(area_um2),
-                "Area_mm2": float(area_mm2),
-                "Scale_um_per_px": float(r_scale),
-                "Area_Source": source,
-            }
-        )
+        area_row: Dict[str, Any] = {
+            "Sample": sample_name,
+            COL_SAMPLE: sample_name,
+            "ROI": roi_name,
+            "Group": grp,
+            "Total_Cells": total_cells,
+            "Pixel_Area": float(px_area),
+            "Area_um2": float(area_um2),
+            "Area_mm2": float(area_mm2),
+            "Scale_um_per_px": float(r_scale),
+            "Area_Source": source,
+        }
+        if donor_col is not None:
+            area_row[donor_col] = sample_to_donor.get(sample_name, np.nan)
+        area_rows.append(area_row)
 
         counts_by_type = sub_df[ct_col].value_counts().to_dict() if total_cells > 0 else {}
-        rep_rows.append(
-            {
+        all_rep_row: Dict[str, Any] = {
+            COL_SAMPLE: sample_name,
+            "Sample": sample_name,
+            "ROI": roi_name,
+            "Group": grp,
+            "cell_type": "All Cells",
+            "Count": total_cells,
+            "Area_um2": float(area_um2),
+            "Area_mm2": float(area_mm2),
+            "Density": _density_from_area(total_cells, area_um2, unit),
+            "Unit": unit_label,
+        }
+        if donor_col is not None:
+            all_rep_row[donor_col] = sample_to_donor.get(sample_name, np.nan)
+        rep_rows.append(all_rep_row)
+        for ct in cell_types:
+            cnt = int(counts_by_type.get(ct, 0))
+            ct_rep_row: Dict[str, Any] = {
                 COL_SAMPLE: sample_name,
                 "Sample": sample_name,
                 "ROI": roi_name,
                 "Group": grp,
-                "cell_type": "All Cells",
-                "Count": total_cells,
+                "cell_type": ct,
+                "Count": cnt,
                 "Area_um2": float(area_um2),
                 "Area_mm2": float(area_mm2),
-                "Density": _density_from_area(total_cells, area_um2, unit),
+                "Density": _density_from_area(cnt, area_um2, unit),
                 "Unit": unit_label,
             }
-        )
-        for ct in cell_types:
-            cnt = int(counts_by_type.get(ct, 0))
-            rep_rows.append(
-                {
-                    COL_SAMPLE: sample_name,
-                    "Sample": sample_name,
-                    "ROI": roi_name,
-                    "Group": grp,
-                    "cell_type": ct,
-                    "Count": cnt,
-                    "Area_um2": float(area_um2),
-                    "Area_mm2": float(area_mm2),
-                    "Density": _density_from_area(cnt, area_um2, unit),
-                    "Unit": unit_label,
-                }
-            )
+            if donor_col is not None:
+                ct_rep_row[donor_col] = sample_to_donor.get(sample_name, np.nan)
+            rep_rows.append(ct_rep_row)
 
     roi_areas_df = pd.DataFrame(area_rows)
     replicates_df = pd.DataFrame(rep_rows)
 
+    sample_eval_df = replicates_df
+    sample_union_areas_df = pd.DataFrame()
+    if rois and sample_union_geoms_um:
+        union_rep_rows: List[Dict[str, Any]] = []
+        union_area_rows: List[Dict[str, Any]] = []
+        for s_name, geoms_um in sample_union_geoms_um.items():
+            union_geom = unary_union(geoms_um)
+            if not union_geom.is_valid:
+                union_geom = union_geom.buffer(0)
+            u_area_um2 = float(union_geom.area)
+            if u_area_um2 <= 0.0 or not np.isfinite(u_area_um2):
+                continue
+            cell_idx = sample_union_cell_indices.get(s_name, set())
+            sub_u = work.loc[list(cell_idx)] if cell_idx else work.iloc[0:0]
+            grp = _resolve_group(s_name)
+            total_u = int(len(sub_u))
+            u_area_row: Dict[str, Any] = {
+                COL_SAMPLE: s_name,
+                "Sample": s_name,
+                "Group": grp,
+                "Total_Cells": total_u,
+                "Area_um2": u_area_um2,
+                "Area_mm2": u_area_um2 / 1_000_000.0,
+            }
+            if donor_col is not None:
+                u_area_row[donor_col] = sample_to_donor.get(s_name, np.nan)
+            union_area_rows.append(u_area_row)
+
+            counts_u = sub_u[ct_col].value_counts().to_dict() if total_u > 0 else {}
+            base_u_row: Dict[str, Any] = {
+                COL_SAMPLE: s_name,
+                "Sample": s_name,
+                "ROI": "__union__",
+                "Group": grp,
+                "Area_um2": u_area_um2,
+                "Area_mm2": u_area_um2 / 1_000_000.0,
+                "Unit": unit_label,
+            }
+            if donor_col is not None:
+                base_u_row[donor_col] = sample_to_donor.get(s_name, np.nan)
+            union_rep_rows.append(
+                {
+                    **base_u_row,
+                    "cell_type": "All Cells",
+                    "Count": total_u,
+                    "Density": _density_from_area(total_u, u_area_um2, unit),
+                }
+            )
+            for ct in cell_types:
+                cnt_u = int(counts_u.get(ct, 0))
+                union_rep_rows.append(
+                    {
+                        **base_u_row,
+                        "cell_type": ct,
+                        "Count": cnt_u,
+                        "Density": _density_from_area(cnt_u, u_area_um2, unit),
+                    }
+                )
+        if union_rep_rows:
+            sample_eval_df = pd.DataFrame(union_rep_rows)
+            if fallback_unmatched_samples and not replicates_df.empty:
+                extra_fb = replicates_df[
+                    ~replicates_df[COL_SAMPLE].isin(set(sample_union_geoms_um.keys()))
+                ]
+                if not extra_fb.empty:
+                    sample_eval_df = pd.concat([sample_eval_df, extra_fb], ignore_index=True)
+            sample_union_areas_df = pd.DataFrame(union_area_rows)
+
     summary_rows: List[Dict[str, Any]] = []
-    if not replicates_df.empty:
+    if not sample_eval_df.empty:
         all_cats = ["All Cells"] + cell_types
-        groups_order = list(dict.fromkeys(replicates_df["Group"].tolist()))
+        groups_order = list(dict.fromkeys(sample_eval_df["Group"].tolist()))
         for grp in groups_order:
             for ct in all_cats:
-                sub_rep = replicates_df[
-                    (replicates_df["Group"] == grp) & (replicates_df["cell_type"] == ct)
+                sub_rep = sample_eval_df[
+                    (sample_eval_df["Group"] == grp) & (sample_eval_df["cell_type"] == ct)
                 ]
                 if sub_rep.empty:
                     continue
@@ -1778,22 +2401,54 @@ def compute_cell_density(
                 sample_agg = _aggregate_sample_density_rows(finite_rep, unit_key=unit)
                 if sample_agg.empty:
                     continue
-                vals = sample_agg["Density"].to_numpy(dtype=float)
-                vals = vals[np.isfinite(vals)]
-                n_samples = int(len(vals))
+                sample_dens = pd.to_numeric(sample_agg["Density"], errors="coerce").to_numpy(dtype=float)
+                finite_sample_agg = sample_agg[np.isfinite(sample_dens)]
+                if donor_col is not None and donor_col in finite_sample_agg.columns:
+                    finite_sample_agg = _drop_missing_donors(finite_sample_agg, donor_col)
+                n_samples = int(len(finite_sample_agg))
                 if n_samples == 0:
                     continue
-                sd_val = float(np.std(vals, ddof=1)) if n_samples > 1 else 0.0
-                sem_val = sd_val / float(np.sqrt(n_samples)) if n_samples > 0 else 0.0
+                total_cells_grp = int(finite_sample_agg["Count"].sum())
+                n_donors: Optional[int] = None
+                if donor_col is not None and donor_col in finite_sample_agg.columns:
+                    donor_agg = (
+                        finite_sample_agg.groupby(donor_col, observed=True, sort=False, as_index=False)
+                        .agg({"Density": "mean", "Count": "mean"})
+                    )
+                    vals = donor_agg["Density"].to_numpy(dtype=float)
+                    vals = vals[np.isfinite(vals)]
+                    n_donors = int(len(vals))
+                    n_rep = n_donors
+                    mean_cnt_val = float(donor_agg["Count"].mean()) if n_donors > 0 else 0.0
+                else:
+                    vals = finite_sample_agg["Density"].to_numpy(dtype=float)
+                    n_rep = n_samples
+                    mean_cnt_val = float(finite_sample_agg["Count"].mean())
+                if n_rep == 0:
+                    continue
+                roi_sub_rep = replicates_df[
+                    (replicates_df["Group"] == grp) & (replicates_df["cell_type"] == ct)
+                ]
+                if donor_col is not None and donor_col in roi_sub_rep.columns:
+                    roi_sub_rep = _drop_missing_donors(roi_sub_rep, donor_col)
+                roi_finite = roi_sub_rep[
+                    np.isfinite(pd.to_numeric(roi_sub_rep["Density"], errors="coerce").to_numpy(dtype=float))
+                ]
+                sd_val = float(np.std(vals, ddof=1)) if n_rep > 1 else 0.0
+                sem_val = sd_val / float(np.sqrt(n_rep)) if n_rep > 0 else 0.0
                 q25, q75 = np.percentile(vals, [25.0, 75.0])
-                summary_rows.append(
+                sum_row: Dict[str, Any] = {
+                    "Group": grp,
+                    "cell_type": ct,
+                    "N_Samples": n_samples,
+                }
+                if n_donors is not None:
+                    sum_row["N_Donors"] = n_donors
+                sum_row.update(
                     {
-                        "Group": grp,
-                        "cell_type": ct,
-                        "N_Samples": n_samples,
-                        "N_ROIs": int(len(finite_rep)),
-                        "Total_Cells": int(finite_rep["Count"].sum()),
-                        "Mean_Count": float(sample_agg["Count"].mean()),
+                        "N_ROIs": int(len(roi_finite)) if not roi_finite.empty else int(len(finite_rep)),
+                        "Total_Cells": total_cells_grp,
+                        "Mean_Count": mean_cnt_val,
                         "Mean_Density": float(np.mean(vals)),
                         "SD_Density": sd_val,
                         "SEM_Density": sem_val,
@@ -1804,16 +2459,18 @@ def compute_cell_density(
                         "Unit": unit_label,
                     }
                 )
+                summary_rows.append(sum_row)
     summary_df = pd.DataFrame(summary_rows)
 
     stats_df = _compute_group_stats_table(
-        replicates_df=replicates_df,
+        replicates_df=sample_eval_df,
         value_col="Density",
         categories=cell_types,
         group_map=norm_group_map,
         stat_test=stat_test,
         p_adjust=p_adjust,
         include_all_cells=True,
+        donor_col=donor_col,
     )
 
     return DensityResult(
@@ -1824,11 +2481,14 @@ def compute_cell_density(
         cell_types=cell_types,
         unit_label=unit_label,
         metadata={
-            "scale_factor": scale,
+            "scale_factor": eff_scale,
+            "coordinate_unit": "um" if coords_in_um else "px",
             "unit": unit,
             "unit_label": unit_label,
             "alpha_ratio": eff_alpha,
+            "cell_radius_um": eff_cell_radius_um,
             "area_mode": eff_area_mode,
+            "donor_col": donor_col,
             "stat_test": stat_test,
             "p_adjust": p_adjust,
             "n_samples": int(roi_areas_df[COL_SAMPLE].nunique()) if not roi_areas_df.empty else 0,
@@ -1837,6 +2497,7 @@ def compute_cell_density(
             "cell_type_col": ct_col,
             "sample_col": s_col,
             "has_groups": bool(not stats_df.empty),
+            "sample_union_areas_df": sample_union_areas_df,
         },
     )
 
@@ -1855,5 +2516,6 @@ __all__ = [
     "rasterize_roi_polygons_to_mask",
     "save_tissue_mask_bundle",
     "load_tissue_mask_bundle",
+    "load_boundary_json_rois",
     "compute_cell_density",
 ]

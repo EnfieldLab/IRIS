@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -69,6 +70,7 @@ from iris_common.schema import (
     COL_Y,
     ensure_canonical_dataframe,
     find_sample_column,
+    resolve_data_scale_calibration,
 )
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
@@ -86,6 +88,7 @@ from iris_common.widgets.theme import (
     COLOR_WELL_BG,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
+    configure_dark_comboboxes,
     configure_independent_window,
     create_section_card,
     style_section_header,
@@ -600,12 +603,15 @@ def build_styled_plot_config(
 def _concave_hull_region_compat(
     points_or_df: Union[pd.DataFrame, np.ndarray],
     alpha_ratio: float = 0.3,
+    buffer_px: float = 0.0,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """Return ``(inclusion_polygons, exclusion_polygons)`` using multi-island hull if present."""
     region_fn = getattr(_density_engine, "generate_concave_hull_region", None)
     if callable(region_fn):
-        return region_fn(points_or_df, alpha_ratio=alpha_ratio)
-    poly = generate_concave_hull_polygon(points_or_df, alpha_ratio=alpha_ratio)
+        return region_fn(points_or_df, alpha_ratio=alpha_ratio, buffer_px=buffer_px)
+    poly = generate_concave_hull_polygon(
+        points_or_df, alpha_ratio=alpha_ratio, buffer_px=buffer_px
+    )
     return ([poly] if len(poly) >= 3 else []), []
 
 
@@ -1684,6 +1690,161 @@ def _refresh_outer_contours_if_present(ctx: Any) -> None:
             pass
 
 
+class _LegacyComboShim:
+    """Lightweight non-widget selector shim preserving legacy programmatic combo access."""
+
+    def __init__(
+        self,
+        items: Optional[Sequence[str]] = None,
+        *,
+        on_index_changed: Optional[Callable[[int], None]] = None,
+    ) -> None:
+        self._items: List[Tuple[str, Any]] = []
+        self._current_index: int = -1
+        self._signals_blocked: bool = False
+        self._callbacks: List[Callable[[int], None]] = []
+        if callable(on_index_changed):
+            self._callbacks.append(on_index_changed)
+        if items:
+            self.addItems(items)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._current_index = -1
+
+    def addItem(self, text: str, userData: Any = None) -> None:
+        self._items.append((str(text), userData))
+        if self._current_index < 0:
+            self._current_index = 0
+
+    def addItems(self, texts: Sequence[str]) -> None:
+        for text in texts:
+            self.addItem(str(text))
+
+    def itemText(self, index: int) -> str:
+        if 0 <= index < len(self._items):
+            return self._items[index][0]
+        return ""
+
+    def itemData(self, index: int) -> Any:
+        if 0 <= index < len(self._items):
+            return self._items[index][1]
+        return None
+
+    def currentIndex(self) -> int:
+        return self._current_index
+
+    def currentText(self) -> str:
+        return self.itemText(self._current_index)
+
+    def currentData(self) -> Any:
+        return self.itemData(self._current_index)
+
+    def findText(self, text: str) -> int:
+        target = str(text)
+        for idx, (lbl, _) in enumerate(self._items):
+            if lbl == target:
+                return idx
+        return -1
+
+    def findData(self, data: Any) -> int:
+        for idx, (_, val) in enumerate(self._items):
+            if val == data:
+                return idx
+        return -1
+
+    def blockSignals(self, block: bool) -> bool:
+        prev = self._signals_blocked
+        self._signals_blocked = bool(block)
+        return prev
+
+    def setCurrentIndex(self, index: int) -> None:
+        new_idx = int(index) if 0 <= int(index) < len(self._items) else -1
+        changed = new_idx != self._current_index
+        self._current_index = new_idx
+        if changed and not self._signals_blocked:
+            for cb in list(self._callbacks):
+                cb(self._current_index)
+
+    def setCurrentText(self, text: str) -> None:
+        idx = self.findText(text)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+
+
+def compute_dataset_fingerprint(
+    df: Optional[pd.DataFrame],
+    celltype_col: str,
+    *,
+    sample_col: Optional[str] = None,
+    donor_col: Optional[str] = None,
+    scale_factor: float = 1.0,
+    scale_calibrated: bool = False,
+) -> Tuple[Any, ...]:
+    """Return a fast deterministic digest over active coordinates and phenotype labels."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return (
+            0,
+            str(celltype_col or ""),
+            str(sample_col or ""),
+            str(donor_col or ""),
+            round(float(scale_factor or 1.0), 6),
+            bool(scale_calibrated),
+        )
+    ct_col = celltype_col if celltype_col in df.columns else (
+        COL_CELL_TYPE if COL_CELL_TYPE in df.columns else None
+    )
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{len(df)}|{ct_col}|{sample_col or ''}|{donor_col or ''}".encode("utf-8"))
+    for axis_candidates in ((COL_X, "pos_x", "x", "X"), (COL_Y, "pos_y", "y", "Y")):
+        for cand in axis_candidates:
+            if cand in df.columns:
+                arr = pd.to_numeric(df[cand], errors="coerce").to_numpy(
+                    dtype=np.float64, copy=False
+                )
+                h.update(np.ascontiguousarray(arr).tobytes())
+                break
+    for col in (ct_col, sample_col, donor_col):
+        if col and col in df.columns:
+            series_str = df[col].astype("string").fillna("<NA>")
+            hashed = pd.util.hash_pandas_object(series_str, index=False).to_numpy(
+                dtype=np.uint64, copy=False
+            )
+            h.update(np.ascontiguousarray(hashed).tobytes())
+    return (
+        int(len(df)),
+        str(ct_col or ""),
+        str(sample_col or ""),
+        str(donor_col or ""),
+        round(float(scale_factor or 1.0), 6),
+        bool(scale_calibrated),
+        h.hexdigest(),
+    )
+
+
+def clear_stale_studio_dialog(popup_dialog: Any) -> None:
+    """Clear stale cached results, tables, and heatmaps on an existing Studio dialog."""
+    if popup_dialog is None:
+        return
+    for attr in ("result", "nnd_result", "co_occ_df", "niche_metadata"):
+        if hasattr(popup_dialog, attr):
+            setattr(popup_dialog, attr, {} if attr == "niche_metadata" else None)
+    try:
+        for tbl in popup_dialog.findChildren(QTableWidget):
+            tbl.setRowCount(0)
+        for canvas in popup_dialog.findChildren(FigureCanvas):
+            fig = getattr(canvas, "figure", None)
+            if fig is not None:
+                fig.clear()
+                fig.patch.set_facecolor(COLOR_WELL_BG)
+            canvas.draw_idle()
+    except Exception:
+        pass
+
+
 def register_spatial_overlay_layer(
     ctx: Any,
     layer: Any,
@@ -2377,12 +2538,35 @@ class CellDensityStudioDialog(TabbedPublicationStudioDialog):
             ax.set_yticks([])
             return [ax]
 
-        unit_key = str((self.result.metadata or {}).get("unit", "") or "").strip() or None
+        meta = getattr(self.result, "metadata", None) or {}
+        unit_key = str(meta.get("unit", "") or "").strip() or None
+        donor_col = str(meta.get("donor_col") or "").strip() or None
         if "Area_um2" in sub.columns and "Count" in sub.columns:
             sample_df = aggregate_sample_densities_by_type(sub, unit_key=unit_key)
         else:
-            group_cols = [c for c in ("Group", COL_SAMPLE, "cell_type") if c in sub.columns]
-            sample_df = sub.groupby(group_cols, observed=True, as_index=False)["Density"].mean()
+            group_cols = [
+                c
+                for c in ("Group", COL_SAMPLE, donor_col, "cell_type")
+                if c and c in sub.columns
+            ]
+            sample_df = sub.groupby(group_cols, observed=True, sort=False, as_index=False)[
+                "Density"
+            ].mean()
+
+        if (
+            not sample_df.empty
+            and donor_col
+            and donor_col in sample_df.columns
+            and sample_df[donor_col].notna().any()
+        ):
+            donor_keys = [
+                c for c in ("ROI", "Group", donor_col, "cell_type") if c in sample_df.columns
+            ]
+            sample_df = (
+                sample_df.dropna(subset=[donor_col])
+                .groupby(donor_keys, observed=True, sort=False, as_index=False)["Density"]
+                .mean()
+            )
 
         if sample_df.empty:
             ax.text(0.5, 0.5, "No finite cell-type density data available.", ha="center", va="center")
@@ -2668,6 +2852,8 @@ class CellDensityWidget(QWidget):
         self.scale_calibrated: bool = False
         self.ctx: Any = None
         self._sample_col: Optional[str] = None
+        self.donor_col: Optional[str] = None
+        self._data_fingerprint: Optional[Tuple[Any, ...]] = None
         self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
         self.group_map: Optional[Dict[str, str]] = None
         self.rois: List[ROISpec] = []
@@ -2712,8 +2898,9 @@ class CellDensityWidget(QWidget):
         roi_layout.addLayout(mode_form)
 
         self.mode_controls_stack = QStackedWidget()
+        self.mode_controls_stack.setObjectName("irisModeControlsStack")
         self.mode_controls_stack.setStyleSheet(
-            "QStackedWidget, QWidget#irisCardBody { background-color: transparent; }"
+            "QStackedWidget#irisModeControlsStack, QWidget#irisCardBody { background-color: transparent; }"
         )
 
         hull_page = QWidget()
@@ -2758,10 +2945,9 @@ class CellDensityWidget(QWidget):
         int_grid.setContentsMargins(0, 0, 0, 0)
         int_grid.setSpacing(6)
 
-        self.combo_channel = QComboBox()
-        self.combo_channel.setVisible(False)
-        self.combo_channel.currentIndexChanged.connect(self._on_legacy_channel_combo_changed)
-        int_layout.addWidget(self.combo_channel)
+        self.combo_channel = _LegacyComboShim(
+            on_index_changed=self._on_legacy_channel_combo_changed
+        )
 
         self.btn_tissue_channels = QPushButton("Ch 0")
         self.btn_tissue_channels.setMinimumHeight(26)
@@ -2928,12 +3114,7 @@ class CellDensityWidget(QWidget):
         canvas_box, cv_layout = create_section_card("Canvas Visualization")
         cv_form = QFormLayout()
         cv_form.setSpacing(6)
-        self.combo_canvas_overlay = QComboBox()
-        self.combo_canvas_overlay.addItems(["Local Cell Density"])
-        self.combo_canvas_overlay.setVisible(False)
-        cv_layout.addWidget(self.combo_canvas_overlay)
-        self.lbl_canvas_overlay_value = QLabel("Local Cell Density")
-        cv_form.addRow("Overlay:", self.lbl_canvas_overlay_value)
+        self.combo_canvas_overlay = _LegacyComboShim(["Local Cell Density"])
 
         self.combo_render_geometry = _GeometryComboBox()
         self.combo_render_geometry.addItems(list(DENSITY_GEOMETRY_CHOICES))
@@ -3008,6 +3189,7 @@ class CellDensityWidget(QWidget):
         outer.addWidget(scroll, 1)
 
         self._populate_channel_combo()
+        configure_dark_comboboxes(self)
 
     def _sync_mode_stack_height(self) -> None:
         if not hasattr(self, "mode_controls_stack"):
@@ -3417,6 +3599,7 @@ class CellDensityWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
         sample_col: Optional[str] = None,
+        donor_col: Optional[str] = None,
         image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
         group_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -3426,6 +3609,11 @@ class CellDensityWidget(QWidget):
         self._sample_col = (
             str(sample_col).strip()
             if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self.donor_col = (
+            str(donor_col).strip()
+            if (donor_col is not None and str(donor_col).strip())
             else None
         )
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
@@ -3451,32 +3639,42 @@ class CellDensityWidget(QWidget):
             self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
 
-        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
-        if scale_factor is None:
-            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
-                sf = float(ctx_state.scale_factor)
-            else:
-                sf = float(self.scale_factor)
-        else:
-            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
-
-        if scale_calibrated is not None:
-            is_cal = bool(scale_calibrated)
-        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
-            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
-            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
-                is_cal = True
-            else:
-                is_cal = bool(ctx_state.scale_calibrated)
-        elif sf != 1.0:
-            is_cal = True
-        else:
-            is_cal = bool(self.scale_calibrated)
+        eff_ctx = ctx if ctx is not None else self.ctx
+        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
+        sf, is_cal, _ = resolve_data_scale_calibration(
+            df,
+            scale_factor=scale_factor,
+            scale_calibrated=scale_calibrated,
+        )
+        if not is_cal and scale_calibrated is None:
+            if scale_factor is None:
+                if ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+                    sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+                    is_cal = bool(ctx_state.scale_calibrated)
+                else:
+                    sf, is_cal = float(self.scale_factor), bool(self.scale_calibrated)
+            elif ctx_state is not None and bool(getattr(ctx_state, "scale_calibrated", False)):
+                if abs(sf - float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)) <= 1e-12:
+                    is_cal = True
 
         self._populate_channel_combo()
         self._populate_canvas_celltype_combo()
         self.set_scale_calibration(sf, is_cal)
         self._auto_select_render_geometry()
+
+        new_fp = compute_dataset_fingerprint(
+            self.df,
+            self.celltype_col,
+            sample_col=self._effective_sample_col(self.df),
+            donor_col=self.donor_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+        )
+        if self._data_fingerprint is not None and new_fp != self._data_fingerprint:
+            self.last_result = None
+            clear_stale_studio_dialog(self.popup_dialog)
+        self._data_fingerprint = new_fp
+
         self._render_preview()
 
     def _populate_canvas_celltype_combo(self) -> None:
@@ -3786,10 +3984,18 @@ class CellDensityWidget(QWidget):
         s_col = self._effective_sample_col(self.df) or COL_SAMPLE
         alpha = float(self.spin_alpha.value())
         self._hull_alpha = alpha
+        _, _, coord_unit = resolve_data_scale_calibration(self.df)
+        coords_in_um = coord_unit == "um" or bool(
+            getattr(_graph_mod, "_is_canonical_xy_in_um", lambda *_: False)(self.df, self.df)
+        )
+        eff_scale = 1.0 if coords_in_um else float(self._effective_scale())
+        hull_buffer_px = 5.0 / max(eff_scale, 1e-6)
         new_rois: List[ROISpec] = []
         if s_col in self.df.columns:
             for sample_name, sub in self.df.groupby(s_col, observed=True, sort=False):
-                incl_polys, excl_polys = _concave_hull_region_compat(sub, alpha_ratio=alpha)
+                incl_polys, excl_polys = _concave_hull_region_compat(
+                    sub, alpha_ratio=alpha, buffer_px=hull_buffer_px
+                )
                 if incl_polys:
                     new_rois.append(
                         ROISpec(
@@ -3801,7 +4007,9 @@ class CellDensityWidget(QWidget):
                         )
                     )
         else:
-            incl_polys, excl_polys = _concave_hull_region_compat(self.df, alpha_ratio=alpha)
+            incl_polys, excl_polys = _concave_hull_region_compat(
+                self.df, alpha_ratio=alpha, buffer_px=hull_buffer_px
+            )
             if incl_polys:
                 new_rois.append(
                     ROISpec(
@@ -4391,10 +4599,14 @@ class CellDensityWidget(QWidget):
             )
         )
         eff_image_shapes = dict(self._image_shapes) if self._image_shapes is not None else None
+        eff_donor_col = (
+            self.donor_col if (self.donor_col and self.donor_col in self.df.columns) else None
+        )
         self.last_result = compute_cell_density(
             self.df,
             cell_type_col=self.celltype_col,
             sample_col=eff_sample_col,
+            donor_col=eff_donor_col,
             scale_factor=eff_scale,
             rois=rois_arg,
             image_shapes=eff_image_shapes,
@@ -4794,6 +5006,13 @@ class CellDensityWidget(QWidget):
                         "unit_label": overlay_unit_label,
                         "geometry": GEOMETRY_VORONOI,
                         "rasterized": True,
+                        "_iris_overlay": True,
+                        "_iris_colorbar_spec": {
+                            "title": f"log10({overlay_unit_label})",
+                            "vmin": float(vmin),
+                            "vmax": float(vmax),
+                            "cmap": "viridis",
+                        },
                     },
                 )
                 created.append(lyr)
@@ -4875,6 +5094,13 @@ class CellDensityWidget(QWidget):
                                     "target_cell_type": focus,
                                     "unit_label": overlay_unit_label,
                                     "geometry": GEOMETRY_MASK,
+                                    "_iris_overlay": True,
+                                    "_iris_colorbar_spec": {
+                                        "title": f"log10({overlay_unit_label})",
+                                        "vmin": float(vmin),
+                                        "vmax": float(vmax),
+                                        "cmap": "viridis",
+                                    },
                                 },
                             )
                             created.append(lyr)
@@ -4922,6 +5148,13 @@ class CellDensityWidget(QWidget):
                             "unit_label": overlay_unit_label,
                             "geometry": GEOMETRY_VORONOI,
                             "scalar_values": log_vals_list,
+                            "_iris_overlay": True,
+                            "_iris_colorbar_spec": {
+                                "title": f"log10({overlay_unit_label})",
+                                "vmin": float(vmin),
+                                "vmax": float(vmax),
+                                "cmap": "viridis",
+                            },
                         },
                     )
                     created.append(lyr)
@@ -4965,6 +5198,7 @@ class CellDensityWidget(QWidget):
         else:
             self.popup_dialog.update_data(self.last_result, ctx=self.ctx)
 
+        configure_dark_comboboxes(self.popup_dialog)
         self.popup_dialog.show()
         self.popup_dialog.raise_()
         self.popup_dialog.activateWindow()
@@ -4992,10 +5226,14 @@ __all__ = [
     "SPATIAL_OVERLAY_LAYER_TYPE",
     "SpatialCanvasContext",
     "make_transparent_scroll_area",
+    "configure_dark_comboboxes",
+    "compute_dataset_fingerprint",
+    "clear_stale_studio_dialog",
     "is_auto_geometry_alias",
     "select_best_available_geometry",
     "normalize_render_geometry",
     "_GeometryComboBox",
+    "_LegacyComboShim",
     "resolve_sample_nuclear_mask",
     "resolve_sample_cell_mask",
     "resolve_cell_mask_ids",

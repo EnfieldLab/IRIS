@@ -9,32 +9,34 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import matplotlib
 import matplotlib.colors as mcolors
 import numpy as np
 import openpyxl
 import pandas as pd
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from iris_analyzer.density import (
     DensityResult,
-    ROISpec,
     aggregate_sample_densities_by_type,
     compute_cell_density,
 )
 from iris_analyzer.graph import (
     _assign_obs_column_safe,
     _coerce_analyzer_df,
+    _detect_pre_coercion_coord_unit,
+    _extract_input_iris_attrs,
     _is_anndata_obj,
+    _is_canonical_xy_in_um,
     _sanitize_df_for_h5ad_safe,
     _sanitize_uns_value,
     _sync_or_build_anndata,
@@ -61,68 +63,23 @@ from iris_analyzer.proportion import (
     compute_local_shannon_diversity,
 )
 from iris_common.engine.statistics import infer_sample_group_map
-from iris_common.schema import COL_SAMPLE, ensure_canonical_dataframe, find_sample_column
+from iris_common.plotting import (
+    DEFAULT_CATEGORICAL_PALETTE,
+    PUBLICATION_PRESETS,
+    SUPPORTED_FIGURE_FORMATS,
+    resolve_publication_preset,
+    save_publication_figure,
+)
+from iris_common.schema import (
+    COL_SAMPLE,
+    _normalize_coordinate_unit_arg,
+    ensure_canonical_dataframe,
+    find_sample_column,
+)
 
 EXPORT_MODES: Tuple[str, ...] = ("results_only", "figures_only", "both")
 VALID_MODULES: Tuple[str, ...] = ("density", "proportions", "interactions", "neighborhoods")
-SUPPORTED_FIGURE_FORMATS: Tuple[str, ...] = ("pdf", "png", "svg", "tiff", "eps")
-
-_DEFAULT_CATEGORICAL_PALETTE: Tuple[str, ...] = (
-    "#4477EE",
-    "#44AA44",
-    "#EE4444",
-    "#FFAA22",
-    "#AA44EE",
-    "#22AACC",
-    "#FF6688",
-    "#88CC44",
-    "#AA8822",
-    "#44CCAA",
-    "#CC4488",
-    "#6688FF",
-    "#FFCC44",
-    "#44DDFF",
-    "#FF8844",
-)
-
-HEADLESS_THEME_PRESETS: Dict[str, Dict[str, Any]] = {
-    "IRIS Dark": {
-        "figure_facecolor": "#14161d",
-        "axes_facecolor": "#14161d",
-        "text_color": "#E0E0E0",
-        "tick_color": "#D0D4DE",
-        "spine_color": "#4A5162",
-        "edge_color": "#FFFFFF",
-        "is_dark": True,
-    },
-    "Classic White": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FFFFFF",
-        "text_color": "#000000",
-        "tick_color": "#000000",
-        "spine_color": "#000000",
-        "edge_color": "#111111",
-        "is_dark": False,
-    },
-    "Boxed White": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FFFFFF",
-        "text_color": "#111111",
-        "tick_color": "#111111",
-        "spine_color": "#000000",
-        "edge_color": "#111111",
-        "is_dark": False,
-    },
-    "Minimal Grid": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FAFAFA",
-        "text_color": "#1F2430",
-        "tick_color": "#2A303D",
-        "spine_color": "#9AA3B2",
-        "edge_color": "#1F2430",
-        "is_dark": False,
-    },
-}
+HEADLESS_THEME_PRESETS: Dict[str, Dict[str, Any]] = PUBLICATION_PRESETS
 
 _ILLEGAL_XLSX_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -141,16 +98,26 @@ class SpatialBatchExportConfig:
 
     cell_type_col: str = "cell_type"
     sample_col: Optional[str] = None
+    donor_col: Optional[str] = None
+    group_col: Optional[str] = None
     scale_factor: float = 1.0
     scale_calibrated: bool = False
+    coordinate_units: str = "auto"
     group_map: Optional[Dict[str, str]] = None
     stat_test: str = "mann_whitney"
     p_adjust: str = "fdr_bh"
 
+    celltype_col: Optional[str] = None
+    microns_per_pixel: Optional[float] = None
+    pixel_size_um: Optional[float] = None
+    seed: Optional[int] = None
+    correction: Optional[str] = None
+
     density_unit: str = "mm2"
     alpha_ratio: float = 0.3
     area_mode: str = "auto_concave_hull"
-    rois: Optional[Sequence[ROISpec]] = None
+    rois: Optional[Sequence[Any]] = None
+    fallback_unmatched_rois: bool = True
     image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
 
     proportion_mode: str = "total"
@@ -185,7 +152,8 @@ class SpatialBatchExportConfig:
     cn_coordination_method: str = "cozi"
     lda_n_topics: int = 6
     lda_difference_penalty: float = 0.25
-    lda_n_iters: int = 5
+    lda_n_iters: Optional[int] = None
+    lda_max_iters: int = 35
 
     figure_formats: Sequence[str] = ("pdf", "png", "svg")
     figure_theme: str = "Classic White"
@@ -194,9 +162,36 @@ class SpatialBatchExportConfig:
     figure_height_mm: float = 120.0
     dataset_name: str = "iris_cohort"
     random_state: int = 42
+    export_xlsx: bool = True
+    export_csv: bool = True
+    export_h5ad: bool = True
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
+        if self.celltype_col is not None and self.cell_type_col == "cell_type":
+            self.cell_type_col = str(self.celltype_col)
+        self.coordinate_units = _normalize_coordinate_unit_arg(self.coordinate_units)
+        if self.microns_per_pixel is not None:
+            if float(self.scale_factor) == 1.0:
+                self.scale_factor = float(self.microns_per_pixel)
+            self.scale_calibrated = True
+        elif self.pixel_size_um is not None:
+            if float(self.scale_factor) == 1.0:
+                self.scale_factor = float(self.pixel_size_um)
+            self.scale_calibrated = True
+        elif float(self.scale_factor) != 1.0 or self.coordinate_units == "um":
+            self.scale_calibrated = True
+        if self.seed is not None:
+            self.random_state = int(self.seed)
+        if self.correction is not None:
+            self.p_adjust = str(self.correction)
+        resolved_theme = resolve_publication_preset(self.figure_theme)
+        if self.figure_theme not in PUBLICATION_PRESETS:
+            from iris_common.plotting import LEGACY_PRESET_ALIASES
+
+            if self.figure_theme in LEGACY_PRESET_ALIASES:
+                self.figure_theme = LEGACY_PRESET_ALIASES[self.figure_theme]
+        _ = resolved_theme
         if self.k_neighbors is not None:
             self.graph_k = int(self.k_neighbors)
         else:
@@ -289,7 +284,7 @@ def _resolve_palette(n: int) -> List[str]:
 
         base = list(CANONICAL_CELLTYPE_PALETTE)
     except ImportError:
-        base = list(_DEFAULT_CATEGORICAL_PALETTE)
+        base = list(DEFAULT_CATEGORICAL_PALETTE)
     if n <= 0:
         return []
     return [base[i % len(base)] for i in range(n)]
@@ -396,7 +391,7 @@ def _write_csv(df: Optional[pd.DataFrame], path: Path) -> Optional[Path]:
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
     out = _prepare_sheet_df(df)
-    out.to_csv(path, index=False)
+    out.to_csv(path, index=False, encoding="utf-8")
     return path
 
 
@@ -407,71 +402,38 @@ def _save_headless_figure(
     written_paths: List[Path],
 ) -> None:
     """Apply headless theme styling and save *fig* across configured formats."""
-    preset = HEADLESS_THEME_PRESETS.get(
-        config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
+    written = save_publication_figure(
+        fig,
+        stem_path,
+        formats=config.figure_formats,
+        dpi=int(config.figure_dpi),
+        preset=config.figure_theme,
+        width_mm=float(config.figure_width_mm),
+        height_mm=float(config.figure_height_mm),
     )
-    fig.patch.set_facecolor(preset["figure_facecolor"])
-    for ax in fig.axes:
-        is_cbar = getattr(ax, "_colorbar", None) is not None or str(ax.get_label()) == "<colorbar>"
-        if not is_cbar:
-            ax.set_facecolor(preset["axes_facecolor"])
-            for sp_name in ("top", "right"):
-                if sp_name in ax.spines:
-                    ax.spines[sp_name].set_visible(config.figure_theme == "Boxed White")
-            for sp_name in ("bottom", "left", "top", "right"):
-                if sp_name in ax.spines:
-                    ax.spines[sp_name].set_color(preset["spine_color"])
-                    ax.spines[sp_name].set_linewidth(0.8)
-            ax.title.set_color(preset["text_color"])
-            ax.xaxis.label.set_color(preset["text_color"])
-            ax.yaxis.label.set_color(preset["text_color"])
-        ax.tick_params(colors=preset["tick_color"], labelsize=9.0)
-        for lbl in ax.get_xticklabels() + ax.get_yticklabels():
-            lbl.set_color(preset["tick_color"])
-        leg = ax.get_legend()
-        if leg is not None:
-            for txt in leg.get_texts():
-                txt.set_color(preset["text_color"])
-            frame = leg.get_frame()
-            frame.set_facecolor(preset["axes_facecolor"])
-            frame.set_edgecolor(preset["spine_color"])
+    written_paths.extend(written)
 
-    w_in = float(config.figure_width_mm) / 25.4
-    h_in = float(config.figure_height_mm) / 25.4
-    fig.set_size_inches(w_in, h_in)
-    fig.set_dpi(int(config.figure_dpi))
-    FigureCanvasAgg(fig)
-    try:
-        fig.tight_layout()
-    except Exception:
-        pass
 
-    rc_params = {
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "svg.fonttype": "none",
-        "font.family": "sans-serif",
-        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
-    }
-    stem_path.parent.mkdir(parents=True, exist_ok=True)
-    with matplotlib.rc_context(rc_params):
-        for fmt in config.figure_formats:
-            out_path = stem_path.with_suffix(f".{fmt}")
-            save_kwargs: Dict[str, Any] = {
-                "format": fmt,
-                "dpi": int(config.figure_dpi),
-                "bbox_inches": "tight",
-                "pad_inches": 0.06,
-                "facecolor": fig.get_facecolor(),
-            }
-            if fmt == "tiff":
-                save_kwargs["pil_kwargs"] = {"compression": "tiff_lzw"}
-            try:
-                fig.savefig(str(out_path), **save_kwargs)
-            except TypeError:
-                save_kwargs.pop("pil_kwargs", None)
-                fig.savefig(str(out_path), **save_kwargs)
-            written_paths.append(out_path)
+def _apply_sample_xticks(ax: Any, labels: Sequence[str]) -> None:
+    """Configure sample x-axis tick positions and labels, thinning dense >40-core axes."""
+    n = len(labels)
+    if n > 40:
+        step = math.ceil(n / 30)
+        tick_idx = np.arange(0, n, step, dtype=float)
+        ax.set_xticks(tick_idx)
+        ax.set_xticklabels(
+            [str(labels[int(i)]) for i in tick_idx],
+            rotation=45,
+            ha="right",
+            fontsize=7.0,
+        )
+    else:
+        ax.set_xticks(np.arange(n, dtype=float))
+        ax.set_xticklabels(
+            [str(s) for s in labels],
+            rotation=45 if n > 4 else 0,
+            ha="right" if n > 4 else "center",
+        )
 
 
 def _draw_heatmap_figure(
@@ -516,10 +478,31 @@ def _draw_heatmap_figure(
     n_r, n_c = vals.shape
     row_labels = [str(r) for r in mat.index]
     col_labels = [str(c) for c in mat.columns]
-    ax.set_xticks(np.arange(n_c))
-    ax.set_xticklabels(col_labels, rotation=45 if n_c > 3 else 0, ha="right" if n_c > 3 else "center")
-    ax.set_yticks(np.arange(n_r))
-    ax.set_yticklabels(row_labels)
+    if n_c > 50:
+        c_step = math.ceil(n_c / 30)
+        c_idx = np.arange(0, n_c, c_step)
+        ax.set_xticks(c_idx)
+        ax.set_xticklabels(
+            [col_labels[int(i)] for i in c_idx],
+            rotation=45,
+            ha="right",
+            fontsize=7.5,
+        )
+    else:
+        ax.set_xticks(np.arange(n_c))
+        ax.set_xticklabels(
+            col_labels,
+            rotation=45 if n_c > 3 else 0,
+            ha="right" if n_c > 3 else "center",
+        )
+    if n_r > 50:
+        r_step = math.ceil(n_r / 30)
+        r_idx = np.arange(0, n_r, r_step)
+        ax.set_yticks(r_idx)
+        ax.set_yticklabels([row_labels[int(i)] for i in r_idx], fontsize=7.5)
+    else:
+        ax.set_yticks(np.arange(n_r))
+        ax.set_yticklabels(row_labels)
 
     if annotate and n_r <= 25 and n_c <= 25:
         for r_i in range(n_r):
@@ -556,9 +539,7 @@ def _render_density_figures(
     written_paths: List[Path],
 ) -> None:
     """Generate headless density overview and heatmap figures."""
-    preset = HEADLESS_THEME_PRESETS.get(
-        config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
-    )
+    preset = resolve_publication_preset(config.figure_theme)
     rep = res.replicates_df
     unit_key = str((res.metadata or {}).get("unit", "") or "").strip() or None
     agg_rep = (
@@ -590,11 +571,10 @@ def _render_density_figures(
             width=0.7,
             color=_resolve_palette(1)[0],
             edgecolor=preset["edge_color"],
-            linewidth=0.7,
+            linewidth=0.25 if len(labels) > 40 else 0.7,
             alpha=0.88,
         )
-        ax1.set_xticks(x)
-        ax1.set_xticklabels(labels, rotation=45 if len(labels) > 4 else 0, ha="right" if len(labels) > 4 else "center")
+        _apply_sample_xticks(ax1, labels)
         ax1.set_ylabel(f"Cell Density ({res.unit_label})")
         ax1.set_ylim(0.0, max(float(np.max(vals)) * 1.15, 1e-6))
     ax1.set_title("Total Cell Density Across Samples")
@@ -637,9 +617,7 @@ def _render_proportion_figures(
     written_paths: List[Path],
 ) -> None:
     """Generate headless stacked composition and diversity metric figures."""
-    preset = HEADLESS_THEME_PRESETS.get(
-        config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
-    )
+    preset = resolve_publication_preset(config.figure_theme)
     rep = res.replicates_df
     ctypes = list(res.cell_types)
 
@@ -684,12 +662,11 @@ def _render_proportion_figures(
                 width=0.72,
                 color=colors[idx],
                 edgecolor=preset["edge_color"],
-                linewidth=0.5,
+                linewidth=0.2 if len(samples) > 40 else 0.5,
                 label=ct,
             )
             bottom += vals
-        ax1.set_xticks(x)
-        ax1.set_xticklabels(samples, rotation=45 if len(samples) > 4 else 0, ha="right" if len(samples) > 4 else "center")
+        _apply_sample_xticks(ax1, samples)
         ax1.set_ylim(0.0, 102.0)
         ax1.set_ylabel("Cell Type Percentage (%)")
         ax1.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", frameon=True)
@@ -723,7 +700,7 @@ def _render_proportion_figures(
                     width=0.7,
                     color=col_hex,
                     edgecolor=preset["edge_color"],
-                    linewidth=0.6,
+                    linewidth=0.25 if len(s_names) > 40 else 0.6,
                     alpha=0.88,
                 )
             else:
@@ -735,8 +712,7 @@ def _render_proportion_figures(
                     va="center",
                     transform=ax_sub.transAxes,
                 )
-            ax_sub.set_xticks(x)
-            ax_sub.set_xticklabels(s_names, rotation=45 if len(s_names) > 4 else 0, ha="right" if len(s_names) > 4 else "center")
+            _apply_sample_xticks(ax_sub, s_names)
             ax_sub.set_ylabel(ylab)
             ax_sub.set_title(ttl)
     _save_headless_figure(fig2, fig_dir / "diversity_metrics", config, written_paths)
@@ -750,9 +726,7 @@ def _render_interaction_figures(
     written_paths: List[Path],
 ) -> None:
     """Generate headless interaction Z-score, CCR, and NND figures."""
-    preset = HEADLESS_THEME_PRESETS.get(
-        config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
-    )
+    preset = resolve_publication_preset(config.figure_theme)
     method_lbl = str(res.metadata.get("method", "classical")).upper()
     fig_z = _draw_heatmap_figure(
         res.z_matrix,
@@ -803,9 +777,7 @@ def _render_neighborhood_figures(
     written_paths: List[Path],
 ) -> None:
     """Generate headless CN enrichment, coordination, and sample abundance figures."""
-    preset = HEADLESS_THEME_PRESETS.get(
-        config.figure_theme, HEADLESS_THEME_PRESETS["Classic White"]
-    )
+    preset = resolve_publication_preset(config.figure_theme)
     if isinstance(res, SpatialLDAResult):
         cn_names = res.metadata.get("cn_names", [f"Topic {i}" for i in range(res.topic_word_matrix.shape[0])])
         enrich_arr = res.metadata.get("log2_enrichment")
@@ -880,12 +852,11 @@ def _render_neighborhood_figures(
                 width=0.72,
                 color=pal[idx],
                 edgecolor=preset["edge_color"],
-                linewidth=0.5,
+                linewidth=0.2 if len(samples) > 40 else 0.5,
                 label=cn,
             )
             bottom += vals
-        ax_a.set_xticks(x)
-        ax_a.set_xticklabels(samples, rotation=45 if len(samples) > 4 else 0, ha="right" if len(samples) > 4 else "center")
+        _apply_sample_xticks(ax_a, samples)
         ax_a.set_ylim(0.0, 102.0)
         ax_a.set_ylabel("CN Abundance (%)")
         ax_a.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", frameon=True)
@@ -898,9 +869,14 @@ def _build_manifest_dict(
     result: SpatialBatchExportResult,
     n_cells: int,
     n_samples: int,
+    *,
+    eff_scale: Optional[float] = None,
+    is_calibrated: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build JSON-serializable manifest metadata for the batch run."""
     out_dir = result.output_dir
+    rep_scale = float(eff_scale if eff_scale is not None else config.scale_factor)
+    rep_cal = bool(is_calibrated if is_calibrated is not None else config.scale_calibrated)
 
     def _rel(paths: Sequence[Path]) -> List[str]:
         rels: List[str] = []
@@ -911,6 +887,47 @@ def _build_manifest_dict(
                 rels.append(str(p))
         return rels
 
+    params_clean = _sanitize_uns_value(
+        {
+            "cell_type_col": config.cell_type_col,
+            "sample_col": config.sample_col,
+            "donor_col": config.donor_col,
+            "group_col": config.group_col,
+            "scale_factor": rep_scale,
+            "scale_calibrated": rep_cal,
+            "coordinate_units": config.coordinate_units,
+            "fallback_unmatched_rois": bool(config.fallback_unmatched_rois),
+            "random_state": int(config.random_state),
+            "stat_test": config.stat_test,
+            "p_adjust": config.p_adjust,
+            "density_unit": config.density_unit,
+            "proportion_mode": config.proportion_mode,
+            "interaction_method": config.interaction_method,
+            "graph_mode": config.graph_mode,
+            "graph_k": config.graph_k,
+            "radius_um": config.radius_um,
+            "n_permutations": config.n_permutations,
+            "cn_method": config.cn_method,
+            "cn_window_mode": config.cn_window_mode,
+            "cn_k": config.cn_k,
+            "cn_n_niches": config.cn_n_niches,
+            "cn_cluster_method": config.cn_cluster_method,
+            "cn_coordination_method": config.cn_coordination_method,
+            "lda_n_iters": config.lda_n_iters,
+            "lda_max_iters": config.lda_max_iters,
+            "figure_formats": list(config.figure_formats),
+            "figure_theme": config.figure_theme,
+            "export_xlsx": bool(config.export_xlsx),
+            "export_csv": bool(config.export_csv),
+            "export_h5ad": bool(config.export_h5ad),
+            "figure_dpi": config.figure_dpi,
+        }
+    )
+    if isinstance(params_clean, dict):
+        params_clean.setdefault("donor_col", config.donor_col)
+        params_clean.setdefault("group_col", config.group_col)
+        params_clean["random_state"] = int(config.random_state)
+
     return {
         "schema": "iris_spatial_batch_export_v1",
         "dataset_name": config.dataset_name,
@@ -919,32 +936,7 @@ def _build_manifest_dict(
         "selected_modules": list(config.selected_modules),
         "n_cells": int(n_cells),
         "n_samples": int(n_samples),
-        "parameters": _sanitize_uns_value(
-            {
-                "cell_type_col": config.cell_type_col,
-                "sample_col": config.sample_col,
-                "scale_factor": config.scale_factor,
-                "scale_calibrated": config.scale_calibrated,
-                "stat_test": config.stat_test,
-                "p_adjust": config.p_adjust,
-                "density_unit": config.density_unit,
-                "proportion_mode": config.proportion_mode,
-                "interaction_method": config.interaction_method,
-                "graph_mode": config.graph_mode,
-                "graph_k": config.graph_k,
-                "radius_um": config.radius_um,
-                "n_permutations": config.n_permutations,
-                "cn_method": config.cn_method,
-                "cn_window_mode": config.cn_window_mode,
-                "cn_k": config.cn_k,
-                "cn_n_niches": config.cn_n_niches,
-                "cn_cluster_method": config.cn_cluster_method,
-                "cn_coordination_method": config.cn_coordination_method,
-                "figure_formats": list(config.figure_formats),
-                "figure_theme": config.figure_theme,
-                "figure_dpi": config.figure_dpi,
-            }
-        ),
+        "parameters": params_clean,
         "outputs": {
             "report_xlsx": (
                 str(result.report_xlsx_path.relative_to(out_dir))
@@ -975,18 +967,95 @@ def run_spatial_batch_export(
     out_dir.mkdir(parents=True, exist_ok=True)
     write_results = config.export_mode in ("results_only", "both")
     write_figures = config.export_mode in ("figures_only", "both")
+    write_csv = write_results and bool(config.export_csv)
+    write_h5ad = write_results and bool(config.export_h5ad)
+    write_xlsx = write_results and bool(config.export_xlsx)
 
     _emit_progress(progress_callback, 0.02, "Preparing cohort data")
     input_is_adata = _is_anndata_obj(data)
+    raw_attrs = _extract_input_iris_attrs(data)
+    _pre_x, _pre_y, pre_coord_unit = _detect_pre_coercion_coord_unit(data)
+    cfg_unit = _normalize_coordinate_unit_arg(config.coordinate_units)
+    eff_pre_unit = pre_coord_unit if cfg_unit == "auto" else cfg_unit
+    meta_cal = bool(raw_attrs.get("scale_calibrated", False))
+    meta_mpp: Optional[float] = None
+    for k_mpp in ("microns_per_pixel", "scale_factor"):
+        if raw_attrs.get(k_mpp) is not None:
+            try:
+                cand_mpp = float(raw_attrs[k_mpp])
+                if np.isfinite(cand_mpp) and cand_mpp > 0.0 and (
+                    k_mpp == "microns_per_pixel" or meta_cal or cand_mpp != 1.0
+                ):
+                    meta_mpp = cand_mpp
+                    break
+            except (TypeError, ValueError):
+                pass
+
     base_df = _coerce_analyzer_df(data, require_coordinates=False)
+    if cfg_unit == "px":
+        coords_in_um = False
+    elif cfg_unit == "um":
+        coerced_attrs = getattr(base_df, "attrs", None)
+        coerced_conv = bool(
+            isinstance(coerced_attrs, Mapping)
+            and coerced_attrs.get("coordinates_converted_from_um", False)
+            and meta_mpp is not None
+            and meta_mpp != 1.0
+        )
+        coords_in_um = not coerced_conv
+    else:
+        coords_in_um = _is_canonical_xy_in_um(data, base_df)
+
+    explicit_cfg_scale = bool(
+        config.microns_per_pixel is not None
+        or config.pixel_size_um is not None
+        or float(config.scale_factor) != 1.0
+    )
+    is_calibrated = bool(
+        (config.scale_calibrated and float(config.scale_factor) > 0.0)
+        or coords_in_um
+        or eff_pre_unit == "um"
+        or meta_cal
+        or meta_mpp is not None
+    )
+    if coords_in_um:
+        eff_scale = 1.0
+    elif config.scale_calibrated and float(config.scale_factor) > 0.0:
+        if not explicit_cfg_scale and meta_mpp is not None:
+            eff_scale = meta_mpp
+        else:
+            eff_scale = float(config.scale_factor)
+    elif meta_mpp is not None:
+        eff_scale = meta_mpp
+    else:
+        eff_scale = 1.0
+
     enriched_df = ensure_canonical_dataframe(base_df, inplace=False, default_sample="Sample_1")
     if input_is_adata and len(enriched_df) == len(data.obs):
         enriched_df.index = data.obs.index
+    if raw_attrs:
+        enriched_df.attrs.update(raw_attrs)
+    if isinstance(getattr(base_df, "attrs", None), Mapping):
+        enriched_df.attrs.update(base_df.attrs)
+    enriched_df.attrs["coordinate_units"] = "um" if coords_in_um else "px"
+    enriched_df.attrs["scale_calibrated"] = is_calibrated
+    enriched_df.attrs["scale_factor"] = eff_scale
+    if coords_in_um:
+        enriched_df.attrs["coordinates_converted_from_um"] = False
 
     adata_out = _sync_or_build_anndata(
         enriched_df,
         adata_template=data if input_is_adata else None,
     )
+    iris_uns_out = dict(adata_out.uns.get("iris", {})) if isinstance(adata_out.uns.get("iris"), Mapping) else {}
+    iris_uns_out.update(
+        {
+            "coordinate_units": "um" if coords_in_um else "px",
+            "scale_calibrated": bool(is_calibrated),
+            "scale_factor": float(eff_scale),
+        }
+    )
+    adata_out.uns["iris"] = _sanitize_uns_value(iris_uns_out)
 
     result = SpatialBatchExportResult(
         output_dir=out_dir,
@@ -994,9 +1063,6 @@ def run_spatial_batch_export(
         enriched_df=enriched_df,
         adata=adata_out,
     )
-
-    is_calibrated = bool(config.scale_calibrated and config.scale_factor > 0)
-    eff_scale = float(config.scale_factor) if is_calibrated else 1.0
     if is_calibrated:
         eff_density_unit = config.density_unit
     else:
@@ -1031,6 +1097,7 @@ def run_spatial_batch_export(
         else infer_sample_group_map(
             enriched_df,
             sample_col=s_col_resolved,
+            group_col=config.group_col,
             cell_type_col=config.cell_type_col,
         )
     )
@@ -1049,8 +1116,10 @@ def run_spatial_batch_export(
             enriched_df,
             cell_type_col=config.cell_type_col,
             sample_col=config.sample_col,
+            donor_col=config.donor_col,
             scale_factor=eff_scale,
             rois=config.rois,
+            fallback_unmatched_samples=bool(config.fallback_unmatched_rois),
             image_shapes=config.image_shapes,
             group_map=eff_group_map,
             unit=eff_density_unit,
@@ -1062,7 +1131,7 @@ def run_spatial_batch_export(
         result.density_result = dens_res
         dens_res.write_to_anndata(adata_out)
 
-        if write_results:
+        if write_csv:
             t_dir = out_dir / "01_cell_density" / "tables"
             for fname, frame in (
                 ("density_summary.csv", dens_res.summary_df),
@@ -1085,6 +1154,7 @@ def run_spatial_batch_export(
             enriched_df,
             cell_type_col=config.cell_type_col,
             sample_col=config.sample_col,
+            donor_col=config.donor_col,
             denominator_mode=config.proportion_mode,
             parent_subset=config.parent_subset,
             rois=config.rois,
@@ -1099,6 +1169,7 @@ def run_spatial_batch_export(
             enriched_df,
             cell_type_col=config.cell_type_col,
             sample_col=config.sample_col,
+            scale_factor=eff_scale,
             k_neighbors=config.local_shannon_k,
             include_unassigned=bool(config.include_unassigned),
         )
@@ -1108,7 +1179,7 @@ def run_spatial_batch_export(
         prop_res.write_to_anndata(adata_out)
         result.proportion_result = prop_res
 
-        if write_results:
+        if write_csv:
             t_dir = out_dir / "02_cell_proportions" / "tables"
             for fname, frame in (
                 ("proportion_summary.csv", prop_res.summary_df),
@@ -1132,6 +1203,7 @@ def run_spatial_batch_export(
             enriched_df,
             cell_type_col=config.cell_type_col,
             sample_col=config.sample_col,
+            donor_col=config.donor_col,
             mode=config.graph_mode,
             hop=config.graph_hop,
             exact_ring=bool(config.graph_exact_ring),
@@ -1139,6 +1211,7 @@ def run_spatial_batch_export(
             radius_um=config.radius_um,
             max_edge_um=config.max_edge_um,
             microns_per_pixel=eff_scale,
+            calibrated=is_calibrated,
             n_permutations=config.n_permutations,
             p_adjust=config.p_adjust,
             fdr_threshold=config.fdr_threshold,
@@ -1157,8 +1230,8 @@ def run_spatial_batch_export(
                 enriched_df,
                 cell_type_col=config.cell_type_col,
                 sample_col=config.sample_col,
-                scale_factor=config.scale_factor,
-                calibrated=config.scale_calibrated,
+                scale_factor=eff_scale,
+                calibrated=is_calibrated,
             )
             result.nnd_result = nnd_res
             enriched_df["Nearest_Neighbor_Distance"] = nnd_res.cell_distances.to_numpy(dtype=np.float64)
@@ -1189,13 +1262,13 @@ def run_spatial_batch_export(
                 cell_type_col=config.cell_type_col,
                 sample_col=config.sample_col,
                 n_splits=config.co_occurrence_n_splits,
-                scale_factor=config.scale_factor,
-                calibrated=config.scale_calibrated,
+                scale_factor=eff_scale,
+                calibrated=is_calibrated,
             )
             result.co_occurrence_df = co_occ_df
             adata_out.uns["iris_co_occurrence"] = _sanitize_df_for_h5ad_safe(co_occ_df)
 
-        if write_results:
+        if write_csv:
             t_dir = out_dir / "03_pairwise_interactions" / "tables"
             for fname, frame in (
                 ("pairwise_interactions.csv", inter_res.pairwise_df),
@@ -1229,15 +1302,19 @@ def run_spatial_batch_export(
                 enriched_df,
                 cell_type_col=config.cell_type_col,
                 sample_col=config.sample_col,
+                donor_col=config.donor_col,
                 n_topics=config.lda_n_topics,
                 difference_penalty=config.lda_difference_penalty,
                 radius_um=config.cn_radius_um,
                 k_neighbors=config.cn_k,
                 featurization_mode=config.cn_window_mode,
                 microns_per_pixel=eff_scale,
+                calibrated=is_calibrated,
                 n_iters=config.lda_n_iters,
+                max_iters=config.lda_max_iters,
                 random_state=config.random_state,
                 max_edge_um=config.max_edge_um,
+                coordination_method=config.cn_coordination_method,
             )
             if eff_group_map is not None and isinstance(getattr(nb_res, "metadata", None), dict):
                 lda_rep = nb_res.metadata.get("replicates_df")
@@ -1245,6 +1322,7 @@ def run_spatial_batch_export(
                     nb_res.metadata["cohort_stats_df"] = compute_cn_cohort_stats(
                         lda_rep,
                         eff_group_map,
+                        donor_col=config.donor_col,
                         cn_names=nb_res.metadata.get("cn_names"),
                         stat_test=config.stat_test,
                         p_adjust=config.p_adjust,
@@ -1254,6 +1332,7 @@ def run_spatial_batch_export(
                 enriched_df,
                 cell_type_col=config.cell_type_col,
                 sample_col=config.sample_col,
+                donor_col=config.donor_col,
                 window_mode=config.cn_window_mode,
                 k_neighbors=config.cn_k,
                 radius_um=config.cn_radius_um,
@@ -1263,6 +1342,7 @@ def run_spatial_batch_export(
                 n_permutations=config.n_permutations,
                 coordination_method=config.cn_coordination_method,
                 microns_per_pixel=eff_scale,
+                calibrated=is_calibrated,
                 group_map=eff_group_map,
                 stat_test=config.stat_test,
                 p_adjust=config.p_adjust,
@@ -1274,6 +1354,7 @@ def run_spatial_batch_export(
                 enriched_df,
                 cell_type_col=config.cell_type_col,
                 sample_col=config.sample_col,
+                donor_col=config.donor_col,
                 window_mode=config.cn_window_mode,
                 k_neighbors=config.cn_k,
                 radius_um=config.cn_radius_um,
@@ -1281,6 +1362,7 @@ def run_spatial_batch_export(
                 cluster_method=config.cn_cluster_method,
                 resolution=config.cn_leiden_resolution,
                 microns_per_pixel=eff_scale,
+                calibrated=is_calibrated,
                 n_permutations=config.n_permutations,
                 random_state=config.random_state,
                 max_edge_um=config.max_edge_um,
@@ -1320,11 +1402,18 @@ def run_spatial_batch_export(
             )
             cn_coord_df = nb_res.metadata.get("inter_cn_coordination")
             cn_ccr_df = nb_res.metadata.get("inter_cn_ccr")
-            cn_stats_df = (
-                compute_cn_cohort_stats(cn_rep_df, config.group_map, stat_test=config.stat_test, correction=config.p_adjust)
-                if config.group_map is not None
-                else pd.DataFrame()
-            )
+            cn_stats_df = nb_res.metadata.get("cohort_stats_df")
+            if cn_stats_df is None and eff_group_map is not None:
+                cn_stats_df = compute_cn_cohort_stats(
+                    cn_rep_df,
+                    eff_group_map,
+                    donor_col=config.donor_col,
+                    cn_names=cn_names,
+                    stat_test=config.stat_test,
+                    correction=config.p_adjust,
+                )
+            if cn_stats_df is None:
+                cn_stats_df = pd.DataFrame()
         else:
             cn_names = nb_res.metadata.get(
                 "cn_names", [f"CN {i}" for i in range(nb_res.centers.shape[0])]
@@ -1335,15 +1424,19 @@ def run_spatial_batch_export(
             cn_coord_df = nb_res.inter_cn_coordination
             cn_ccr_df = nb_res.inter_cn_ccr
             cn_stats_df = nb_res.metadata.get("cohort_stats_df")
-            if cn_stats_df is None and config.group_map is not None:
+            if cn_stats_df is None and eff_group_map is not None:
                 cn_stats_df = compute_cn_cohort_stats(
                     cn_rep_df,
-                    config.group_map,
+                    eff_group_map,
+                    donor_col=config.donor_col,
+                    cn_names=cn_names,
                     stat_test=config.stat_test,
                     correction=config.p_adjust,
                 )
+            if cn_stats_df is None:
+                cn_stats_df = pd.DataFrame()
 
-        if write_results:
+        if write_csv:
             t_dir = out_dir / "04_cellular_neighborhoods" / "tables"
             for fname, frame in (
                 ("cn_replicates.csv", cn_rep_df),
@@ -1364,155 +1457,166 @@ def run_spatial_batch_export(
     # 5. Export consolidated workbook, single-cell CSV + .h5ad, and manifest
     if write_results:
         _emit_progress(progress_callback, 0.85, "Writing single-cell tables, AnnData, and Excel report")
-        sc_dir = out_dir / "single_cell"
-        sc_dir.mkdir(parents=True, exist_ok=True)
-        sc_csv = sc_dir / "single_cell_spatial_enriched.csv"
-        enriched_df.to_csv(sc_csv, index=False)
-        result.written_single_cell.append(sc_csv)
+        if write_csv or write_h5ad:
+            sc_dir = out_dir / "single_cell"
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            if write_csv:
+                sc_csv = sc_dir / "single_cell_spatial_enriched.csv"
+                enriched_df.to_csv(sc_csv, index=False, encoding="utf-8")
+                result.written_single_cell.append(sc_csv)
+            if write_h5ad:
+                sc_h5ad = sc_dir / "single_cell_spatial_enriched.h5ad"
+                try:
+                    from iris_common.anndata_io import write_spatial_anndata
 
-        sc_h5ad = sc_dir / "single_cell_spatial_enriched.h5ad"
-        try:
-            from iris_common.anndata_io import write_spatial_anndata
+                    write_spatial_anndata(adata_out, sc_h5ad)
+                except ImportError:
+                    adata_out.write_h5ad(str(sc_h5ad))
+                result.written_single_cell.append(sc_h5ad)
 
-            write_spatial_anndata(adata_out, sc_h5ad)
-        except ImportError:
-            adata_out.write_h5ad(str(sc_h5ad))
-        result.written_single_cell.append(sc_h5ad)
-
-        report_path = out_dir / "IRIS_Spatial_Analysis_Report.xlsx"
-        wb = openpyxl.Workbook()
-        try:
-            overview_df = pd.DataFrame(
-                [
-                    ("Dataset", config.dataset_name),
-                    ("Export_Mode", config.export_mode),
-                    ("Modules", ", ".join(config.selected_modules)),
-                    ("Total_Cells", int(len(enriched_df))),
-                    ("Total_Samples", int(n_samples)),
-                    ("Scale_um_per_px", float(eff_scale)),
-                    ("Scale_Calibrated", bool(config.scale_calibrated)),
-                    ("Stat_Test", config.stat_test),
-                    ("Multiple_Testing_Correction", config.p_adjust),
-                    (
-                        "Export_Timestamp_UTC",
-                        datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    ),
-                ],
-                columns=["Parameter", "Value"],
-            )
-            _write_xlsx_sheet(
-                wb,
-                "Overview_Manifest",
-                overview_df,
-                "No overview metadata available.",
-                first_sheet=True,
-            )
-
-            if result.density_result is not None:
-                _write_xlsx_sheet(
-                    wb, "Density_Summary", result.density_result.summary_df, "No density summary."
-                )
-                _write_xlsx_sheet(
-                    wb, "Density_Replicates", result.density_result.replicates_df, "No density replicates."
-                )
-                _write_xlsx_sheet(
-                    wb, "Density_ROI_Areas", result.density_result.roi_areas_df, "No ROI areas."
-                )
-                _write_xlsx_sheet(
-                    wb, "Density_Stats", result.density_result.stats_df, "No density cohort stats."
-                )
-
-            if result.proportion_result is not None:
-                _write_xlsx_sheet(
-                    wb, "Proportion_Summary", result.proportion_result.summary_df, "No proportion summary."
-                )
-                _write_xlsx_sheet(
-                    wb, "Diversity_Metrics", result.proportion_result.diversity_df, "No diversity metrics."
-                )
-                _write_xlsx_sheet(
-                    wb, "CLR_Matrix", result.proportion_result.clr_df, "No CLR matrix."
-                )
-                _write_xlsx_sheet(
-                    wb, "Proportion_Stats", result.proportion_result.stats_df, "No proportion stats."
-                )
-
-            if result.interaction_result is not None:
-                _write_xlsx_sheet(
-                    wb,
-                    "Pairwise_Interactions",
-                    result.interaction_result.pairwise_df,
-                    "No pairwise interactions.",
+        if write_xlsx:
+            report_path = out_dir / "IRIS_Spatial_Analysis_Report.xlsx"
+            wb = openpyxl.Workbook()
+            try:
+                overview_df = pd.DataFrame(
+                    [
+                        ("Dataset", config.dataset_name),
+                        ("Export_Mode", config.export_mode),
+                        ("Modules", ", ".join(config.selected_modules)),
+                        ("Total_Cells", int(len(enriched_df))),
+                        ("Total_Samples", int(n_samples)),
+                        ("Donor_Col", config.donor_col),
+                        ("Group_Col", config.group_col),
+                        ("Scale_um_per_px", float(eff_scale)),
+                        ("Scale_Calibrated", bool(is_calibrated)),
+                        ("Random_State", int(config.random_state)),
+                        ("Stat_Test", config.stat_test),
+                        ("Multiple_Testing_Correction", config.p_adjust),
+                        (
+                            "Export_Timestamp_UTC",
+                            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                        ),
+                    ],
+                    columns=["Parameter", "Value"],
                 )
                 _write_xlsx_sheet(
                     wb,
-                    "Interaction_Z_Matrix",
-                    result.interaction_result.z_matrix,
-                    "No Z-score matrix.",
+                    "Overview_Manifest",
+                    overview_df,
+                    "No overview metadata available.",
+                    first_sheet=True,
                 )
-                if result.interaction_result.ccr_matrix is not None:
+
+                if result.density_result is not None:
                     _write_xlsx_sheet(
-                        wb,
-                        "Interaction_CCR",
-                        result.interaction_result.ccr_matrix,
-                        "No CCR matrix.",
+                        wb, "Density_Summary", result.density_result.summary_df, "No density summary."
                     )
-                _write_xlsx_sheet(
-                    wb,
-                    "Interaction_Cohort_Stats",
-                    result.interaction_result.cohort_stats_df,
-                    "No interaction cohort stats.",
-                )
-            if result.nnd_result is not None:
-                _write_xlsx_sheet(
-                    wb,
-                    "Nearest_Neighbor_Distances",
-                    result.nnd_result.summary_df,
-                    "No nearest-neighbor distance summary.",
-                )
-            if result.co_occurrence_df is not None:
-                _write_xlsx_sheet(
-                    wb,
-                    "Spatial_Co_Occurrence",
-                    result.co_occurrence_df,
-                    "No co-occurrence results.",
-                )
-
-            if result.neighborhood_result is not None:
-                _write_xlsx_sheet(
-                    wb,
-                    "Neighborhood_Enrichment",
-                    cn_enrich_df,
-                    "No neighborhood enrichment.",
-                )
-                _write_xlsx_sheet(
-                    wb,
-                    "Neighborhood_Abundance",
-                    cn_rep_df,
-                    "No neighborhood replicates.",
-                )
-                if cn_coord_df is not None:
                     _write_xlsx_sheet(
-                        wb,
-                        "Inter_CN_Coordination",
-                        cn_coord_df,
-                        "No inter-CN coordination.",
+                        wb, "Density_Replicates", result.density_result.replicates_df, "No density replicates."
                     )
-                if cn_stats_df is not None and not cn_stats_df.empty:
                     _write_xlsx_sheet(
-                        wb,
-                        "CN_Cohort_Stats",
-                        cn_stats_df,
-                        "No CN cohort stats.",
+                        wb, "Density_ROI_Areas", result.density_result.roi_areas_df, "No ROI areas."
+                    )
+                    _write_xlsx_sheet(
+                        wb, "Density_Stats", result.density_result.stats_df, "No density cohort stats."
                     )
 
-            wb.save(str(report_path))
-        finally:
-            wb.close()
-        result.report_xlsx_path = report_path
+                if result.proportion_result is not None:
+                    _write_xlsx_sheet(
+                        wb, "Proportion_Summary", result.proportion_result.summary_df, "No proportion summary."
+                    )
+                    _write_xlsx_sheet(
+                        wb, "Diversity_Metrics", result.proportion_result.diversity_df, "No diversity metrics."
+                    )
+                    _write_xlsx_sheet(
+                        wb, "CLR_Matrix", result.proportion_result.clr_df, "No CLR matrix."
+                    )
+                    _write_xlsx_sheet(
+                        wb, "Proportion_Stats", result.proportion_result.stats_df, "No proportion stats."
+                    )
+
+                if result.interaction_result is not None:
+                    _write_xlsx_sheet(
+                        wb,
+                        "Pairwise_Interactions",
+                        result.interaction_result.pairwise_df,
+                        "No pairwise interactions.",
+                    )
+                    _write_xlsx_sheet(
+                        wb,
+                        "Interaction_Z_Matrix",
+                        result.interaction_result.z_matrix,
+                        "No Z-score matrix.",
+                    )
+                    if result.interaction_result.ccr_matrix is not None:
+                        _write_xlsx_sheet(
+                            wb,
+                            "Interaction_CCR",
+                            result.interaction_result.ccr_matrix,
+                            "No CCR matrix.",
+                        )
+                    _write_xlsx_sheet(
+                        wb,
+                        "Interaction_Cohort_Stats",
+                        result.interaction_result.cohort_stats_df,
+                        "No interaction cohort stats.",
+                    )
+                if result.nnd_result is not None:
+                    _write_xlsx_sheet(
+                        wb,
+                        "Nearest_Neighbor_Distances",
+                        result.nnd_result.summary_df,
+                        "No nearest-neighbor distance summary.",
+                    )
+                if result.co_occurrence_df is not None:
+                    _write_xlsx_sheet(
+                        wb,
+                        "Spatial_Co_Occurrence",
+                        result.co_occurrence_df,
+                        "No co-occurrence results.",
+                    )
+
+                if result.neighborhood_result is not None:
+                    _write_xlsx_sheet(
+                        wb,
+                        "Neighborhood_Enrichment",
+                        cn_enrich_df,
+                        "No neighborhood enrichment.",
+                    )
+                    _write_xlsx_sheet(
+                        wb,
+                        "Neighborhood_Abundance",
+                        cn_rep_df,
+                        "No neighborhood replicates.",
+                    )
+                    if cn_coord_df is not None:
+                        _write_xlsx_sheet(
+                            wb,
+                            "Inter_CN_Coordination",
+                            cn_coord_df,
+                            "No inter-CN coordination.",
+                        )
+                    if cn_stats_df is not None and not cn_stats_df.empty:
+                        _write_xlsx_sheet(
+                            wb,
+                            "CN_Cohort_Stats",
+                            cn_stats_df,
+                            "No CN cohort stats.",
+                        )
+
+                wb.save(str(report_path))
+            finally:
+                wb.close()
+            result.report_xlsx_path = report_path
 
         manifest_path = out_dir / "analysis_manifest.json"
         manifest_payload = _build_manifest_dict(
-            config, result, len(enriched_df), n_samples
+            config,
+            result,
+            len(enriched_df),
+            n_samples,
+            eff_scale=eff_scale,
+            is_calibrated=is_calibrated,
         )
         manifest_path.write_text(
             json.dumps(manifest_payload, indent=2, default=str),

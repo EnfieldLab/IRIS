@@ -69,6 +69,9 @@ from iris_analyzer.widgets.density_widget import (
     _refresh_outer_contours_if_present,
     build_styled_plot_config,
     clear_canvas_overlays,
+    clear_stale_studio_dialog,
+    compute_dataset_fingerprint,
+    configure_dark_comboboxes,
     hex_colors_to_rgba,
     is_auto_geometry_alias,
     make_transparent_scroll_area,
@@ -95,6 +98,7 @@ from iris_common.schema import (
     COL_Y,
     ensure_canonical_dataframe,
     find_sample_column,
+    resolve_data_scale_calibration,
 )
 from iris_common.widgets.publication_studio import (
     THEME_PRESETS,
@@ -1175,6 +1179,7 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
                 sample_col=s_col_shell,
                 max_edge_um=g_res.params.get("max_edge_um"),
                 microns_per_pixel=float(g_res.params.get("microns_per_pixel", 1.0) or 1.0),
+                calibrated=bool(g_res.params.get("calibrated", True)),
             )
 
         shell_res = compute_concentric_neighbor_layers(
@@ -1719,6 +1724,22 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
         work = work[np.isfinite(work["z_score"].to_numpy(dtype=np.float64))]
         work["group"] = work["group"].where(work["group"].notna(), "").astype(str).str.strip()
         work = work[~work["group"].isin(["", "All", "Unassigned"])]
+        donor_col = (
+            str((getattr(self.result, "metadata", None) or {}).get("donor_col") or "").strip()
+            or None
+        )
+        if (
+            not work.empty
+            and donor_col
+            and donor_col in work.columns
+            and work[donor_col].notna().any()
+        ):
+            donor_keys = [c for c in ("ROI", "group", donor_col, "pair") if c in work.columns]
+            work = (
+                work.dropna(subset=[donor_col])
+                .groupby(donor_keys, observed=True, sort=False, as_index=False)["z_score"]
+                .mean()
+            )
         if work.empty:
             ax.text(0.5, 0.5, "No finite group replicate data available.", ha="center", va="center")
             ax.set_xticks([])
@@ -1918,6 +1939,8 @@ class PairwiseInteractionsWidget(QWidget):
         self.scale_calibrated: bool = False
         self.ctx: Any = ctx
         self._sample_col: Optional[str] = None
+        self.donor_col: Optional[str] = None
+        self._data_fingerprint: Optional[Tuple[Any, ...]] = None
         self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
         self.group_map: Optional[Dict[str, str]] = None
         self.last_result: Optional[InteractionResult] = None
@@ -2142,6 +2165,7 @@ class PairwiseInteractionsWidget(QWidget):
         root.addWidget(plot_box, 1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
+        configure_dark_comboboxes(self)
 
     def _sync_overlay_controls(self) -> None:
         if not hasattr(self, "combo_overlay_kind"):
@@ -2282,6 +2306,7 @@ class PairwiseInteractionsWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
         sample_col: Optional[str] = None,
+        donor_col: Optional[str] = None,
         image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
         group_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -2291,6 +2316,11 @@ class PairwiseInteractionsWidget(QWidget):
         self._sample_col = (
             str(sample_col).strip()
             if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
+        self.donor_col = (
+            str(donor_col).strip()
+            if (donor_col is not None and str(donor_col).strip())
             else None
         )
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
@@ -2311,27 +2341,23 @@ class PairwiseInteractionsWidget(QWidget):
             self.markers = list(markers)
         self.celltype_col = _resolve_cell_type_col_safe(self.df, celltype_col)
 
-        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
-        if scale_factor is None:
-            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
-                sf = float(ctx_state.scale_factor)
-            else:
-                sf = float(self.scale_factor)
-        else:
-            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
-
-        if scale_calibrated is not None:
-            is_cal = bool(scale_calibrated)
-        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
-            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
-            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
-                is_cal = True
-            else:
-                is_cal = bool(ctx_state.scale_calibrated)
-        elif sf != 1.0:
-            is_cal = True
-        else:
-            is_cal = bool(self.scale_calibrated)
+        eff_ctx = ctx if ctx is not None else self.ctx
+        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
+        sf, is_cal, _ = resolve_data_scale_calibration(
+            df,
+            scale_factor=scale_factor,
+            scale_calibrated=scale_calibrated,
+        )
+        if not is_cal and scale_calibrated is None:
+            if scale_factor is None:
+                if ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+                    sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+                    is_cal = bool(ctx_state.scale_calibrated)
+                else:
+                    sf, is_cal = float(self.scale_factor), bool(self.scale_calibrated)
+            elif ctx_state is not None and bool(getattr(ctx_state, "scale_calibrated", False)):
+                if abs(sf - float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)) <= 1e-12:
+                    is_cal = True
 
         self.set_scale_calibration(sf, is_cal)
         self._auto_select_shell_geometry()
@@ -2355,11 +2381,27 @@ class PairwiseInteractionsWidget(QWidget):
         self.combo_target_type.blockSignals(False)
 
         n_rows = len(self.df) if self.df is not None else 0
-        if self.last_graph is not None and (self.df is None or self.last_graph.n_cells != n_rows):
+        new_fp = compute_dataset_fingerprint(
+            self.df,
+            self.celltype_col,
+            sample_col=self._effective_sample_col(self.df),
+            donor_col=self.donor_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+        )
+        fp_changed = self._data_fingerprint is not None and new_fp != self._data_fingerprint
+        self._data_fingerprint = new_fp
+        if (self.last_graph is not None or self.last_result is not None) and (
+            self.df is None
+            or fp_changed
+            or (self.last_graph is not None and self.last_graph.n_cells != n_rows)
+        ):
             self.last_graph = None
             self.last_result = None
+            self.last_nnd_result = None
             self.last_highlighted_edges = None
             self._render_empty_preview()
+            clear_stale_studio_dialog(self.popup_dialog)
 
         self.lbl_status.setText(
             f"Ready: {n_rows} cells, {len(types)} cell types."
@@ -2380,6 +2422,7 @@ class PairwiseInteractionsWidget(QWidget):
             "radius_um": float(self.spin_radius.value()),
             "max_edge_um": max_edge_um,
             "microns_per_pixel": float(self.scale_factor) if self.scale_calibrated else 1.0,
+            "calibrated": bool(self.scale_calibrated),
         }
 
     def run_analysis(self, *, sync: Optional[bool] = None) -> Optional[InteractionResult]:
@@ -2415,12 +2458,17 @@ class PairwiseInteractionsWidget(QWidget):
             )
         )
 
+        eff_donor_col = (
+            self.donor_col if (self.donor_col and self.donor_col in df_snap.columns) else None
+        )
+
         def _run() -> InteractionResult:
             if method_code == "cozi":
                 return run_cozi_interactions(
                     df_snap,
                     cell_type_col=ct_col,
                     sample_col=eff_sample_col,
+                    donor_col=eff_donor_col,
                     n_permutations=n_perm,
                     fdr_threshold=fdr_thr,
                     group_map=eff_group_map,
@@ -2430,6 +2478,7 @@ class PairwiseInteractionsWidget(QWidget):
                 df_snap,
                 cell_type_col=ct_col,
                 sample_col=eff_sample_col,
+                donor_col=eff_donor_col,
                 n_permutations=n_perm,
                 fdr_threshold=fdr_thr,
                 group_map=eff_group_map,
@@ -3842,6 +3891,7 @@ class PairwiseInteractionsWidget(QWidget):
                 sample_col=self._effective_sample_col(self.df),
             )
 
+        configure_dark_comboboxes(self.popup_dialog)
         self.popup_dialog.show()
         self.popup_dialog.raise_()
         self.popup_dialog.activateWindow()

@@ -11,25 +11,23 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import shapely
-from scipy.ndimage import distance_transform_edt
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 
 from iris_common.schema import (
-    CELL_TYPE_ALIASES,
-    COL_CELL_TYPE,
     COL_SAMPLE,
     COL_X,
     COL_Y,
     X_COORD_ALIASES,
     Y_COORD_ALIASES,
+    detect_coordinate_columns_and_unit,
     ensure_canonical_dataframe,
     find_sample_column,
     normalize_sample_id,
@@ -65,26 +63,112 @@ _MODE_ALIASES: Dict[str, Tuple[str, Optional[int]]] = {
 }
 
 
+_MISSING_DONOR_TOKENS: frozenset[str] = frozenset({"", "nan", "none", "<na>", "nat"})
+_UM_UNIT_TOKENS: frozenset[str] = frozenset(
+    {"um", "\u00b5m", "micron", "microns", "micrometer", "micrometers"}
+)
+_PX_UNIT_TOKENS: frozenset[str] = frozenset({"px", "pixel", "pixels"})
+
+
+def _is_missing_donor_scalar(val: Any) -> bool:
+    """Return True when a donor/replicate scalar is None, NaN, or a blank/NA token."""
+    if val is None:
+        return True
+    try:
+        if pd.isna(val):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip().lower() in _MISSING_DONOR_TOKENS
+
+
+def _extract_valid_donor_value(series: pd.Series) -> Any:
+    """Return the first non-missing stripped donor identifier in *series*, or ``np.nan``."""
+    for raw in series.dropna().tolist():
+        txt = str(raw).strip()
+        if txt.lower() not in _MISSING_DONOR_TOKENS:
+            return txt
+    return np.nan
+
+
+def _drop_missing_donors(df: pd.DataFrame, donor_col: Optional[str]) -> pd.DataFrame:
+    """Drop rows whose *donor_col* is NaN, None, or blank (excluding control cores)."""
+    if donor_col is None or donor_col not in df.columns or df.empty:
+        return df
+    s = df[donor_col]
+    valid = s.notna() & (
+        ~s.where(s.notna(), "").astype(str).str.strip().str.lower().isin(_MISSING_DONOR_TOKENS)
+    )
+    return df[valid]
+
+
 def _is_anndata_obj(obj: Any) -> bool:
     """Return True if *obj* is an ``anndata.AnnData`` without importing Qt or torch."""
     if obj is None or isinstance(obj, pd.DataFrame):
         return False
-    try:
-        from iris_common.anndata_io import is_anndata
+    from iris_common.anndata_io import is_anndata
 
-        return bool(is_anndata(obj))
-    except ImportError:
-        pass
-    cls = type(obj)
-    if cls.__name__ == "AnnData" and "anndata" in cls.__module__:
-        return True
-    return (
-        hasattr(obj, "obs")
-        and hasattr(obj, "var")
-        and hasattr(obj, "obsm")
-        and hasattr(obj, "X")
-        and hasattr(obj, "n_obs")
+    return bool(is_anndata(obj))
+
+
+def _extract_input_iris_attrs(raw_data: Any) -> Dict[str, Any]:
+    """Extract calibration metadata dict from ``df.attrs`` or ``adata.uns['iris']``."""
+    if isinstance(raw_data, pd.DataFrame):
+        attrs = getattr(raw_data, "attrs", None)
+        return dict(attrs) if isinstance(attrs, Mapping) else {}
+    if _is_anndata_obj(raw_data):
+        uns = getattr(raw_data, "uns", None)
+        if isinstance(uns, Mapping) and isinstance(uns.get("iris"), Mapping):
+            return dict(uns["iris"])
+    return {}
+
+
+def _detect_pre_coercion_coord_unit(raw_data: Any) -> Tuple[Optional[str], Optional[str], str]:
+    """Detect X/Y columns and coordinate unit (``'px'`` or ``'um'``) before canonicalization."""
+    pre_x: Optional[str] = None
+    pre_y: Optional[str] = None
+    coord_unit = "px"
+    if isinstance(raw_data, pd.DataFrame):
+        pre_x, pre_y, coord_unit = detect_coordinate_columns_and_unit(raw_data)
+    elif _is_anndata_obj(raw_data) and hasattr(raw_data, "obs") and isinstance(
+        raw_data.obs, pd.DataFrame
+    ):
+        pre_x, pre_y, coord_unit = detect_coordinate_columns_and_unit(raw_data.obs)
+
+    attrs = _extract_input_iris_attrs(raw_data)
+    if bool(attrs.get("coordinates_converted_from_um", False)):
+        return pre_x, pre_y, "px"
+    raw_u = str(attrs.get("coordinate_units", "") or "").strip().lower().replace("\u03bc", "\u00b5")
+    if raw_u in _UM_UNIT_TOKENS:
+        coord_unit = "um"
+    elif raw_u in _PX_UNIT_TOKENS:
+        coord_unit = "px"
+    return pre_x, pre_y, coord_unit
+
+
+def _is_canonical_xy_in_um(raw_data: Any, coerced_df: Optional[pd.DataFrame] = None) -> bool:
+    """Return True when ``Pos_X``/``Pos_Y`` in *coerced_df* remain in micrometers (``um``)."""
+    _, _, pre_unit = _detect_pre_coercion_coord_unit(raw_data)
+    if pre_unit != "um":
+        return False
+    raw_attrs = _extract_input_iris_attrs(raw_data)
+    if bool(raw_attrs.get("coordinates_converted_from_um", False)):
+        return False
+    coerced_attrs = (
+        getattr(coerced_df, "attrs", None) if isinstance(coerced_df, pd.DataFrame) else None
     )
+    if isinstance(coerced_attrs, Mapping) and bool(
+        coerced_attrs.get("coordinates_converted_from_um", False)
+    ):
+        raw_mpp = raw_attrs.get("microns_per_pixel")
+        if raw_mpp is None and bool(raw_attrs.get("scale_calibrated", False)):
+            raw_mpp = raw_attrs.get("scale_factor")
+        try:
+            if raw_mpp is not None and float(raw_mpp) != 1.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def _coerce_analyzer_df(
@@ -103,49 +187,18 @@ def _coerce_analyzer_df(
             f"Expected pandas.DataFrame or anndata.AnnData, got {type(data).__name__}."
         )
 
+    from iris_common.anndata_io import anndata_to_dataframe
+
     obs_index = data.obs.index
-    df: Optional[pd.DataFrame] = None
-    try:
-        from iris_common.anndata_io import anndata_to_dataframe
-
-        df = anndata_to_dataframe(data, include_markers=False)
-    except ImportError:
-        df = None
-
-    if df is None:
-        df = data.obs.copy()
-        if COL_X not in df.columns or COL_Y not in df.columns:
-            spatial_key = (
-                "spatial"
-                if "spatial" in data.obsm
-                else ("X_spatial" if "X_spatial" in data.obsm else None)
-            )
-            if spatial_key is not None:
-                coords = np.asarray(data.obsm[spatial_key], dtype=np.float64)
-                if coords.ndim == 2 and coords.shape[1] >= 2 and len(coords) == len(df):
-                    if COL_X not in df.columns:
-                        df[COL_X] = coords[:, 0]
-                    if COL_Y not in df.columns:
-                        df[COL_Y] = coords[:, 1]
-
-        if COL_CELL_TYPE not in df.columns:
-            lower_map = {str(c).strip().lower(): str(c) for c in df.columns}
-            has_std_alias = any(
-                (a in df.columns or a.lower() in lower_map) for a in CELL_TYPE_ALIASES
-            )
-            if not has_std_alias:
-                for fallback_ct in ("leiden", "louvain", "cluster", "clusters"):
-                    cand = lower_map.get(fallback_ct)
-                    if cand is not None and not pd.api.types.is_float_dtype(df[cand]):
-                        df[COL_CELL_TYPE] = df[cand].astype(str)
-                        break
-
+    df = anndata_to_dataframe(data, include_markers=False)
     canon = ensure_canonical_dataframe(
         df,
         inplace=False,
         default_sample=default_sample,
         require_coordinates=require_coordinates,
     )
+    if df.attrs:
+        canon.attrs.update(df.attrs)
     if len(canon) == len(obs_index) and not canon.index.equals(obs_index):
         canon.index = obs_index
     return canon
@@ -467,11 +520,10 @@ def _partition_sample_slices(
         | str_vals.str.lower().isin({"nan", "none", "<na>"})
     )
     clean_series = str_vals.where(~is_missing, other="Sample_0").astype(str)
-    seen_samples = list(dict.fromkeys(clean_series.tolist()))
-    raw_vals = clean_series.to_numpy()
+    grouped = clean_series.groupby(clean_series, sort=False).indices
     return {
-        s_name: np.flatnonzero(raw_vals == s_name).astype(np.int64)
-        for s_name in seen_samples
+        str(s_name): np.asarray(idx_arr, dtype=np.int64)
+        for s_name, idx_arr in grouped.items()
     }
 
 
@@ -666,28 +718,19 @@ def _build_knn_csr(
         dists = dists.reshape(n, query_k)
         indices = indices.reshape(n, query_k)
 
-    rows_list: List[np.ndarray] = []
-    cols_list: List[np.ndarray] = []
-
     row_arange = np.arange(n, dtype=np.int64)[:, None]
     valid = (indices < n) & (indices != row_arange) & np.isfinite(dists)
     if upper_bound is not None:
         valid &= dists <= upper_bound
 
     # Keep at most k_eff non-self neighbors per row (handles coincident points).
-    for row_i in range(n):
-        nbrs = indices[row_i][valid[row_i]]
-        if nbrs.size > k_eff:
-            nbrs = nbrs[:k_eff]
-        if nbrs.size > 0:
-            rows_list.append(np.full(nbrs.size, row_i, dtype=np.int64))
-            cols_list.append(nbrs.astype(np.int64, copy=False))
-
-    if not rows_list:
+    keep = valid & (np.cumsum(valid, axis=1) <= k_eff)
+    if not np.any(keep):
         return sp.csr_matrix((n, n), dtype=bool)
 
-    rows = np.concatenate(rows_list)
-    cols = np.concatenate(cols_list)
+    rows_nz, slot_cols = np.nonzero(keep)
+    rows = rows_nz.astype(np.int64, copy=False)
+    cols = indices[rows_nz, slot_cols].astype(np.int64, copy=False)
     adj = sp.csr_matrix((np.ones(rows.size, dtype=bool), (rows, cols)), shape=(n, n), dtype=bool)
     adj.sum_duplicates()
     adj.setdiag(False)
@@ -787,6 +830,12 @@ def build_spatial_graph(
     microns_per_pixel: float = 1.0,
     sample_col: Optional[str] = None,
     symmetric: bool = True,
+    *,
+    method: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
+    max_edge_px: Optional[float] = None,
 ) -> SpatialGraphResult:
     """Build a strictly per-sample block-diagonal spatial cell graph from a DataFrame or AnnData.
 
@@ -794,18 +843,53 @@ def build_spatial_graph(
         mode: ``"delaunay"``, ``"knn"``, ``"knn_radius"``, or ``"radius"`` (or UI aliases).
         radius_um: Distance cutoff in micrometers (``um``).
         max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+            When ``None`` for ``delaunay``, calibrated inputs default to ``75.0`` um
+            and uncalibrated inputs default to ``150.0`` px; ``<= 0`` or ``inf`` disables pruning.
         microns_per_pixel: Coordinate scale factor (``um/px``).
     """
-    if not np.isfinite(microns_per_pixel) or float(microns_per_pixel) <= 0.0:
-        raise ValueError(
-            f"microns_per_pixel must be positive and finite, got {microns_per_pixel!r}."
-        )
+    if method is not None:
+        mode = method
+    if scale_factor is not None:
+        microns_per_pixel = float(scale_factor)
+    elif pixel_size_um is not None:
+        microns_per_pixel = float(pixel_size_um)
+
+    scale = float(microns_per_pixel)
+    if calibrated is False:
+        is_calibrated = False
+        if not np.isfinite(scale) or scale <= 0.0:
+            scale = 1.0
+    else:
+        if not np.isfinite(scale) or scale <= 0.0:
+            raise ValueError(
+                f"microns_per_pixel must be positive and finite, got {microns_per_pixel!r}."
+            )
+        is_calibrated = True
 
     norm_mode, eff_hop = normalize_graph_mode(mode, hop=hop)
     if eff_hop < 1:
         raise ValueError(f"hop must be >= 1, got {eff_hop!r}.")
-    if max_edge_um is not None and float(max_edge_um) <= 0.0:
-        max_edge_um = None
+
+    # Detect original coordinate units BEFORE _coerce_analyzer_df adds canonical Pos_X/Pos_Y.
+    pre_x_det, pre_y_det, coord_unit = _detect_pre_coercion_coord_unit(df)
+
+    eff_max_edge_um: Optional[float]
+    if max_edge_um is not None:
+        raw_limit = float(max_edge_um)
+        eff_max_edge_um = None if (not np.isfinite(raw_limit) or raw_limit <= 0.0) else raw_limit
+    elif norm_mode == "delaunay":
+        if max_edge_px is not None:
+            px_limit = float(max_edge_px)
+            if not np.isfinite(px_limit) or px_limit <= 0.0:
+                eff_max_edge_um = None
+            else:
+                eff_max_edge_um = px_limit if (coord_unit == "um" or not is_calibrated) else px_limit * scale
+        elif is_calibrated:
+            eff_max_edge_um = 75.0
+        else:
+            eff_max_edge_um = 150.0
+    else:
+        eff_max_edge_um = None
 
     work_df = _coerce_analyzer_df(df)
     n_cells = len(work_df)
@@ -827,8 +911,10 @@ def build_spatial_graph(
                 "exact_ring": bool(exact_ring),
                 "k": int(k),
                 "radius_um": float(radius_um),
-                "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
-                "microns_per_pixel": float(microns_per_pixel),
+                "max_edge_um": float(eff_max_edge_um) if eff_max_edge_um is not None else None,
+                "microns_per_pixel": scale,
+                "calibrated": is_calibrated,
+                "coordinate_unit": coord_unit,
                 "sample_col": resolved_sample_col,
                 "symmetric": bool(symmetric or norm_mode in ("delaunay", "radius")),
             },
@@ -839,10 +925,27 @@ def build_spatial_graph(
             coords_yx=np.empty((0, 2), dtype=np.float64),
         )
 
-    x_px, y_px = _extract_xy_pixels(work_df)
-    scale = float(microns_per_pixel)
-    coords_um_all = np.column_stack([x_px * scale, y_px * scale])
-    coords_yx_all = np.column_stack([y_px, x_px]).astype(np.float64, copy=False)
+    if pre_x_det is not None and pre_y_det is not None and pre_x_det in work_df.columns and pre_y_det in work_df.columns:
+        x_raw = pd.to_numeric(work_df[pre_x_det], errors="coerce").to_numpy(dtype=np.float64)
+        y_raw = pd.to_numeric(work_df[pre_y_det], errors="coerce").to_numpy(dtype=np.float64)
+    else:
+        x_raw, y_raw = _extract_xy_pixels(work_df)
+        if not _is_canonical_xy_in_um(df, work_df):
+            det_x, det_y, det_unit = detect_coordinate_columns_and_unit(work_df)
+            if det_x is not None and det_y is not None:
+                coord_unit = det_unit
+
+    if coord_unit == "um":
+        # Already in micrometers: guard against double-scaling by microns_per_pixel.
+        coords_um_all = np.column_stack([x_raw, y_raw])
+        yx_scale = scale if (is_calibrated and scale > 0.0) else 1.0
+        coords_yx_all = np.column_stack([y_raw / yx_scale, x_raw / yx_scale]).astype(
+            np.float64, copy=False
+        )
+    else:
+        eff_scale = scale if is_calibrated else 1.0
+        coords_um_all = np.column_stack([x_raw * eff_scale, y_raw * eff_scale])
+        coords_yx_all = np.column_stack([y_raw, x_raw]).astype(np.float64, copy=False)
 
     sample_slices = _partition_sample_slices(
         work_df,
@@ -864,7 +967,7 @@ def build_spatial_graph(
             exact_ring=bool(exact_ring),
             k=int(k),
             radius_um=float(radius_um),
-            max_edge_um=max_edge_um,
+            max_edge_um=eff_max_edge_um,
             symmetric=eff_symmetric,
         )
         sr, sc = sub_adj.nonzero()
@@ -910,8 +1013,10 @@ def build_spatial_graph(
         "exact_ring": bool(exact_ring),
         "k": int(k),
         "radius_um": float(radius_um),
-        "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
+        "max_edge_um": float(eff_max_edge_um) if eff_max_edge_um is not None else None,
         "microns_per_pixel": scale,
+        "calibrated": is_calibrated,
+        "coordinate_unit": coord_unit,
         "sample_col": resolved_sample_col,
         "symmetric": eff_symmetric,
     }
@@ -935,6 +1040,7 @@ def extract_pair_edges_yx(
     source_mask: np.ndarray | pd.Series | Sequence[bool] | Iterable[bool],
     target_mask: np.ndarray | pd.Series | Sequence[bool] | Iterable[bool],
     max_edges: Optional[int] = 5000,
+    directed: Optional[bool] = None,
 ) -> np.ndarray:
     """Extract deduplicated ``(E, 2, 2)`` line segments ``[[y_src, x_src], [y_tgt, x_tgt]]`` in px."""
     work_df = _coerce_analyzer_df(df)
@@ -976,8 +1082,17 @@ def extract_pair_edges_yx(
     if u.size == 0:
         return np.empty((0, 2, 2), dtype=np.float64)
 
-    # Deduplicate unordered node pairs {u, v} while preserving first source->target order.
-    pair_keys = np.column_stack([np.minimum(u, v), np.maximum(u, v)])
+    # Preserve ordered (u, v) edges for directed/asymmetric graphs; deduplicate {u, v} when symmetric.
+    if directed is None:
+        adj_bool = adjacency.astype(bool)
+        is_directed = bool((adj_bool != adj_bool.T).nnz != 0)
+    else:
+        is_directed = bool(directed)
+
+    if is_directed:
+        pair_keys = np.column_stack([u, v])
+    else:
+        pair_keys = np.column_stack([np.minimum(u, v), np.maximum(u, v)])
     _, first_idx = np.unique(pair_keys, axis=0, return_index=True)
     first_idx.sort()
     u = u[first_idx]
@@ -1526,33 +1641,44 @@ def build_bounded_voronoi_raster(
             exclusion_mask, (h, w), (gh, gw), sample_y, sample_x, "exclusion_mask"
         )
 
-    gy = np.clip(np.round((y_v[valid] - ty) / sy).astype(np.int64), 0, gh - 1)
-    gx = np.clip(np.round((x_v[valid] - tx) / sx).astype(np.int64), 0, gw - 1)
-    seed_grid = np.zeros((gh, gw), dtype=out_dtype)
-    seed_grid[gy, gx] = ids_arr[valid].astype(out_dtype, copy=False)
+    valid_yx = np.column_stack([y_v[valid], x_v[valid]]).astype(np.float64, copy=False)
+    valid_ids = ids_arr[valid].astype(out_dtype, copy=False)
+    n_valid_seeds = int(len(valid_ids))
 
-    if r_limit is not None:
-        dists, (nr, nc) = distance_transform_edt(
-            seed_grid == 0,
-            sampling=(sy, sx),
-            return_distances=True,
-            return_indices=True,
-        )
-        raster = seed_grid[nr, nc]
-        raster[dists > r_limit] = 0
-    else:
-        nr, nc = distance_transform_edt(
-            seed_grid == 0,
-            sampling=(sy, sx),
-            return_distances=False,
-            return_indices=True,
-        )
-        raster = seed_grid[nr, nc]
-
+    active_mask = np.ones((gh, gw), dtype=bool)
     if roi_grid is not None:
-        raster[~roi_grid] = 0
+        active_mask &= roi_grid
     if excl_grid is not None:
-        raster[excl_grid] = 0
+        active_mask &= ~excl_grid
+
+    raster = np.zeros((gh, gw), dtype=out_dtype)
+    if not np.any(active_mask):
+        return raster, scale_yx, translate_yx
+
+    row_y = ty + np.arange(gh, dtype=np.float64) * sy
+    col_x = tx + np.arange(gw, dtype=np.float64) * sx
+    active_r, active_c = np.nonzero(active_mask)
+
+    # Exact Euclidean nearest-seed assignment on full-res coordinates (zero sub-pixel rounding collision).
+    tree = cKDTree(valid_yx)
+    bound = (
+        float(np.nextafter(r_limit, np.inf))
+        if r_limit is not None
+        else np.inf
+    )
+    chunk_size = 500_000
+    n_query = int(active_r.size)
+    for start in range(0, n_query, chunk_size):
+        stop = min(start + chunk_size, n_query)
+        rr = active_r[start:stop]
+        cc = active_c[start:stop]
+        q_yx = np.column_stack([row_y[rr], col_x[cc]])
+        dists, nn_idx = tree.query(q_yx, k=1, distance_upper_bound=bound)
+        in_range = (nn_idx < n_valid_seeds) & (
+            (dists <= r_limit) if r_limit is not None else np.isfinite(dists)
+        )
+        if np.any(in_range):
+            raster[rr[in_range], cc[in_range]] = valid_ids[nn_idx[in_range]]
 
     return raster, scale_yx, translate_yx
 

@@ -7,19 +7,28 @@
 """
 from __future__ import annotations
 
+import math
+import zlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy import stats
 from scipy.spatial import cKDTree
 
 from iris_analyzer.graph import (
     SpatialGraphResult,
     _coerce_analyzer_df,
+    _detect_pre_coercion_coord_unit,
+    _drop_missing_donors,
+    _extract_input_iris_attrs,
+    _extract_valid_donor_value,
     _extract_xy_pixels,
     _is_anndata_obj,
+    _is_canonical_xy_in_um,
+    _is_missing_donor_scalar,
     _partition_sample_slices,
     _sanitize_df_for_h5ad_safe,
     _sanitize_uns_value,
@@ -29,6 +38,7 @@ from iris_common.engine.statistics import (
     adjust_p_values,
     format_significance,
     run_group_comparison,
+    warn_missing_donor_col,
 )
 from iris_common.schema import (
     CELL_TYPE_ALIASES,
@@ -152,22 +162,49 @@ def _resolve_cell_type_column(df: pd.DataFrame, cell_type_col: str) -> str:
 
 def _extract_cell_types(series: pd.Series) -> Tuple[List[str], np.ndarray]:
     """Extract ordered unique cell types and integer codes (``-1`` for missing/empty)."""
+    if len(series) == 0:
+        return [], np.empty(0, dtype=np.int64)
     if isinstance(series.dtype, pd.CategoricalDtype):
-        cats = [str(c).strip() for c in series.cat.categories if str(c).strip()]
-        str_vals = series.astype("string").str.strip()
-        present = {str(v) for v in str_vals.dropna().unique() if str(v)}
-        cell_types = [c for c in cats if c in present]
-    else:
-        str_vals = series.astype("string").str.strip()
-        cell_types = sorted({str(v) for v in str_vals.dropna().unique() if str(v)})
+        raw_cat_strs = [
+            "" if pd.isna(c) else str(c).strip() for c in series.cat.categories
+        ]
+        cat_codes = series.cat.codes.to_numpy(dtype=np.int64, copy=False)
+        if len(raw_cat_strs) == 0:
+            return [], np.full(len(series), -1, dtype=np.int64)
+        valid_cat_codes = cat_codes[cat_codes >= 0]
+        present_cat_mask = (
+            np.bincount(valid_cat_codes, minlength=len(raw_cat_strs)) > 0
+            if valid_cat_codes.size > 0
+            else np.zeros(len(raw_cat_strs), dtype=bool)
+        )
+        cell_types: List[str] = []
+        seen_ct: set[str] = set()
+        for cat_idx, stripped in enumerate(raw_cat_strs):
+            if (
+                stripped
+                and stripped.lower() not in {"nan", "none", "<na>", "nat"}
+                and present_cat_mask[cat_idx]
+                and stripped not in seen_ct
+            ):
+                seen_ct.add(stripped)
+                cell_types.append(stripped)
+        type_to_idx = {ct: i for i, ct in enumerate(cell_types)}
+        cat_lut = np.array([type_to_idx.get(s, -1) for s in raw_cat_strs], dtype=np.int64)
+        codes = np.where(cat_codes >= 0, cat_lut[np.maximum(cat_codes, 0)], -1)
+        return cell_types, codes
 
-    type_to_idx = {ct: i for i, ct in enumerate(cell_types)}
-    codes = np.full(len(series), -1, dtype=np.int64)
-    na_mask = str_vals.isna().to_numpy()
-    raw_strs = str_vals.fillna("").to_numpy()
-    for idx in np.flatnonzero(~na_mask):
-        code = type_to_idx.get(str(raw_strs[idx]), -1)
-        codes[idx] = code
+    str_vals = series.astype("string").str.strip()
+    cell_types = sorted(
+        {
+            str(v)
+            for v in str_vals.dropna().unique()
+            if str(v) and str(v).lower() not in {"nan", "none", "<na>", "nat"}
+        }
+    )
+    if not cell_types:
+        return [], np.full(len(series), -1, dtype=np.int64)
+    mapped_cat = pd.Categorical(str_vals, categories=cell_types)
+    codes = mapped_cat.codes.astype(np.int64, copy=False)
     return cell_types, codes
 
 
@@ -257,6 +294,20 @@ def _build_norm_group_lookup(group_map: Optional[Dict[str, str]]) -> Tuple[Optio
             buckets.setdefault(nid, []).append(v)
     norm_unique = {nid: vals[0] for nid, vals in buckets.items() if len(vals) == 1}
     return exact, norm_unique
+
+
+def _resolve_sample_rng(
+    random_state: Optional[int],
+    sample_name: Any,
+    n_samples: int,
+    shared_rng: np.random.Generator,
+) -> np.random.Generator:
+    """Derive a sample-scoped Generator when ``n_samples > 1`` and *random_state* is set."""
+    if random_state is None or n_samples <= 1:
+        return shared_rng
+    s_crc = zlib.crc32(str(sample_name).encode("utf-8")) & 0xFFFFFFFF
+    seq = np.random.SeedSequence([int(random_state) & 0xFFFFFFFF, s_crc])
+    return np.random.default_rng(seq)
 
 
 def _permute_typed_labels(
@@ -371,11 +422,21 @@ def _finalize_cozi_arrays(
     c_obs: np.ndarray,
     acc: Dict[str, np.ndarray],
     n_permutations: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Finalize conditional COZI statistics without zero-active bias.
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Finalize continuous COZI incidence/conditional Z-scores, masking ``sigma_null == 0`` to NaN.
 
     Returns:
-        ``(exp_edges, c_expected, z_mat, log2fc_mat, p_enrich, p_avoid, p_two_sided)``.
+        ``(exp_edges, c_expected, z_mat, z_inc, z_cond, log2fc_mat, p_enrich, p_avoid, p_two_sided)``.
     """
     n_p = float(n_permutations)
     exp_edges = acc["sum"] / n_p
@@ -420,36 +481,42 @@ def _finalize_cozi_arrays(
     )
     sigma_cond = np.sqrt(var_cond)
 
-    z_mat = np.zeros_like(obs, dtype=np.float64)
-    pe_mat = np.ones_like(obs, dtype=np.float64)
-    pa_mat = np.ones_like(obs, dtype=np.float64)
+    is_active_obs = act_obs > 0.0
+    inc_valid = sd_act > 1e-12
+    z_inc = np.divide(
+        act_obs - mu_act,
+        sd_act,
+        out=np.full_like(obs, np.nan, dtype=np.float64),
+        where=inc_valid,
+    )
+    cond_testable = is_active_obs & has_cond_var & (sigma_cond > 1e-12)
+    z_cond = np.divide(
+        c_obs - mu_cond,
+        sigma_cond,
+        out=np.full_like(obs, np.nan, dtype=np.float64),
+        where=cond_testable,
+    )
+
+    z_mat = np.full_like(obs, np.nan, dtype=np.float64)
+    pe_mat = np.full_like(obs, np.nan, dtype=np.float64)
+    pa_mat = np.full_like(obs, np.nan, dtype=np.float64)
     log2fc_mat = np.zeros_like(obs, dtype=np.float64)
 
-    is_active_obs = act_obs > 0.0
-    cond_testable = is_active_obs & has_cond_var & (sigma_cond > 1e-12)
-    z_mat[cond_testable] = (c_obs[cond_testable] - mu_cond[cond_testable]) / sigma_cond[cond_testable]
+    # Conditional Z where non-degenerate conditional intensity exists; otherwise smooth incidence Z.
+    z_mat[cond_testable] = z_cond[cond_testable]
     pe_mat[cond_testable] = (c_cond_ge[cond_testable] + 1.0) / (act_perm_count[cond_testable] + 1.0)
     pa_mat[cond_testable] = (c_cond_le[cond_testable] + 1.0) / (act_perm_count[cond_testable] + 1.0)
 
-    cond_incidence = (
-        is_active_obs
-        & (~cond_testable)
-        & ((~has_cond_var) | (np.abs(c_obs - mu_cond) <= 1e-12))
-    )
-    inc_var = cond_incidence & (sd_act > 1e-12)
-    z_mat[inc_var] = (act_obs[inc_var] - mu_act[inc_var]) / sd_act[inc_var]
-    pe_mat[inc_var] = (act_ge[inc_var] + 1.0) / (n_p + 1.0)
-    pa_mat[inc_var] = (act_le[inc_var] + 1.0) / (n_p + 1.0)
+    cond_incidence = is_active_obs & (~cond_testable) & inc_valid
+    z_mat[cond_incidence] = z_inc[cond_incidence]
+    pe_mat[cond_incidence] = (act_ge[cond_incidence] + 1.0) / (n_p + 1.0)
+    pa_mat[cond_incidence] = (act_le[cond_incidence] + 1.0) / (n_p + 1.0)
 
-    cond_shifted_const = (
-        is_active_obs & (~cond_testable) & has_cond_var & (np.abs(c_obs - mu_cond) > 1e-12)
-    )
-    pe_mat[cond_shifted_const] = (c_cond_ge[cond_shifted_const] + 1.0) / (
-        act_perm_count[cond_shifted_const] + 1.0
-    )
-    pa_mat[cond_shifted_const] = (c_cond_le[cond_shifted_const] + 1.0) / (
-        act_perm_count[cond_shifted_const] + 1.0
-    )
+    is_zero_obs = ~is_active_obs
+    zero_avoid = is_zero_obs & (mu_act > 0.0) & inc_valid
+    z_mat[zero_avoid] = z_inc[zero_avoid]
+    pa_mat[zero_avoid] = (act_zero_cnt[zero_avoid] + 1.0) / (n_p + 1.0)
+    pe_mat[zero_avoid] = 1.0
 
     # Active cells use degree-scale stabilizer 1e-3; zero observed cells use edge depletion.
     has_active_fc = is_active_obs & (obs > 0.0)
@@ -457,19 +524,15 @@ def _finalize_cozi_arrays(
     log2fc_mat[has_active_fc] = np.log2(
         (c_obs[has_active_fc] + 1e-3) / (mu_cond_fc[has_active_fc] + 1e-3)
     )
-
-    is_zero_obs = ~is_active_obs
-    zero_avoid = is_zero_obs & (mu_act > 0.0)
-    zero_var = zero_avoid & (sd_act > 1e-12)
-    z_mat[zero_var] = (0.0 - mu_act[zero_var]) / sd_act[zero_var]
-    pa_mat[zero_avoid] = (act_zero_cnt[zero_avoid] + 1.0) / (n_p + 1.0)
-    pe_mat[zero_avoid] = 1.0
-
     is_zero_fc = ~has_active_fc
     log2fc_mat[is_zero_fc] = np.log2((0.0 + 0.5) / (exp_edges[is_zero_fc] + 0.5))
 
-    pt_mat = np.minimum(1.0, 2.0 * np.minimum(pe_mat, pa_mat))
-    return exp_edges, c_expected, z_mat, log2fc_mat, pe_mat, pa_mat, pt_mat
+    pt_mat = np.where(
+        np.isfinite(pe_mat) & np.isfinite(pa_mat),
+        np.minimum(1.0, 2.0 * np.minimum(pe_mat, pa_mat)),
+        np.nan,
+    )
+    return exp_edges, c_expected, z_mat, z_inc, z_cond, log2fc_mat, pe_mat, pa_mat, pt_mat
 
 
 def _run_sample_permutations(
@@ -665,43 +728,126 @@ def _compute_cozi_from_labels(
     n_classes: int,
     n_permutations: int,
     random_state: Optional[int] = 42,
+    *,
+    method: str = "cozi",
+    sample_to_donor: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute directional COZI Z-score and CCR ``(K, K)`` matrices on integer class codes."""
+    """Compute sample- and donor-balanced coordination Z-score and CCR ``(K, K)`` matrices."""
     if n_classes <= 0:
         empty = np.zeros((0, 0), dtype=np.float64)
         return empty, empty.copy()
 
+    norm_method = _normalize_interaction_method(method)
+    is_cozi = norm_method == "cozi"
     n_perm = max(1, int(n_permutations))
     rng = np.random.default_rng(random_state)
-    adj_f64 = adj.astype(np.float64)
-    g_res = _run_global_stratified_permutations(
-        adj=adj_f64,
-        labels=labels,
-        sample_slices=sample_slices,
-        n_types=n_classes,
-        n_permutations=n_perm,
-        rng=rng,
-        compute_cozi=True,
-    )
-    _, _, z_mat, _, _, _, _ = _finalize_cozi_arrays(
-        g_res["obs"],
-        g_res["act_obs"],
-        g_res["c_obs"],
-        g_res,
-        n_perm,
-    )
-    eligible_src_for_tgt = np.zeros((n_classes, n_classes), dtype=np.float64)
-    for idx_s in sample_slices.values():
-        ls = labels[idx_s]
-        s_cnt = np.bincount(ls[ls >= 0], minlength=n_classes).astype(np.float64)
-        eligible_src_for_tgt += np.outer(s_cnt, (s_cnt > 0.0).astype(np.float64))
-    ccr_mat = np.divide(
-        g_res["act_obs"],
-        eligible_src_for_tgt,
-        out=np.zeros((n_classes, n_classes), dtype=np.float64),
-        where=eligible_src_for_tgt > 0.0,
-    )
-    return z_mat, ccr_mat
+    if not is_cozi and (adj - adj.T).nnz != 0:
+        sym_adj = ((adj + adj.T) > 0).astype(np.float64)
+        sym_adj.setdiag(0.0)
+        sym_adj.eliminate_zeros()
+        adj_f64 = sym_adj
+    else:
+        adj_f64 = adj.astype(np.float64)
+
+    active_samples: List[Tuple[str, np.ndarray, str]] = []
+    for s_name, idx_s in sample_slices.items():
+        idx_arr = np.asarray(idx_s, dtype=np.int64)
+        if idx_arr.size == 0:
+            continue
+        s_key = str(s_name)
+        if sample_to_donor is not None:
+            raw_donor = sample_to_donor.get(s_key, np.nan)
+            if _is_missing_donor_scalar(raw_donor):
+                continue
+            donor_id = str(raw_donor).strip()
+        else:
+            donor_id = s_key
+        active_samples.append((s_key, idx_arr, donor_id))
+
+    sample_units: List[Dict[str, Any]] = []
+    n_active_samples = len(active_samples)
+    for s_key, idx_arr, donor_id in active_samples:
+        adj_s = adj_f64[idx_arr][:, idx_arr]
+        labels_s = labels[idx_arr]
+        s_rng = _resolve_sample_rng(random_state, s_key, n_active_samples, rng)
+        s_res = _run_sample_permutations(
+            adj_s=adj_s,
+            labels_s=labels_s,
+            n_types=n_classes,
+            n_permutations=n_perm,
+            rng=s_rng,
+            store_all=False,
+            compute_cozi=is_cozi,
+        )
+        if is_cozi:
+            _, _, z_s, _, _, _, _, _, _ = _finalize_cozi_arrays(
+                s_res["obs"], s_res["act_obs"], s_res["c_obs"], s_res, n_perm
+            )
+        else:
+            _, z_s, _, _, _, _ = _compute_stats_from_moments(
+                s_res["obs"],
+                s_res["sum"],
+                s_res["sum_sq"],
+                s_res["ge"],
+                s_res["le"],
+                n_perm,
+            )
+            z_s = 0.5 * (z_s + z_s.T)
+        valid_lbls = labels_s[(labels_s >= 0) & (labels_s < n_classes)]
+        s_cnt = np.bincount(valid_lbls, minlength=n_classes).astype(np.float64)
+        elig_s = np.outer(s_cnt, (s_cnt > 0.0).astype(np.float64))
+        np.fill_diagonal(elig_s, np.where(s_cnt >= 2.0, s_cnt, 0.0))
+        both_s = elig_s > 0.0
+        ccr_s = np.divide(
+            s_res["act_obs"],
+            elig_s,
+            out=np.full((n_classes, n_classes), np.nan, dtype=np.float64),
+            where=both_s,
+        )
+        sample_units.append(
+            {
+                "sample": s_key,
+                "donor": donor_id,
+                "z": np.where(both_s, z_s, np.nan),
+                "ccr": ccr_s,
+            }
+        )
+
+    if not sample_units:
+        empty_k = np.full((n_classes, n_classes), np.nan, dtype=np.float64)
+        return empty_k, np.zeros((n_classes, n_classes), dtype=np.float64)
+
+    if len(sample_units) == 1:
+        z_out = sample_units[0]["z"]
+        ccr_out = np.where(np.isfinite(sample_units[0]["ccr"]), sample_units[0]["ccr"], 0.0)
+        return z_out, ccr_out
+
+    ordered_units = sorted(sample_units, key=lambda u: (str(u["donor"]), str(u["sample"])))
+    if sample_to_donor is not None:
+        by_donor: Dict[str, List[Dict[str, Any]]] = {}
+        for unit in ordered_units:
+            by_donor.setdefault(unit["donor"], []).append(unit)
+        agg_units: List[Dict[str, Any]] = []
+        for d_key in sorted(by_donor.keys()):
+            d_items = by_donor[d_key]
+            if len(d_items) == 1:
+                agg_units.append(d_items[0])
+            else:
+                agg_units.append(
+                    {
+                        "z": _stouffer_unit_stack([it["z"] for it in d_items]),
+                        "ccr": _nanmean_unit_stack([it["ccr"] for it in d_items]),
+                    }
+                )
+    else:
+        agg_units = ordered_units
+
+    z_out = _stouffer_unit_stack([u["z"] for u in agg_units])
+    if not is_cozi:
+        z_out = 0.5 * (z_out + z_out.T)
+    ccr_mean = _nanmean_unit_stack([u["ccr"] for u in agg_units])
+    ccr_out = np.where(np.isfinite(ccr_mean), ccr_mean, 0.0)
+    return z_out, ccr_out
 
 
 def _compute_stats_from_moments(
@@ -712,23 +858,50 @@ def _compute_stats_from_moments(
     le_cnt: np.ndarray,
     n_permutations: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute expected, z_score, log2_fc, p_enrich, p_avoid, p_two_sided from moments."""
+    """Compute expected, z_score (NaN when sigma_null == 0), log2_fc, and p-values."""
     n_p = float(n_permutations)
     expected = sum_null / n_p
     denom_var = float(max(1, n_permutations - 1)) if n_permutations > 1 else 1.0
     var = np.maximum(0.0, (sum_sq_null - (np.square(sum_null) / n_p)) / denom_var)
     std = np.sqrt(var)
+    has_var = std > 1e-12
     z_mat = np.divide(
         obs - expected,
         std,
-        out=np.zeros_like(obs, dtype=np.float64),
-        where=std > 1e-12,
+        out=np.full_like(obs, np.nan, dtype=np.float64),
+        where=has_var,
     )
     log2fc_mat = np.log2((obs + 0.5) / (expected + 0.5))
-    p_enrich = (ge_cnt + 1.0) / (n_p + 1.0)
-    p_avoid = (le_cnt + 1.0) / (n_p + 1.0)
-    p_two = np.minimum(1.0, 2.0 * np.minimum(p_enrich, p_avoid))
+    p_enrich = np.where(has_var, (ge_cnt + 1.0) / (n_p + 1.0), np.nan)
+    p_avoid = np.where(has_var, (le_cnt + 1.0) / (n_p + 1.0), np.nan)
+    p_two = np.where(has_var, np.minimum(1.0, 2.0 * np.minimum(p_enrich, p_avoid)), np.nan)
     return expected, z_mat, log2fc_mat, p_enrich, p_avoid, p_two
+
+
+def _nanmean_unit_stack(mats: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute elementwise mean across unit matrices preserving NaN where all units are NaN."""
+    arr = np.stack(mats, axis=0)
+    fin = np.isfinite(arr)
+    cnt = np.sum(fin, axis=0)
+    return np.divide(
+        np.sum(np.where(fin, arr, 0.0), axis=0),
+        np.maximum(1, cnt),
+        out=np.full(arr.shape[1:], np.nan, dtype=np.float64),
+        where=cnt > 0,
+    )
+
+
+def _stouffer_unit_stack(mats: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute elementwise Stouffer meta-Z ``sum(z) / sqrt(k)`` across finite unit entries."""
+    arr = np.stack(mats, axis=0)
+    fin = np.isfinite(arr)
+    cnt = np.sum(fin, axis=0)
+    return np.divide(
+        np.sum(np.where(fin, arr, 0.0), axis=0),
+        np.sqrt(np.maximum(1, cnt)),
+        out=np.full(arr.shape[1:], np.nan, dtype=np.float64),
+        where=cnt > 0,
+    )
 
 
 def run_pairwise_interactions(
@@ -751,28 +924,50 @@ def run_pairwise_interactions(
     stat_test: str = "mann_whitney",
     random_state: Optional[int] = 42,
     method: str = "classical",
+    *,
+    donor_col: Optional[str] = None,
+    calibrated: Optional[bool] = None,
+    celltype_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    seed: Optional[int] = None,
+    correction: Optional[str] = None,
 ) -> InteractionResult:
     """Run stratified spatial cell-cell pairwise interaction permutation testing.
 
     Args:
         df: Single-cell DataFrame or AnnData object.
-        method: ``"classical"`` (symmetric total edge count) or ``"cozi"`` (bi-directional
-            conditionally normalized Z-score + Conditional Cell Ratio).
+        method: ``"classical"`` (symmetric total edge count) or ``"cozi"`` (continuous
+            incidence + conditional Z-scores, smooth Stouffer meta-Z, and CCR).
         radius_um: Distance cutoff in micrometers (``um``).
         max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
         microns_per_pixel: Coordinate scale factor (``um/px``).
+        donor_col: Optional donor column for balanced donor-level cohort aggregation and testing.
     """
+    if celltype_col is not None:
+        cell_type_col = celltype_col
+    if scale_factor is not None:
+        microns_per_pixel = float(scale_factor)
+    elif pixel_size_um is not None:
+        microns_per_pixel = float(pixel_size_um)
+    if seed is not None:
+        random_state = seed
+    if correction is not None:
+        p_adjust = correction
+
     if int(n_permutations) < 1:
         raise ValueError(f"n_permutations must be >= 1, got {n_permutations!r}.")
 
     norm_method = _normalize_interaction_method(method)
     is_cozi = norm_method == "cozi"
     work_df = _coerce_analyzer_df(df)
+    if donor_col is not None and donor_col not in work_df.columns:
+        raise KeyError(f"Donor column {donor_col!r} not found in DataFrame.")
 
     n_perm = int(n_permutations)
     if graph_result is None:
         graph_res = build_spatial_graph(
-            work_df,
+            df,
             mode=mode,
             hop=hop,
             exact_ring=exact_ring,
@@ -781,6 +976,7 @@ def run_pairwise_interactions(
             max_edge_um=max_edge_um,
             microns_per_pixel=microns_per_pixel,
             sample_col=sample_col,
+            calibrated=calibrated,
         )
     else:
         graph_res = graph_result
@@ -814,6 +1010,7 @@ def run_pairwise_interactions(
                 "method": norm_method,
                 "cell_type_col": cell_type_col,
                 "sample_col": resolved_sample_col,
+                "calibrated": bool(graph_res.params.get("calibrated", True)),
                 "n_permutations": n_perm,
                 "p_adjust": p_adjust,
                 "fdr_threshold": float(fdr_threshold),
@@ -842,6 +1039,7 @@ def run_pairwise_interactions(
                 "method": norm_method,
                 "cell_type_col": resolved_ct_col,
                 "sample_col": resolved_sample_col,
+                "calibrated": bool(graph_res.params.get("calibrated", True)),
                 "n_permutations": n_perm,
                 "p_adjust": p_adjust,
                 "fdr_threshold": float(fdr_threshold),
@@ -863,6 +1061,15 @@ def run_pairwise_interactions(
 
     rng = np.random.default_rng(random_state)
     exact_group_map, norm_group_unique = _build_norm_group_lookup(group_map)
+
+    sample_to_donor: Dict[str, Any] = {}
+    if donor_col is not None and donor_col in work_df.columns:
+        for s_name, idx_s in sample_slices.items():
+            sample_to_donor[str(s_name)] = _extract_valid_donor_value(
+                work_df.iloc[np.asarray(idx_s, dtype=np.int64)][donor_col]
+            )
+    if group_map is not None:
+        warn_missing_donor_col(list(sample_slices.keys()), donor_col, context="run_pairwise_interactions")
 
     total_obs = np.zeros((n_types, n_types), dtype=np.float64)
     total_act_obs = np.zeros((n_types, n_types), dtype=np.float64)
@@ -895,19 +1102,29 @@ def run_pairwise_interactions(
             (present_counts > 0).astype(np.float64),
         )
         np.fill_diagonal(eligible_inc, diag_eligible_src)
-        eligible_src_for_tgt += eligible_inc
-        any_both_present |= both_present_mat
-        total_obs += obs_s
-        total_act_obs += act_obs_s
+        donor_val = (
+            sample_to_donor.get(str(s_name), np.nan)
+            if donor_col is not None
+            else str(s_name)
+        )
+        excluded_donor = bool(donor_col is not None and _is_missing_donor_scalar(donor_val))
+        if not excluded_donor:
+            eligible_src_for_tgt += eligible_inc
+            any_both_present |= both_present_mat
+            total_obs += obs_s
+            total_act_obs += act_obs_s
         sample_entries.append(
             {
                 "name": s_name,
+                "donor": donor_val,
+                "excluded_donor": excluded_donor,
                 "adj_s": adj_s,
                 "labels_s": labels_s,
                 "obs_s": obs_s,
                 "act_obs_s": act_obs_s,
                 "c_obs_s": c_obs_s,
                 "present_counts": present_counts,
+                "eligible_inc": eligible_inc,
                 "both_present_mat": both_present_mat,
                 "acc": _empty_cozi_accums(n_types),
             }
@@ -919,79 +1136,27 @@ def run_pairwise_interactions(
         out=np.zeros_like(total_obs, dtype=np.float64),
         where=total_act_obs > 0.0,
     )
-    acc_g = _empty_cozi_accums(n_types)
 
-    if is_block_diag:
-        # Outer permutation chunking bounds memory for any n_perm * T^2 while preserving
-        # exact Phipson-Smyth global empirical p-values in a single permutation pass.
-        outer_chunk = max(1, min(n_perm, 5_000_000 // max(1, n_types * n_types)))
-        for start in range(0, n_perm, outer_chunk):
-            b_len = min(outer_chunk, n_perm - start)
-            chunk_o = np.zeros((b_len, n_types, n_types), dtype=np.float64)
-            chunk_act = (
-                np.zeros((b_len, n_types, n_types), dtype=np.float64)
-                if is_cozi
-                else None
-            )
-            for entry in sample_entries:
-                s_res = _run_sample_permutations(
-                    adj_s=entry["adj_s"],
-                    labels_s=entry["labels_s"],
-                    n_types=n_types,
-                    n_permutations=b_len,
-                    rng=rng,
-                    store_all=True,
-                    compute_cozi=is_cozi,
-                    precomputed_obs=(entry["obs_s"], entry["act_obs_s"], entry["c_obs_s"]),
-                )
-                s_acc = entry["acc"]
-                for k_acc in s_acc:
-                    s_acc[k_acc] += s_res[k_acc]
-                chunk_o += s_res["perms"]
-                if chunk_act is not None and s_res["act_perms"] is not None:
-                    chunk_act += s_res["act_perms"]
-
-            _update_cozi_accums_from_batch(
-                acc_g,
-                chunk_o,
-                total_obs,
-                act_batch=chunk_act,
-                act_obs=total_act_obs,
-                c_obs=c_obs_g,
-                compute_cozi=is_cozi,
-            )
-    else:
-        for entry in sample_entries:
-            s_res = _run_sample_permutations(
-                adj_s=entry["adj_s"],
-                labels_s=entry["labels_s"],
-                n_types=n_types,
-                n_permutations=n_perm,
-                rng=rng,
-                store_all=False,
-                compute_cozi=is_cozi,
-                precomputed_obs=(entry["obs_s"], entry["act_obs_s"], entry["c_obs_s"]),
-            )
-            entry["acc"] = {k_acc: s_res[k_acc] for k_acc in entry["acc"]}
-
-        g_res = _run_global_stratified_permutations(
-            adj=adj_f64,
-            labels=codes,
-            sample_slices=sample_slices,
+    n_sample_entries = len(sample_entries)
+    for entry in sample_entries:
+        entry_rng = _resolve_sample_rng(random_state, entry["name"], n_sample_entries, rng)
+        s_res = _run_sample_permutations(
+            adj_s=entry["adj_s"],
+            labels_s=entry["labels_s"],
             n_types=n_types,
             n_permutations=n_perm,
-            rng=rng,
+            rng=entry_rng,
+            store_all=False,
             compute_cozi=is_cozi,
+            precomputed_obs=(entry["obs_s"], entry["act_obs_s"], entry["c_obs_s"]),
         )
-        total_obs = g_res["obs"]
-        total_act_obs = g_res["act_obs"]
-        c_obs_g = g_res["c_obs"]
-        acc_g = {k_acc: g_res[k_acc] for k_acc in acc_g}
+        entry["acc"] = {k_acc: s_res[k_acc] for k_acc in entry["acc"]}
 
     diag_idx = np.diag_indices(n_types)
     rep_records: List[Dict[str, Any]] = []
     pair_sep = " -> " if is_cozi else " <-> "
 
+    unit_payloads: List[Dict[str, Any]] = []
     for entry in sample_entries:
         s_name = entry["name"]
         obs_s = entry["obs_s"]
@@ -999,38 +1164,56 @@ def run_pairwise_interactions(
         c_obs_s = entry["c_obs_s"]
         s_acc = entry["acc"]
         present_counts = entry["present_counts"]
+        eligible_inc = entry["eligible_inc"]
         both_present_mat = entry["both_present_mat"]
 
+        # Halve homotypic A->A diagonal pair counts consistently on undirected graphs.
+        rep_obs_s = obs_s.copy()
+        if is_graph_symmetric:
+            rep_obs_s[diag_idx] *= 0.5
+
         if is_cozi:
-            exp_s, _, z_s, log2fc_s, pe_s, pa_s, pt_s = _finalize_cozi_arrays(
+            exp_s, c_exp_s, z_s, z_inc_s, z_cond_s, log2fc_s, pe_s, pa_s, pt_s = _finalize_cozi_arrays(
                 obs_s, act_obs_s, c_obs_s, s_acc, n_perm
             )
-            rep_obs_s = obs_s
-            rep_exp_s = exp_s
+            rep_exp_s = exp_s.copy()
+            if is_graph_symmetric:
+                rep_exp_s[diag_idx] *= 0.5
         else:
             exp_s, z_s, log2fc_s, pe_s, pa_s, pt_s = _compute_stats_from_moments(
                 obs_s, s_acc["sum"], s_acc["sum_sq"], s_acc["ge"], s_acc["le"], n_perm
             )
+            c_exp_s = np.full((n_types, n_types), np.nan, dtype=np.float64)
+            z_inc_s = np.full((n_types, n_types), np.nan, dtype=np.float64)
+            z_cond_s = np.full((n_types, n_types), np.nan, dtype=np.float64)
+            rep_exp_s = exp_s.copy()
             if is_symmetric:
-                rep_obs_s = obs_s.copy()
-                rep_exp_s = exp_s.copy()
-                rep_obs_s[diag_idx] *= 0.5
                 rep_exp_s[diag_idx] *= 0.5
                 log2fc_s = np.log2((rep_obs_s + 0.5) / (rep_exp_s + 0.5))
-            else:
-                rep_obs_s = obs_s
-                rep_exp_s = exp_s
 
         ccr_s = np.divide(
             act_obs_s,
-            present_counts[:, None].astype(np.float64),
+            eligible_inc,
             out=np.full((n_types, n_types), np.nan, dtype=np.float64),
-            where=present_counts[:, None] > 0,
+            where=both_present_mat & (eligible_inc > 0.0),
         )
+        mean_cnt_s = np.divide(
+            rep_obs_s,
+            eligible_inc,
+            out=np.full((n_types, n_types), np.nan, dtype=np.float64),
+            where=both_present_mat & (eligible_inc > 0.0),
+        )
+        row_edge_s = obs_s.sum(axis=1, keepdims=True)
+        cond_prob_s = np.divide(
+            obs_s,
+            row_edge_s,
+            out=np.full((n_types, n_types), np.nan, dtype=np.float64),
+            where=both_present_mat & (row_edge_s > 0.0),
+        )
+
         pt_s_masked = np.where(both_present_mat, pt_s, np.nan)
         sample_group = _resolve_sample_group_lookup(s_name, exact_group_map, norm_group_unique)
 
-        # Per-sample FDR adjustment for replicate classification.
         if is_symmetric:
             iu, ju = np.triu_indices(n_types, k=0)
             q_s_ut = adjust_p_values(pt_s_masked[iu, ju], method=p_adjust)
@@ -1039,6 +1222,28 @@ def run_pairwise_interactions(
             q_s[ju, iu] = q_s_ut
         else:
             q_s = adjust_p_values(pt_s_masked.ravel(), method=p_adjust).reshape(n_types, n_types)
+
+        unit_payloads.append(
+            {
+                "sample": str(s_name),
+                "donor": entry["donor"],
+                "excluded_donor": entry["excluded_donor"],
+                "rep_obs": np.where(both_present_mat, rep_obs_s, np.nan),
+                "rep_exp": np.where(both_present_mat, rep_exp_s, np.nan),
+                "mean_cnt": mean_cnt_s,
+                "cond_prob": cond_prob_s,
+                "z": np.where(both_present_mat, z_s, np.nan),
+                "z_inc": np.where(both_present_mat, z_inc_s, np.nan),
+                "z_cond": np.where(both_present_mat, z_cond_s, np.nan),
+                "log2fc": np.where(both_present_mat, log2fc_s, np.nan),
+                "ccr": ccr_s,
+                "c_obs": np.where(both_present_mat, c_obs_s, np.nan),
+                "c_exp": np.where(both_present_mat, c_exp_s, np.nan),
+                "pe": np.where(both_present_mat, pe_s, np.nan),
+                "pa": np.where(both_present_mat, pa_s, np.nan),
+                "pt": pt_s_masked,
+            }
+        )
 
         for i in range(n_types):
             src_name = cell_types[i]
@@ -1072,34 +1277,122 @@ def run_pairwise_interactions(
                     "q_value": q_val,
                     "interaction_class": cls_val,
                 }
+                if donor_col is not None:
+                    rec[donor_col] = entry["donor"]
                 if is_cozi:
+                    rec["cozi_zscore"] = z_val
+                    rec["cozi_incidence_z"] = float(z_inc_s[i, j]) if both_present else np.nan
+                    rec["cozi_conditional_z"] = float(z_cond_s[i, j]) if both_present else np.nan
                     rec["conditional_score"] = (
                         float(c_obs_s[i, j]) if both_present else np.nan
                     )
                 rep_records.append(rec)
 
-    if is_cozi:
-        expected_g, c_expected_g, z_g, log2fc_g, pe_g, pa_g, pt_g = _finalize_cozi_arrays(
-            total_obs, total_act_obs, c_obs_g, acc_g, n_perm
-        )
-        rep_total_obs = total_obs
-        rep_expected_g = expected_g
+    eval_payloads = (
+        [p_u for p_u in unit_payloads if not p_u["excluded_donor"]]
+        if donor_col is not None
+        else unit_payloads
+    )
+    n_donors_meta: Optional[int] = None
+    if not eval_payloads:
+        if donor_col is not None:
+            n_donors_meta = 0
+        nan_mat = np.full((n_types, n_types), np.nan, dtype=np.float64)
+        zero_mat = np.zeros((n_types, n_types), dtype=np.float64)
+        rep_total_obs = zero_mat.copy()
+        rep_expected_g = zero_mat.copy()
+        mean_count_g = nan_mat.copy()
+        cond_prob_g = zero_mat.copy()
+        z_g = nan_mat.copy()
+        z_inc_g = nan_mat.copy()
+        z_cond_g = nan_mat.copy()
+        log2fc_g = nan_mat.copy()
+        ccr_g = nan_mat.copy()
+        c_obs_g = zero_mat.copy()
+        c_expected_g = nan_mat.copy() if is_cozi else None
+        pe_g = nan_mat.copy()
+        pa_g = nan_mat.copy()
+        pt_g = nan_mat.copy()
+    elif len(eval_payloads) == 1:
+        if donor_col is not None:
+            n_donors_meta = 1
+        u0 = eval_payloads[0]
+        rep_total_obs = np.where(np.isfinite(u0["rep_obs"]), u0["rep_obs"], 0.0)
+        rep_expected_g = np.where(np.isfinite(u0["rep_exp"]), u0["rep_exp"], 0.0)
+        mean_count_g = u0["mean_cnt"]
+        cond_prob_g = np.where(np.isfinite(u0["cond_prob"]), u0["cond_prob"], 0.0)
+        z_g = u0["z"]
+        z_inc_g = u0["z_inc"]
+        z_cond_g = u0["z_cond"]
+        log2fc_g = u0["log2fc"]
+        ccr_g = u0["ccr"]
+        c_obs_g = np.where(np.isfinite(u0["c_obs"]), u0["c_obs"], 0.0)
+        c_expected_g = u0["c_exp"] if is_cozi else None
+        pe_g = u0["pe"]
+        pa_g = u0["pa"]
+        pt_g = u0["pt"]
     else:
-        expected_g, z_g, log2fc_g, pe_g, pa_g, pt_g = _compute_stats_from_moments(
-            total_obs, acc_g["sum"], acc_g["sum_sq"], acc_g["ge"], acc_g["le"], n_perm
+        ordered_eval = sorted(
+            eval_payloads, key=lambda u: (str(u["donor"]), str(u["sample"]))
         )
-        c_expected_g = None
-        if is_symmetric:
-            rep_total_obs = total_obs.copy()
-            rep_expected_g = expected_g.copy()
-            rep_total_obs[diag_idx] *= 0.5
-            rep_expected_g[diag_idx] *= 0.5
-            log2fc_g = np.log2((rep_total_obs + 0.5) / (rep_expected_g + 0.5))
+        # Collapse cores within each donor first (two-stage TMA weighting) when donor_col is provided.
+        if donor_col is not None:
+            by_donor: Dict[str, List[Dict[str, Any]]] = {}
+            for p_u in ordered_eval:
+                by_donor.setdefault(str(p_u["donor"]), []).append(p_u)
+            n_donors_meta = len(by_donor)
+            agg_units: List[Dict[str, Any]] = []
+            _donor_mean_keys = (
+                "rep_obs",
+                "rep_exp",
+                "mean_cnt",
+                "cond_prob",
+                "log2fc",
+                "ccr",
+                "c_obs",
+                "c_exp",
+            )
+            _donor_z_keys = ("z", "z_inc", "z_cond")
+            for d_key in sorted(by_donor.keys()):
+                d_items = by_donor[d_key]
+                if len(d_items) == 1:
+                    agg_units.append(d_items[0])
+                else:
+                    merged_donor: Dict[str, Any] = {
+                        key_m: _nanmean_unit_stack([it[key_m] for it in d_items])
+                        for key_m in _donor_mean_keys
+                    }
+                    for key_z in _donor_z_keys:
+                        merged_donor[key_z] = _stouffer_unit_stack(
+                            [it[key_z] for it in d_items]
+                        )
+                    agg_units.append(merged_donor)
         else:
-            rep_total_obs = total_obs
-            rep_expected_g = expected_g
+            agg_units = ordered_eval
 
-    # Mask globally never-co-occurring pairs prior to global FDR adjustment.
+        # Balanced per-sample / per-donor aggregation + Stouffer meta-Z (zero raw edge-sum bias).
+        rep_obs_mean = _nanmean_unit_stack([u["rep_obs"] for u in agg_units])
+        rep_exp_mean = _nanmean_unit_stack([u["rep_exp"] for u in agg_units])
+        rep_total_obs = np.where(np.isfinite(rep_obs_mean), rep_obs_mean, 0.0)
+        rep_expected_g = np.where(np.isfinite(rep_exp_mean), rep_exp_mean, 0.0)
+        mean_count_g = _nanmean_unit_stack([u["mean_cnt"] for u in agg_units])
+        cond_prob_mean = _nanmean_unit_stack([u["cond_prob"] for u in agg_units])
+        cond_prob_g = np.where(np.isfinite(cond_prob_mean), cond_prob_mean, 0.0)
+        z_g = _stouffer_unit_stack([u["z"] for u in agg_units])
+        z_inc_g = _stouffer_unit_stack([u["z_inc"] for u in agg_units])
+        z_cond_g = _stouffer_unit_stack([u["z_cond"] for u in agg_units])
+        log2fc_g = _nanmean_unit_stack([u["log2fc"] for u in agg_units])
+        ccr_g = _nanmean_unit_stack([u["ccr"] for u in agg_units])
+        c_obs_mean = _nanmean_unit_stack([u["c_obs"] for u in agg_units])
+        c_obs_g = np.where(np.isfinite(c_obs_mean), c_obs_mean, 0.0)
+        c_expected_g = _nanmean_unit_stack([u["c_exp"] for u in agg_units]) if is_cozi else None
+
+        fin_zg = np.isfinite(z_g)
+        pe_g = np.where(fin_zg, stats.norm.sf(np.where(fin_zg, z_g, 0.0)), np.nan)
+        pa_g = np.where(fin_zg, stats.norm.cdf(np.where(fin_zg, z_g, 0.0)), np.nan)
+        pt_g = np.where(fin_zg, np.minimum(1.0, 2.0 * np.minimum(pe_g, pa_g)), np.nan)
+
+    # Mask globally never-co-occurring or zero-variance pairs prior to global FDR adjustment.
     pt_g_masked = np.where(any_both_present, pt_g, np.nan)
     if is_symmetric:
         iu, ju = np.triu_indices(n_types, k=0)
@@ -1110,29 +1403,9 @@ def run_pairwise_interactions(
     else:
         q_g = adjust_p_values(pt_g_masked.ravel(), method=p_adjust).reshape(n_types, n_types)
 
-    row_edge_totals = total_obs.sum(axis=1, keepdims=True)
-    cond_prob_g = np.divide(
-        total_obs,
-        row_edge_totals,
-        out=np.zeros_like(total_obs, dtype=np.float64),
-        where=row_edge_totals > 0.0,
-    )
-
-    valid_denom = any_both_present & (eligible_src_for_tgt > 0.0)
-    mean_count_g = np.divide(
-        total_obs,
-        eligible_src_for_tgt,
-        out=np.full((n_types, n_types), np.nan, dtype=np.float64),
-        where=valid_denom,
-    )
-    ccr_g = np.divide(
-        total_act_obs,
-        eligible_src_for_tgt,
-        out=np.full((n_types, n_types), np.nan, dtype=np.float64),
-        where=valid_denom,
-    )
-
     z_g = np.where(any_both_present, z_g, np.nan)
+    z_inc_g = np.where(any_both_present, z_inc_g, np.nan)
+    z_cond_g = np.where(any_both_present, z_cond_g, np.nan)
     log2fc_g = np.where(any_both_present, log2fc_g, np.nan)
     pe_g = np.where(any_both_present, pe_g, np.nan)
     pa_g = np.where(any_both_present, pa_g, np.nan)
@@ -1166,6 +1439,9 @@ def run_pairwise_interactions(
                 ),
             }
             if is_cozi and c_expected_g is not None:
+                p_rec["cozi_zscore"] = z_val
+                p_rec["cozi_incidence_z"] = float(z_inc_g[i, j]) if both_present else np.nan
+                p_rec["cozi_conditional_z"] = float(z_cond_g[i, j]) if both_present else np.nan
                 p_rec["conditional_score"] = float(c_obs_g[i, j]) if both_present else np.nan
                 p_rec["expected_conditional_score"] = (
                     float(c_expected_g[i, j]) if both_present else np.nan
@@ -1194,12 +1470,14 @@ def run_pairwise_interactions(
         p_adjust=p_adjust,
         fdr_threshold=fdr_threshold,
         is_symmetric=is_symmetric,
+        donor_col=donor_col,
     )
 
     metadata = {
         "method": norm_method,
         "cell_type_col": resolved_ct_col,
         "sample_col": resolved_sample_col,
+        "donor_col": donor_col,
         "n_cells": len(work_df),
         "n_samples": len(sample_slices),
         "n_permutations": n_perm,
@@ -1209,9 +1487,16 @@ def run_pairwise_interactions(
         "stat_test": stat_test,
         "symmetric": is_symmetric,
         "graph_symmetric": is_graph_symmetric,
+        "is_block_diagonal": is_block_diag,
         "graph_mode": graph_res.mode,
+        "calibrated": bool(graph_res.params.get("calibrated", True)),
         "graph_params": dict(graph_res.params),
     }
+    if n_donors_meta is not None:
+        metadata["n_donors"] = n_donors_meta
+    if is_cozi:
+        metadata["cozi_incidence_z_matrix"] = pd.DataFrame(z_inc_g, index=cell_types, columns=cell_types)
+        metadata["cozi_conditional_z_matrix"] = pd.DataFrame(z_cond_g, index=cell_types, columns=cell_types)
 
     return InteractionResult(
         pairwise_df=pairwise_df,
@@ -1247,6 +1532,14 @@ def run_cozi_interactions(
     group_map: Optional[Dict[str, str]] = None,
     stat_test: str = "mann_whitney",
     random_state: Optional[int] = 42,
+    *,
+    donor_col: Optional[str] = None,
+    calibrated: Optional[bool] = None,
+    celltype_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    seed: Optional[int] = None,
+    correction: Optional[str] = None,
 ) -> InteractionResult:
     """Run bi-directional COZI conditional Z-score and CCR interaction analysis."""
     return run_pairwise_interactions(
@@ -1269,6 +1562,13 @@ def run_cozi_interactions(
         stat_test=stat_test,
         random_state=random_state,
         method="cozi",
+        donor_col=donor_col,
+        calibrated=calibrated,
+        celltype_col=celltype_col,
+        scale_factor=scale_factor,
+        pixel_size_um=pixel_size_um,
+        seed=seed,
+        correction=correction,
     )
 
 
@@ -1299,6 +1599,77 @@ def _compute_nnd_vector(
     return np.asarray(dists, dtype=np.float64).ravel()
 
 
+def _resolve_distance_scale_and_coords(
+    raw_df_or_adata: Any,
+    work_df: pd.DataFrame,
+    *,
+    scale_factor: float = 1.0,
+    calibrated: Optional[bool] = None,
+    microns_per_pixel: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+) -> Tuple[np.ndarray, bool, float, str]:
+    """Resolve calibrated distance scale honoring ``scale_factor != 1.0`` and double-scale guard."""
+    explicit_scale = microns_per_pixel is not None or pixel_size_um is not None
+    raw_scale = (
+        microns_per_pixel
+        if microns_per_pixel is not None
+        else (pixel_size_um if pixel_size_um is not None else scale_factor)
+    )
+    scale = float(raw_scale)
+
+    pre_x, pre_y, coord_unit = _detect_pre_coercion_coord_unit(raw_df_or_adata)
+    raw_attrs = _extract_input_iris_attrs(raw_df_or_adata)
+    attr_cal = bool(raw_attrs.get("scale_calibrated", False))
+    if (
+        pre_x is None
+        and coord_unit == "um"
+        and not _is_canonical_xy_in_um(raw_df_or_adata, work_df)
+    ):
+        coord_unit = "px"
+        if not explicit_scale and scale == 1.0:
+            raw_mpp = raw_attrs.get("microns_per_pixel") or raw_attrs.get("scale_factor")
+            try:
+                if raw_mpp is not None and float(raw_mpp) > 0.0 and np.isfinite(float(raw_mpp)):
+                    scale = float(raw_mpp)
+            except (TypeError, ValueError):
+                pass
+    elif not explicit_scale and scale == 1.0 and coord_unit == "px" and attr_cal:
+        raw_mpp = raw_attrs.get("microns_per_pixel") or raw_attrs.get("scale_factor")
+        try:
+            if raw_mpp is not None and float(raw_mpp) > 0.0 and np.isfinite(float(raw_mpp)):
+                scale = float(raw_mpp)
+        except (TypeError, ValueError):
+            pass
+
+    if calibrated is False and coord_unit != "um":
+        is_cal = False
+    elif calibrated is True:
+        if not np.isfinite(scale) or scale <= 0.0:
+            raise ValueError(
+                f"scale_factor must be positive and finite when calibrated=True, got {raw_scale!r}."
+            )
+        is_cal = True
+    else:
+        is_cal = bool(coord_unit == "um" or scale != 1.0 or explicit_scale or attr_cal)
+        if is_cal and (not np.isfinite(scale) or scale <= 0.0):
+            raise ValueError(
+                f"scale_factor must be positive and finite when calibrated, got {raw_scale!r}."
+            )
+
+    eff_scale = 1.0 if (coord_unit == "um" or not is_cal) else scale
+    unit_label = "um" if (is_cal or coord_unit == "um") else "px"
+    if work_df.empty:
+        return np.empty((0, 2), dtype=np.float64), is_cal, eff_scale, unit_label
+
+    if pre_x is not None and pre_y is not None and pre_x in work_df.columns and pre_y in work_df.columns:
+        x_arr = pd.to_numeric(work_df[pre_x], errors="coerce").to_numpy(dtype=np.float64)
+        y_arr = pd.to_numeric(work_df[pre_y], errors="coerce").to_numpy(dtype=np.float64)
+    else:
+        x_arr, y_arr = _extract_xy_pixels(work_df)
+    coords_all = np.column_stack([x_arr * eff_scale, y_arr * eff_scale])
+    return coords_all, is_cal, eff_scale, unit_label
+
+
 def compute_nearest_neighbor_distances(
     df: Union[pd.DataFrame, Any],
     *,
@@ -1307,18 +1678,23 @@ def compute_nearest_neighbor_distances(
     source_type: Optional[str] = None,
     target_type: Optional[str] = None,
     scale_factor: float = 1.0,
-    calibrated: bool = False,
+    calibrated: Optional[bool] = None,
+    celltype_col: Optional[str] = None,
+    microns_per_pixel: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
 ) -> NearestNeighborDistanceResult:
     """Compute sample-isolated pairwise and per-cell nearest-neighbor distances via ``cKDTree``."""
-    is_cal = bool(calibrated and np.isfinite(scale_factor) and float(scale_factor) > 0.0)
-    if calibrated and (not np.isfinite(scale_factor) or float(scale_factor) <= 0.0):
-        raise ValueError(
-            f"scale_factor must be positive and finite when calibrated=True, got {scale_factor!r}."
-        )
-    eff_scale = float(scale_factor) if is_cal else 1.0
-    unit_label = "um" if is_cal else "px"
-
+    if celltype_col is not None and cell_type_col is None:
+        cell_type_col = celltype_col
     work_df = _coerce_analyzer_df(df)
+    coords_all, is_cal, eff_scale, unit_label = _resolve_distance_scale_and_coords(
+        df,
+        work_df,
+        scale_factor=scale_factor,
+        calibrated=calibrated,
+        microns_per_pixel=microns_per_pixel,
+        pixel_size_um=pixel_size_um,
+    )
     summary_cols = [
         "source_type",
         "target_type",
@@ -1363,9 +1739,6 @@ def compute_nearest_neighbor_distances(
         resolved_sample_col if resolved_sample_col in work_df.columns else None,
         fallback_key=COL_SAMPLE,
     )
-
-    x_px, y_px = _extract_xy_pixels(work_df)
-    coords_all = np.column_stack([x_px * eff_scale, y_px * eff_scale])
     finite_xy = np.all(np.isfinite(coords_all), axis=1)
 
     type_to_code = {ct: idx for idx, ct in enumerate(cell_types)}
@@ -1561,16 +1934,23 @@ def compute_spatial_co_occurrence(
     radii: Optional[Sequence[float]] = None,
     n_splits: int = 10,
     scale_factor: float = 1.0,
-    calibrated: bool = False,
+    calibrated: Optional[bool] = None,
+    celltype_col: Optional[str] = None,
+    microns_per_pixel: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
 ) -> pd.DataFrame:
     """Compute Squidpy-style interval co-occurrence ratio ``P(B | A, r in [r_m, r_{m+1}]) / P(B)``."""
-    is_cal = bool(calibrated and np.isfinite(scale_factor) and float(scale_factor) > 0.0)
-    if calibrated and (not np.isfinite(scale_factor) or float(scale_factor) <= 0.0):
-        raise ValueError(
-            f"scale_factor must be positive and finite when calibrated=True, got {scale_factor!r}."
-        )
-    eff_scale = float(scale_factor) if is_cal else 1.0
-    unit_label = "um" if is_cal else "px"
+    if celltype_col is not None and cell_type_col is None:
+        cell_type_col = celltype_col
+    work_df = _coerce_analyzer_df(df)
+    coords_all, _, eff_scale, unit_label = _resolve_distance_scale_and_coords(
+        df,
+        work_df,
+        scale_factor=scale_factor,
+        calibrated=calibrated,
+        microns_per_pixel=microns_per_pixel,
+        pixel_size_um=pixel_size_um,
+    )
 
     out_cols = [
         "reference_type",
@@ -1586,7 +1966,6 @@ def compute_spatial_co_occurrence(
         "co_occurrence_ratio",
         "unit",
     ]
-    work_df = _coerce_analyzer_df(df)
     if work_df.empty:
         return pd.DataFrame(columns=out_cols)
 
@@ -1614,9 +1993,6 @@ def compute_spatial_co_occurrence(
         resolved_sample_col,
         fallback_key=COL_SAMPLE,
     )
-
-    x_px, y_px = _extract_xy_pixels(work_df)
-    coords_all = np.column_stack([x_px * eff_scale, y_px * eff_scale])
     finite_xy = np.all(np.isfinite(coords_all), axis=1)
     valid_global = (codes >= 0) & finite_xy
     n_valid = int(np.sum(valid_global))
@@ -1677,23 +2053,43 @@ def compute_spatial_co_occurrence(
         total_ref_cells += float(ref_pos.size)
 
         s_bin_counts = np.zeros((n_bins, n_types), dtype=np.float64)
-        tree = cKDTree(s_coords)
-        nbrs_list = tree.query_ball_point(s_coords[ref_pos], r=r_max_all)
-        for q_local, nbrs in zip(ref_pos, nbrs_list):
-            nbr_arr = np.asarray([nb for nb in nbrs if nb != q_local], dtype=np.int64)
-            if nbr_arr.size == 0:
-                continue
-            dists = np.hypot(
-                s_coords[nbr_arr, 0] - s_coords[q_local, 0],
-                s_coords[nbr_arr, 1] - s_coords[q_local, 1],
+        all_tree = cKDTree(s_coords)
+        n_s = int(s_coords.shape[0])
+        dx_s = float(np.max(s_coords[:, 0]) - np.min(s_coords[:, 0]))
+        dy_s = float(np.max(s_coords[:, 1]) - np.min(s_coords[:, 1]))
+        bbox_area_s = max(dx_s * dy_s, 1e-9)
+        est_nbrs = min(
+            n_s,
+            max(16, int(math.ceil(n_s * math.pi * (r_max_all * r_max_all) / bbox_area_s))),
+        )
+        chunk_len = max(64, min(int(ref_pos.size), 4_000_000 // max(1, est_nbrs)))
+        for start_ref in range(0, int(ref_pos.size), chunk_len):
+            ref_chunk = ref_pos[start_ref : start_ref + chunk_len]
+            ref_tree = cKDTree(s_coords[ref_chunk])
+            sdm = ref_tree.sparse_distance_matrix(
+                all_tree,
+                max_distance=r_max_all + 1e-12,
+                output_type="coo_matrix",
             )
-            in_range = (dists >= r_min_all - 1e-12) & (dists <= r_max_all + 1e-12)
+            if sdm.nnz == 0:
+                continue
+            q_locals = ref_chunk[sdm.row]
+            nb_idx = sdm.col
+            dists = sdm.data
+            in_range = (
+                (nb_idx != q_locals)
+                & (dists >= r_min_all - 1e-12)
+                & (dists <= r_max_all + 1e-12)
+            )
             if not np.any(in_range):
                 continue
             d_keep = dists[in_range]
-            t_keep = s_types[nbr_arr[in_range]]
+            t_keep = s_types[nb_idx[in_range]]
             b_idx = np.clip(np.searchsorted(edges, d_keep, side="left") - 1, 0, n_bins - 1)
-            np.add.at(s_bin_counts, (b_idx, t_keep), 1.0)
+            flat_bt = b_idx * n_types + t_keep
+            s_bin_counts += np.bincount(flat_bt, minlength=n_bins * n_types).reshape(
+                n_bins, n_types
+            )
 
         bin_counts += s_bin_counts
         t_sm = s_bin_counts.sum(axis=1)
@@ -1749,8 +2145,9 @@ def _compute_cohort_stats(
     fdr_threshold: float,
     is_symmetric: bool,
     value_col: str = "z_score",
+    donor_col: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Compute sample-level biological group comparisons per cell-type pair."""
+    """Compute sample- or donor-level biological group comparisons per cell-type pair."""
     if group_map is None or replicates_df.empty:
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
 
@@ -1760,6 +2157,11 @@ def _compute_cohort_stats(
     if mapped_df.empty or mapped_df["group"].nunique() < 2:
         return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
 
+    eff_donor_col = donor_col if (donor_col is not None and donor_col in mapped_df.columns) else None
+    if eff_donor_col is not None:
+        mapped_df = _drop_missing_donors(mapped_df, eff_donor_col)
+        if mapped_df.empty or mapped_df["group"].nunique() < 2:
+            return pd.DataFrame(columns=COHORT_STATS_COLUMNS)
     unique_rows: List[Dict[str, Any]] = []
     mirror_flags: List[bool] = []
     for i, src in enumerate(cell_types):
@@ -1776,10 +2178,12 @@ def _compute_cohort_stats(
                 value_col=value_col,
                 group_col="group",
                 sample_col=sample_col,
+                donor_col=eff_donor_col,
                 aggregate_by_sample=True,
                 test=stat_test,
                 correction=p_adjust,
                 alpha=fdr_threshold,
+                _warn_donor=False,
             )
             for item in comp_list:
                 row = item.to_dict()
@@ -1796,10 +2200,16 @@ def _compute_cohort_stats(
         raw_ps = [r["p_value"] for r in unique_rows]
         adj_qs = adjust_p_values(raw_ps, method=p_adjust)
         for row, q_val in zip(unique_rows, adj_qs):
-            q_clean = float(q_val) if np.isfinite(q_val) else 1.0
+            q_clean = float(q_val) if np.isfinite(q_val) else float(np.nan)
+            omn_p = row.get("omnibus_p_value")
+            omn_ok = omn_p is None or (np.isfinite(omn_p) and float(omn_p) < fdr_threshold)
             row["q_value"] = q_clean
-            row["significant"] = bool(q_clean < fdr_threshold)
-            row["significance_label"] = format_significance(q_clean, mode="stars")
+            row["significant"] = bool(np.isfinite(q_clean) and q_clean < fdr_threshold and omn_ok)
+            row["significance_label"] = (
+                format_significance(q_clean, mode="stars")
+                if (not np.isfinite(q_clean) or omn_ok)
+                else "ns"
+            )
 
     stat_rows: List[Dict[str, Any]] = []
     for row, should_mirror in zip(unique_rows, mirror_flags):

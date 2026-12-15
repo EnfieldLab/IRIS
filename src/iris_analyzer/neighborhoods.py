@@ -19,8 +19,11 @@ from scipy.special import digamma, gammaln, polygamma, softmax
 from sklearn.cluster import KMeans, MiniBatchKMeans
 
 from iris_analyzer.graph import (
+    _MISSING_DONOR_TOKENS,
     _assign_obs_column_safe,
     _coerce_analyzer_df,
+    _drop_missing_donors,
+    _extract_valid_donor_value,
     _is_anndata_obj,
     _sanitize_df_for_h5ad_safe,
     _sanitize_uns_value,
@@ -34,12 +37,15 @@ from iris_analyzer.interactions import (
     _extract_cell_types,
     _normalize_interaction_method,
     _resolve_cell_type_column,
+    _resolve_distance_scale_and_coords,
 )
 from iris_common.engine.statistics import (
     adjust_p_values,
     format_significance,
     run_group_comparison,
+    warn_missing_donor_col,
 )
+from iris_common.logging import log_warn
 from iris_common.schema import (
     COL_SAMPLE,
     COL_X,
@@ -51,7 +57,7 @@ from iris_common.schema import (
     normalize_sample_id,
 )
 
-_LDA_ALPHA_FLOOR: float = 1e-5
+_LDA_ALPHA_FLOOR: float = 1e-3
 
 
 @dataclass
@@ -326,12 +332,10 @@ def _resolve_sample_slices(
         | (str_vals == "")
         | str_vals.str.lower().isin({"nan", "none", "<na>"})
     )
-    sample_vals = str_vals.where(~is_missing, other="Sample_0").astype(str).to_numpy()
-    slices: Dict[str, np.ndarray] = {}
-    for pos, name in enumerate(sample_vals):
-        slices.setdefault(name, []).append(pos)
+    clean_series = str_vals.where(~is_missing, other="Sample_0").astype(str)
+    grouped = clean_series.groupby(clean_series, sort=False).indices
     return resolved_sample, {
-        k: np.asarray(v, dtype=np.int64) for k, v in slices.items()
+        str(k): np.asarray(v, dtype=np.int64) for k, v in grouped.items()
     }
 
 
@@ -375,24 +379,40 @@ def _build_window_count_matrix(
             continue
 
         sub_coords = coords_um[valid_local]
+        valid_globals = idx[valid_local]
+        sub_codes = codes[valid_globals]
+        sub_one_hot = one_hot[valid_globals]
         tree = cKDTree(sub_coords)
 
-        row_parts: List[np.ndarray] = []
-        col_parts: List[np.ndarray] = []
-
         if is_radius:
+            if include_self:
+                counts[valid_globals, sub_codes] += 1.0
             r_eff = max(float(radius_um), 0.0)
-            nbs_list = tree.query_ball_point(sub_coords, r=r_eff)
-            for q_pos, nb_list in enumerate(nbs_list):
-                if not include_self:
-                    nb_arr = [nb for nb in nb_list if nb != q_pos]
-                else:
-                    nb_arr = nb_list
-                if nb_arr:
-                    q_global = int(idx[valid_local[q_pos]])
-                    nb_globals = idx[valid_local[np.asarray(nb_arr, dtype=np.int64)]]
-                    row_parts.append(np.full(nb_globals.size, q_global, dtype=np.int64))
-                    col_parts.append(nb_globals)
+            if r_eff > 0.0 and n_valid > 1:
+                pairs = tree.query_pairs(r=r_eff, output_type="ndarray")
+                if pairs.size > 0:
+                    u = pairs[:, 0].astype(np.int64, copy=False)
+                    v = pairs[:, 1].astype(np.int64, copy=False)
+                    r_local = np.concatenate([u, v])
+                    c_local = np.concatenate([v, u])
+                    adj_sub = sp.coo_matrix(
+                        (np.ones(r_local.size, dtype=np.float64), (r_local, c_local)),
+                        shape=(n_valid, n_valid),
+                    ).tocsr()
+                    counts[valid_globals] += adj_sub @ sub_one_hot
+            elif n_valid > 1:
+                # Zero radius still connects exact coincident non-self pairs
+                pairs = tree.query_pairs(r=0.0, output_type="ndarray")
+                if pairs.size > 0:
+                    u = pairs[:, 0].astype(np.int64, copy=False)
+                    v = pairs[:, 1].astype(np.int64, copy=False)
+                    r_local = np.concatenate([u, v])
+                    c_local = np.concatenate([v, u])
+                    adj_sub = sp.coo_matrix(
+                        (np.ones(r_local.size, dtype=np.float64), (r_local, c_local)),
+                        shape=(n_valid, n_valid),
+                    ).tocsr()
+                    counts[valid_globals] += adj_sub @ sub_one_hot
         else:
             k_req = max(1, int(k_neighbors))
             if include_self:
@@ -400,10 +420,13 @@ def _build_window_count_matrix(
                 _, nn_idx = tree.query(sub_coords, k=k_eff)
                 if nn_idx.ndim == 1:
                     nn_idx = nn_idx[:, np.newaxis]
-                q_globals = idx[valid_local]
-                nb_globals = idx[valid_local[nn_idx.ravel()]]
-                row_parts.append(np.repeat(q_globals, k_eff))
-                col_parts.append(nb_globals)
+                r_local = np.repeat(np.arange(n_valid, dtype=np.int64), k_eff)
+                c_local = nn_idx.ravel().astype(np.int64, copy=False)
+                adj_sub = sp.coo_matrix(
+                    (np.ones(r_local.size, dtype=np.float64), (r_local, c_local)),
+                    shape=(n_valid, n_valid),
+                ).tocsr()
+                counts[valid_globals] += adj_sub @ sub_one_hot
             else:
                 if n_valid <= 1:
                     continue
@@ -412,34 +435,32 @@ def _build_window_count_matrix(
                 if nn_idx.ndim == 1:
                     nn_idx = nn_idx[:, np.newaxis]
                 k_keep = min(k_req, n_valid - 1)
-                for q_pos in range(n_valid):
-                    cand = [int(nb) for nb in nn_idx[q_pos] if int(nb) != q_pos][:k_keep]
-                    if cand:
-                        q_global = int(idx[valid_local[q_pos]])
-                        nb_globals = idx[valid_local[np.asarray(cand, dtype=np.int64)]]
-                        row_parts.append(np.full(nb_globals.size, q_global, dtype=np.int64))
-                        col_parts.append(nb_globals)
-
-        if row_parts:
-            r_all = np.concatenate(row_parts)
-            c_all = np.concatenate(col_parts)
-            adj_win = sp.csr_matrix(
-                (np.ones(r_all.size, dtype=np.float64), (r_all, c_all)),
-                shape=(n_cells, n_cells),
-            )
-            counts += adj_win @ one_hot
+                row_arange = np.arange(n_valid, dtype=np.int64)[:, None]
+                valid_nn = (nn_idx < n_valid) & (nn_idx != row_arange)
+                keep_nn = valid_nn & (np.cumsum(valid_nn, axis=1) <= k_keep)
+                r_local, slot_cols = np.nonzero(keep_nn)
+                if r_local.size > 0:
+                    r_local = r_local.astype(np.int64, copy=False)
+                    c_local = nn_idx[r_local, slot_cols].astype(np.int64, copy=False)
+                    adj_sub = sp.coo_matrix(
+                        (np.ones(r_local.size, dtype=np.float64), (r_local, c_local)),
+                        shape=(n_valid, n_valid),
+                    ).tocsr()
+                    counts[valid_globals] += adj_sub @ sub_one_hot
 
     return counts
 
 
 def _build_delaunay_difference_matrix(
-    df: pd.DataFrame,
+    df: Union[pd.DataFrame, Any],
     sample_col: Optional[str],
     microns_per_pixel: float,
     max_edge_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
 ) -> Tuple[sp.csr_matrix, sp.csr_matrix, Dict[str, np.ndarray]]:
     """Build undirected Delaunay incidence matrix ``D`` ``(E, N)`` and adjacency ``A``."""
-    n_cells = len(df)
+    work_df = _coerce_analyzer_df(df)
+    n_cells = len(work_df)
     if n_cells == 0:
         empty_d = sp.csr_matrix((0, 0), dtype=np.float64)
         empty_a = sp.csr_matrix((0, 0), dtype=bool)
@@ -451,6 +472,7 @@ def _build_delaunay_difference_matrix(
         hop=1,
         max_edge_um=max_edge_um,
         microns_per_pixel=microns_per_pixel,
+        calibrated=calibrated,
         sample_col=sample_col,
         symmetric=True,
     )
@@ -487,12 +509,15 @@ def compute_cn_replicates_df(
     cn_col: str = "Cellular_Neighborhood",
     cn_id_col: str = "Cellular_Neighborhood_ID",
     sample_col: Optional[str] = None,
+    donor_col: Optional[str] = None,
     cn_names: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Aggregate per-sample CN counts and proportions including zero-count entries."""
     work_df = _coerce_analyzer_df(df)
+    resolved_donor = donor_col if (donor_col and donor_col in work_df.columns) else None
     cols = [
         COL_SAMPLE,
+        *([resolved_donor] if resolved_donor is not None else []),
         "Cellular_Neighborhood",
         "Cellular_Neighborhood_ID",
         "cell_count",
@@ -527,6 +552,15 @@ def compute_cn_replicates_df(
     rows: List[Dict[str, Any]] = []
     for sample_name, idx in sample_slices.items():
         sub = work_df.iloc[idx]
+        donor_val: Any = np.nan
+        if resolved_donor is not None:
+            non_na = sub[resolved_donor].dropna()
+            if not non_na.empty:
+                for cand_d in list(non_na.mode().tolist()) + non_na.tolist():
+                    txt_d = str(cand_d).strip()
+                    if txt_d.lower() not in _MISSING_DONOR_TOKENS:
+                        donor_val = txt_d
+                        break
         if cn_id_col in sub.columns:
             ids_num = pd.to_numeric(sub[cn_id_col], errors="coerce")
             valid_ids = ids_num[ids_num >= 0]
@@ -542,17 +576,18 @@ def compute_cn_replicates_df(
         for cid, cname in zip(ordered_ids, ordered_names):
             cnt = int(vc.get(cid if use_id else cname, 0))
             prop = float(cnt / total_cells) if total_cells > 0 else 0.0
-            rows.append(
-                {
-                    COL_SAMPLE: sample_name,
-                    "Cellular_Neighborhood": cname,
-                    "Cellular_Neighborhood_ID": int(cid),
-                    "cell_count": cnt,
-                    "total_sample_cells": total_cells,
-                    "proportion": prop,
-                    "percentage": prop * 100.0,
-                }
-            )
+            row_dict: Dict[str, Any] = {
+                COL_SAMPLE: sample_name,
+                "Cellular_Neighborhood": cname,
+                "Cellular_Neighborhood_ID": int(cid),
+                "cell_count": cnt,
+                "total_sample_cells": total_cells,
+                "proportion": prop,
+                "percentage": prop * 100.0,
+            }
+            if resolved_donor is not None:
+                row_dict[resolved_donor] = donor_val
+            rows.append(row_dict)
 
     return pd.DataFrame(rows, columns=cols)
 
@@ -562,12 +597,13 @@ def compute_cn_cohort_stats(
     group_map: Dict[str, str],
     *,
     value_col: str = "percentage",
+    donor_col: Optional[str] = None,
     stat_test: str = "mann_whitney",
     correction: str = "fdr_bh",
     p_adjust: Optional[str] = None,
     cn_names: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
-    """Run sample-level group comparisons across all CNs with cross-CN multiple-testing adjustment."""
+    """Run sample-level or donor-level group comparisons across all CNs with FDR adjustment."""
     if replicates_df is None or replicates_df.empty or not group_map:
         return pd.DataFrame()
 
@@ -592,6 +628,17 @@ def compute_cn_cohort_stats(
     if work.empty or work["_CohortGroup"].nunique() < 2:
         return pd.DataFrame()
 
+    eff_donor = donor_col if (donor_col and donor_col in work.columns) else None
+    if eff_donor is not None:
+        work = _drop_missing_donors(work, eff_donor)
+        if work.empty or work["_CohortGroup"].nunique() < 2:
+            return pd.DataFrame()
+    warn_missing_donor_col(
+        work[COL_SAMPLE].tolist(),
+        donor_col=eff_donor,
+        context="compute_cn_cohort_stats",
+    )
+
     stat_tables: List[pd.DataFrame] = []
     present_cns = list(dict.fromkeys(work["Cellular_Neighborhood"].astype(str).tolist()))
     if cn_names is not None:
@@ -612,6 +659,7 @@ def compute_cn_cohort_stats(
             value_col=value_col,
             group_col="_CohortGroup",
             sample_col=COL_SAMPLE,
+            donor_col=eff_donor,
             aggregate_by_sample=True,
             test=stat_test,
             correction=eff_correction,
@@ -629,12 +677,31 @@ def compute_cn_cohort_stats(
             out_df["p_value"].to_numpy(dtype=float),
             method=eff_correction,
         )
-        q_clean = np.where(np.isfinite(adj_qs), adj_qs, 1.0)
-        out_df["q_value"] = q_clean
-        out_df["significant"] = [bool(q < 0.05) for q in q_clean]
-        out_df["significance_label"] = [
-            format_significance(float(q), mode="stars") for q in q_clean
-        ]
+        out_df["q_value"] = adj_qs
+        omn_vals = (
+            pd.to_numeric(out_df["omnibus_p_value"], errors="coerce").to_numpy(dtype=float)
+            if "omnibus_p_value" in out_df.columns
+            else np.full(len(out_df), np.nan, dtype=float)
+        )
+        has_omn = (
+            out_df["omnibus_p_value"].notna().to_numpy(dtype=bool)
+            if "omnibus_p_value" in out_df.columns
+            else np.zeros(len(out_df), dtype=bool)
+        )
+        sig_flags: List[bool] = []
+        sig_labels: List[str] = []
+        for idx_r, q in enumerate(adj_qs):
+            omn_ok = (not has_omn[idx_r]) or (
+                np.isfinite(omn_vals[idx_r]) and omn_vals[idx_r] < 0.05
+            )
+            sig_flags.append(bool(np.isfinite(q) and q < 0.05 and omn_ok))
+            sig_labels.append(
+                format_significance(float(q), mode="stars")
+                if (not np.isfinite(q) or omn_ok)
+                else "ns"
+            )
+        out_df["significant"] = sig_flags
+        out_df["significance_label"] = sig_labels
     return out_df
 
 
@@ -654,6 +721,11 @@ def compute_inter_cn_coordination(
     k_neighbors: int = 10,
     radius_um: float = 50.0,
     return_ccr: bool = False,
+    donor_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
+    seed: Optional[int] = None,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame]]:
     """Compute sample-stratified contact Z-scores between CN labels (classical or COZI).
 
@@ -669,6 +741,17 @@ def compute_inter_cn_coordination(
     Returns:
         ``(K, K)`` coordination Z-score DataFrame, or ``(z_df, ccr_df)`` if ``return_ccr=True``.
     """
+    if seed is not None:
+        random_state = int(seed)
+    eff_mpp = float(
+        microns_per_pixel
+        if microns_per_pixel != 1.0
+        else (
+            scale_factor
+            if scale_factor is not None
+            else (pixel_size_um if pixel_size_um is not None else microns_per_pixel)
+        )
+    )
     norm_method = _normalize_interaction_method(method)
     work_df = _coerce_analyzer_df(df)
     if work_df.empty or cn_col not in work_df.columns:
@@ -695,124 +778,54 @@ def compute_inter_cn_coordination(
     if adjacency is None or sample_slices is None:
         norm_gmode, eff_hop = normalize_graph_mode(graph_mode, hop=1)
         graph_res = build_spatial_graph(
-            work_df,
+            df,
             mode=norm_gmode,
             hop=eff_hop,
             k=int(k_neighbors),
             radius_um=float(radius_um),
             max_edge_um=max_edge_um,
-            microns_per_pixel=microns_per_pixel,
+            microns_per_pixel=eff_mpp,
+            calibrated=calibrated,
             sample_col=sample_col,
             symmetric=True,
         )
         adjacency = graph_res.adjacency
         sample_slices = graph_res.sample_slices
 
-    if norm_method == "cozi":
-        z_mat, ccr_mat = _compute_cozi_from_labels(
-            adj=adjacency,
-            labels=raw_ids,
-            sample_slices=sample_slices,
-            n_classes=k_count,
-            n_permutations=int(n_permutations),
-            random_state=random_state,
-        )
-        z_df = pd.DataFrame(z_mat, index=labels, columns=labels)
-        if not return_ccr:
-            return z_df
-        ccr_df = pd.DataFrame(ccr_mat, index=labels, columns=labels)
-        return z_df, ccr_df
-
-    if (adjacency - adjacency.T).nnz != 0:
-        sym_adj = ((adjacency + adjacency.T) > 0).astype(np.float64)
-        sym_adj.setdiag(0.0)
-        sym_adj.eliminate_zeros()
-    else:
-        sym_adj = adjacency.astype(np.float64, copy=False)
-
-    tri_u = sp.triu(sym_adj, k=1)
-    u_all, v_all = tri_u.nonzero()
-    if u_all.size == 0:
-        zero_df = pd.DataFrame(
-            np.zeros((k_count, k_count), dtype=np.float64),
-            index=labels,
-            columns=labels,
-        )
-        return (zero_df, zero_df.copy()) if return_ccr else zero_df
-
-    valid_edge_mask = (raw_ids[u_all] >= 0) & (raw_ids[v_all] >= 0)
-    u_edges = u_all[valid_edge_mask]
-    v_edges = v_all[valid_edge_mask]
-    if u_edges.size == 0:
-        zero_df = pd.DataFrame(
-            np.zeros((k_count, k_count), dtype=np.float64),
-            index=labels,
-            columns=labels,
-        )
-        return (zero_df, zero_df.copy()) if return_ccr else zero_df
-
-    def _contact_matrix(lbl_arr: np.ndarray) -> np.ndarray:
-        flat_idx = lbl_arr[u_edges] * k_count + lbl_arr[v_edges]
-        counts = np.bincount(flat_idx, minlength=k_count * k_count).reshape(k_count, k_count)
-        return (counts + counts.T).astype(np.float64)
-
-    obs = _contact_matrix(raw_ids)
-    n_perms = max(1, int(n_permutations))
-    rng = np.random.default_rng(random_state)
-
-    # Precompute valid sample index slices for fast stratified permutation keeping -1 fixed.
-    valid_sample_slices: List[np.ndarray] = []
-    for s_idx in sample_slices.values():
-        sub_valid = s_idx[raw_ids[s_idx] >= 0]
-        if sub_valid.size > 1:
-            valid_sample_slices.append(sub_valid)
-
-    sum_mat = np.zeros((k_count, k_count), dtype=np.float64)
-    sum_sq_mat = np.zeros((k_count, k_count), dtype=np.float64)
-    perm_ids = raw_ids.copy()
-
-    for _ in range(n_perms):
-        for s_idx in valid_sample_slices:
-            perm_ids[s_idx] = rng.permutation(raw_ids[s_idx])
-        c_perm = _contact_matrix(perm_ids)
-        sum_mat += c_perm
-        sum_sq_mat += c_perm * c_perm
-
-    mean_null = sum_mat / float(n_perms)
-    if n_perms > 1:
-        var_null = np.maximum(
-            0.0, (sum_sq_mat - float(n_perms) * (mean_null * mean_null)) / float(n_perms - 1)
-        )
-        std_null = np.sqrt(var_null)
-    else:
-        std_null = np.zeros_like(mean_null)
-
-    z_mat = np.divide(
-        obs - mean_null,
-        std_null,
-        out=np.zeros_like(obs, dtype=np.float64),
-        where=std_null > 1e-12,
+    eff_donor = donor_col if (donor_col and donor_col in work_df.columns) else None
+    warn_missing_donor_col(
+        list(sample_slices.keys()),
+        donor_col=eff_donor,
+        context="compute_inter_cn_coordination",
     )
-    z_mat = 0.5 * (z_mat + z_mat.T)
+
+    sample_to_donor: Optional[Dict[str, Any]] = None
+    if eff_donor is not None:
+        sample_to_donor = {}
+        donor_series = work_df[eff_donor]
+        for s_name, s_idx in sample_slices.items():
+            idx_arr = np.asarray(s_idx, dtype=np.int64)
+            sample_to_donor[str(s_name)] = (
+                _extract_valid_donor_value(donor_series.iloc[idx_arr])
+                if idx_arr.size > 0
+                else np.nan
+            )
+
+    z_mat, ccr_mat = _compute_cozi_from_labels(
+        adj=adjacency,
+        labels=raw_ids,
+        sample_slices=sample_slices,
+        n_classes=k_count,
+        n_permutations=int(n_permutations),
+        random_state=random_state,
+        method=norm_method,
+        sample_to_donor=sample_to_donor,
+    )
     z_df = pd.DataFrame(z_mat, index=labels, columns=labels)
     if not return_ccr:
         return z_df
-
-    y_cn = _build_indicator_matrix(raw_ids, k_count)
-    m_cn = sym_adj @ y_cn
-    act_cn = y_cn.T @ (m_cn > 0.0).astype(np.float64)
-    eligible_cn = np.zeros((k_count, k_count), dtype=np.float64)
-    for s_idx in sample_slices.values():
-        ls = raw_ids[s_idx]
-        s_cnt = np.bincount(ls[(ls >= 0) & (ls < k_count)], minlength=k_count).astype(np.float64)
-        eligible_cn += np.outer(s_cnt, (s_cnt > 0.0).astype(np.float64))
-    ccr_mat = np.divide(
-        act_cn,
-        eligible_cn,
-        out=np.zeros((k_count, k_count), dtype=np.float64),
-        where=eligible_cn > 0.0,
-    )
-    return z_df, pd.DataFrame(ccr_mat, index=labels, columns=labels)
+    ccr_df = pd.DataFrame(ccr_mat, index=labels, columns=labels)
+    return z_df, ccr_df
 
 
 def _dirichlet_prior_obj_grad_hess(
@@ -820,12 +833,12 @@ def _dirichlet_prior_obj_grad_hess(
     cs_mat: np.ndarray,
     target_conc: float,
     l2_anchor: float = 1e-3,
+    alpha_min: float = _LDA_ALPHA_FLOOR,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Negative Dirichlet log-likelihood and derivatives w.r.t. log-space prior ``xi``."""
+    """Negative Dirichlet log-likelihood and exact derivatives w.r.t. log-space prior ``xi``."""
     probs = softmax(xi_mat, axis=1)
-    raw_alpha = target_conc * probs
-    active = raw_alpha > _LDA_ALPHA_FLOOR
-    alpha = np.maximum(_LDA_ALPHA_FLOOR, raw_alpha)
+    tau = float(target_conc)
+    alpha = float(alpha_min) + tau * probs
     alpha_sum = np.sum(alpha, axis=1, keepdims=True)
     obj = (
         np.sum(gammaln(alpha))
@@ -834,10 +847,17 @@ def _dirichlet_prior_obj_grad_hess(
         + 0.5 * l2_anchor * np.sum(xi_mat * xi_mat)
     )
     diff = digamma(alpha) - digamma(alpha_sum) - cs_mat
-    masked = np.where(active, alpha * diff, 0.0)
-    grad = masked - probs * np.sum(masked, axis=1, keepdims=True) + l2_anchor * xi_mat
-    hess_dir = np.where(active, (alpha * alpha) * polygamma(1, alpha) * (1.0 - probs), 0.0)
-    hess_diag = np.maximum(1e-4, hess_dir + l2_anchor)
+    diff_mean = np.sum(probs * diff, axis=1, keepdims=True)
+    diff_centered = diff - diff_mean
+    grad = tau * probs * diff_centered + l2_anchor * xi_mat
+    trigamma_alpha = polygamma(1, alpha)
+    sum_p2_trigamma = np.sum((probs * probs) * trigamma_alpha, axis=1, keepdims=True)
+    hess_exact = (
+        (tau * tau) * (probs * probs) * ((1.0 - 2.0 * probs) * trigamma_alpha + sum_p2_trigamma)
+        + tau * probs * (1.0 - 2.0 * probs) * diff_centered
+        + l2_anchor
+    )
+    hess_diag = np.maximum(1e-6, hess_exact)
     return float(obj), grad, hess_diag
 
 
@@ -864,10 +884,12 @@ def _admm_update_xi(
     pen = max(float(difference_penalty), 0.0)
 
     if pen <= 0.0 or n_edges == 0:
-        iters = max(1, min(int(max_dirichlet_iters), 20))
+        iters = max(1, int(max_dirichlet_iters))
         for _ in range(iters):
             obj, grad, hess = _dirichlet_prior_obj_grad_hess(xi, cs, target_conc)
             step = grad / hess
+            if float(np.max(np.abs(step))) < 1e-5:
+                break
             step_size = 1.0
             for _ in range(8):
                 xi_cand = np.clip(xi - step_size * step, -8.0, 8.0)
@@ -882,12 +904,13 @@ def _admm_update_xi(
     u = np.zeros_like(z)
     rho_cur = max(float(admm_rho), 0.1 * pen, 1e-4)
     n_admm = max(1, int(max_admm_iters))
-    n_newton = 1 if n_cells > 800 else 2
+    n_newton = 2 if n_cells > 800 else 3
     use_cg = n_cells > 2500
     dtd_csr = dtd.tocsr() if use_cg else None
     dtd_diag = dtd.diagonal() if use_cg else None
 
     for _ in range(n_admm):
+        newton_step_max = 0.0
         for _ in range(n_newton):
             obj_dir, g_dir, h_dir = _dirichlet_prior_obj_grad_hess(xi, cs, target_conc)
             resid = diff_mat @ xi - z + u
@@ -896,25 +919,39 @@ def _admm_update_xi(
 
             step_mat = np.zeros_like(xi)
             for k in range(n_topics):
+                rhs = g_tot[:, k]
+                if not np.any(rhs):
+                    continue
                 if use_cg and dtd_csr is not None and dtd_diag is not None:
                     diag = np.maximum(h_dir[:, k] + rho_cur * dtd_diag, 1e-12)
                     m_jacobi = sp.diags(1.0 / diag, format="csr")
                     mat_k_csr = sp.diags(h_dir[:, k], format="csr") + rho_cur * dtd_csr
                     sol, info = spla.cg(
                         mat_k_csr,
-                        g_tot[:, k],
-                        rtol=1e-5,
-                        maxiter=80,
+                        rhs,
+                        rtol=1e-4,
+                        maxiter=200,
                         M=m_jacobi,
                     )
-                    if info != 0 or not np.all(np.isfinite(sol)):
-                        sol = spla.splu(mat_k_csr.tocsc()).solve(g_tot[:, k])
+                    cg_ok = (
+                        info >= 0
+                        and bool(np.all(np.isfinite(sol)))
+                        and float(np.dot(sol, rhs)) > 0.0
+                    )
+                    if not cg_ok:
+                        if n_cells <= 25_000:
+                            sol = spla.splu(mat_k_csr.tocsc()).solve(rhs)
+                        else:
+                            sol = rhs / np.maximum(mat_k_csr.diagonal(), 1e-6)
                     step_mat[:, k] = sol
                 else:
                     mat_k = sp.diags(h_dir[:, k], format="csc") + rho_cur * dtd
                     lu = spla.splu(mat_k)
-                    step_mat[:, k] = lu.solve(g_tot[:, k])
+                    step_mat[:, k] = lu.solve(rhs)
 
+            newton_step_max = float(np.max(np.abs(step_mat)))
+            if newton_step_max < 1e-5:
+                break
             step_size = 1.0
             for _ in range(8):
                 xi_cand = np.clip(xi - step_size * step_mat, -8.0, 8.0)
@@ -934,7 +971,9 @@ def _admm_update_xi(
 
         p_res = float(np.linalg.norm(dx - z))
         d_res = float(rho_cur * np.linalg.norm(diff_mat.T @ (z - z_old)))
-        if p_res < 1e-4 and d_res < 1e-4:
+        eps_pri = 1e-4 * math.sqrt(max(1, dx.size))
+        eps_dual = 1e-4 * math.sqrt(max(1, xi.size))
+        if p_res < eps_pri and d_res < eps_dual and newton_step_max < 1e-4:
             break
         rho_prev = rho_cur
         if p_res > 4.0 * max(d_res, 1e-12):
@@ -999,7 +1038,7 @@ def run_spatial_lda(
     featurization_mode: str = "radius",
     microns_per_pixel: float = 1.0,
     admm_rho: float = 0.1,
-    n_iters: int = 5,
+    n_iters: Optional[int] = None,
     max_dirichlet_iters: int = 20,
     max_admm_iters: int = 40,
     topic_prior_alpha: float = 0.1,
@@ -1007,6 +1046,14 @@ def run_spatial_lda(
     random_state: int = 42,
     max_edge_um: Optional[float] = None,
     include_self: bool = True,
+    max_iters: int = 35,
+    donor_col: Optional[str] = None,
+    coordination_method: str = "classical",
+    celltype_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
+    seed: Optional[int] = None,
 ) -> SpatialLDAResult:
     """Fit Spatial-LDA topic model with sparse ADMM spatial prior smoothing.
 
@@ -1015,13 +1062,31 @@ def run_spatial_lda(
         radius_um: Neighborhood radius in micrometers (``um``) when ``featurization_mode='radius'``.
         microns_per_pixel: Coordinate scale factor (``um/px``).
         max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+        max_iters: Maximum outer EM iterations (default 35 with ``1e-4`` relative ELBO convergence).
+        n_iters: Optional explicit fixed outer EM iteration count override.
+        donor_col: Optional biological donor/patient column for TMA replicate propagation.
     """
     if int(n_topics) < 1:
         raise ValueError(f"n_topics must be >= 1, got {n_topics}.")
     k_topics = int(n_topics)
+    if celltype_col is not None:
+        cell_type_col = celltype_col
+    if seed is not None:
+        random_state = int(seed)
+    eff_raw_scale = float(
+        microns_per_pixel
+        if microns_per_pixel != 1.0
+        else (
+            scale_factor
+            if scale_factor is not None
+            else (pixel_size_um if pixel_size_um is not None else microns_per_pixel)
+        )
+    )
 
+    norm_coord_method = _normalize_interaction_method(coordination_method)
     work_df = _coerce_analyzer_df(df)
     resolved_ct = _resolve_cell_type_column(work_df, cell_type_col)
+    eff_donor = donor_col if (donor_col and donor_col in work_df.columns) else None
     if work_df.empty:
         out_df = work_df.copy()
         out_df["Cellular_Neighborhood"] = pd.Series(dtype=object)
@@ -1038,10 +1103,17 @@ def run_spatial_lda(
             topic_entropy=np.zeros(0, dtype=np.float64),
             difference_l1_norm=0.0,
             elbo_history=[],
-            metadata={"n_cells": 0, "n_topics": k_topics},
+            metadata={"n_cells": 0, "n_topics": k_topics, "donor_col": eff_donor},
         )
 
-    x_px, y_px = _resolve_xy_arrays(work_df)
+    coords_um, _is_cal, _eff_scale, _unit_lbl = _resolve_distance_scale_and_coords(
+        df,
+        work_df,
+        scale_factor=eff_raw_scale,
+        calibrated=calibrated,
+    )
+    x_coord_eff = coords_um[:, 0]
+    y_coord_eff = coords_um[:, 1]
     cell_types, codes = _extract_cell_types(work_df[resolved_ct])
     n_cells = len(work_df)
     n_vocab = len(cell_types)
@@ -1050,18 +1122,25 @@ def run_spatial_lda(
         raise ValueError(f"No valid non-empty phenotype labels found in {resolved_ct!r}.")
 
     diff_mat, adj_delaunay, sample_slices = _build_delaunay_difference_matrix(
-        work_df,
+        df,
         sample_col=sample_col,
-        microns_per_pixel=microns_per_pixel,
+        microns_per_pixel=eff_raw_scale,
         max_edge_um=max_edge_um,
+        calibrated=calibrated,
     )
     dtd = (diff_mat.T @ diff_mat).tocsc()
+
+    warn_missing_donor_col(
+        list(sample_slices.keys()),
+        donor_col=eff_donor,
+        context="run_spatial_lda",
+    )
 
     norm_feat = str(featurization_mode).strip().lower().replace("-", "_")
     use_knn = norm_feat in ("knn", "k_nn")
     counts = _build_window_count_matrix(
-        x_px,
-        y_px,
+        x_coord_eff,
+        y_coord_eff,
         codes,
         n_vocab,
         sample_slices,
@@ -1069,28 +1148,44 @@ def run_spatial_lda(
         k_neighbors=int(k_neighbors or 10),
         radius_um=float(radius_um),
         include_self=bool(include_self),
-        microns_per_pixel=microns_per_pixel,
+        microns_per_pixel=1.0,
     )
+    row_sums = counts.sum(axis=1, keepdims=True)
+    delaunay_deg = np.asarray(adj_delaunay.sum(axis=1)).ravel()
+    self_contrib = np.where(bool(include_self) & (codes >= 0), 1.0, 0.0)
+    other_count = np.maximum(0.0, row_sums[:, 0] - self_contrib)
+    isolated_flag = (
+        (~np.isfinite(x_coord_eff))
+        | (~np.isfinite(y_coord_eff))
+        | (row_sums[:, 0] <= 0.0)
+        | ((other_count <= 0.0) & (delaunay_deg <= 0))
+    )
+    valid_mask = ~isolated_flag
+    counts_train = counts.copy()
+    if np.any(~valid_mask):
+        counts_train[~valid_mask] = 0.0
+    row_sums_train = counts_train.sum(axis=1, keepdims=True)
 
     eta = max(float(word_prior_eta), 1e-6)
     alpha0 = max(float(topic_prior_alpha), 1e-4)
     pen = max(float(difference_penalty), 0.0)
+    converged = False
 
     if k_topics == 1:
         topic_probs = np.ones((n_cells, 1), dtype=np.float64)
-        word_totals = counts.sum(axis=0, keepdims=True) + eta
+        word_totals = counts_train.sum(axis=0, keepdims=True) + eta
         topic_word = word_totals / np.sum(word_totals, axis=1, keepdims=True)
         entropy = np.zeros(n_cells, dtype=np.float64)
         diff_l1 = 0.0
         elbo_hist: List[float] = []
+        converged = True
     else:
         rng = np.random.default_rng(random_state)
-        row_totals = counts.sum(axis=1, keepdims=True)
-        scale_init = max(float(np.sum(counts)), 1.0) / float(k_topics * n_vocab * 10.0)
+        scale_init = max(float(np.sum(counts_train)), 1.0) / float(k_topics * n_vocab * 10.0)
         lam = eta + rng.gamma(1.0, 1.0, size=(k_topics, n_vocab)) * max(scale_init, 1.0)
         xi = np.zeros((n_cells, k_topics), dtype=np.float64)
 
-        valid_sums = row_totals[row_totals > 0]
+        valid_sums = row_sums_train[row_sums_train > 0]
         mean_w = float(np.mean(valid_sums)) if valid_sums.size else 1.0
         target_conc = float(alpha0 * max(float(k_topics), 5.0 * mean_w))
 
@@ -1098,14 +1193,14 @@ def run_spatial_lda(
             alpha_mat: np.ndarray, lam_mat: np.ndarray
         ) -> Tuple[np.ndarray, np.ndarray]:
             exp_beta = np.exp(digamma(lam_mat) - digamma(np.sum(lam_mat, axis=1, keepdims=True)))
-            gamma_cur = alpha_mat + row_totals / float(k_topics)
+            gamma_cur = alpha_mat + row_sums_train / float(k_topics)
             inner_max = max(1, int(max_dirichlet_iters))
             for _ in range(inner_max):
                 exp_theta = np.exp(
                     digamma(gamma_cur) - digamma(np.sum(gamma_cur, axis=1, keepdims=True))
                 )
                 norm_phi = exp_theta @ exp_beta + 1e-16
-                sstats_doc = (counts / norm_phi) @ exp_beta.T
+                sstats_doc = (counts_train / norm_phi) @ exp_beta.T
                 gamma_next = alpha_mat + exp_theta * sstats_doc
                 if float(np.mean(np.abs(gamma_next - gamma_cur))) < 1e-4:
                     gamma_cur = gamma_next
@@ -1114,16 +1209,28 @@ def run_spatial_lda(
             return gamma_cur, exp_beta
 
         elbo_hist = []
-        outer_iters = max(1, int(n_iters))
-        for _outer_idx in range(outer_iters):
-            alpha_cur = np.maximum(_LDA_ALPHA_FLOOR, target_conc * softmax(xi, axis=1))
+        rel_tol = 1e-4
+        if n_iters is not None:
+            outer_iters = max(1, int(n_iters))
+            check_early_stop = False
+        else:
+            outer_iters = max(1, int(max_iters))
+            check_early_stop = True
 
-            for _lda_step in range(5):
+        for _outer_idx in range(outer_iters):
+            alpha_cur = _LDA_ALPHA_FLOOR + target_conc * softmax(xi, axis=1)
+
+            for _lda_step in range(15):
                 gamma, exp_beta = _run_e_step(alpha_cur, lam)
                 exp_theta = np.exp(digamma(gamma) - digamma(np.sum(gamma, axis=1, keepdims=True)))
                 norm_phi = exp_theta @ exp_beta + 1e-16
-                suff_stats = exp_beta * (exp_theta.T @ (counts / norm_phi))
-                lam = eta + suff_stats
+                suff_stats = exp_beta * (exp_theta.T @ (counts_train / norm_phi))
+                lam_next = eta + suff_stats
+                prev_tw = lam / np.sum(lam, axis=1, keepdims=True)
+                next_tw = lam_next / np.sum(lam_next, axis=1, keepdims=True)
+                lam = lam_next
+                if float(np.max(np.abs(next_tw - prev_tw))) < 1e-4:
+                    break
 
             gamma, _ = _run_e_step(alpha_cur, lam)
             xi = _admm_update_xi(
@@ -1138,15 +1245,20 @@ def run_spatial_lda(
                 max_admm_iters=max_admm_iters,
             )
 
-            alpha_post = np.maximum(_LDA_ALPHA_FLOOR, target_conc * softmax(xi, axis=1))
+            alpha_post = _LDA_ALPHA_FLOOR + target_conc * softmax(xi, axis=1)
             gamma_eval, _ = _run_e_step(alpha_post, lam)
-            elbo_hist.append(
-                _compute_spatial_lda_elbo(
-                    counts, alpha_post, gamma_eval, lam, eta, diff_mat, xi, pen
-                )
+            elbo_val = _compute_spatial_lda_elbo(
+                counts_train, alpha_post, gamma_eval, lam, eta, diff_mat, xi, pen
             )
+            elbo_hist.append(elbo_val)
+            if check_early_stop and len(elbo_hist) >= 2:
+                prev_elbo = elbo_hist[-2]
+                rel_delta = abs(elbo_val - prev_elbo) / max(abs(prev_elbo), 1.0)
+                if rel_delta < rel_tol:
+                    converged = True
+                    break
 
-        alpha_final = np.maximum(_LDA_ALPHA_FLOOR, target_conc * softmax(xi, axis=1))
+        alpha_final = _LDA_ALPHA_FLOOR + target_conc * softmax(xi, axis=1)
         gamma, _ = _run_e_step(alpha_final, lam)
         gamma_sum = np.sum(gamma, axis=1, keepdims=True)
         topic_probs = np.divide(
@@ -1166,12 +1278,14 @@ def run_spatial_lda(
             else 0.0
         )
 
-    dom_ids = np.argmax(topic_probs, axis=1).astype(np.int64)
+    dom_ids = np.where(valid_mask, np.argmax(topic_probs, axis=1), -1).astype(np.int64)
     max_probs = np.max(topic_probs, axis=1).astype(np.float64)
     topic_names = [f"Topic {k}" for k in range(k_topics)]
 
+    topic_lut = np.array(topic_names + ["Unassigned"], dtype=object)
+    safe_dom = np.where((dom_ids >= 0) & (dom_ids < k_topics), dom_ids, k_topics)
     updated_df = work_df.copy()
-    updated_df["Cellular_Neighborhood"] = [topic_names[int(idx)] for idx in dom_ids]
+    updated_df["Cellular_Neighborhood"] = topic_lut[safe_dom]
     updated_df["Cellular_Neighborhood_ID"] = dom_ids
     updated_df["SpatialLDA_MaxProb"] = max_probs
     updated_df["SpatialLDA_Entropy"] = entropy
@@ -1196,19 +1310,23 @@ def run_spatial_lda(
         cn_col="Cellular_Neighborhood",
         cn_id_col="Cellular_Neighborhood_ID",
         sample_col=resolved_sample,
+        donor_col=eff_donor,
         cn_names=topic_names,
     )
     inter_cn_coord, inter_cn_ccr = compute_inter_cn_coordination(
         updated_df,
         cn_col="Cellular_Neighborhood_ID",
         sample_col=resolved_sample,
-        microns_per_pixel=microns_per_pixel,
+        donor_col=eff_donor,
+        microns_per_pixel=eff_raw_scale,
+        calibrated=calibrated,
         n_permutations=100,
         random_state=random_state,
         cn_names=topic_names,
         adjacency=adj_delaunay,
         sample_slices=sample_slices,
         max_edge_um=max_edge_um,
+        method=norm_coord_method,
         return_ccr=True,
     )
 
@@ -1225,18 +1343,23 @@ def run_spatial_lda(
         metadata={
             "method": "Spatial-LDA",
             "sample_col": resolved_sample,
+            "donor_col": eff_donor,
             "n_cells": n_cells,
+            "n_unassigned": int(np.sum(~valid_mask)),
             "n_samples": len(sample_slices),
             "n_topics": k_topics,
             "n_edges": int(diff_mat.shape[0]),
+            "n_outer_iters": len(elbo_hist),
+            "converged": converged,
             "difference_penalty": pen,
             "difference_xi_l1_norm": diff_xi_l1,
             "featurization_mode": "knn" if use_knn else "radius",
             "radius_um": float(radius_um),
             "k_neighbors": int(k_neighbors) if k_neighbors is not None else None,
             "include_self": bool(include_self),
-            "microns_per_pixel": float(microns_per_pixel),
+            "microns_per_pixel": float(eff_raw_scale),
             "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
+            "coordination_method": norm_coord_method,
             "cn_names": topic_names,
             "baseline_proportions": baseline,
             "log2_enrichment": log2_enrich,
@@ -1247,22 +1370,23 @@ def run_spatial_lda(
     )
 
 
-def _cluster_window_profiles(
+def _cluster_window_profiles_with_info(
     profiles: np.ndarray,
     *,
     n_niches: int,
     cluster_method: str,
     resolution: float,
     random_state: int,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Cluster normalized window composition profiles ``(N, V)`` into discrete CNs."""
+) -> Tuple[np.ndarray, np.ndarray, Optional[str]]:
+    """Cluster normalized window profiles ``(N, V)`` and report fallback method if any."""
     n_cells, n_vocab = profiles.shape
     if n_cells == 0:
-        return np.zeros(0, dtype=np.int64), np.zeros((0, n_vocab), dtype=np.float64)
+        return np.zeros(0, dtype=np.int64), np.zeros((0, n_vocab), dtype=np.float64), None
 
+    fallback_used: Optional[str] = None
     method_norm = str(cluster_method).strip().lower().replace("_", "").replace("-", "")
     if method_norm == "leiden":
-        labels = _run_leiden_clustering(
+        labels, fallback_used = _run_leiden_clustering(
             profiles, resolution=float(resolution), random_state=int(random_state)
         )
     elif method_norm == "minibatchkmeans":
@@ -1296,16 +1420,51 @@ def _cluster_window_profiles(
             labels = mbk.fit_predict(profiles).astype(np.int64)
 
     # Relabel cleanly 0..K_actual-1 preserving deterministic ordering
-    unique_raw = sorted(np.unique(labels).tolist())
-    remap = {old: new_id for new_id, old in enumerate(unique_raw)}
-    relabeled = np.asarray([remap[int(v)] for v in labels], dtype=np.int64)
-    n_clusters = len(unique_raw)
+    unique_raw, inv_lbl = np.unique(labels, return_inverse=True)
+    relabeled = inv_lbl.astype(np.int64, copy=False)
+    n_clusters = int(unique_raw.size)
     centers = np.zeros((n_clusters, n_vocab), dtype=np.float64)
     for cid in range(n_clusters):
         mask = relabeled == cid
         if np.any(mask):
             centers[cid] = profiles[mask].mean(axis=0)
+    return relabeled, centers, fallback_used
+
+
+def _cluster_window_profiles(
+    profiles: np.ndarray,
+    *,
+    n_niches: int,
+    cluster_method: str,
+    resolution: float,
+    random_state: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Cluster normalized window composition profiles ``(N, V)`` into discrete CNs."""
+    relabeled, centers, _ = _cluster_window_profiles_with_info(
+        profiles,
+        n_niches=n_niches,
+        cluster_method=cluster_method,
+        resolution=resolution,
+        random_state=random_state,
+    )
     return relabeled, centers
+
+
+def _canonicalize_cluster_labels(labels: np.ndarray, profiles: np.ndarray) -> np.ndarray:
+    """Relabel cluster IDs ``0..K-1`` canonically by ``(-cluster_size, rounded_centroid)``."""
+    raw_ids, inv, sizes = np.unique(labels, return_inverse=True, return_counts=True)
+    if raw_ids.size <= 1:
+        return np.zeros(labels.shape[0], dtype=np.int64)
+    sort_keys: List[Tuple[int, Tuple[float, ...], int]] = []
+    for idx_c in range(raw_ids.size):
+        mask_c = inv == idx_c
+        cent_tuple = tuple(np.round(profiles[mask_c].mean(axis=0), 10).tolist())
+        sort_keys.append((-int(sizes[idx_c]), cent_tuple, idx_c))
+    sort_keys.sort()
+    old_to_new = np.empty(raw_ids.size, dtype=np.int64)
+    for new_id, (_neg_sz, _cent, old_pos) in enumerate(sort_keys):
+        old_to_new[old_pos] = new_id
+    return old_to_new[inv]
 
 
 def _run_leiden_clustering(
@@ -1313,36 +1472,68 @@ def _run_leiden_clustering(
     *,
     resolution: float,
     random_state: int,
-) -> np.ndarray:
-    """Run Leiden clustering via igraph/leidenalg, scanpy, or deterministic fallback."""
+) -> Tuple[np.ndarray, Optional[str]]:
+    """Run row-order-invariant Leiden clustering via unique-profile kNN igraph/leidenalg."""
     n_cells = profiles.shape[0]
     if n_cells <= 2:
-        return np.zeros(n_cells, dtype=np.int64)
+        return np.zeros(n_cells, dtype=np.int64), None
 
-    k_graph = min(15, n_cells - 1)
-    tree = cKDTree(profiles)
-    dists, nn_idx = tree.query(profiles, k=k_graph + 1)
+    uniq_p, inv, counts = np.unique(
+        np.round(profiles, 10), axis=0, return_inverse=True, return_counts=True
+    )
+    n_uniq = int(uniq_p.shape[0])
+    if n_uniq <= 1:
+        return np.zeros(n_cells, dtype=np.int64), None
+    if n_uniq == 2:
+        raw_two = (
+            inv.astype(np.int64)
+            if float(resolution) >= 0.2
+            else np.zeros(n_cells, dtype=np.int64)
+        )
+        return _canonicalize_cluster_labels(raw_two, profiles), None
+
+    if n_uniq <= 8:
+        k_graph = min(2, n_uniq - 1)
+    elif n_uniq <= 60:
+        k_graph = min(15, max(2, (n_uniq - 1) // 4))
+    else:
+        k_graph = 15
+
+    tree = cKDTree(uniq_p)
+    dists, nn_idx = tree.query(uniq_p, k=k_graph + 1)
     if nn_idx.ndim == 1:
         nn_idx = nn_idx[:, np.newaxis]
+        dists = dists[:, np.newaxis]
 
     try:
         import igraph as ig
         import leidenalg as la
 
-        edge_set: set[Tuple[int, int]] = set()
-        for i in range(n_cells):
-            for nb in nn_idx[i, 1:]:
-                j = int(nb)
-                if i != j:
-                    edge_set.add((min(i, j), max(i, j)))
-        graph = ig.Graph(n=n_cells, edges=sorted(edge_set), directed=False)
+        u_rep = np.repeat(np.arange(n_uniq, dtype=np.int64), k_graph)
+        v_rep = nn_idx[:, 1:].ravel().astype(np.int64, copy=False)
+        d_rep = dists[:, 1:].ravel().astype(np.float64, copy=False)
+        valid_e = (u_rep != v_rep) & (v_rep >= 0) & (v_rep < n_uniq) & np.isfinite(d_rep)
+        u_v = np.minimum(u_rep[valid_e], v_rep[valid_e])
+        v_v = np.maximum(u_rep[valid_e], v_rep[valid_e])
+        d_v = d_rep[valid_e]
+        order_e = np.lexsort((d_v, v_v, u_v))
+        pairs_sorted = np.column_stack([u_v[order_e], v_v[order_e]])
+        edges, idx_first = np.unique(pairs_sorted, axis=0, return_index=True)
+        d_edges = d_v[order_e][idx_first]
+        cu = counts[edges[:, 0]].astype(np.float64)
+        cv = counts[edges[:, 1]].astype(np.float64)
+        weights = np.sqrt(cu * cv) / (1.0 + np.maximum(d_edges, 0.0))
+
+        graph = ig.Graph(n=n_uniq, edges=edges.tolist(), directed=False)
         partition = la.find_partition(
             graph,
             la.RBConfigurationVertexPartition,
+            weights=weights.tolist(),
             resolution_parameter=float(resolution),
             seed=int(random_state),
         )
-        return np.asarray(partition.membership, dtype=np.int64)
+        raw_labels = np.asarray(partition.membership, dtype=np.int64)[inv]
+        return _canonicalize_cluster_labels(raw_labels, profiles), None
     except ImportError:
         pass
 
@@ -1350,8 +1541,8 @@ def _run_leiden_clustering(
         import anndata as ad
         import scanpy as sc
 
-        adata = ad.AnnData(X=profiles.astype(np.float32))
-        sc.pp.neighbors(adata, n_neighbors=max(2, min(15, n_cells - 1)), use_rep="X")
+        adata = ad.AnnData(X=uniq_p.astype(np.float32))
+        sc.pp.neighbors(adata, n_neighbors=max(2, k_graph), use_rep="X")
         sc.tl.leiden(
             adata,
             resolution=float(resolution),
@@ -1359,14 +1550,20 @@ def _run_leiden_clustering(
             flavor="igraph",
             directed=False,
         )
-        return adata.obs["leiden"].astype(int).to_numpy(dtype=np.int64)
+        raw_sc = adata.obs["leiden"].astype(int).to_numpy(dtype=np.int64)[inv]
+        return _canonicalize_cluster_labels(raw_sc, profiles), None
     except Exception:
         pass
 
-    # Deterministic fallback when graph community packages are unavailable
-    est_k = max(2, min(n_cells, int(round(4.0 + 6.0 * max(float(resolution), 0.1)))))
+    log_warn(
+        "ANALYZER",
+        "Neighborhoods",
+        "Leiden clustering unavailable (igraph/leidenalg/scanpy missing); falling back to KMeans.",
+    )
+    est_k = max(2, min(n_uniq, int(round(4.0 + 6.0 * max(float(resolution), 0.1)))))
     km = KMeans(n_clusters=est_k, random_state=int(random_state), n_init=5)
-    return km.fit_predict(profiles).astype(np.int64)
+    raw_km = km.fit_predict(uniq_p).astype(np.int64)[inv]
+    return _canonicalize_cluster_labels(raw_km, profiles), "kmeans"
 
 
 def _compute_spatial_contexts(
@@ -1406,31 +1603,50 @@ def _compute_spatial_contexts(
     )
 
     thresh = float(np.clip(context_threshold, 1e-3, 1.0))
-    contexts: List[str] = []
-    for i in range(n_cells):
-        props = win_props[i]
-        if props.sum() <= 0.0:
-            cid = int(cn_ids[i])
-            contexts.append(cn_names[cid] if 0 <= cid < n_cns else "Unassigned")
-            continue
-        order = np.argsort(-props, kind="mergesort")
-        cum = 0.0
-        selected_ids: List[int] = []
-        for cid in order:
-            p = float(props[cid])
-            if p <= 0.0:
-                break
-            selected_ids.append(int(cid))
-            cum += p
-            if cum >= thresh - 1e-12:
-                break
-        selected_ids = sorted({c for c in selected_ids if 0 <= c < n_cns})
-        if not selected_ids:
-            cid = int(cn_ids[i])
-            contexts.append(cn_names[cid] if 0 <= cid < n_cns else "Unassigned")
+    order = np.argsort(-win_props, axis=1, kind="mergesort")
+    sorted_props = np.take_along_axis(win_props, order, axis=1)
+    cum_props = np.cumsum(sorted_props, axis=1)
+    prev_reached = np.zeros((n_cells, n_cns), dtype=bool)
+    if n_cns > 1:
+        prev_reached[:, 1:] = cum_props[:, :-1] >= (thresh - 1e-12)
+    take_sorted = (sorted_props > 0.0) & (~prev_reached)
+
+    selected_mask = np.zeros((n_cells, n_cns), dtype=bool)
+    np.put_along_axis(selected_mask, order, take_sorted, axis=1)
+
+    empty_rows = np.flatnonzero(~np.any(selected_mask, axis=1))
+    if empty_rows.size > 0:
+        fb_cids = cn_ids[empty_rows]
+        valid_fb = (fb_cids >= 0) & (fb_cids < n_cns)
+        if np.any(valid_fb):
+            selected_mask[empty_rows[valid_fb], fb_cids[valid_fb]] = True
+
+    if n_cns <= 64:
+        bit_weights = np.uint64(1) << np.arange(n_cns, dtype=np.uint64)
+        row_codes = selected_mask.astype(np.uint64) @ bit_weights
+        uniq_codes, inv = np.unique(row_codes, return_inverse=True)
+        uniq_labels = np.empty(uniq_codes.size, dtype=object)
+        for u_idx, code_val in enumerate(uniq_codes):
+            c_int = int(code_val)
+            if c_int == 0:
+                uniq_labels[u_idx] = "Unassigned"
+            else:
+                uniq_labels[u_idx] = " + ".join(
+                    cn_names[c] for c in range(n_cns) if (c_int >> c) & 1
+                )
+        return uniq_labels[inv].tolist()
+
+    packed = np.ascontiguousarray(np.packbits(selected_mask, axis=1))
+    uniq_packed, inv = np.unique(packed, axis=0, return_inverse=True)
+    uniq_unpacked = np.unpackbits(uniq_packed, axis=1)[:, :n_cns]
+    uniq_labels = np.empty(uniq_packed.shape[0], dtype=object)
+    for u_idx in range(uniq_packed.shape[0]):
+        cids_sel = np.flatnonzero(uniq_unpacked[u_idx])
+        if cids_sel.size == 0:
+            uniq_labels[u_idx] = "Unassigned"
         else:
-            contexts.append(" + ".join(cn_names[cid] for cid in selected_ids))
-    return contexts
+            uniq_labels[u_idx] = " + ".join(cn_names[int(c)] for c in cids_sel)
+    return uniq_labels[inv].tolist()
 
 
 def run_moving_window_cn(
@@ -1442,7 +1658,7 @@ def run_moving_window_cn(
     radius_um: float = 50.0,
     include_self: bool = True,
     n_niches: int = 10,
-    cluster_method: str = "MiniBatchKMeans",
+    cluster_method: str = "kmeans",
     resolution: float = 0.5,
     microns_per_pixel: float = 1.0,
     compute_coordination: bool = True,
@@ -1456,6 +1672,13 @@ def run_moving_window_cn(
     group_map: Optional[Dict[str, str]] = None,
     stat_test: str = "mann_whitney",
     p_adjust: str = "fdr_bh",
+    donor_col: Optional[str] = None,
+    celltype_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
+    seed: Optional[int] = None,
+    correction: Optional[str] = None,
 ) -> MovingWindowCNResult:
     """Identify Cellular Neighborhoods via moving-window cell-type compositions.
 
@@ -1467,9 +1690,27 @@ def run_moving_window_cn(
             ``'MiniBatchKMeans'``, or ``'Leiden'``.
         microns_per_pixel: Coordinate scale factor (``um/px``).
         max_edge_um: Optional max 1-hop Delaunay chord length in micrometers (``um``).
+        donor_col: Optional biological donor/patient column for TMA replicate aggregation.
     """
+    if celltype_col is not None:
+        cell_type_col = celltype_col
+    if seed is not None:
+        random_state = int(seed)
+    if correction is not None:
+        p_adjust = correction
+    eff_raw_scale = float(
+        microns_per_pixel
+        if microns_per_pixel != 1.0
+        else (
+            scale_factor
+            if scale_factor is not None
+            else (pixel_size_um if pixel_size_um is not None else microns_per_pixel)
+        )
+    )
+
     work_df = _coerce_analyzer_df(df)
     resolved_ct = _resolve_cell_type_column(work_df, cell_type_col)
+    eff_donor = donor_col if (donor_col and donor_col in work_df.columns) else None
     if work_df.empty:
         out_df = work_df.copy()
         out_df["Cellular_Neighborhood"] = pd.Series(dtype=object)
@@ -1481,14 +1722,21 @@ def run_moving_window_cn(
             centers=np.zeros((0, 0), dtype=np.float64),
             log2_enrichment=np.zeros((0, 0), dtype=np.float64),
             cell_types=[],
-            replicates_df=compute_cn_replicates_df(out_df),
+            replicates_df=compute_cn_replicates_df(out_df, donor_col=eff_donor),
             inter_cn_coordination=pd.DataFrame() if compute_coordination else None,
             inter_cn_ccr=pd.DataFrame() if compute_coordination else None,
-            metadata={"method": "Moving Window", "n_cells": 0, "n_niches": 0},
+            metadata={"method": "Moving Window", "n_cells": 0, "n_niches": 0, "donor_col": eff_donor},
             baseline_proportions=np.zeros(0, dtype=np.float64),
         )
 
-    x_px, y_px = _resolve_xy_arrays(work_df)
+    coords_um, _is_cal, eff_scale, _unit_lbl = _resolve_distance_scale_and_coords(
+        df,
+        work_df,
+        scale_factor=eff_raw_scale,
+        calibrated=calibrated,
+    )
+    x_coord_eff = coords_um[:, 0]
+    y_coord_eff = coords_um[:, 1]
     cell_types, codes = _extract_cell_types(work_df[resolved_ct])
     n_cells = len(work_df)
     n_vocab = len(cell_types)
@@ -1496,9 +1744,14 @@ def run_moving_window_cn(
         raise ValueError(f"No valid non-empty phenotype labels found in {resolved_ct!r}.")
 
     resolved_sample, sample_slices = _resolve_sample_slices(work_df, sample_col)
+    warn_missing_donor_col(
+        list(sample_slices.keys()),
+        donor_col=eff_donor,
+        context="run_moving_window_cn",
+    )
     win_counts = _build_window_count_matrix(
-        x_px,
-        y_px,
+        x_coord_eff,
+        y_coord_eff,
         codes,
         n_vocab,
         sample_slices,
@@ -1506,7 +1759,7 @@ def run_moving_window_cn(
         k_neighbors=int(k_neighbors),
         radius_um=float(radius_um),
         include_self=bool(include_self),
-        microns_per_pixel=float(microns_per_pixel),
+        microns_per_pixel=1.0,
     )
     row_sums = win_counts.sum(axis=1, keepdims=True)
     win_props = np.divide(
@@ -1516,11 +1769,12 @@ def run_moving_window_cn(
         where=row_sums > 0,
     )
 
-    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_px) & np.isfinite(y_px)
+    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_coord_eff) & np.isfinite(y_coord_eff)
     valid_idx = np.flatnonzero(valid_mask)
     cn_ids = np.full(n_cells, -1, dtype=np.int64)
+    clustering_fallback: Optional[str] = None
     if valid_idx.size > 0:
-        valid_cn_ids, centers = _cluster_window_profiles(
+        valid_cn_ids, centers, clustering_fallback = _cluster_window_profiles_with_info(
             win_props[valid_idx],
             n_niches=int(n_niches),
             cluster_method=cluster_method,
@@ -1549,24 +1803,23 @@ def run_moving_window_cn(
         else np.zeros((0, n_vocab), dtype=np.float64)
     )
 
+    cn_lut = np.array(list(cn_names) + ["Unassigned"], dtype=object)
+    safe_cids = np.where((cn_ids >= 0) & (cn_ids < n_actual_cns), cn_ids, n_actual_cns)
     updated_df = work_df.copy()
-    updated_df["Cellular_Neighborhood"] = [
-        cn_names[int(cid)] if 0 <= int(cid) < n_actual_cns else "Unassigned"
-        for cid in cn_ids
-    ]
+    updated_df["Cellular_Neighborhood"] = cn_lut[safe_cids]
     updated_df["Cellular_Neighborhood_ID"] = cn_ids
 
     spatial_contexts_summary: Dict[str, int] = {}
     if compute_spatial_contexts:
         ctx_labels = _compute_spatial_contexts(
-            x_px,
-            y_px,
+            x_coord_eff,
+            y_coord_eff,
             cn_ids,
             cn_names,
             sample_slices,
             context_k=int(context_k),
             context_threshold=float(context_threshold),
-            microns_per_pixel=float(microns_per_pixel),
+            microns_per_pixel=1.0,
         )
         updated_df["Spatial_Context"] = ctx_labels
         spatial_contexts_summary = pd.Series(ctx_labels).value_counts().to_dict()
@@ -1576,6 +1829,7 @@ def run_moving_window_cn(
         cn_col="Cellular_Neighborhood",
         cn_id_col="Cellular_Neighborhood_ID",
         sample_col=resolved_sample,
+        donor_col=eff_donor,
         cn_names=cn_names,
     )
 
@@ -1586,7 +1840,9 @@ def run_moving_window_cn(
             updated_df,
             cn_col="Cellular_Neighborhood_ID",
             sample_col=resolved_sample,
-            microns_per_pixel=float(microns_per_pixel),
+            donor_col=eff_donor,
+            microns_per_pixel=eff_scale,
+            calibrated=calibrated,
             n_permutations=int(n_permutations),
             random_state=int(random_state),
             cn_names=cn_names,
@@ -1599,6 +1855,7 @@ def run_moving_window_cn(
         compute_cn_cohort_stats(
             replicates_df,
             group_map,
+            donor_col=eff_donor,
             cn_names=cn_names,
             stat_test=stat_test,
             p_adjust=p_adjust,
@@ -1606,6 +1863,31 @@ def run_moving_window_cn(
         if group_map is not None
         else pd.DataFrame()
     )
+
+    mw_meta: Dict[str, Any] = {
+        "method": "Moving Window",
+        "sample_col": resolved_sample,
+        "donor_col": eff_donor,
+        "n_cells": n_cells,
+        "n_unassigned": int(n_cells - valid_idx.size),
+        "n_samples": len(sample_slices),
+        "n_niches": n_actual_cns,
+        "cn_names": cn_names,
+        "window_mode": window_mode,
+        "k_neighbors": int(k_neighbors),
+        "radius_um": float(radius_um),
+        "include_self": bool(include_self),
+        "cluster_method": cluster_method,
+        "resolution": float(resolution),
+        "microns_per_pixel": float(eff_raw_scale),
+        "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
+        "coordination_method": _normalize_interaction_method(coordination_method),
+        "baseline_proportions": baseline,
+        "spatial_contexts_summary": spatial_contexts_summary,
+        "cohort_stats_df": cohort_stats_df,
+    }
+    if clustering_fallback is not None:
+        mw_meta["clustering_fallback"] = clustering_fallback
 
     return MovingWindowCNResult(
         updated_df=updated_df,
@@ -1616,27 +1898,7 @@ def run_moving_window_cn(
         inter_cn_coordination=inter_cn_coord,
         baseline_proportions=baseline,
         inter_cn_ccr=inter_cn_ccr,
-        metadata={
-            "method": "Moving Window",
-            "sample_col": resolved_sample,
-            "n_cells": n_cells,
-            "n_unassigned": int(n_cells - valid_idx.size),
-            "n_samples": len(sample_slices),
-            "n_niches": n_actual_cns,
-            "cn_names": cn_names,
-            "window_mode": window_mode,
-            "k_neighbors": int(k_neighbors),
-            "radius_um": float(radius_um),
-            "include_self": bool(include_self),
-            "cluster_method": cluster_method,
-            "resolution": float(resolution),
-            "microns_per_pixel": float(microns_per_pixel),
-            "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
-            "coordination_method": _normalize_interaction_method(coordination_method),
-            "baseline_proportions": baseline,
-            "spatial_contexts_summary": spatial_contexts_summary,
-            "cohort_stats_df": cohort_stats_df,
-        },
+        metadata=mw_meta,
     )
 
 
@@ -1659,18 +1921,48 @@ def run_cozi_neighborhood_cn(
     p_adjust: str = "fdr_bh",
     max_edge_um: Optional[float] = None,
     random_state: int = 42,
+    donor_col: Optional[str] = None,
+    celltype_col: Optional[str] = None,
+    scale_factor: Optional[float] = None,
+    pixel_size_um: Optional[float] = None,
+    calibrated: Optional[bool] = None,
+    seed: Optional[int] = None,
+    correction: Optional[str] = None,
+    cluster_method: Optional[str] = None,
+    resolution: Optional[float] = None,
 ) -> MovingWindowCNResult:
     """Identify Cellular Neighborhoods via COZI-weighted conditional neighbor-preference profiles.
 
-    Builds per-cell local standardized neighbor-preference vectors relative to each
-    sample's background phenotype composition over ``knn``, ``radius``, ``knn_radius``, or
-    ``delaunay`` spatial graphs, clusters cells using K-Means or Leiden, computes raw
-    neighborhood compositions and log2 fold enrichment, and quantifies bi-directional
-    COZI inter-CN coordination Z-scores and Conditional Cell Ratios (CCR).
+    Builds per-cell local standardized neighbor-preference vectors with monotonic
+    empirical-Bayes shrinkage relative to each sample's leave-one-out background composition
+    over ``knn``, ``radius``, ``knn_radius``, or ``delaunay`` spatial graphs, clusters cells
+    using K-Means or Leiden, computes raw neighborhood compositions and log2 fold enrichment,
+    and quantifies bi-directional COZI inter-CN coordination Z-scores and CCR.
     """
+    if celltype_col is not None and cell_type_col is None:
+        cell_type_col = celltype_col
+    if seed is not None:
+        random_state = int(seed)
+    if correction is not None:
+        p_adjust = correction
+    if cluster_method is not None:
+        clustering_method = cluster_method
+    if resolution is not None:
+        leiden_resolution = float(resolution)
+    eff_raw_scale = float(
+        microns_per_pixel
+        if microns_per_pixel != 1.0
+        else (
+            scale_factor
+            if scale_factor is not None
+            else (pixel_size_um if pixel_size_um is not None else microns_per_pixel)
+        )
+    )
+
     work_df = _coerce_analyzer_df(df)
     ct_req = cell_type_col or "cell_type"
     resolved_ct = _resolve_cell_type_column(work_df, ct_req)
+    eff_donor = donor_col if (donor_col and donor_col in work_df.columns) else None
     coord_method = _normalize_interaction_method(coordination_method)
     norm_gmode, eff_hop = normalize_graph_mode(window_mode, hop=1)
 
@@ -1683,7 +1975,7 @@ def run_cozi_neighborhood_cn(
             centers=np.zeros((0, 0), dtype=np.float64),
             log2_enrichment=np.zeros((0, 0), dtype=np.float64),
             cell_types=[],
-            replicates_df=compute_cn_replicates_df(out_df),
+            replicates_df=compute_cn_replicates_df(out_df, donor_col=eff_donor),
             inter_cn_coordination=pd.DataFrame(),
             inter_cn_ccr=pd.DataFrame(),
             baseline_proportions=np.zeros(0, dtype=np.float64),
@@ -1693,10 +1985,18 @@ def run_cozi_neighborhood_cn(
                 "n_niches": 0,
                 "window_mode": norm_gmode,
                 "coordination_method": coord_method,
+                "donor_col": eff_donor,
             },
         )
 
-    x_px, y_px = _resolve_xy_arrays(work_df)
+    coords_um, _is_cal, eff_scale, _unit_lbl = _resolve_distance_scale_and_coords(
+        df,
+        work_df,
+        scale_factor=eff_raw_scale,
+        calibrated=calibrated,
+    )
+    x_coord_eff = coords_um[:, 0]
+    y_coord_eff = coords_um[:, 1]
     cell_types, codes = _extract_cell_types(work_df[resolved_ct])
     n_cells = len(work_df)
     n_vocab = len(cell_types)
@@ -1704,13 +2004,14 @@ def run_cozi_neighborhood_cn(
         raise ValueError(f"No valid non-empty phenotype labels found in {resolved_ct!r}.")
 
     graph_res = build_spatial_graph(
-        work_df,
+        df,
         mode=norm_gmode,
         hop=eff_hop,
         k=int(k_neighbors),
         radius_um=float(radius_um),
         max_edge_um=max_edge_um,
-        microns_per_pixel=float(microns_per_pixel),
+        microns_per_pixel=eff_raw_scale,
+        calibrated=calibrated,
         sample_col=sample_col,
         symmetric=True,
     )
@@ -1718,6 +2019,11 @@ def run_cozi_neighborhood_cn(
     sample_slices = graph_res.sample_slices or {
         COL_SAMPLE: np.arange(n_cells, dtype=np.int64)
     }
+    warn_missing_donor_col(
+        list(sample_slices.keys()),
+        donor_col=eff_donor,
+        context="run_cozi_neighborhood_cn",
+    )
 
     one_hot = _build_indicator_matrix(codes, n_vocab)
     win_counts = (graph_res.adjacency.astype(np.float64) @ one_hot).astype(
@@ -1768,15 +2074,21 @@ def run_cozi_neighborhood_cn(
         expected_s = d_s * p_loo
         var_s = np.maximum(0.0, d_s * p_loo * (1.0 - p_loo) * fpc)
         denom_s = np.sqrt(var_s + eps)
-        z_local = np.where(d_s > 0.0, np.clip((m_s - expected_s) / denom_s, -8.0, 8.0), 0.0)
-        cond_weight = np.where(m_s > 0.0, 1.0 + q_s, 1.0)
-        cozi_profiles[idx_arr] = z_local * cond_weight
+        w_eb = d_s / (d_s + 2.0)
+        z_local = np.where(
+            d_s > 0.0,
+            w_eb * np.clip((m_s - expected_s) / denom_s, -8.0, 8.0),
+            0.0,
+        )
+        eb_excess = w_eb * np.maximum(0.0, q_s - p_loo)
+        cozi_profiles[idx_arr] = z_local * (1.0 + eb_excess)
 
-    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_px) & np.isfinite(y_px)
+    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_coord_eff) & np.isfinite(y_coord_eff)
     valid_idx = np.flatnonzero(valid_mask)
     cn_ids = np.full(n_cells, -1, dtype=np.int64)
+    clustering_fallback: Optional[str] = None
     if valid_idx.size > 0:
-        valid_cn_ids, cozi_profile_centers = _cluster_window_profiles(
+        valid_cn_ids, cozi_profile_centers, clustering_fallback = _cluster_window_profiles_with_info(
             cozi_profiles[valid_idx],
             n_niches=int(n_niches),
             cluster_method=clustering_method,
@@ -1810,11 +2122,10 @@ def run_cozi_neighborhood_cn(
         else np.zeros((0, n_vocab), dtype=np.float64)
     )
 
+    cn_lut = np.array(list(cn_names) + ["Unassigned"], dtype=object)
+    safe_cids = np.where((cn_ids >= 0) & (cn_ids < n_actual_cns), cn_ids, n_actual_cns)
     updated_df = work_df.copy()
-    updated_df["Cellular_Neighborhood"] = [
-        cn_names[int(cid)] if 0 <= int(cid) < n_actual_cns else "Unassigned"
-        for cid in cn_ids
-    ]
+    updated_df["Cellular_Neighborhood"] = cn_lut[safe_cids]
     updated_df["Cellular_Neighborhood_ID"] = cn_ids
 
     replicates_df = compute_cn_replicates_df(
@@ -1822,6 +2133,7 @@ def run_cozi_neighborhood_cn(
         cn_col="Cellular_Neighborhood",
         cn_id_col="Cellular_Neighborhood_ID",
         sample_col=resolved_sample,
+        donor_col=eff_donor,
         cn_names=cn_names,
     )
 
@@ -1829,6 +2141,7 @@ def run_cozi_neighborhood_cn(
         compute_cn_cohort_stats(
             replicates_df,
             group_map,
+            donor_col=eff_donor,
             cn_names=cn_names,
             stat_test=stat_test,
             correction=p_adjust,
@@ -1841,7 +2154,9 @@ def run_cozi_neighborhood_cn(
         updated_df,
         cn_col="Cellular_Neighborhood_ID",
         sample_col=resolved_sample,
-        microns_per_pixel=float(microns_per_pixel),
+        donor_col=eff_donor,
+        microns_per_pixel=eff_scale,
+        calibrated=calibrated,
         n_permutations=int(n_permutations),
         random_state=int(random_state),
         cn_names=cn_names,
@@ -1855,6 +2170,33 @@ def run_cozi_neighborhood_cn(
         return_ccr=True,
     )
 
+    cozi_meta: Dict[str, Any] = {
+        "method": "COZI Neighborhood",
+        "sample_col": resolved_sample,
+        "donor_col": eff_donor,
+        "n_cells": n_cells,
+        "n_unassigned": int(n_cells - valid_idx.size),
+        "n_samples": len(sample_slices),
+        "n_niches": n_actual_cns,
+        "cn_names": cn_names,
+        "window_mode": norm_gmode,
+        "k_neighbors": int(k_neighbors),
+        "radius_um": float(radius_um),
+        "clustering_method": clustering_method,
+        "leiden_resolution": float(leiden_resolution),
+        "n_permutations": int(n_permutations),
+        "coordination_method": coord_method,
+        "stat_test": stat_test,
+        "p_adjust": p_adjust,
+        "microns_per_pixel": float(eff_raw_scale),
+        "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
+        "baseline_proportions": baseline,
+        "cozi_profile_centers": cozi_profile_centers,
+        "cohort_stats_df": cohort_stats_df,
+    }
+    if clustering_fallback is not None:
+        cozi_meta["clustering_fallback"] = clustering_fallback
+
     return MovingWindowCNResult(
         updated_df=updated_df,
         centers=centers,
@@ -1864,29 +2206,7 @@ def run_cozi_neighborhood_cn(
         inter_cn_coordination=inter_cn_coord,
         baseline_proportions=baseline,
         inter_cn_ccr=inter_cn_ccr,
-        metadata={
-            "method": "COZI Neighborhood",
-            "sample_col": resolved_sample,
-            "n_cells": n_cells,
-            "n_unassigned": int(n_cells - valid_idx.size),
-            "n_samples": len(sample_slices),
-            "n_niches": n_actual_cns,
-            "cn_names": cn_names,
-            "window_mode": norm_gmode,
-            "k_neighbors": int(k_neighbors),
-            "radius_um": float(radius_um),
-            "clustering_method": clustering_method,
-            "leiden_resolution": float(leiden_resolution),
-            "n_permutations": int(n_permutations),
-            "coordination_method": coord_method,
-            "stat_test": stat_test,
-            "p_adjust": p_adjust,
-            "microns_per_pixel": float(microns_per_pixel),
-            "max_edge_um": float(max_edge_um) if max_edge_um is not None else None,
-            "baseline_proportions": baseline,
-            "cozi_profile_centers": cozi_profile_centers,
-            "cohort_stats_df": cohort_stats_df,
-        },
+        metadata=cozi_meta,
     )
 
 
@@ -1978,11 +2298,14 @@ def rename_cellular_neighborhood_result(
             ctx_raw = result.updated_df["Spatial_Context"].astype("string").fillna("")
             new_ctx: List[str] = []
             for item in ctx_raw.tolist():
-                if "+" in item:
-                    parts = [name_to_new.get(p.strip(), p.strip()) for p in item.split("+")]
+                stripped = item.strip()
+                if stripped in name_to_new:
+                    new_ctx.append(name_to_new[stripped])
+                elif " + " in item:
+                    parts = [name_to_new.get(p.strip(), p.strip()) for p in item.split(" + ")]
                     new_ctx.append(" + ".join(parts))
                 else:
-                    new_ctx.append(name_to_new.get(item.strip(), item))
+                    new_ctx.append(name_to_new.get(stripped, item))
             result.updated_df["Spatial_Context"] = new_ctx
 
     if not is_lda and getattr(result, "replicates_df", None) is not None and not result.replicates_df.empty:

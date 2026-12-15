@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pandas as pd
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -26,6 +27,8 @@ from iris_analyzer.widgets.batch_export_dialog import SpatialBatchExportDialog
 from iris_analyzer.widgets.density_widget import (
     CellDensityWidget,
     _coerce_df_input,
+    compute_dataset_fingerprint,
+    configure_dark_comboboxes,
     resolve_spatial_canvas_context,
 )
 from iris_analyzer.widgets.interactions_widget import PairwiseInteractionsWidget
@@ -36,7 +39,13 @@ from iris_analyzer.widgets.proportion_widget import (
 )
 from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
-from iris_common.schema import find_sample_column
+from iris_common.schema import (
+    CELL_ID_ALIASES,
+    X_COORD_ALIASES,
+    Y_COORD_ALIASES,
+    find_sample_column,
+    resolve_data_scale_calibration,
+)
 from iris_common.widgets import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED, SampleScopeBar
 from iris_common.widgets.theme import (
     BUTTON_SECONDARY,
@@ -67,6 +76,9 @@ class IrisAnalyzerPanelWidget(QWidget):
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
         self._sample_col: Optional[str] = None
+        self.donor_col: Optional[str] = None
+        self._donor_col_user_selected: bool = False
+        self._data_fingerprint: Optional[Tuple[Any, ...]] = None
         self._image_shapes: Optional[Dict[str, Tuple[int, int]]] = None
         self.group_map: Optional[Dict[str, str]] = None
 
@@ -163,6 +175,18 @@ class IrisAnalyzerPanelWidget(QWidget):
         scope_row.addWidget(self.btn_batch_export)
         hb.addLayout(scope_row)
 
+        donor_row = QHBoxLayout()
+        donor_row.setSpacing(8)
+        donor_row.addWidget(QLabel("Replicate:"))
+        self.combo_donor_col = QComboBox()
+        self.combo_donor_col.setToolTip(
+            "Optional biological replicate (patient / donor) column for two-stage TMA (core -> replicate) cohort testing"
+        )
+        self.combo_donor_col.addItem("(Per Sample / Image)", userData=None)
+        self.combo_donor_col.currentIndexChanged.connect(self._on_donor_col_changed)
+        donor_row.addWidget(self.combo_donor_col, 1)
+        hb.addLayout(donor_row)
+
         self.lbl_summary = QLabel(
             "Scope: All (0/0 samples) | No cells loaded | Type: cell_type | Scale: Uncalibrated (px)"
         )
@@ -205,6 +229,7 @@ class IrisAnalyzerPanelWidget(QWidget):
 
         main_layout.addWidget(self.stack, 1)
         self._update_nav_styles(0)
+        configure_dark_comboboxes(self)
 
     def _switch_sub_panel(self, idx: int) -> None:
         if idx < 0 or idx >= self.stack.count():
@@ -314,6 +339,138 @@ class IrisAnalyzerPanelWidget(QWidget):
         self._all_samples = all_samples
         self.sample_scope_bar.set_samples(all_samples, active_samples, emit=emit)
 
+    def _sync_donor_col_options(
+        self,
+        df: Optional[pd.DataFrame],
+        explicit_donor_col: Optional[str] = None,
+    ) -> None:
+        """Populate Replicate selector and auto-detect Replicate/Patient/Donor/Study_ID."""
+        if not hasattr(self, "combo_donor_col"):
+            return
+        priority_aliases = (
+            "replicate",
+            "replicate_id",
+            "biological_replicate",
+            "study_id",
+            "path_case_no",
+            "donor",
+            "donor_id",
+            "patient",
+            "patient_id",
+            "subject_id",
+            "subject",
+        )
+        all_donor_aliases = priority_aliases + (
+            "case",
+            "case_id",
+        )
+        priority_cols: List[str] = []
+        extra_cols: List[str] = []
+        if df is not None and isinstance(df, pd.DataFrame) and not df.empty:
+            cols = [str(c) for c in df.columns]
+            lower_map = {c.strip().lower(): c for c in cols}
+            for alias in priority_aliases:
+                matched = lower_map.get(alias)
+                if matched and matched not in priority_cols:
+                    priority_cols.append(matched)
+            s_col = (
+                self._sample_col
+                if (self._sample_col and self._sample_col in cols)
+                else find_sample_column(df)
+            )
+            markers_low = {str(m).strip().lower() for m in self.markers}
+            skip_low = (
+                {
+                    str(s_col or "").lower(),
+                    str(self.celltype_col or "").lower(),
+                    "global_id",
+                    "source_row_idx",
+                    "cell_uid",
+                    "voron_x",
+                    "voron_y",
+                    "voron_x_px",
+                    "voron_y_px",
+                    "pos_x_px",
+                    "pos_y_px",
+                    "area",
+                    "area_px2",
+                    "area_um2",
+                    "perimeter",
+                    "nuclear_area",
+                    "cyto_area",
+                    "cellsize",
+                    "cell_size",
+                    "dilated_area",
+                    "annular_area",
+                    "cluster",
+                    "leiden",
+                    "louvain",
+                    "cellular_neighborhood",
+                    "cellular_neighborhood_id",
+                    "qc_artifact_mask",
+                    "event_idx",
+                    "round_num",
+                    "reviewed_round",
+                }
+                | {a.lower() for a in X_COORD_ALIASES}
+                | {a.lower() for a in Y_COORD_ALIASES}
+                | {a.lower() for a in CELL_ID_ALIASES}
+                | markers_low
+            )
+            n_rows = len(df)
+            for c in cols:
+                c_low = c.strip().lower()
+                if c in priority_cols or c_low in skip_low or c in self.markers:
+                    continue
+                ser = df[c]
+                is_low_card_int = (
+                    pd.api.types.is_integer_dtype(ser)
+                    and not pd.api.types.is_bool_dtype(ser)
+                    and 1 < int(ser.dropna().nunique()) < 0.5 * n_rows
+                )
+                if (
+                    c_low in all_donor_aliases
+                    or not pd.api.types.is_numeric_dtype(ser)
+                    or is_low_card_int
+                ):
+                    extra_cols.append(c)
+
+        candidates = priority_cols + extra_cols
+        target_col: Optional[str] = None
+        if explicit_donor_col and explicit_donor_col in candidates:
+            target_col = explicit_donor_col
+            self._donor_col_user_selected = False
+        elif explicit_donor_col is not None and str(explicit_donor_col).strip() in (
+            str(c) for c in (df.columns if df is not None else [])
+        ):
+            target_col = str(explicit_donor_col).strip()
+            candidates.insert(0, target_col)
+            self._donor_col_user_selected = False
+        elif self._donor_col_user_selected and self.donor_col in candidates:
+            target_col = self.donor_col
+        elif not self._donor_col_user_selected and priority_cols:
+            target_col = priority_cols[0]
+
+        prev_blk = self.combo_donor_col.blockSignals(True)
+        try:
+            self.combo_donor_col.clear()
+            self.combo_donor_col.addItem("(Per Sample / Image)", userData=None)
+            for col in candidates:
+                self.combo_donor_col.addItem(col, userData=col)
+            if target_col is not None:
+                idx = self.combo_donor_col.findData(target_col)
+                self.combo_donor_col.setCurrentIndex(idx if idx >= 0 else 0)
+            else:
+                self.combo_donor_col.setCurrentIndex(0)
+            self.donor_col = self.combo_donor_col.currentData()
+        finally:
+            self.combo_donor_col.blockSignals(prev_blk)
+
+    def _on_donor_col_changed(self, _index: int = 0) -> None:
+        self.donor_col = self.combo_donor_col.currentData()
+        self._donor_col_user_selected = True
+        self._apply_current_scope(log_change=False, markers_updated=False)
+
     def _on_scope_changed(self, _mode: str, _resolved: list) -> None:
         self._apply_current_scope(log_change=True, markers_updated=False)
 
@@ -326,6 +483,14 @@ class IrisAnalyzerPanelWidget(QWidget):
         """Filter ``_full_df`` by current scope and propagate to all 4 sub-panels."""
         self._scoped_df = self.sample_scope_bar.filter_dataframe(self._full_df)
         self.df = self._scoped_df
+        self._data_fingerprint = compute_dataset_fingerprint(
+            self._scoped_df,
+            self.celltype_col,
+            sample_col=self._sample_col,
+            donor_col=self.donor_col,
+            scale_factor=self.scale_factor,
+            scale_calibrated=self.scale_calibrated,
+        )
 
         mode = self.sample_scope_bar.get_scope_mode()
         resolved = self.sample_scope_bar.resolve_samples()
@@ -342,6 +507,7 @@ class IrisAnalyzerPanelWidget(QWidget):
                     ctx=self._ctx,
                     scale_calibrated=self.scale_calibrated,
                     sample_col=self._sample_col,
+                    donor_col=self.donor_col,
                     image_shapes=self._image_shapes,
                     group_map=self.group_map,
                 )
@@ -353,6 +519,7 @@ class IrisAnalyzerPanelWidget(QWidget):
                     scale_factor=self.scale_factor,
                     ctx=self._ctx,
                     sample_col=self._sample_col,
+                    donor_col=self.donor_col,
                     image_shapes=self._image_shapes,
                     group_map=self.group_map,
                 )
@@ -563,6 +730,7 @@ class IrisAnalyzerPanelWidget(QWidget):
         ctx: Any = None,
         scale_calibrated: Optional[bool] = None,
         sample_col: Optional[str] = None,
+        donor_col: Optional[str] = None,
         image_shapes: Optional[Dict[str, Tuple[int, int]]] = None,
         group_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -598,30 +766,27 @@ class IrisAnalyzerPanelWidget(QWidget):
             self.markers = list(markers)
         self.celltype_col = celltype_col or "cell_type"
 
-        ctx_state = getattr(ctx, "state", None) if ctx is not None else None
-        if scale_factor is None:
-            if ctx_state is not None and getattr(ctx_state, "scale_factor", None):
-                sf = float(ctx_state.scale_factor)
-            else:
-                sf = float(self.scale_factor)
-        else:
-            sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
-
-        if scale_calibrated is not None:
-            is_cal = bool(scale_calibrated)
-        elif ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
-            state_sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
-            if sf != 1.0 and abs(sf - state_sf) > 1e-12:
-                is_cal = True
-            else:
-                is_cal = bool(ctx_state.scale_calibrated)
-        elif sf != 1.0:
-            is_cal = True
-        else:
-            is_cal = bool(self.scale_calibrated)
+        eff_ctx = ctx if ctx is not None else self._ctx
+        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
+        sf, is_cal, _ = resolve_data_scale_calibration(
+            df,
+            scale_factor=scale_factor,
+            scale_calibrated=scale_calibrated,
+        )
+        if not is_cal and scale_calibrated is None:
+            if scale_factor is None:
+                if ctx_state is not None and hasattr(ctx_state, "scale_calibrated"):
+                    sf = float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)
+                    is_cal = bool(ctx_state.scale_calibrated)
+                else:
+                    sf, is_cal = float(self.scale_factor), bool(self.scale_calibrated)
+            elif ctx_state is not None and bool(getattr(ctx_state, "scale_calibrated", False)):
+                if abs(sf - float(getattr(ctx_state, "scale_factor", 1.0) or 1.0)) <= 1e-12:
+                    is_cal = True
 
         self.set_scale_calibration(sf, is_cal)
 
+        self._sync_donor_col_options(self._full_df, explicit_donor_col=donor_col)
         self.sync_sample_scope(emit=False)
         is_scoped = self.sample_scope_bar.get_scope_mode() != SCOPE_ALL
         self._apply_current_scope(
@@ -695,7 +860,11 @@ class IrisAnalyzerPanelWidget(QWidget):
             if hasattr(self.density_widget, "combo_area_mode")
             else "auto concave hull"
         )
-        area_mode = "image_bounds" if "bound" in area_mode_txt else "auto_concave_hull"
+        area_mode = (
+            "image_bounds"
+            if ("image_bounds" in area_mode_txt or ("bounds" in area_mode_txt and "boundary" not in area_mode_txt))
+            else "auto_concave_hull"
+        )
 
         prop_lbl = (
             self.proportion_widget.combo_denominator.currentText()
@@ -863,10 +1032,10 @@ class IrisAnalyzerPanelWidget(QWidget):
             if hasattr(self.neighborhoods_widget, "spin_lda_penalty")
             else 0.25
         )
-        lda_n_iters = (
+        lda_max_iters = (
             int(self.neighborhoods_widget.spin_lda_iters.value())
             if hasattr(self.neighborhoods_widget, "spin_lda_iters")
-            else 5
+            else 35
         )
         eff_image_shapes = dict(canvas_ctx.image_shapes_by_sample or {})
         if self._image_shapes:
@@ -917,8 +1086,11 @@ class IrisAnalyzerPanelWidget(QWidget):
             cn_coordination_method=cn_coordination_method,
             lda_n_topics=lda_n_topics,
             lda_difference_penalty=lda_difference_penalty,
-            lda_n_iters=lda_n_iters,
+            lda_n_iters=None,
+            lda_max_iters=lda_max_iters,
             group_map=eff_group_map,
+            donor_col=self.donor_col,
+            random_state=int(getattr(self.neighborhoods_widget, "random_state", 42)),
             parent=self.window(),
         )
         self.batch_export_dialog.show()
@@ -971,8 +1143,9 @@ class IrisAnalyzerPanelWidget(QWidget):
             if self.scale_calibrated
             else "Uncalibrated (px)"
         )
+        donor_txt = f" | Replicate: {self.donor_col}" if self.donor_col else ""
         self.lbl_summary.setText(
-            f"{scope_txt} | Type: {self.celltype_col} | Scale: {scale_txt}"
+            f"{scope_txt} | Type: {self.celltype_col}{donor_txt} | Scale: {scale_txt}"
         )
 
     def closeEvent(self, event: Any) -> None:
