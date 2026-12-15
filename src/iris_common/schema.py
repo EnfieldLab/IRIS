@@ -7,9 +7,10 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -51,6 +52,8 @@ SAMPLE_COLUMN_CANDIDATES: Tuple[str, ...] = (
     "core",
     "TMA_Core",
     "tma_core",
+    "TMA core",
+    "tma core",
     "sample",
     "image",
     "filename",
@@ -62,6 +65,8 @@ SAMPLE_COLUMN_CANDIDATES: Tuple[str, ...] = (
     "roi",
     "library_id",
 )
+
+SAMPLE_COL_ALIASES: Tuple[str, ...] = SAMPLE_COLUMN_CANDIDATES
 
 CELL_ID_ALIASES: Tuple[str, ...] = (
     "ObjectNumber",
@@ -192,12 +197,24 @@ def find_sample_column(df_or_adata: Optional[Any]) -> Optional[str]:
     return None
 
 
+_QUPATH_COMPARTMENT_RE = re.compile(
+    r"^(?P<comp>Cell|Cytoplasm|Nucleus|Membrane):\s*(?P<marker>.+?)\s+(?P<stat>mean|median|max|min|std\.?(?:\s*dev\.?)?)$",
+    re.IGNORECASE,
+)
+_QUPATH_COMP_PRIORITY: Dict[str, int] = {
+    "cell": 0,
+    "cytoplasm": 1,
+    "nucleus": 2,
+    "membrane": 3,
+}
+
+
 def _resolve_marker_in_names(
     cols: Sequence[str],
     marker: str,
     preferred_stat: str = "mean",
 ) -> Optional[str]:
-    """Match *marker* against *cols* across exact and stat-suffixed names."""
+    """Match *marker* against *cols* across exact, stat-suffixed, and QuPath compartment names."""
     if not marker or not cols:
         return None
 
@@ -210,7 +227,8 @@ def _resolve_marker_in_names(
         return pref_col
 
     lower_map = {c.strip().lower(): c for c in cols}
-    marker_lower = marker.strip().lower()
+    marker_clean = marker.strip()
+    marker_lower = marker_clean.lower()
     if marker_lower in lower_map:
         return lower_map[marker_lower]
 
@@ -226,6 +244,7 @@ def _resolve_marker_in_names(
         if cand_lower in lower_map:
             return lower_map[cand_lower]
 
+    target_lowers = {marker_lower}
     for stat in INTENSITY_STAT_PRIORITY:
         suffix = f"_{stat}"
         if marker_lower.endswith(suffix):
@@ -235,8 +254,40 @@ def _resolve_marker_in_names(
             base_lower = base.strip().lower()
             if base_lower in lower_map:
                 return lower_map[base_lower]
+            if base_lower:
+                target_lowers.add(base_lower)
 
-    return None
+    pref_s = preferred_stat.strip().lower()
+    if pref_s.startswith("std"):
+        pref_s = "std"
+    qupath_stats = ("mean", "median", "max", "min", "std")
+    stat_order = (
+        [pref_s] + [s for s in qupath_stats if s != pref_s]
+        if pref_s in qupath_stats
+        else list(qupath_stats)
+    )
+    stat_rank_map = {s: idx for idx, s in enumerate(stat_order)}
+
+    best_col: Optional[str] = None
+    best_key: Optional[Tuple[int, int, int, int]] = None
+    for idx, col in enumerate(cols):
+        m = _QUPATH_COMPARTMENT_RE.match(col.strip())
+        if m is None:
+            continue
+        m_marker = m.group("marker").strip()
+        if m_marker.lower() not in target_lowers:
+            continue
+        raw_stat = m.group("stat").strip().lower()
+        norm_stat = "std" if raw_stat.startswith("std") else raw_stat
+        comp_rank = _QUPATH_COMP_PRIORITY.get(m.group("comp").strip().lower(), 99)
+        stat_rank = stat_rank_map.get(norm_stat, 99)
+        case_rank = 0 if m_marker == marker_clean else 1
+        cand_key = (stat_rank, comp_rank, case_rank, idx)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_col = col
+
+    return best_col
 
 
 def resolve_marker_column(
@@ -266,6 +317,10 @@ def resolve_marker_column(
 
 _SAMPLE_ID_EXT_RE = re.compile(r"(?:_image|_mask)?(?:\.ome)?\.tiff?$", re.IGNORECASE)
 _SAMPLE_ID_ROLE_RE = re.compile(r"(?:_image|_mask)$", re.IGNORECASE)
+_TMA_CORE_SUFFIX_RE = re.compile(
+    r"(?:_(?:all_nm|image|mask)|(?:\.ome)?\.tiff?)+$",
+    re.IGNORECASE,
+)
 
 
 def normalize_sample_id(val: Any) -> str:
@@ -283,6 +338,36 @@ def normalize_sample_id(val: Any) -> str:
     txt = _SAMPLE_ID_EXT_RE.sub("", txt)
     txt = _SAMPLE_ID_ROLE_RE.sub("", txt)
     return txt.strip()
+
+
+def normalize_tma_core_id(value_or_series: Any) -> Any:
+    """Strip trailing ``_ALL_NM``, ``_image``, ``_mask``, and OME/TIFF suffixes while preserving block prefixes."""
+    if isinstance(value_or_series, pd.Series):
+        cleaned = (
+            value_or_series.astype(object)
+            .where(value_or_series.notna(), "")
+            .astype(str)
+            .str.strip()
+        )
+        cleaned = cleaned.where(~cleaned.str.lower().isin({"", "nan", "none", "<na>"}), "")
+        return cleaned.str.replace(_TMA_CORE_SUFFIX_RE, "", regex=True).str.strip()
+    if isinstance(value_or_series, pd.Index):
+        norm_ser = normalize_tma_core_id(pd.Series(value_or_series))
+        return pd.Index(norm_ser.to_numpy(), name=value_or_series.name)
+    if value_or_series is None:
+        return ""
+    if isinstance(value_or_series, os.PathLike):
+        txt = os.path.basename(os.fspath(value_or_series)).strip()
+    else:
+        try:
+            if pd.isna(value_or_series):
+                return ""
+        except (TypeError, ValueError):
+            pass
+        txt = str(value_or_series).strip()
+    if not txt or txt.lower() in {"nan", "none", "<na>"}:
+        return ""
+    return _TMA_CORE_SUFFIX_RE.sub("", txt).strip()
 
 
 def _normalize_coordinate_unit_arg(coordinate_units: str) -> str:
@@ -373,6 +458,113 @@ def detect_coordinate_columns_and_unit(
     return x_col, y_col, detected_unit
 
 
+def resolve_data_scale_calibration(
+    data: Any,
+    scale_factor: Optional[float] = None,
+    scale_calibrated: Optional[bool] = None,
+) -> Tuple[float, bool, str]:
+    """Resolve ``(scale_factor, scale_calibrated, coord_unit)`` from AnnData or DataFrame metadata and columns."""
+    meta: Mapping[str, Any] = {}
+    obs_df: Optional[pd.DataFrame] = None
+    if _is_anndata_obj(data):
+        uns_obj = getattr(data, "uns", None)
+        if isinstance(uns_obj, Mapping):
+            iris_meta = uns_obj.get("iris", {})
+            if isinstance(iris_meta, Mapping):
+                meta = iris_meta
+        raw_obs = getattr(data, "obs", None)
+        if isinstance(raw_obs, pd.DataFrame):
+            obs_df = raw_obs
+            if not meta:
+                obs_attrs = getattr(raw_obs, "attrs", None)
+                if isinstance(obs_attrs, Mapping):
+                    meta = obs_attrs
+    elif isinstance(data, pd.DataFrame):
+        obs_df = data
+        df_attrs = getattr(data, "attrs", None)
+        if isinstance(df_attrs, Mapping):
+            meta = df_attrs
+
+    stored_sf: Optional[float] = None
+    for key in ("scale_factor", "microns_per_pixel", "pixel_size_um"):
+        raw_sf = meta.get(key)
+        if raw_sf is not None and not isinstance(raw_sf, (bool, np.bool_)):
+            try:
+                val = float(raw_sf)
+                if np.isfinite(val) and val > 0.0:
+                    stored_sf = val
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    raw_cal = meta.get("scale_calibrated")
+    stored_cal: Optional[bool] = bool(raw_cal) if raw_cal is not None else None
+    converted_from_um = bool(meta.get("coordinates_converted_from_um", False))
+
+    stored_unit: Optional[str] = None
+    raw_unit = meta.get("coordinate_units")
+    if raw_unit is not None:
+        try:
+            norm_u = _normalize_coordinate_unit_arg(str(raw_unit))
+            if norm_u in ("um", "px"):
+                stored_unit = norm_u
+        except ValueError:
+            stored_unit = None
+
+    coord_unit = "px"
+    if converted_from_um or stored_unit == "px":
+        coord_unit = "px"
+    elif stored_unit == "um":
+        coord_unit = "um"
+    elif obs_df is not None and len(obs_df.columns) > 0:
+        _, _, det_unit = detect_coordinate_columns_and_unit(obs_df)
+        if det_unit == "um":
+            coord_unit = "um"
+        else:
+            canon_drop = [
+                c for c in obs_df.columns if str(c).strip().lower() in {"pos_x", "pos_y"}
+            ]
+            if canon_drop and len(canon_drop) < len(obs_df.columns):
+                non_canon = obs_df.drop(columns=canon_drop)
+                x_nc, _, nc_unit = detect_coordinate_columns_and_unit(non_canon)
+                if nc_unit == "um":
+                    if COL_X in obs_df.columns and x_nc is not None and len(obs_df) > 0:
+                        px_arr = pd.to_numeric(obs_df[COL_X], errors="coerce").to_numpy(
+                            dtype=np.float64, copy=False
+                        )
+                        um_arr = pd.to_numeric(obs_df[x_nc], errors="coerce").to_numpy(
+                            dtype=np.float64, copy=False
+                        )
+                        valid = np.isfinite(px_arr) & np.isfinite(um_arr)
+                        if not np.any(valid) or np.allclose(
+                            px_arr[valid], um_arr[valid], rtol=1e-5, atol=1e-6
+                        ):
+                            coord_unit = "um"
+                    else:
+                        coord_unit = "um"
+
+    arg_sf: Optional[float] = None
+    if scale_factor is not None and not isinstance(scale_factor, (bool, np.bool_)):
+        try:
+            val = float(scale_factor)
+            if np.isfinite(val) and val > 0.0:
+                arg_sf = val
+        except (TypeError, ValueError):
+            arg_sf = None
+
+    if scale_calibrated is not None:
+        eff_sf = arg_sf if arg_sf is not None else (stored_sf if stored_sf is not None else 1.0)
+        return (float(eff_sf), bool(scale_calibrated), coord_unit)
+    if arg_sf is not None:
+        is_cal = bool(arg_sf != 1.0 or bool(stored_cal) or coord_unit == "um")
+        return (float(arg_sf), is_cal, coord_unit)
+    if stored_cal is True:
+        return (float(stored_sf) if stored_sf else 1.0, True, coord_unit)
+    if coord_unit == "um":
+        return (1.0, True, "um")
+    return (1.0, False, "px")
+
+
 def _resolve_canonical_cell_ids(
     raw_ids: Optional[pd.Series],
     sample_series: Optional[pd.Series],
@@ -456,7 +648,7 @@ def ensure_canonical_dataframe(
         )
         coords_handled_by_anndata = True
     else:
-        out = df_or_adata if inplace else df_or_adata.copy()
+        out = df_or_adata if inplace else df_or_adata.copy(deep=False)
 
     # 1. Sample column ('Image')
     if COL_SAMPLE not in out.columns:
@@ -519,6 +711,17 @@ def ensure_canonical_dataframe(
         raise ValueError(
             f"DataFrame missing canonical spatial coordinates ({COL_X!r}, {COL_Y!r})."
         )
+    if require_coordinates and len(out) > 0:
+        x_vals = pd.to_numeric(out[COL_X], errors="coerce").to_numpy(dtype=np.float64, copy=False)
+        y_vals = pd.to_numeric(out[COL_Y], errors="coerce").to_numpy(dtype=np.float64, copy=False)
+        if np.isinf(x_vals).any() or np.isinf(y_vals).any():
+            raise ValueError(
+                f"Spatial coordinates ({COL_X!r}, {COL_Y!r}) contain infinite values."
+            )
+        if not np.any(np.isfinite(x_vals) & np.isfinite(y_vals)):
+            raise ValueError(
+                f"Spatial coordinates ({COL_X!r}, {COL_Y!r}) contain no finite coordinate pairs."
+            )
 
     # 4. Phenotype column ('cell_type')
     if COL_CELL_TYPE not in out.columns:
@@ -543,6 +746,7 @@ __all__ = [
     "CELL_ID_ALIASES",
     "CELL_TYPE_ALIASES",
     "INTENSITY_STAT_PRIORITY",
+    "SAMPLE_COL_ALIASES",
     "SAMPLE_COLUMN_CANDIDATES",
     "X_COORD_ALIASES",
     "Y_COORD_ALIASES",
@@ -552,5 +756,7 @@ __all__ = [
     "ensure_canonical_dataframe",
     "find_sample_column",
     "normalize_sample_id",
+    "normalize_tma_core_id",
+    "resolve_data_scale_calibration",
     "resolve_marker_column",
 ]

@@ -76,11 +76,22 @@ _DARK_THEME_BODY = """
         border: none;
     }
     QComboBox QAbstractItemView {
-        background-color: #2A2E39;
-        color: #F0F2F5;
+        background-color: #161b22;
+        color: #e6edf3;
         border: 1px solid #4B5364;
-        selection-background-color: #3A6A9A;
-        selection-color: #FFFFFF;
+        selection-background-color: #1f6feb;
+        selection-color: #ffffff;
+        outline: 0;
+    }
+    QComboBox QAbstractItemView::item {
+        background-color: #161b22;
+        color: #e6edf3;
+        padding: 4px 8px;
+    }
+    QComboBox QAbstractItemView::item:hover,
+    QComboBox QAbstractItemView::item:selected {
+        background-color: #1f6feb;
+        color: #ffffff;
     }
     QSpinBox, QDoubleSpinBox {
         background-color: #2A2E39;
@@ -232,24 +243,33 @@ _DARK_THEME_BODY = """
         color: #FFFFFF;
     }
     QMenu {
-        background-color: #232832;
-        color: #F0F2F5;
+        background-color: #161b22;
+        color: #e6edf3;
         border: 1px solid #4B5364;
         border-radius: 4px;
         padding: 4px;
     }
     QMenu::item {
+        background-color: transparent;
+        color: #e6edf3;
         padding: 5px 18px 5px 8px;
         border-radius: 3px;
     }
     QMenu::item:selected {
-        background-color: #3A6A9A;
-        color: #FFFFFF;
+        background-color: #1f6feb;
+        color: #ffffff;
     }
     QMenu::separator {
         height: 1px;
         background-color: #3c4352;
         margin: 4px 6px;
+    }
+    QToolTip {
+        background-color: #161b22;
+        color: #e6edf3;
+        border: 1px solid #4B5364;
+        border-radius: 4px;
+        padding: 4px 6px;
     }
     QFrame[frameShape="4"] {
         color: #3c4352;
@@ -588,6 +608,98 @@ def style_section_header(label: Any, *, subtitle: bool = False) -> Any:
     return label
 
 
+def configure_dark_combobox(combo: Any) -> Any:
+    """Apply dark palette and styled item delegate to a QComboBox popup view (macOS-safe)."""
+    if combo is None:
+        return combo
+    try:
+        from qtpy.QtGui import QColor, QPalette
+        from qtpy.QtWidgets import QStyledItemDelegate
+    except Exception:
+        return combo
+
+    bg = QColor("#161b22")
+    sel_bg = QColor("#1f6feb")
+    fg = QColor("#e6edf3")
+    sel_fg = QColor("#ffffff")
+    border_col = QColor("#4B5364")
+
+    try:
+        delegate = QStyledItemDelegate(combo)
+        combo.setItemDelegate(delegate)
+    except Exception:
+        pass
+
+    pal = QPalette()
+    for grp_name in ("Active", "Inactive", "Disabled"):
+        grp = getattr(QPalette, grp_name, None)
+        if grp is None and hasattr(QPalette, "ColorGroup"):
+            grp = getattr(QPalette.ColorGroup, grp_name, None)
+        args_bg = (grp, QPalette.Base, bg) if grp is not None else (QPalette.Base, bg)
+        pal.setColor(*args_bg)
+        for role_name, col in (
+            ("Window", bg),
+            ("AlternateBase", bg),
+            ("Button", bg),
+            ("Text", fg),
+            ("WindowText", fg),
+            ("ButtonText", fg),
+            ("Highlight", sel_bg),
+            ("HighlightedText", sel_fg),
+            ("Mid", border_col),
+        ):
+            role = getattr(QPalette, role_name, None)
+            if role is not None:
+                if grp is not None:
+                    pal.setColor(grp, role, col)
+                else:
+                    pal.setColor(role, col)
+
+    try:
+        combo.setPalette(pal)
+    except Exception:
+        pass
+
+    view = combo.view() if hasattr(combo, "view") and callable(combo.view) else None
+    if view is not None:
+        try:
+            view.setPalette(pal)
+            view.setAutoFillBackground(True)
+            view.setStyleSheet(
+                "QAbstractItemView {"
+                " background-color: #161b22;"
+                " color: #e6edf3;"
+                " border: 1px solid #4B5364;"
+                " selection-background-color: #1f6feb;"
+                " selection-color: #ffffff;"
+                " outline: 0;"
+                "}"
+            )
+            parent_win = view.parentWidget()
+            if parent_win is not None:
+                parent_win.setPalette(pal)
+                parent_win.setAutoFillBackground(True)
+        except Exception:
+            pass
+    return combo
+
+
+def configure_dark_comboboxes(root: Any) -> None:
+    """Apply dark popup styling to every ``QComboBox`` descendant of *root*."""
+    if root is None:
+        return
+    try:
+        from qtpy.QtWidgets import QComboBox
+    except Exception:
+        return
+    if isinstance(root, QComboBox):
+        configure_dark_combobox(root)
+    find_fn = getattr(root, "findChildren", None)
+    if callable(find_fn):
+        for combo in find_fn(QComboBox):
+            configure_dark_combobox(combo)
+
+
 def create_section_card(
     title: str = "",
     subtitle: str = "",
@@ -659,6 +771,8 @@ __all__ = [
     "segmented_nav_button_style",
     "configure_independent_window",
     "configure_tab_widget",
+    "configure_dark_combobox",
+    "configure_dark_comboboxes",
     "style_section_header",
     "create_section_card",
 ]

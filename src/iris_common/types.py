@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 @dataclass
@@ -71,7 +74,7 @@ class CellTypePanel:
                 result[rule.cell_type] = valid
         return {"cell_types": result}
 
-    def to_celesta_anchor_matrix(self, marker_panel: MarkerPanel):
+    def to_celesta_anchor_matrix(self, marker_panel: MarkerPanel) -> pd.DataFrame:
         """Convert to the CELESTA anchor marker DataFrame.
 
         Rows represent cell types and columns represent markers with values:
@@ -96,6 +99,10 @@ class CellTypePanel:
                 else:
                     row[m] = -1
             rows.append(row)
+        if not rows:
+            df = pd.DataFrame(columns=["cell_type", "parent", *markers])
+            df.set_index("cell_type", inplace=True)
+            return df
         df = pd.DataFrame(rows)
         df.set_index("cell_type", inplace=True)
         return df

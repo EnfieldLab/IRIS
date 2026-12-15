@@ -29,7 +29,7 @@ import openpyxl
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QImage
 from qtpy.QtWidgets import (
     QApplication,
@@ -72,11 +72,19 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from iris_common.logging import iris_log
+from iris_common.plotting import (
+    DEFAULT_DPI_OPTIONS,
+    DEFAULT_FONT_FAMILIES,
+    FIGURE_SIZE_PRESETS,
+    LEGACY_PRESET_ALIASES,
+    PUBLICATION_PRESETS,
+)
 from iris_common.widgets.theme import (
     BUTTON_CTA,
     BUTTON_STUDIO,
     COLOR_MUTED,
     DIALOG_DARK_THEME,
+    configure_dark_combobox,
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
@@ -95,8 +103,10 @@ GridModeType = Literal["None", "Y-Axis", "X-Axis", "Both"]
 PDisplayModeType = Literal["stars", "stars_p", "p_value", "q_value"]
 
 _LEGACY_THEME_ALIASES: Dict[str, str] = {
-    "Publication White (Nature)": "Classic White",
-    "Cell Press Boxed": "Boxed White",
+    "Publication White (Nature)": LEGACY_PRESET_ALIASES.get(
+        "Publication White (Nature)", "Classic White"
+    ),
+    "Cell Press Boxed": LEGACY_PRESET_ALIASES.get("Cell Press Boxed", "Boxed White"),
 }
 
 _LEGACY_PALETTE_ALIASES: Dict[str, str] = {
@@ -106,24 +116,13 @@ _LEGACY_PALETTE_ALIASES: Dict[str, str] = {
     "Viridis": "viridis",
 }
 
-FONT_FAMILIES: Tuple[str, ...] = (
-    "Arial",
-    "Helvetica",
-    "DejaVu Sans",
-    "Times New Roman",
-)
-DPI_OPTIONS: Tuple[int, ...] = (150, 300, 600, 1200)
+FONT_FAMILIES: Tuple[str, ...] = DEFAULT_FONT_FAMILIES
+DPI_OPTIONS: Tuple[int, ...] = DEFAULT_DPI_OPTIONS
 GRID_MODES: Tuple[GridModeType, ...] = ("None", "Y-Axis", "X-Axis", "Both")
 GRID_LINESTYLES: Tuple[str, ...] = ("--", "-", ":", "-.")
 P_DISPLAY_MODES: Tuple[PDisplayModeType, ...] = ("stars", "stars_p", "p_value", "q_value")
 
-SIZE_PRESETS: Dict[str, Optional[Tuple[float, float]]] = {
-    "Single Column (89 mm)": (89.0, 70.0),
-    "1.5 Column (136 mm)": (136.0, 95.0),
-    "Double Column (183 mm)": (183.0, 120.0),
-    "Full Page (183 x 247 mm)": (183.0, 247.0),
-    "Custom": None,
-}
+SIZE_PRESETS: Dict[str, Optional[Tuple[float, float]]] = FIGURE_SIZE_PRESETS
 
 
 def _sample_cmap_hex(cmap_name: str, n: int = 8) -> List[str]:
@@ -201,84 +200,7 @@ HEATMAP_COLORMAPS: Tuple[str, ...] = (
     "Spectral_r",
 )
 
-THEME_PRESETS: Dict[str, Dict[str, Any]] = {
-    "IRIS Dark": {
-        "figure_facecolor": "#14161d",
-        "axes_facecolor": "#14161d",
-        "text_color": "#E0E0E0",
-        "tick_color": "#D0D4DE",
-        "spine_color": "#4A5162",
-        "grid_color": "#2E3442",
-        "legend_facecolor": "#1f232b",
-        "legend_edgecolor": "#4A5162",
-        "bracket_color": "#E0E0E0",
-        "despine_top": True,
-        "despine_right": True,
-        "spine_linewidth": 1.0,
-        "grid_mode": "None",
-        "grid_linestyle": "--",
-        "grid_alpha": 0.45,
-        "font_family": "Arial",
-        "is_dark": True,
-    },
-    "Classic White": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FFFFFF",
-        "text_color": "#000000",
-        "tick_color": "#000000",
-        "spine_color": "#000000",
-        "grid_color": "#CCCCCC",
-        "legend_facecolor": "#FFFFFF",
-        "legend_edgecolor": "none",
-        "bracket_color": "#000000",
-        "despine_top": True,
-        "despine_right": True,
-        "spine_linewidth": 0.8,
-        "grid_mode": "None",
-        "grid_linestyle": ":",
-        "grid_alpha": 0.5,
-        "font_family": "Arial",
-        "is_dark": False,
-    },
-    "Boxed White": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FFFFFF",
-        "text_color": "#111111",
-        "tick_color": "#111111",
-        "spine_color": "#000000",
-        "grid_color": "#DDDDDD",
-        "legend_facecolor": "#FFFFFF",
-        "legend_edgecolor": "#888888",
-        "bracket_color": "#000000",
-        "despine_top": False,
-        "despine_right": False,
-        "spine_linewidth": 1.0,
-        "grid_mode": "None",
-        "grid_linestyle": "-",
-        "grid_alpha": 0.35,
-        "font_family": "Arial",
-        "is_dark": False,
-    },
-    "Minimal Grid": {
-        "figure_facecolor": "#FFFFFF",
-        "axes_facecolor": "#FAFAFA",
-        "text_color": "#1F2430",
-        "tick_color": "#2A303D",
-        "spine_color": "#9AA3B2",
-        "grid_color": "#E2E6EE",
-        "legend_facecolor": "#FFFFFF",
-        "legend_edgecolor": "#D4DAE4",
-        "bracket_color": "#1F2430",
-        "despine_top": True,
-        "despine_right": True,
-        "spine_linewidth": 0.75,
-        "grid_mode": "None",
-        "grid_linestyle": "-",
-        "grid_alpha": 0.7,
-        "font_family": "DejaVu Sans",
-        "is_dark": False,
-    },
-}
+THEME_PRESETS: Dict[str, Dict[str, Any]] = PUBLICATION_PRESETS
 
 STUDIO_DARK_STYLESHEET = DIALOG_DARK_THEME
 
@@ -1933,6 +1855,10 @@ class PublicationStyleSidebar(QWidget):
         self._panel_labels: Dict[str, Dict[str, str]] = {}
         self._suptitle_default: str = ""
         self._updating: bool = False
+        self._style_debounce_timer = QTimer(self)
+        self._style_debounce_timer.setSingleShot(True)
+        self._style_debounce_timer.setInterval(150)
+        self._style_debounce_timer.timeout.connect(self._emit_style_changed)
 
         self.setStyleSheet(STUDIO_DARK_STYLESHEET)
         self._build_ui()
@@ -1973,16 +1899,19 @@ class PublicationStyleSidebar(QWidget):
         form.setSpacing(6)
 
         self.combo_theme = QComboBox()
+        configure_dark_combobox(self.combo_theme)
         self.combo_theme.addItems(list(THEME_PRESETS.keys()))
         self.combo_theme.currentTextChanged.connect(self._on_theme_selected)
         form.addRow("Theme:", self.combo_theme)
 
         self.combo_palette = QComboBox()
+        configure_dark_combobox(self.combo_palette)
         self.combo_palette.addItems(list(SCIENTIFIC_PALETTES.keys()))
         self.combo_palette.currentTextChanged.connect(self._on_palette_changed)
         form.addRow("Palette:", self.combo_palette)
 
         self.combo_cmap = QComboBox()
+        configure_dark_combobox(self.combo_cmap)
         self.combo_cmap.addItems(list(HEATMAP_COLORMAPS))
         self.combo_cmap.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Heatmap Colormap:", self.combo_cmap)
@@ -1996,6 +1925,7 @@ class PublicationStyleSidebar(QWidget):
         form.setSpacing(6)
 
         self.combo_font = QComboBox()
+        configure_dark_combobox(self.combo_font)
         self.combo_font.addItems(list(FONT_FAMILIES))
         self.combo_font.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Font Family:", self.combo_font)
@@ -2026,7 +1956,7 @@ class PublicationStyleSidebar(QWidget):
         self.spin_tick_rotation.setSpecialValueText("Auto")
         self.spin_tick_rotation.setSuffix(" deg")
         self.spin_tick_rotation.setValue(-1)
-        self.spin_tick_rotation.valueChanged.connect(self._on_control_changed)
+        self.spin_tick_rotation.valueChanged.connect(self._on_debounced_control_changed)
         form.addRow("X-Tick Angle:", self.spin_tick_rotation)
 
         card_layout.addLayout(form)
@@ -2039,6 +1969,7 @@ class PublicationStyleSidebar(QWidget):
 
         self._lbl_target_plot = QLabel("Target Plot:")
         self.combo_target_plot = QComboBox()
+        configure_dark_combobox(self.combo_target_plot)
         self.combo_target_plot.currentIndexChanged.connect(self._on_target_plot_changed)
         self._lbl_target_plot.setVisible(False)
         self.combo_target_plot.setVisible(False)
@@ -2079,11 +2010,13 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("Spine Width:", self.spin_spine_width)
 
         self.combo_grid = QComboBox()
+        configure_dark_combobox(self.combo_grid)
         self.combo_grid.addItems(list(GRID_MODES))
         self.combo_grid.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Grid Mode:", self.combo_grid)
 
         self.combo_grid_style = QComboBox()
+        configure_dark_combobox(self.combo_grid_style)
         self.combo_grid_style.addItems(list(GRID_LINESTYLES))
         self.combo_grid_style.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Grid Line:", self.combo_grid_style)
@@ -2109,6 +2042,7 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("", self.chk_hide_ns)
 
         self.combo_p_mode = QComboBox()
+        configure_dark_combobox(self.combo_p_mode)
         self.combo_p_mode.addItems(list(P_DISPLAY_MODES))
         self.combo_p_mode.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Display Mode:", self.combo_p_mode)
@@ -2135,6 +2069,7 @@ class PublicationStyleSidebar(QWidget):
         form.setSpacing(6)
 
         self.combo_size_preset = QComboBox()
+        configure_dark_combobox(self.combo_size_preset)
         self.combo_size_preset.addItems(list(SIZE_PRESETS.keys()))
         self.combo_size_preset.currentTextChanged.connect(self._on_size_preset_changed)
         form.addRow("Preset:", self.combo_size_preset)
@@ -2152,6 +2087,7 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("Height:", self.spin_height_mm)
 
         self.combo_dpi = QComboBox()
+        configure_dark_combobox(self.combo_dpi)
         self.combo_dpi.addItems([str(d) for d in DPI_OPTIONS])
         self.combo_dpi.currentTextChanged.connect(self._on_control_changed)
         form.addRow("Resolution (DPI):", self.combo_dpi)
@@ -2169,17 +2105,23 @@ class PublicationStyleSidebar(QWidget):
 
         self.btn_copy_clipboard = QPushButton("Copy to Clipboard")
         self.btn_copy_clipboard.setStyleSheet(BUTTON_STUDIO)
-        self.btn_copy_clipboard.clicked.connect(self.copyClipboardRequested.emit)
+        self.btn_copy_clipboard.clicked.connect(
+            lambda _checked=False: self.copyClipboardRequested.emit()
+        )
         btn_box.addWidget(self.btn_copy_clipboard)
 
         self.btn_export_figure = QPushButton("Export Figure")
         self.btn_export_figure.setStyleSheet(BUTTON_CTA)
-        self.btn_export_figure.clicked.connect(self.exportFigureRequested.emit)
+        self.btn_export_figure.clicked.connect(
+            lambda _checked=False: self.exportFigureRequested.emit()
+        )
         btn_box.addWidget(self.btn_export_figure)
 
         self.btn_export_source_data = QPushButton("Export Source Data (.xlsx)")
         self.btn_export_source_data.setStyleSheet(BUTTON_CTA)
-        self.btn_export_source_data.clicked.connect(self.exportSourceDataRequested.emit)
+        self.btn_export_source_data.clicked.connect(
+            lambda _checked=False: self.exportSourceDataRequested.emit()
+        )
         btn_box.addWidget(self.btn_export_source_data)
 
         root_layout.addLayout(btn_box)
@@ -2198,7 +2140,7 @@ class PublicationStyleSidebar(QWidget):
         spin.setSingleStep(step)
         spin.setDecimals(decimals)
         spin.setValue(value)
-        spin.valueChanged.connect(on_change or self._on_control_changed)
+        spin.valueChanged.connect(on_change or self._on_debounced_control_changed)
         return spin
 
     def _make_line_edit(
@@ -2305,7 +2247,7 @@ class PublicationStyleSidebar(QWidget):
         if self._updating:
             return
         self._sync_panel_labels_from_edits()
-        self._emit_style_changed()
+        self._schedule_style_changed()
 
     def _reset_labels_overrides(self) -> None:
         self._panel_labels.clear()
@@ -2421,7 +2363,29 @@ class PublicationStyleSidebar(QWidget):
             self.combo_size_preset.setCurrentText("Custom")
         finally:
             self._updating = False
-        self._emit_style_changed()
+        self._schedule_style_changed()
+
+    def _on_debounced_control_changed(self, *_args: Any) -> None:
+        if self._updating:
+            return
+        self._schedule_style_changed()
+
+    def _schedule_style_changed(self) -> None:
+        """Coalesce rapid text and spinbox edits via a 150 ms single-shot timer."""
+        self._config = self.get_config()
+        try:
+            self._style_debounce_timer.start(150)
+        except RuntimeError:
+            self._emit_style_changed()
+
+    def flush_pending_style(self) -> None:
+        """Immediately emit any pending debounced style changes."""
+        if (
+            getattr(self, "_style_debounce_timer", None) is not None
+            and self._style_debounce_timer.isActive()
+        ):
+            self._style_debounce_timer.stop()
+            self._emit_style_changed()
 
     def _on_control_changed(self, *_args: Any) -> None:
         if self._updating:
@@ -2429,6 +2393,11 @@ class PublicationStyleSidebar(QWidget):
         self._emit_style_changed()
 
     def _emit_style_changed(self) -> None:
+        if (
+            getattr(self, "_style_debounce_timer", None) is not None
+            and self._style_debounce_timer.isActive()
+        ):
+            self._style_debounce_timer.stop()
         self._config = self.get_config()
         self.styleChanged.emit(self._config.copy())
 
@@ -2622,7 +2591,7 @@ class PublicationStyleSidebar(QWidget):
             edit_lbl.setPlaceholderText(cat)
             if cat in self._config.custom_labels:
                 edit_lbl.setText(self._config.custom_labels[cat])
-            edit_lbl.textChanged.connect(self._on_control_changed)
+            edit_lbl.textChanged.connect(self._on_debounced_control_changed)
 
             row_layout.addWidget(swatch)
             row_layout.addWidget(lbl_name)
@@ -3039,6 +3008,7 @@ class PublicationPlotStudioDialog(QDialog):
 
     def copy_to_clipboard(self) -> bool:
         """Copy the styled figure at configured DPI into the system clipboard."""
+        self.sidebar.flush_pending_style()
         ok = copy_figure_to_clipboard(self.figure, config=self.config, dpi=self.config.dpi)
         if ok:
             self.lbl_status.setText(f"Copied figure to clipboard at {self.config.dpi} DPI.")
@@ -3048,6 +3018,7 @@ class PublicationPlotStudioDialog(QDialog):
 
     def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export the styled figure directly to *filepath* without prompting."""
+        self.sidebar.flush_pending_style()
         out = export_publication_figure(self.figure, filepath, self.config)
         self.lbl_status.setText(f"Exported figure to {out.name}.")
         return out
@@ -3073,6 +3044,7 @@ class PublicationPlotStudioDialog(QDialog):
 
     def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export Source Data Excel workbook directly to *filepath*."""
+        self.sidebar.flush_pending_style()
         summary = self.summary_df if self.summary_df is not None else pd.DataFrame()
         meta: Dict[str, Any] = dict(self.metadata)
         meta.update({f"style.{k}": v for k, v in self.config.to_dict().items()})
@@ -3339,6 +3311,7 @@ class TabbedPublicationStudioDialog(QDialog):
 
     def copy_to_clipboard(self) -> bool:
         """Copy the active styled figure to the system clipboard."""
+        self.sidebar.flush_pending_style()
         active_idx = self._active_plot_tab_index()
         eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
         ok = copy_figure_to_clipboard(
@@ -3354,6 +3327,7 @@ class TabbedPublicationStudioDialog(QDialog):
 
     def export_figure_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export the active styled figure directly to *filepath*."""
+        self.sidebar.flush_pending_style()
         active_idx = self._active_plot_tab_index()
         eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
         out = export_publication_figure(self.active_figure(), filepath, eff_cfg)
@@ -3382,6 +3356,7 @@ class TabbedPublicationStudioDialog(QDialog):
 
     def export_source_data_to_path(self, filepath: Union[str, Path]) -> Path:
         """Export multi-sheet Source Data workbook directly to *filepath*."""
+        self.sidebar.flush_pending_style()
         active_idx = self._active_plot_tab_index()
         eff_cfg = self._effective_config_for_tab(active_idx) if active_idx is not None else self.config
         meta = dict(self._metadata)

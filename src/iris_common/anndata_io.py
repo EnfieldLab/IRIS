@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -27,6 +28,8 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import numpy as np
 import pandas as pd
 from scipy import sparse as sp
+
+from iris_common.logging import log_warn
 
 from .schema import (
     CELL_ID_ALIASES,
@@ -792,10 +795,31 @@ def _select_marker_indices(
 
 
 def _matrix_slice_to_dense(mat: Any) -> np.ndarray:
-    """Convert a selected matrix or sparse slice into a dense float64 2D array."""
+    """Convert a selected matrix or sparse slice into a dense 2D array using float32 views when possible."""
     if sp.issparse(mat):
-        return np.asarray(mat.toarray(), dtype=np.float64)
-    return np.asarray(mat, dtype=np.float64)
+        arr = np.asarray(mat.toarray())
+        if arr.dtype in (np.float32, np.float64):
+            return arr
+        return np.asarray(arr, dtype=np.float32)
+    arr = np.asarray(mat)
+    if arr.dtype in (np.float32, np.float64):
+        return arr
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _to_sparse_if_nan_free(arr: np.ndarray, *, label: str) -> Any:
+    """Convert *arr* to CSR float32 unless NaNs are present, warning and keeping dense to preserve NaNs."""
+    arr_f32 = np.asarray(arr, dtype=np.float32)
+    if np.isnan(arr_f32).any():
+        msg = (
+            f"dataframe_to_anndata(sparse_x=True): {label} contains NaN values; "
+            "keeping dense float32 storage to preserve NaNs instead of converting "
+            "NaNs to zero in CSR."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        log_warn("IRIS-Viewer", "AnnData", msg)
+        return arr_f32
+    return sp.csr_matrix(arr_f32, dtype=np.float32)
 
 
 def _resolve_anndata_coord_conversion(
@@ -1108,7 +1132,7 @@ def dataframe_to_anndata(
                 .to_numpy(dtype=np.float32, copy=True)
             )
         if sparse_x:
-            x_mat: Any = sp.csr_matrix(np.nan_to_num(x_dense, nan=0.0), dtype=np.float32)
+            x_mat: Any = _to_sparse_if_nan_free(x_dense, label="X")
         else:
             x_mat = x_dense
     else:
@@ -1144,8 +1168,8 @@ def dataframe_to_anndata(
                         measured_markers.append(marker_name)
             layer_valid_markers[comp_layer] = measured_markers
             if sparse_x:
-                layers[comp_layer] = sp.csr_matrix(
-                    np.nan_to_num(comp_arr, nan=0.0), dtype=np.float32
+                layers[comp_layer] = _to_sparse_if_nan_free(
+                    comp_arr, label=f"layers[{comp_layer!r}]"
                 )
             else:
                 layers[comp_layer] = comp_arr

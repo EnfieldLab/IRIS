@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
-from iris_common.logging import iris_log
+from iris_common.logging import log_info
 
 __all__ = [
     "build_phantom_1_subcellular_compartments",
@@ -264,6 +264,31 @@ def build_phantom_1_subcellular_compartments(seed: int = 42) -> Dict[str, Any]:
         "schema_bridge_markers": ["CD3", "DAPI", "Ki67", "PanCK"],
     }
 
+    # Unpaired nuclear / cytoplasm reconciliation fixture (nuc IDs {1, 2}, cyto IDs {1, 3})
+    unpaired_nuc = np.zeros((32, 32), dtype=np.int32)
+    unpaired_cyto = np.zeros((32, 32), dtype=np.int32)
+    unpaired_nuc[2:6, 2:6] = 1
+    unpaired_cyto[1:7, 1:7] = 1
+    unpaired_cyto[2:6, 2:6] = 0
+    unpaired_nuc[18:22, 2:6] = 2
+    unpaired_cyto[10:16, 10:16] = 3
+    unpaired_raw = np.zeros((1, 32, 32), dtype=np.float32)
+    unpaired_raw[0, 1:7, 1:7] = 100.0
+    unpaired_raw[0, 18:22, 2:6] = 50.0
+    unpaired_raw[0, 10:16, 10:16] = 75.0
+
+    # NaN-safe CSR median fixture: Cell 1 has 7x10, 7x30, 2xNaN -> nanmedian=20.0; Cell 2 is all-50
+    nan_csr_mask = np.zeros((16, 16), dtype=np.int32)
+    nan_csr_mask[2:6, 2:6] = 1
+    nan_csr_mask[10:14, 2:6] = 2
+    nan_csr_image = np.full((1, 16, 16), 50.0, dtype=np.float32)
+    c1_vals = np.array([10.0] * 7 + [30.0] * 7 + [np.nan, np.nan], dtype=np.float32)
+    nan_csr_image[0, 2:6, 2:6] = c1_vals.reshape(4, 4)
+
+    # High-ID uint32 mask > 65535 for PNG overflow guard
+    uint32_high_id_mask = np.zeros((16, 16), dtype=np.uint32)
+    uint32_high_id_mask[4:8, 4:8] = np.uint32(70_000)
+
     return {
         "raw_image": raw_image,
         "markers": markers,
@@ -273,6 +298,12 @@ def build_phantom_1_subcellular_compartments(seed: int = 42) -> Dict[str, Any]:
         "qc_nuclear_mask": qc_nuclear,
         "qc_cytoplasm_mask": qc_cytoplasm,
         "exclusion_mask": exclusion_mask,
+        "unpaired_nuc_mask": unpaired_nuc,
+        "unpaired_cyto_mask": unpaired_cyto,
+        "unpaired_raw_image": unpaired_raw,
+        "nan_csr_mask": nan_csr_mask,
+        "nan_csr_image": nan_csr_image,
+        "uint32_high_id_mask": uint32_high_id_mask,
         "expected": expected,
     }
 
@@ -398,6 +429,85 @@ def verify_phantom_1_subcellular_compartments(
             m.endswith("_mem") for m in detected
         )
         checks.append(_make_check("phantom_1_fe1_schema_bridge_mem", fe1_ok, f"detected={detected}"))
+
+        # Unpaired nuclear + cytoplasm mask reconciliation (ID 2 nuc-only, ID 3 cyto-only)
+        df_unpaired = extract_cell_features(
+            data["unpaired_nuc_mask"],
+            data["unpaired_raw_image"],
+            ["DAPI"],
+            scale_factor=1.0,
+            cytoplasm_mask=data["unpaired_cyto_mask"],
+            compartments=["nuclear", "cytoplasm", "whole_cell"],
+        )
+        ids_present = set(df_unpaired["ObjectNumber"].astype(int).tolist())
+        unp_ok = {1, 2}.issubset(ids_present)
+        if 2 in ids_present:
+            r2_u = df_unpaired.loc[df_unpaired["ObjectNumber"] == 2].iloc[0]
+            unp_ok = unp_ok and _approx_equal(r2_u["cyto_area"], 0.0) and bool(np.isnan(r2_u["DAPI_cyto_mean"]))
+        if 3 in ids_present:
+            r3_u = df_unpaired.loc[df_unpaired["ObjectNumber"] == 3].iloc[0]
+            unp_ok = (
+                unp_ok
+                and _approx_equal(r3_u["nuclear_area"], 0.0)
+                and _approx_equal(r3_u["cyto_area"], 36.0)
+                and bool(np.isnan(r3_u["DAPI_nuc_mean"]))
+                and _approx_equal(r3_u["DAPI_cyto_mean"], 75.0)
+            )
+        checks.append(
+            _make_check(
+                "phantom_1_unpaired_mask_reconciliation",
+                unp_ok,
+                f"ids_present={sorted(ids_present)}",
+            )
+        )
+
+        # NaN-safe CSR median check
+        df_nan = extract_cell_features(
+            data["nan_csr_mask"],
+            data["nan_csr_image"],
+            ["DAPI"],
+            scale_factor=1.0,
+            selected_morphology=["area"],
+            selected_intensity=["mean", "median"],
+        )
+        r1_n = df_nan.loc[df_nan["ObjectNumber"] == 1].iloc[0]
+        r2_n = df_nan.loc[df_nan["ObjectNumber"] == 2].iloc[0]
+        nan_med_col = "DAPI_median" if "DAPI_median" in df_nan.columns else "DAPI_nuc_median"
+        nan_csr_ok = (
+            _approx_equal(r1_n[nan_med_col], 20.0, rtol=1e-6, atol=1e-6)
+            and _approx_equal(r2_n[nan_med_col], 50.0, rtol=1e-6, atol=1e-6)
+        )
+        checks.append(
+            _make_check(
+                "phantom_1_nan_safe_csr_median",
+                nan_csr_ok,
+                f"c1_median={r1_n.get(nan_med_col)}, c2_median={r2_n.get(nan_med_col)}",
+            )
+        )
+
+        # uint32 mask > 65535 PNG ValueError guard + lossless TIFF preservation
+        import tifffile
+
+        from iris_viewer.io.exporters import export_segmentation_mask
+
+        with tempfile.TemporaryDirectory(prefix="iris_p1_u32_") as tmpdir:
+            png_path = Path(tmpdir) / "high_id.png"
+            tif_path = Path(tmpdir) / "high_id.tif"
+            png_rejected = False
+            try:
+                export_segmentation_mask(png_path, data["uint32_high_id_mask"])
+            except ValueError:
+                png_rejected = True
+            export_segmentation_mask(tif_path, data["uint32_high_id_mask"])
+            tif_loaded = tifffile.imread(str(tif_path))
+            u32_ok = png_rejected and int(np.max(tif_loaded)) == 70_000
+        checks.append(
+            _make_check(
+                "phantom_1_uint32_high_id_mask_export",
+                u32_ok,
+                f"png_rejected={png_rejected}",
+            )
+        )
     except Exception as exc:
         checks.append(_make_check("phantom_1_exception", False, repr(exc)))
 
@@ -486,6 +596,55 @@ def build_phantom_2_phenotyping_evaluation(seed: int = 42) -> Dict[str, Any]:
     y_pred_hitl = np.array([0, 0, 1, 1, 1, 0, 0, 1, 1], dtype=int)
     y_prob_hitl = np.tile(np.array([[0.6, 0.3, 0.1]], dtype=float), (9, 1))
 
+    # HITL linear photon gain core-alignment fixture (dim core scaled 0.4x relative to bright core)
+    gain_markers = ["DAPI", "CD3", "PanCK", "Ki67"]
+    prior_gain = pd.DataFrame(
+        {
+            "DAPI": [1, 1, 1],
+            "CD3": [0, 1, 0],
+            "PanCK": [1, 0, 0],
+            "Ki67": [0, 0, 1],
+        },
+        index=["Tumor", "T_cell", "Prolif"],
+    )
+    rng_g = np.random.default_rng(seed + 10)
+    n_core = 480
+    bright_rows: List[Dict[str, Any]] = []
+    dim_rows: List[Dict[str, Any]] = []
+    for idx in range(n_core):
+        pop = idx % 3
+        base_cd3 = (4000.0 if idx % 6 < 3 else 500.0) if pop == 1 else 25.0
+        base_ck = 5000.0 if pop == 0 else 25.0
+        base_ki = 3500.0 if pop == 2 else 20.0
+        base_dapi = 4500.0
+        jx = float(rng_g.uniform(0.95, 1.05))
+        jy = float(rng_g.uniform(0.95, 1.05))
+        bright_rows.append(
+            {
+                "file": "Core_Bright",
+                "voron_x": float((idx % 20) * 15.0),
+                "voron_y": float((idx // 20) * 15.0),
+                "DAPI": base_dapi * jx,
+                "CD3": base_cd3 * jy,
+                "PanCK": base_ck * jx,
+                "Ki67": base_ki * jy,
+            }
+        )
+        dim_scale = 0.35
+        dim_rows.append(
+            {
+                "file": "Core_Dim",
+                "voron_x": float((idx % 20) * 15.0 + 500.0),
+                "voron_y": float((idx // 20) * 15.0),
+                "DAPI": base_dapi * dim_scale * jx,
+                "CD3": base_cd3 * dim_scale * jy,
+                "PanCK": base_ck * dim_scale * jx,
+                "Ki67": base_ki * dim_scale * jy,
+            }
+        )
+    df_gain_bright = pd.DataFrame(bright_rows)
+    df_gain_dim = pd.DataFrame(dim_rows)
+
     expected = {
         "clean_3class": {
             "n_samples": 18,
@@ -514,6 +673,10 @@ def build_phantom_2_phenotyping_evaluation(seed: int = 42) -> Dict[str, Any]:
         "y_prob_hitl": y_prob_hitl,
         "class_names_single": ["ClassA", "ClassB"],
         "class_names_hitl": ["ClassA", "ClassB", "ClassC"],
+        "gain_markers": gain_markers,
+        "prior_gain": prior_gain,
+        "df_gain_bright": df_gain_bright,
+        "df_gain_dim": df_gain_dim,
         "expected": expected,
     }
 
@@ -598,6 +761,43 @@ def verify_phantom_2_phenotyping_evaluation(
                 "phantom_2_hitl_macro_f1_parity",
                 hitl_f1_ok,
                 f"top={top_f1_hitl:.6f}, report_macro={rep_f1_hitl:.6f}",
+            )
+        )
+
+        # HITL EB linear-photon gain linearity check across dim core intensities
+        from iris_phenotyper.hitl_ensemble.stage1_seeds import (
+            apply_eb_core_aligner,
+            fit_eb_core_aligner,
+        )
+
+        aligner = fit_eb_core_aligner(
+            data["df_gain_bright"],
+            data["prior_gain"],
+            group_col="file",
+        )
+        df_aligned, eb_diag = apply_eb_core_aligner(
+            data["df_gain_dim"],
+            aligner,
+            group_col="file",
+        )
+        gain_val = float(eb_diag.iloc[0]["gain"])
+        cd3_before = data["df_gain_dim"]["CD3"].to_numpy(dtype=float)
+        cd3_after = df_aligned["CD3"].to_numpy(dtype=float)
+        mod_mask = (cd3_before >= 150.0) & (cd3_before <= 300.0)
+        high_mask = cd3_before >= 1000.0
+        ratio_mod = float(np.median(cd3_after[mod_mask] / cd3_before[mod_mask]))
+        ratio_high = float(np.median(cd3_after[high_mask] / cd3_before[high_mask]))
+        lin_gain_ok = (
+            gain_val > 1.1
+            and _approx_equal(ratio_mod, gain_val, rtol=0.05, atol=0.05)
+            and _approx_equal(ratio_high, gain_val, rtol=0.05, atol=0.05)
+            and abs(ratio_high / max(ratio_mod, 1e-9) - 1.0) < 0.05
+        )
+        checks.append(
+            _make_check(
+                "phantom_2_hitl_linear_photon_gain",
+                lin_gain_ok,
+                f"gain={gain_val:.4f}, ratio_mod={ratio_mod:.4f}, ratio_high={ratio_high:.4f}",
             )
         )
     except Exception as exc:
@@ -754,6 +954,26 @@ def build_phantom_3_density_and_rois(seed: int = 42) -> Dict[str, Any]:
         }
     )
 
+    # Part C: Overlapping same-sample ROIs for Shapely unary_union deduplication
+    df_overlap = pd.DataFrame(
+        [
+            {"Image": "S_ov", "Pos_X": 50.0 + i * 20.0, "Pos_Y": 100.0, "cell_type": "Tumor"}
+            for i in range(6)
+        ]
+    )
+    rois_overlap = [
+        ROISpec(
+            name="OV1",
+            sample="S_ov",
+            inclusion_polygons=[np.array([[0.0, 0.0], [200.0, 0.0], [200.0, 200.0], [0.0, 200.0]])],
+        ),
+        ROISpec(
+            name="OV2",
+            sample="S_ov",
+            inclusion_polygons=[np.array([[0.0, 100.0], [200.0, 100.0], [200.0, 300.0], [0.0, 300.0]])],
+        ),
+    ]
+
     expected = {
         "S_uneq_area_weighted_density_mm2": 280.0,
         "S_uneq_total_count": 28.0,
@@ -762,9 +982,12 @@ def build_phantom_3_density_and_rois(seed: int = 42) -> Dict[str, Any]:
         "S_lumen_density_mm2": 100.0,
         "S1_concave_hull_area_mm2": 0.01,
         "S1_concave_hull_density_mm2": 900.0,
+        "S1_buffered_concave_hull_area_mm2": (10000.0 + 2000.0 + 25.0 * math.pi) / 1e6,
         "S1_image_bounds_density_mm2": 9.0,
         "S3_desert_with_shapes_tumor_density_mm2": 1.0,
-        "S3_desert_median_fallback_tumor_density_mm2": 100.0,
+        "S3_desert_no_shapes_expected_nan": True,
+        "overlap_union_area_mm2": 0.06,
+        "overlap_union_density_mm2": 100.0,
     }
 
     return {
@@ -775,6 +998,8 @@ def build_phantom_3_density_and_rois(seed: int = 42) -> Dict[str, Any]:
         "image_shapes": image_shapes,
         "group_map_hull": group_map_hull,
         "df_single_sparse": df_single_sparse,
+        "df_overlap": df_overlap,
+        "rois_overlap": rois_overlap,
         "expected": expected,
     }
 
@@ -830,8 +1055,17 @@ def verify_phantom_3_density_and_rois(
             )
         )
 
-        # Auto concave hull must beat image_shapes (100x larger background) -> 900.0 not 9.0
+        # Auto concave hull (cell_radius_um=0 vs default cell_radius_um=5.0) vs image bounds
         res_hull = compute_cell_density(
+            data["df_hull"],
+            sample_col="Image",
+            scale_factor=1.0,
+            image_shapes=data["image_shapes"],
+            group_map=data["group_map_hull"],
+            unit="mm2",
+            cell_radius_um=0.0,
+        )
+        res_hull_buf = compute_cell_density(
             data["df_hull"],
             sample_col="Image",
             scale_factor=1.0,
@@ -843,6 +1077,10 @@ def verify_phantom_3_density_and_rois(
             (res_hull.replicates_df["Image"] == "S1_dense")
             & (res_hull.replicates_df["cell_type"] == "Tumor")
         ].iloc[0]
+        rep_s1_buf = res_hull_buf.replicates_df[
+            (res_hull_buf.replicates_df["Image"] == "S1_dense")
+            & (res_hull_buf.replicates_df["cell_type"] == "Tumor")
+        ].iloc[0]
         rep_s3 = res_hull.replicates_df[
             (res_hull.replicates_df["Image"] == "S3_desert")
             & (res_hull.replicates_df["cell_type"] == "Tumor")
@@ -850,6 +1088,7 @@ def verify_phantom_3_density_and_rois(
         hull_ok = (
             _approx_equal(rep_s1["Area_mm2"], exp["S1_concave_hull_area_mm2"], rtol=1e-4)
             and _approx_equal(rep_s1["Density"], exp["S1_concave_hull_density_mm2"], rtol=1e-4)
+            and _approx_equal(rep_s1_buf["Area_mm2"], exp["S1_buffered_concave_hull_area_mm2"], rtol=1e-3)
             and math.isfinite(float(rep_s3["Density"]))
             and _approx_equal(rep_s3["Density"], exp["S3_desert_with_shapes_tumor_density_mm2"])
         )
@@ -857,11 +1096,11 @@ def verify_phantom_3_density_and_rois(
             _make_check(
                 "phantom_3_auto_concave_hull_vs_empty_bounds",
                 hull_ok,
-                f"S1_density={rep_s1['Density']:.4f}, S3_desert={rep_s3['Density']:.4f}",
+                f"S1_density={rep_s1['Density']:.4f}, S1_buf_area={rep_s1_buf['Area_mm2']:.6f}, S3_desert={rep_s3['Density']:.4f}",
             )
         )
 
-        # Cohort without image_shapes: sparse <3-cell desert falls back cleanly to cohort median
+        # Without image_shapes: sparse <3-cell desert stays NaN with honest unmeasurable Area_Source
         res_no_shapes = compute_cell_density(
             data["df_hull"],
             sample_col="Image",
@@ -870,19 +1109,44 @@ def verify_phantom_3_density_and_rois(
             group_map=data["group_map_hull"],
             unit="mm2",
         )
-        rep_s3_med = res_no_shapes.replicates_df[
+        rep_s3_unm = res_no_shapes.replicates_df[
             (res_no_shapes.replicates_df["Image"] == "S3_desert")
             & (res_no_shapes.replicates_df["cell_type"] == "Tumor")
         ].iloc[0]
-        med_ok = (
-            math.isfinite(float(rep_s3_med["Density"]))
-            and _approx_equal(rep_s3_med["Density"], exp["S3_desert_median_fallback_tumor_density_mm2"], rtol=1e-4)
+        area_s3_row = res_no_shapes.roi_areas_df[
+            res_no_shapes.roi_areas_df["Image"] == "S3_desert"
+        ].iloc[0]
+        unm_ok = (
+            bool(np.isnan(float(rep_s3_unm["Area_mm2"])))
+            and bool(np.isnan(float(rep_s3_unm["Density"])))
+            and bool(np.isnan(float(area_s3_row["Area_mm2"])))
+            and str(area_s3_row.get("Area_Source", "")) == "unmeasurable_no_tissue_boundary"
         )
         checks.append(
             _make_check(
-                "phantom_3_desert_cohort_median_fallback",
-                med_ok,
-                f"S3_desert_median_density={rep_s3_med['Density']}",
+                "phantom_3_desert_no_shapes_stays_nan",
+                unm_ok,
+                f"S3_area={rep_s3_unm['Area_mm2']}, S3_density={rep_s3_unm['Density']}, source={area_s3_row.get('Area_Source')}",
+            )
+        )
+
+        # Overlapping same-sample ROIs deduplicate via unary_union (unique union area & cells)
+        res_ov = compute_cell_density(
+            data["df_overlap"],
+            sample_col="Image",
+            scale_factor=1.0,
+            rois=data["rois_overlap"],
+            unit="mm2",
+        )
+        sum_ov = res_ov.summary_df[res_ov.summary_df["cell_type"] == "Tumor"].iloc[0]
+        ov_ok = int(sum_ov["Total_Cells"]) == 6 and _approx_equal(
+            sum_ov["Mean_Density"], exp["overlap_union_density_mm2"], rtol=1e-4
+        )
+        checks.append(
+            _make_check(
+                "phantom_3_overlapping_roi_unary_union",
+                ov_ok,
+                f"Total_Cells={sum_ov.get('Total_Cells')}, Mean_Density={sum_ov.get('Mean_Density')}",
             )
         )
 
@@ -890,6 +1154,63 @@ def verify_phantom_3_density_and_rois(
         res_solo = compute_cell_density(data["df_single_sparse"], sample_col="Image", unit="mm2")
         solo_nan_ok = bool(np.all(np.isnan(res_solo.replicates_df["Density"].to_numpy(dtype=float))))
         checks.append(_make_check("phantom_3_standalone_sparse_stays_nan", solo_nan_ok, "standalone <3 cells returns NaN"))
+
+        # Multi-core TMA donor_col summary_df parity: N_Donors=3 ([100, 400, 700]/mm2 -> Mean=400, SD=300, SEM=300/sqrt(3))
+        tma_den_rows: List[Dict[str, Any]] = []
+        tma_den_shapes: Dict[str, Any] = {}
+        tma_den_groups: Dict[str, str] = {}
+        for donor_id, grp, n_cores, n_tum in (
+            ("D1", "Group_A", 4, 1),
+            ("D2", "Group_A", 1, 4),
+            ("D3", "Group_A", 1, 7),
+            ("D4", "Group_B", 2, 10),
+            ("D5", "Group_B", 1, 12),
+        ):
+            for c_idx in range(n_cores):
+                sname = f"{donor_id}_core{c_idx + 1}"
+                tma_den_shapes[sname] = (100, 100)
+                tma_den_groups[sname] = grp
+                for cell_idx in range(n_tum):
+                    tma_den_rows.append(
+                        {
+                            "Image": sname,
+                            "Donor": donor_id,
+                            "Pos_X": 10.0 + float((cell_idx % 5) * 15),
+                            "Pos_Y": 10.0 + float((cell_idx // 5) * 15),
+                            "cell_type": "Tumor",
+                        }
+                    )
+        res_tma_den = compute_cell_density(
+            pd.DataFrame(tma_den_rows),
+            sample_col="Image",
+            donor_col="Donor",
+            scale_factor=1.0,
+            image_shapes=tma_den_shapes,
+            area_mode="image_bounds",
+            group_map=tma_den_groups,
+            unit="mm2",
+            stat_test="welch_t",
+        )
+        sum_ga = res_tma_den.summary_df[
+            (res_tma_den.summary_df["Group"] == "Group_A")
+            & (res_tma_den.summary_df["cell_type"] == "Tumor")
+        ].iloc[0]
+        stat_tum = res_tma_den.stats_df[res_tma_den.stats_df["cell_type"] == "Tumor"].iloc[0]
+        den_donor_ok = (
+            int(sum_ga["N_Samples"]) == 6
+            and int(sum_ga["N_Donors"]) == 3
+            and _approx_equal(sum_ga["Mean_Density"], 400.0)
+            and _approx_equal(sum_ga["Mean_Density"], stat_tum["mean1"])
+            and _approx_equal(sum_ga["SD_Density"], 300.0)
+            and _approx_equal(sum_ga["SEM_Density"], 300.0 / math.sqrt(3.0))
+        )
+        checks.append(
+            _make_check(
+                "phantom_3_donor_col_summary_df_parity",
+                den_donor_ok,
+                f"N_Samples={sum_ga['N_Samples']}, N_Donors={sum_ga.get('N_Donors')}, Mean={sum_ga['Mean_Density']:.2f}, SEM={sum_ga['SEM_Density']:.4f}",
+            )
+        )
     except Exception as exc:
         checks.append(_make_check("phantom_3_exception", False, repr(exc)))
 
@@ -959,16 +1280,25 @@ def build_phantom_4_proportions_clr_diversity(seed: int = 42) -> Dict[str, Any]:
         ROISpec(name="R2", sample="S_roi", inclusion_polygons=[np.array([[0.0, 200.0], [50.0, 200.0], [50.0, 400.0], [0.0, 400.0]])]),
     ]
 
-    # Exact analytical CLR on S1 [CD8_T=10, CD4_T=10, Tumor=20, B_cell=0] with eps=0.25
+    # Monotypic sample (richness=1) verifying Pielou J == NaN
+    df_mono = pd.DataFrame(
+        [
+            {"Image": "S_mono", "Group": "Group_M", "Pos_X": float(i), "Pos_Y": 0.0, "cell_type": "Tumor"}
+            for i in range(10)
+        ]
+    )
+
+    # Exact analytical Martin-Fernandez multiplicative simplex CLR on S1 [0, 10, 10, 20] / 40 with delta=0.25 and 1e-4
     ct_order = ["B_cell", "CD4_T", "CD8_T", "Tumor"]
-    s1_counts = np.array([0.0, 10.0, 10.0, 20.0], dtype=np.float64)
-    p_025 = (s1_counts + 0.25) / (40.0 + 4.0 * 0.25)
-    clr_025 = np.log(p_025) - float(np.mean(np.log(p_025)))
-    p_050 = (s1_counts + 0.5) / (40.0 + 4.0 * 0.5)
-    clr_050 = np.log(p_050) - float(np.mean(np.log(p_050)))
+    p_s1 = np.array([0.0, 0.25, 0.25, 0.50], dtype=np.float64)
+    p_mult_025 = np.where(p_s1 <= 0.0, 0.25, p_s1 * (1.0 - 0.25))
+    clr_025 = np.log(p_mult_025) - float(np.mean(np.log(p_mult_025)))
+    p_mult_1e4 = np.where(p_s1 <= 0.0, 1e-4, p_s1 * (1.0 - 1e-4))
+    clr_1e4 = np.log(p_mult_1e4) - float(np.mean(np.log(p_mult_1e4)))
 
     h_s1 = 1.5 * math.log(2.0)
-    simpson_s1 = 0.625
+    # Finite-sample unbiased Simpson: 1 - (10*9 + 10*9 + 20*19) / (40*39) = 25/39
+    simpson_s1 = 25.0 / 39.0
     pielou_s1 = h_s1 / math.log(3.0)
 
     expected = {
@@ -983,12 +1313,14 @@ def build_phantom_4_proportions_clr_diversity(seed: int = 42) -> Dict[str, Any]:
             "pielou_J": pielou_s1,
         },
         "s1_clr_eps_025": {ct: float(clr_025[i]) for i, ct in enumerate(ct_order)},
-        "s1_clr_eps_050": {ct: float(clr_050[i]) for i, ct in enumerate(ct_order)},
-        "s_roi_pooled_cd8_pct": 50.0,
+        "s1_clr_mult_1e4": {ct: float(clr_1e4[i]) for i, ct in enumerate(ct_order)},
+        "s_roi_r1_cd8_pct": 10.0,
+        "s_roi_r2_cd8_pct": 49.0 / 90.0 * 100.0,
     }
 
     return {
         "df": df,
+        "df_mono": df_mono,
         "group_map": {"S1": "Group_A", "S2": "Group_A", "S3": "Group_B", "S4": "Group_B"},
         "parent_subset": ["CD8_T", "CD4_T", "B_cell"],
         "df_roi": df_roi,
@@ -1023,22 +1355,45 @@ def verify_phantom_4_proportions_clr_diversity(
         tot_ok = all(_approx_equal(pct_map[k], v) for k, v in exp["pct_total_s1"].items())
         checks.append(_make_check("phantom_4_pct_total_structural_zero", tot_ok, f"pct_map={pct_map}"))
 
-        # CLR must reflect pseudocount=0.25, NOT legacy 0.5
+        # Multiplicative simplex zero-replacement CLR + 100x count-scale invariance
         s1_clr = res_total.clr_df[res_total.clr_df["Image"] == "S1"].iloc[0]
         clr_ok = all(
             _approx_equal(s1_clr[ct], val, rtol=1e-7, atol=1e-7)
             for ct, val in exp["s1_clr_eps_025"].items()
-        ) and abs(float(s1_clr["B_cell"]) - exp["s1_clr_eps_050"]["B_cell"]) > 0.25
+        )
         checks.append(
             _make_check(
-                "phantom_4_clr_custom_pseudocount_025",
+                "phantom_4_clr_multiplicative_025",
                 clr_ok,
                 f"B_cell_clr={s1_clr['B_cell']:.6f} (expected {exp['s1_clr_eps_025']['B_cell']:.6f})",
             )
         )
 
-        # Diversity indices on S1
+        df_100x = pd.concat([data["df"]] * 100, ignore_index=True)
+        res_100x = compute_cell_proportions(
+            df_100x,
+            sample_col="Image",
+            denominator_mode="total",
+            group_map=data["group_map"],
+            pseudocount=0.25,
+            include_unassigned=False,
+        )
+        ct_cols = list(exp["s1_clr_eps_025"].keys())
+        m1 = res_total.clr_df.sort_values("Image")[ct_cols].to_numpy(dtype=float)
+        m100 = res_100x.clr_df.sort_values("Image")[ct_cols].to_numpy(dtype=float)
+        inv_diff = float(np.max(np.abs(m100 - m1)))
+        checks.append(
+            _make_check(
+                "phantom_4_clr_100x_scale_invariance",
+                inv_diff < 1e-10,
+                f"max_abs_diff_100x={inv_diff:.3e}",
+            )
+        )
+
+        # Diversity indices on S1 + Pielou J = NaN when richness S == 1
         s1_div = res_total.diversity_df[res_total.diversity_df["Image"] == "S1"].iloc[0]
+        res_mono = compute_cell_proportions(data["df_mono"], sample_col="Image")
+        mono_div = res_mono.diversity_df.iloc[0]
         div_exp = exp["s1_diversity"]
         div_ok = (
             int(s1_div["richness"]) == div_exp["richness"]
@@ -1046,12 +1401,14 @@ def verify_phantom_4_proportions_clr_diversity(
             and _approx_equal(s1_div["shannon_H"], div_exp["shannon_H"])
             and _approx_equal(s1_div["simpson_1_minus_D"], div_exp["simpson_1_minus_D"])
             and _approx_equal(s1_div["pielou_J"], div_exp["pielou_J"])
+            and int(mono_div["richness"]) == 1
+            and bool(np.isnan(float(mono_div["pielou_J"])))
         )
         checks.append(
             _make_check(
-                "phantom_4_diversity_shannon_simpson_pielou",
+                "phantom_4_diversity_unbiased_simpson_and_pielou_nan",
                 div_ok,
-                f"H={s1_div['shannon_H']:.6f}, 1-D={s1_div['simpson_1_minus_D']:.6f}, J={s1_div['pielou_J']:.6f}",
+                f"H={s1_div['shannon_H']:.6f}, 1-D={s1_div['simpson_1_minus_D']:.6f}, J={s1_div['pielou_J']:.6f}, mono_J={mono_div['pielou_J']}",
             )
         )
 
@@ -1081,7 +1438,7 @@ def verify_phantom_4_proportions_clr_diversity(
         un_ok = all(_approx_equal(un_map[k], v) for k, v in exp["pct_total_s1_with_unassigned"].items())
         checks.append(_make_check("phantom_4_include_unassigned", un_ok, f"un_map={un_map}"))
 
-        # Multi-ROI pooled sample aggregation (PROP-3)
+        # Per-compartment ROI stratification (never pool across disjoint compartments)
         res_roi = compute_cell_proportions(
             data["df_roi"],
             sample_col="Image",
@@ -1090,13 +1447,70 @@ def verify_phantom_4_proportions_clr_diversity(
             group_map=data["group_map_roi"],
             include_unassigned=False,
         )
-        sum_cd8 = res_roi.summary_df[res_roi.summary_df["cell_type"] == "CD8_T"].iloc[0]
-        roi_pool_ok = _approx_equal(sum_cd8["Mean_Percentage"], exp["s_roi_pooled_cd8_pct"])
+        cd8_rows = res_roi.summary_df[res_roi.summary_df["cell_type"] == "CD8_T"]
+        r1_pct = float(cd8_rows[cd8_rows["ROI"] == "R1"]["Mean_Percentage"].iloc[0])
+        r2_pct = float(cd8_rows[cd8_rows["ROI"] == "R2"]["Mean_Percentage"].iloc[0])
+        roi_strat_ok = _approx_equal(r1_pct, exp["s_roi_r1_cd8_pct"]) and _approx_equal(
+            r2_pct, exp["s_roi_r2_cd8_pct"]
+        )
         checks.append(
             _make_check(
-                "phantom_4_multi_roi_pooled_proportion",
-                roi_pool_ok,
-                f"Mean_Percentage={sum_cd8['Mean_Percentage']:.4f}",
+                "phantom_4_roi_compartment_stratified",
+                roi_strat_ok,
+                f"R1={r1_pct:.4f}%, R2={r2_pct:.4f}%",
+            )
+        )
+
+        # Multi-core TMA donor_col summary_df parity: N_Donors=3 ([0.10, 0.40, 0.70] -> Mean=0.40, SD=0.30, SEM=0.30/sqrt(3))
+        tma_prop_rows: List[Dict[str, Any]] = []
+        tma_prop_groups: Dict[str, str] = {}
+        for donor_id, grp, n_cores, n_cd8 in (
+            ("D1", "Group_A", 4, 1),
+            ("D2", "Group_A", 1, 4),
+            ("D3", "Group_A", 1, 7),
+            ("D4", "Group_B", 2, 8),
+            ("D5", "Group_B", 1, 9),
+        ):
+            for c_idx in range(n_cores):
+                sname = f"{donor_id}_core{c_idx + 1}"
+                tma_prop_groups[sname] = grp
+                for cell_idx in range(10):
+                    tma_prop_rows.append(
+                        {
+                            "Image": sname,
+                            "Donor": donor_id,
+                            "Pos_X": float(cell_idx * 5),
+                            "Pos_Y": 0.0,
+                            "cell_type": "CD8_T" if cell_idx < n_cd8 else "Tumor",
+                        }
+                    )
+        res_tma_prop = compute_cell_proportions(
+            pd.DataFrame(tma_prop_rows),
+            sample_col="Image",
+            donor_col="Donor",
+            group_map=tma_prop_groups,
+            stat_test="welch_t",
+        )
+        sum_cd8_a = res_tma_prop.summary_df[
+            (res_tma_prop.summary_df["Group"] == "Group_A")
+            & (res_tma_prop.summary_df["cell_type"] == "CD8_T")
+        ].iloc[0]
+        stat_cd8 = res_tma_prop.stats_df[res_tma_prop.stats_df["cell_type"] == "CD8_T"].iloc[0]
+        prop_donor_ok = (
+            int(sum_cd8_a["N_Samples"]) == 6
+            and int(sum_cd8_a["N_Donors"]) == 3
+            and _approx_equal(sum_cd8_a["Mean_Proportion"], 0.40)
+            and _approx_equal(sum_cd8_a["Mean_Proportion"], stat_cd8["mean1"])
+            and _approx_equal(sum_cd8_a["SD_Proportion"], 0.30)
+            and _approx_equal(sum_cd8_a["SEM_Proportion"], 0.30 / math.sqrt(3.0))
+            and _approx_equal(sum_cd8_a["Mean_Percentage"], 40.0)
+            and _approx_equal(sum_cd8_a["SEM_Percentage"], 30.0 / math.sqrt(3.0))
+        )
+        checks.append(
+            _make_check(
+                "phantom_4_donor_col_summary_df_parity",
+                prop_donor_ok,
+                f"N_Samples={sum_cd8_a['N_Samples']}, N_Donors={sum_cd8_a.get('N_Donors')}, Mean={sum_cd8_a['Mean_Proportion']:.4f}, SEM={sum_cd8_a['SEM_Proportion']:.4f}",
             )
         )
     except Exception as exc:
@@ -1174,6 +1588,19 @@ def build_phantom_5_spatial_interactions(seed: int = 42) -> Dict[str, Any]:
         rows_nnd.append({"Image": sname, "Group": grp, "Pos_X": 90.0, "Pos_Y": 0.0, "cell_type": "TargetY"})
     df_nnd = pd.DataFrame(rows_nnd)
 
+    # Cozi continuous-component multi-degree cluster (N=16 -> non-zero sigma_inc and sigma_cond)
+    cozi_rows = [
+        {
+            "Image": "S_cozi",
+            "Group": "G1",
+            "Pos_X": float((i % 4) * 10.0),
+            "Pos_Y": float((i // 4) * 10.0),
+            "cell_type": "TypeA" if (i // 2) % 2 == 0 else "TypeB",
+        }
+        for i in range(16)
+    ]
+    df_cozi_cont = pd.DataFrame(cozi_rows)
+
     expected = {
         "dimer_bb_obs_directed": obs_bb_directed,
         "dimer_bb_expected_directed": exp_bb_directed,
@@ -1190,6 +1617,7 @@ def build_phantom_5_spatial_interactions(seed: int = 42) -> Dict[str, Any]:
         "df_lattice": df_lattice,
         "df_singleton_cohort": df_singleton_cohort,
         "df_nnd": df_nnd,
+        "df_cozi_cont": df_cozi_cont,
         "expected": expected,
     }
 
@@ -1340,6 +1768,173 @@ def verify_phantom_5_spatial_interactions(
                 f"pair_matrix={pm_val:.4f} (expected 70.0), pooled={pooled_val:.4f}",
             )
         )
+
+        # Continuous COZI split (cozi_incidence_z + cozi_conditional_z) and NND scale_factor
+        res_cozi_15 = run_pairwise_interactions(
+            data["df_lattice"],
+            sample_col="Image",
+            mode="radius",
+            radius_um=15.0,
+            microns_per_pixel=1.0,
+            n_permutations=100,
+            method="cozi",
+            random_state=42,
+        )
+        cozi15_df = res_cozi_15.pairwise_df
+        cozi_has_cols = (
+            "cozi_incidence_z" in cozi15_df.columns
+            and "cozi_conditional_z" in cozi15_df.columns
+            and "cozi_zscore" in cozi15_df.columns
+        )
+        aa_cozi = cozi15_df[
+            (cozi15_df["source_type"] == "SingletonA") & (cozi15_df["target_type"] == "SingletonA")
+        ].iloc[0]
+        bb_cozi = cozi15_df[
+            (cozi15_df["source_type"] == "DimerB") & (cozi15_df["target_type"] == "DimerB")
+        ].iloc[0]
+
+        res_cozi_cont = run_pairwise_interactions(
+            data["df_cozi_cont"],
+            sample_col="Image",
+            mode="radius",
+            radius_um=15.0,
+            microns_per_pixel=1.0,
+            n_permutations=120,
+            method="cozi",
+            random_state=42,
+        )
+        ab_cozi = res_cozi_cont.pairwise_df[
+            (res_cozi_cont.pairwise_df["source_type"] == "TypeA")
+            & (res_cozi_cont.pairwise_df["target_type"] == "TypeB")
+        ].iloc[0]
+        cozi_ok = (
+            cozi_has_cols
+            and bool(np.isnan(float(aa_cozi["cozi_incidence_z"])))
+            and bool(np.isnan(float(aa_cozi["cozi_conditional_z"])))
+            and bool(np.isfinite(float(bb_cozi["cozi_incidence_z"])))
+            and bool(np.isnan(float(bb_cozi["cozi_conditional_z"])))
+            and bool(np.isfinite(float(ab_cozi["cozi_incidence_z"])))
+            and bool(np.isfinite(float(ab_cozi["cozi_conditional_z"])))
+        )
+        checks.append(
+            _make_check(
+                "phantom_5_cozi_continuous_components",
+                cozi_ok,
+                f"bb_inc={bb_cozi.get('cozi_incidence_z')}, ab_inc={ab_cozi.get('cozi_incidence_z')}, ab_cond={ab_cozi.get('cozi_conditional_z')}",
+            )
+        )
+
+        nnd_scaled = compute_nearest_neighbor_distances(
+            data["df_nnd"],
+            cell_type_col="cell_type",
+            sample_col="Image",
+            scale_factor=0.5,
+            calibrated=True,
+        )
+        scaled_ok = nnd_scaled.unit_label == "um" and _approx_equal(
+            float(nnd_scaled.pair_matrix.loc["SourceX", "TargetY"]),
+            0.5 * exp["nnd_sample_balanced_mean"],
+        )
+        checks.append(
+            _make_check(
+                "phantom_5_nnd_scale_factor",
+                scaled_ok,
+                f"unit={nnd_scaled.unit_label}, val={nnd_scaled.pair_matrix.loc['SourceX', 'TargetY']}",
+            )
+        )
+
+        # Two-stage TMA donor Stouffer Meta-Z (1/sqrt(c_d) within donor -> Var_H0 == 1) + calibrated=False forwarding
+        from iris_analyzer.interactions import _nanmean_unit_stack, _stouffer_unit_stack
+        from iris_analyzer.neighborhoods import compute_inter_cn_coordination
+
+        tma_inter_rows: List[Dict[str, Any]] = []
+        for donor_id, n_cores in (("D1", 4), ("D2", 2)):
+            for c_idx in range(n_cores):
+                sname = f"{donor_id}_core{c_idx + 1}"
+                for p_idx in range(6):
+                    bx = float(p_idx * 40)
+                    tma_inter_rows.append(
+                        {"Image": sname, "Donor": donor_id, "Pos_X": bx, "Pos_Y": 0.0, "cell_type": "TypeA", "CN_ID": 0}
+                    )
+                    tma_inter_rows.append(
+                        {"Image": sname, "Donor": donor_id, "Pos_X": bx + 4.0, "Pos_Y": 0.0, "cell_type": "TypeB", "CN_ID": 1}
+                    )
+                for p_idx in range(6):
+                    tma_inter_rows.append(
+                        {
+                            "Image": sname,
+                            "Donor": donor_id,
+                            "Pos_X": float(p_idx * 40),
+                            "Pos_Y": 120.0,
+                            "cell_type": "TypeC",
+                            "CN_ID": 2,
+                        }
+                    )
+        df_tma_inter = pd.DataFrame(tma_inter_rows)
+        res_tma_inter = run_pairwise_interactions(
+            df_tma_inter,
+            sample_col="Image",
+            donor_col="Donor",
+            mode="delaunay",
+            microns_per_pixel=1.0,
+            calibrated=False,
+            n_permutations=120,
+            method="classical",
+            random_state=42,
+        )
+        rep_ab = res_tma_inter.replicates_df[
+            (res_tma_inter.replicates_df["source_type"] == "TypeA")
+            & (res_tma_inter.replicates_df["target_type"] == "TypeB")
+        ]
+        z_d1_cores = rep_ab[rep_ab["Donor"] == "D1"]["z_score"].to_numpy(dtype=float)
+        z_d2_cores = rep_ab[rep_ab["Donor"] == "D2"]["z_score"].to_numpy(dtype=float)
+        z_d1_stouffer = float(np.sum(z_d1_cores) / math.sqrt(len(z_d1_cores)))
+        z_d2_stouffer = float(np.sum(z_d2_cores) / math.sqrt(len(z_d2_cores)))
+        expected_two_stage_z = (z_d1_stouffer + z_d2_stouffer) / math.sqrt(2.0)
+        shrunk_mean_z = (float(np.mean(z_d1_cores)) + float(np.mean(z_d2_cores))) / math.sqrt(2.0)
+        actual_meta_z = float(res_tma_inter.z_matrix.loc["TypeA", "TypeB"])
+
+        # Deterministic null variance verification across unequal core counts (c = 4, 2, 9)
+        rng_null = np.random.default_rng(42)
+        n_trials = 6000
+        d1_null = _stouffer_unit_stack([rng_null.standard_normal((n_trials, 1)) for _ in range(4)])
+        d2_null = _stouffer_unit_stack([rng_null.standard_normal((n_trials, 1)) for _ in range(2)])
+        d3_null = _stouffer_unit_stack([rng_null.standard_normal((n_trials, 1)) for _ in range(9)])
+        meta_null = _stouffer_unit_stack([d1_null, d2_null, d3_null])
+        null_var = float(np.var(meta_null, ddof=1))
+        rate_mean = _nanmean_unit_stack(
+            [
+                np.array([[10.0]], dtype=float),
+                np.array([[14.0]], dtype=float),
+            ]
+        )
+        cn_coord_df = compute_inter_cn_coordination(
+            df_tma_inter,
+            cn_col="CN_ID",
+            sample_col="Image",
+            donor_col="Donor",
+            calibrated=False,
+            n_permutations=120,
+            method="classical",
+            random_state=42,
+            cn_names=["CN 0", "CN 1", "CN 2"],
+        )
+        stouffer_ok = (
+            _approx_equal(actual_meta_z, expected_two_stage_z, rtol=1e-9, atol=1e-9)
+            and abs(actual_meta_z - shrunk_mean_z) > 0.25
+            and abs(null_var - 1.0) < 0.04
+            and _approx_equal(float(rate_mean[0, 0]), 12.0)
+            and res_tma_inter.metadata.get("calibrated") is False
+            and _approx_equal(res_tma_inter.graph_result.params.get("max_edge_um"), 150.0)
+            and _approx_equal(float(cn_coord_df.loc["CN 0", "CN 1"]), expected_two_stage_z, rtol=1e-9, atol=1e-9)
+        )
+        checks.append(
+            _make_check(
+                "phantom_5_donor_two_stage_stouffer_meta_z",
+                stouffer_ok,
+                f"meta_z={actual_meta_z:.4f} (expected {expected_two_stage_z:.4f}, shrunk={shrunk_mean_z:.4f}), null_var={null_var:.4f}",
+            )
+        )
     except Exception as exc:
         checks.append(_make_check("phantom_5_exception", False, repr(exc)))
 
@@ -1379,8 +1974,28 @@ def build_phantom_6_cellular_neighborhoods(seed: int = 42) -> Dict[str, Any]:
             rows.append({"Image": sname, "Group": grp, "Pos_X": gx, "Pos_Y": gy, "cell_type": "Tumor"})
 
     df = pd.DataFrame(rows)
+    # Realistic mixed boundary + isolated + NaN-coord fixture for Spatial-LDA ELBO convergence and -1 Unassigned
+    rng_lda = np.random.default_rng(seed + 20)
+    lda_base = df[df["Image"] == "S1"].copy().reset_index(drop=True)
+    for row_i in range(len(lda_base)):
+        if float(rng_lda.random()) < 0.15:
+            cur_ct = str(lda_base.at[row_i, "cell_type"])
+            lda_base.at[row_i, "cell_type"] = "Tumor" if cur_ct != "Tumor" else "CD4_T"
+    df_lda_iso = pd.concat(
+        [
+            lda_base,
+            pd.DataFrame(
+                [
+                    {"Image": "S1", "Group": "Group_A", "Pos_X": 5000.0, "Pos_Y": 5000.0, "cell_type": "Tumor"},
+                    {"Image": "S1", "Group": "Group_A", "Pos_X": float("nan"), "Pos_Y": 10.0, "cell_type": "B_cell"},
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
     return {
         "df": df,
+        "df_lda_iso": df_lda_iso,
         "group_map": {"S1": "Group_A", "S2": "Group_A", "S3": "Group_B", "S4": "Group_B"},
         "target_names": ("TLS Niche", "Tumor Core"),
         "expected": {
@@ -1522,6 +2137,58 @@ def verify_phantom_6_cellular_neighborhoods(
                     f"updated_df={sorted(df_names)}, uns_meta={sorted(uns_meta_names)}, comp_ok={comp_ok}, coord_ok={coord_ok}",
                 )
             )
+
+        # Spatial-LDA ELBO convergence + isolated/NaN-coord -1 Unassigned check
+        res_lda = cn_mod.run_spatial_lda(
+            data["df_lda_iso"],
+            sample_col="Image",
+            n_topics=2,
+            difference_penalty=0.25,
+            radius_um=25.0,
+            max_iters=35,
+            random_state=42,
+        )
+        iso_rows = res_lda.updated_df.iloc[-2:]
+        lda_conv_ok = (
+            bool(res_lda.metadata.get("converged", False))
+            and 1 <= len(res_lda.elbo_history) <= 35
+            and int(res_lda.metadata.get("n_unassigned", -1)) == 2
+            and all(int(v) == -1 for v in iso_rows["Cellular_Neighborhood_ID"].tolist())
+            and all(str(v) == "Unassigned" for v in iso_rows["Cellular_Neighborhood"].tolist())
+        )
+        checks.append(
+            _make_check(
+                "phantom_6_spatial_lda_elbo_and_unassigned",
+                lda_conv_ok,
+                f"converged={res_lda.metadata.get('converged')}, iters={len(res_lda.elbo_history)}, n_unassigned={res_lda.metadata.get('n_unassigned')}",
+            )
+        )
+
+        # Strict ' + ' splitting preserves '+' inside renamed CNs like 'CD4+ T Niche'
+        if rename_fn is not None:
+            res_plus = cn_mod.run_moving_window_cn(
+                data["df"],
+                sample_col="Image",
+                window_mode="knn",
+                k_neighbors=6,
+                n_niches=2,
+                cluster_method="kmeans",
+                compute_coordination=False,
+                compute_spatial_contexts=True,
+                random_state=42,
+            )
+            renamed_plus = rename_fn(res_plus, {"CN 0": "CD4+ T Niche", "CN 1": "Tumor Core"})
+            ctx_vals = set(renamed_plus.updated_df["Spatial_Context"].astype(str).tolist())
+            plus_ok = any("CD4+ T Niche" in v for v in ctx_vals) and not any(
+                "CD4 + T Niche" in v for v in ctx_vals
+            )
+            checks.append(
+                _make_check(
+                    "phantom_6_spatial_context_plus_in_name",
+                    plus_ok,
+                    f"ctx_samples={sorted(ctx_vals)[:3]}",
+                )
+            )
     except Exception as exc:
         checks.append(_make_check("phantom_6_exception", False, repr(exc)))
 
@@ -1583,6 +2250,32 @@ def build_phantom_7_cohort_statistics_and_fdr(seed: int = 42) -> Dict[str, Any]:
     # Paired Wilcoxon on 8 constant +30.0 diffs: exact two-sided p = 2 * 2^(-8) = 1/128 = 0.0078125
     wilcox_p_exact = 2.0 ** (-7)
 
+    # Two-stage TMA donor aggregation fixture: Donor D1 (10 cores @ 10.0) & D2 (1 core @ 12.0) in GX
+    # vs Donor D3 (10 cores @ 50.0) & D4 (1 core @ 52.0) in GY -> exact donor N=(2, 2), NOT (11, 11)
+    tma_rows: List[Dict[str, Any]] = []
+    for donor_id, grp, n_cores, val in (
+        ("D1", "Group_X", 10, 10.0),
+        ("D2", "Group_X", 1, 12.0),
+        ("D3", "Group_Y", 10, 50.0),
+        ("D4", "Group_Y", 1, 52.0),
+    ):
+        for c_i in range(n_cores):
+            sname = f"{donor_id}_core{c_i + 1}"
+            for cell_i in range(4):
+                tma_rows.append(
+                    {
+                        "Sample": sname,
+                        "Donor": donor_id,
+                        "Group": grp,
+                        "Pos_X": float(c_i * 10 + cell_i),
+                        "Pos_Y": 0.0,
+                        "cell_type": "Tumor",
+                        "metric": float(val),
+                    }
+                )
+    df_tma = pd.DataFrame(tma_rows)
+    donor_t = scipy_stats.ttest_ind([10.0, 12.0], [50.0, 52.0], equal_var=False)
+
     expected = {
         "group_map": group_map,
         "mw_ab_p": float(mw_ab.pvalue),
@@ -1594,10 +2287,12 @@ def build_phantom_7_cohort_statistics_and_fdr(seed: int = 42) -> Dict[str, Any]:
         "anova_p": float(f_all.pvalue),
         "wilcoxon_ab_p": wilcox_p_exact,
         "pairs_vs_a": [("Group_A", "Group_B"), ("Group_A", "Group_C"), ("Group_A", "Group_D")],
+        "tma_donor_wt_p": float(donor_t.pvalue),
     }
 
     return {
         "df": df,
+        "df_tma": df_tma,
         "series_by_group": series_by_group,
         "expected": expected,
     }
@@ -1733,6 +2428,176 @@ def verify_phantom_7_cohort_statistics_and_fdr(
                     f"inferred_count={len(inferred) if isinstance(inferred, dict) else None}",
                 )
             )
+
+        # TMA two-stage donor_col aggregation (cell -> sample -> donor -> n=(2, 2), NOT (11, 11))
+        tma_res = run_group_comparison(
+            data["df_tma"],
+            "metric",
+            "Group",
+            sample_col="Sample",
+            donor_col="Donor",
+            test="welch_t",
+        )
+        tma_row = tma_res[0]
+        donor_ok = (
+            tma_row.n1 == 2
+            and tma_row.n2 == 2
+            and tma_row.aggregation_level == "donor"
+            and _approx_equal(tma_row.p_value, exp["tma_donor_wt_p"], rtol=1e-6, atol=1e-6)
+        )
+        checks.append(
+            _make_check(
+                "phantom_7_tma_donor_col_aggregation",
+                donor_ok,
+                f"n=({tma_row.n1}, {tma_row.n2}), level={tma_row.aggregation_level}, p={tma_row.p_value:.6f}",
+            )
+        )
+
+        # NaN p-values preserve NaN q_value and 'N/A' star label (never coerced to 1.0/'ns')
+        q_nan_arr = stat_mod.adjust_pvalues(np.array([0.002, float("nan")], dtype=float), method="fdr_bh")
+        nan_q_ok = (
+            math.isfinite(float(q_nan_arr[0]))
+            and _approx_equal(float(q_nan_arr[0]), 0.002)
+            and bool(np.isnan(float(q_nan_arr[1])))
+            and stat_mod.format_significance_stars(float(q_nan_arr[1])) == "N/A"
+        )
+        checks.append(
+            _make_check(
+                "phantom_7_nan_pvalue_preserves_nan_qvalue",
+                nan_q_ok,
+                f"q={q_nan_arr.tolist()}, star={stat_mod.format_significance_stars(float(q_nan_arr[1]))}",
+            )
+        )
+
+        # Ban silent cell-level fallback & positional unpaired Wilcoxon slicing
+        banned_fallback_raised = False
+        try:
+            run_group_comparison(
+                data["df_tma"].drop(columns=["Sample"]),
+                "metric",
+                "Group",
+                sample_col=None,
+                aggregate_by_sample=True,
+                test="mann_whitney",
+            )
+        except ValueError:
+            banned_fallback_raised = True
+
+        unpaired_wilcoxon_raised = False
+        try:
+            df_ab_bad = df_ab.copy()
+            df_ab_bad.loc[df_ab_bad["Group"] == "Group_B", "Patient"] = [
+                f"Other_{i}" for i in range(int((df_ab_bad["Group"] == "Group_B").sum()))
+            ]
+            run_group_comparison(df_ab_bad, "metric", "Group", test="wilcoxon", paired_by="Patient")
+        except ValueError:
+            unpaired_wilcoxon_raised = True
+
+        guards_ok = banned_fallback_raised and unpaired_wilcoxon_raised
+        checks.append(
+            _make_check(
+                "phantom_7_strict_sample_and_paired_guards",
+                guards_ok,
+                f"fallback_err={banned_fallback_raised}, wilcoxon_err={unpaired_wilcoxon_raised}",
+            )
+        )
+
+        # Omnibus post-hoc gate, joint-rank Dunn mean_rank_diff_norm sign parity, and overlap/unmatched notes
+        # 1) Non-significant 4-group omnibus (p_omnibus > 0.05) gates unadjusted pairwise star claims
+        null_omn_rows: List[Dict[str, Any]] = []
+        for grp_name, vals_g in (
+            ("G1", [10.0, 11.0, 12.0, 13.0, 14.0]),
+            ("G2", [13.2, 14.2, 15.2, 16.2, 17.2]),
+            ("G3", [11.5, 12.5, 13.5, 14.5, 15.5]),
+            ("G4", [11.8, 12.8, 13.8, 14.8, 15.8]),
+        ):
+            for idx_v, v_num in enumerate(vals_g):
+                null_omn_rows.append(
+                    {"Image": f"{grp_name}_{idx_v}", "Group": grp_name, "metric": v_num}
+                )
+        df_null_omn = pd.DataFrame(null_omn_rows)
+        kw_gated = run_group_comparison(
+            df_null_omn, "metric", "Group", test="kruskal", correction="none"
+        )
+        g12_kw = [r for r in kw_gated if {r.group1, r.group2} == {"G1", "G2"}][0]
+        omn_gate_ok = (
+            g12_kw.omnibus_p_value is not None
+            and g12_kw.omnibus_p_value >= 0.05
+            and g12_kw.q_value < 0.05
+            and g12_kw.significant is False
+            and g12_kw.significance_label == "ns"
+        )
+
+        # 2) Skewed 3-group cohort where joint-rank Dunn Z > 0 (+7/48) while pairwise MWU rank-biserial < 0 (-1/3)
+        dunn_sign_rows: List[Dict[str, Any]] = []
+        for grp_name, vals_g in (
+            ("GA", [1.0, 2.0, 100.0]),
+            ("GB", [3.0, 4.0, 5.0]),
+            ("GC", [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]),
+        ):
+            for idx_v, v_num in enumerate(vals_g):
+                dunn_sign_rows.append(
+                    {"Image": f"{grp_name}_{idx_v}", "Group": grp_name, "metric": v_num}
+                )
+        dunn_res = run_group_comparison(
+            pd.DataFrame(dunn_sign_rows), "metric", "Group", test="kruskal"
+        )
+        ab_dunn = [r for r in dunn_res if r.group1 == "GA" and r.group2 == "GB"][0]
+        dunn_eff_ok = (
+            ab_dunn.effect_size_name == "mean_rank_diff_norm"
+            and ab_dunn.statistic > 0.0
+            and ab_dunn.effect_size is not None
+            and _approx_equal(ab_dunn.effect_size, 7.0 / 48.0)
+        )
+
+        # 3) Unpaired overlapping donor_col warning + paired dropped unmatched subject note
+        ov_unpaired = run_group_comparison(
+            df_ab,
+            "metric",
+            "Group",
+            sample_col="Image",
+            donor_col="Patient",
+            test="mann_whitney",
+        )
+        df_partial_pair = pd.concat(
+            [
+                df_ab,
+                pd.DataFrame(
+                    [
+                        {
+                            "Image": "Extra_A",
+                            "Group": "Group_A",
+                            "Patient": "Patient_Unmatched",
+                            "Pos_X": 0.0,
+                            "Pos_Y": 0.0,
+                            "cell_type": "Tumor",
+                            "metric": 99.0,
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+        w_partial = run_group_comparison(
+            df_partial_pair, "metric", "Group", test="wilcoxon_paired", paired_by="Patient"
+        )
+        tp_partial = run_group_comparison(
+            df_partial_pair, "metric", "Group", test="ttest_paired", paired_by="Patient"
+        )
+        notes_ok = (
+            "paired" in ov_unpaired[0].note.lower()
+            and "unmatched" in w_partial[0].note.lower()
+            and w_partial[0].n1 == 8
+            and "unmatched" in tp_partial[0].note.lower()
+            and tp_partial[0].n1 == 8
+        )
+        checks.append(
+            _make_check(
+                "phantom_7_omnibus_gate_dunn_eff_and_overlap_notes",
+                bool(omn_gate_ok and dunn_eff_ok and notes_ok),
+                f"omn_gate={omn_gate_ok}, dunn_eff={ab_dunn.effect_size:.6f}, notes_ok={notes_ok}",
+            )
+        )
     except Exception as exc:
         checks.append(_make_check("phantom_7_exception", False, repr(exc)))
 
@@ -1861,6 +2726,46 @@ def verify_h5ad_roundtrip_and_batch_export(seed: int = 42) -> Dict[str, Any]:
                     f"errors={bres.errors}, tables={len(bres.written_tables)}, S1_density={s1_tum['Density']:.4f}, eng={eng_s1['Density']:.4f}",
                 )
             )
+
+            # Verify donor_col propagation + NaN unmeasurable area inside batch export
+            p7 = build_phantom_7_cohort_statistics_and_fdr(seed=seed)
+            tma_in = p7["df_tma"].copy()
+            tma_in["cell_type"] = np.where(
+                np.arange(len(tma_in)) % 2 == 0, "Tumor", "CD8_T"
+            )
+            donor_out_dir = tmp_path / "batch_export_donor"
+            cfg_donor = SpatialBatchExportConfig(
+                output_dir=donor_out_dir,
+                export_mode="results_only",
+                sample_col="Sample",
+                donor_col="Donor",
+                cell_type_col="cell_type",
+                scale_factor=1.0,
+                scale_calibrated=True,
+                n_permutations=10,
+                cn_k=2,
+                cn_n_niches=2,
+            )
+            bres_donor = run_spatial_batch_export(tma_in, cfg_donor)
+            import json
+
+            manifest_data = json.loads(bres_donor.manifest_path.read_text(encoding="utf-8"))
+            donor_prop_stats = bres_donor.proportion_result.stats_df
+            donor_ok = (
+                len(bres_donor.errors) == 0
+                and manifest_data["parameters"].get("donor_col") == "Donor"
+                and not donor_prop_stats.empty
+                and (donor_prop_stats["aggregation_level"] == "donor").all()
+                and (donor_prop_stats["n1"] == 2).all()
+                and (donor_prop_stats["n2"] == 2).all()
+            )
+            checks.append(
+                _make_check(
+                    "spatial_batch_export_donor_col_tma",
+                    donor_ok,
+                    f"manifest_donor={manifest_data['parameters'].get('donor_col')}, prop_rows={len(donor_prop_stats)}",
+                )
+            )
     except Exception as exc:
         checks.append(_make_check("h5ad_batch_exception", False, repr(exc)))
 
@@ -1912,12 +2817,10 @@ def verify_all_synthetic_ground_truth(verbose: bool = False) -> Dict[str, Any]:
             )
         if verbose:
             status = "PASS" if result["passed"] else "FAIL"
-            iris_log.info(
-                "[%s] %s (%d checks, %.3fs)",
-                status,
-                result["name"],
-                len(result["checks"]),
-                result["elapsed_s"],
+            log_info(
+                "IRIS-Analyzer",
+                "GroundTruth",
+                f"[{status}] {result['name']} ({len(result['checks'])} checks, {result['elapsed_s']:.3f}s)",
             )
 
     passed_count = sum(1 for c in flat_checks if c["passed"])
