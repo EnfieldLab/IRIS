@@ -1140,10 +1140,10 @@ def test_round9_artifact_qc_gui_controller_boundary_and_batch_e2e(qapp, tmp_path
         sp.show()
         qapp.processEvents()
         assert [b.text() for b in sp.nav_buttons] == [
-            "Artifact QC",
-            "Pipelines",
-            "Disagreements",
-            "Features",
+            "1. Tissue QC",
+            "2. Segment",
+            "3. Review",
+            "4. Features",
         ]
         assert sp.stack.currentIndex() == 1
         assert sp.btn_nav_pipelines.isChecked() is True
@@ -1981,7 +1981,9 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         assert cw.btn_reset_scale_px.text() == "Reset to px"
         assert cw.btn_reset_scale_px.isEnabled() is False
         assert "..." not in cw.btn_reset_scale_px.text()
-        assert cw.lbl_scale_unit_mode.text() == "Unit: px"
+        assert not hasattr(cw, "lbl_scale_unit_mode")
+        assert not hasattr(cw, "lbl_scale_status_badge")
+        assert cw.custom_scale_bar._unit == "px"
         assert cw.custom_scale_bar.lbl_text.text().endswith("px")
 
         assert fp.morph_checkboxes["area"].text() == "Area (px²)"
@@ -2048,7 +2050,7 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         assert ctrl.state.area_unit() == "µm²"
         assert cw.is_scale_calibrated() is True
         assert cw.btn_reset_scale_px.isEnabled() is True
-        assert cw.lbl_scale_unit_mode.text() == "Unit: µm"
+        assert cw.custom_scale_bar._unit == "µm"
         assert cw.custom_scale_bar.lbl_text.text().endswith("µm")
 
         # Pipeline Builder rescales UI while preserving exact integer pixel params
@@ -2217,7 +2219,7 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         assert ctrl.state.scale_calibrated is False
         assert cw.is_scale_calibrated() is False
         assert cw.btn_reset_scale_px.isEnabled() is False
-        assert cw.lbl_scale_unit_mode.text() == "Unit: px"
+        assert cw.custom_scale_bar._unit == "px"
         assert cw.custom_scale_bar.lbl_text.text().endswith("px")
         assert fp.morph_checkboxes["area"].text() == "Area (px²)"
         assert fp.morph_checkboxes["perimeter"].text() == "Perimeter (px)"

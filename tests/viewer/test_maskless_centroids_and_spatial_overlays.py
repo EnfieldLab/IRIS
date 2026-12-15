@@ -278,9 +278,25 @@ def test_image_control_widget_ui_layout_buttons_and_compute_specs(qapp) -> None:
             and isinstance(disp_layout.itemAt(i).widget(), QLabel)
             and disp_layout.itemAt(i).widget().text() == "Viewing Window Size"
         )
-        lock_idx = disp_layout.indexOf(widget.chk_lock_camera)
+        assert disp_layout.indexOf(widget.chk_lock_camera) == -1
         status_idx = disp_layout.indexOf(widget.lbl_canvas_size_status)
-        assert view_title_idx < lock_idx < status_idx
+        assert view_title_idx < status_idx
+
+        from iris_viewer.widgets.legend import ViewerLegendWidget
+
+        legend_w = ViewerLegendWidget(None)
+        try:
+            assert legend_w.view_quick_bar.objectName() == "LegendViewQuickBar"
+            assert legend_w.main_layout.indexOf(legend_w.view_quick_bar) < legend_w.main_layout.indexOf(
+                legend_w.scroll
+            )
+            assert legend_w.chk_lock_camera.parentWidget() is legend_w.view_quick_bar
+            assert legend_w.chk_lock_camera.text() == "Lock Camera View"
+            assert legend_w.btn_reset_view.parentWidget() is legend_w.view_quick_bar
+            assert legend_w.btn_reset_view.text() == "Reset View"
+        finally:
+            legend_w.close()
+            legend_w.deleteLater()
 
         view_lock_events: List[bool] = []
         lock_cam_events: List[bool] = []

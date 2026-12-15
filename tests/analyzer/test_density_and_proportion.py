@@ -312,12 +312,12 @@ def test_group_stats_sample_aggregation_parent_lineage_and_diversity():
     assert div_df.loc["Uniform", "richness"] == 4
     assert div_df.loc["Uniform", "shannon_H"] == pytest.approx(np.log(4.0))
     assert div_df.loc["Uniform", "pielou_J"] == pytest.approx(1.0)
-    assert div_df.loc["Uniform", "simpson_1_minus_D"] == pytest.approx(0.75)
-    assert div_df.loc["Uniform", "inverse_simpson"] == pytest.approx(4.0)
+    assert div_df.loc["Uniform", "simpson_1_minus_D"] == pytest.approx(25.0 / 33.0)
+    assert div_df.loc["Uniform", "inverse_simpson"] == pytest.approx(33.0 / 8.0)
 
     assert div_df.loc["Mono", "richness"] == 1
     assert div_df.loc["Mono", "shannon_H"] == pytest.approx(0.0)
-    assert div_df.loc["Mono", "pielou_J"] == pytest.approx(0.0)
+    assert np.isnan(div_df.loc["Mono", "pielou_J"])
     assert div_df.loc["Mono", "simpson_1_minus_D"] == pytest.approx(0.0)
     assert div_df.loc["Mono", "inverse_simpson"] == pytest.approx(1.0)
 
@@ -663,7 +663,7 @@ def test_round22_density_proportion_geometry_and_nan_edge_cases():
     assert np.all(np.isnan(prop_zero.replicates_df["clr"].to_numpy(dtype=float)))
     assert prop_zero.summary_df.empty
 
-    # Zero total count diversity emits NaNs; richness == 1 retains pielou_J == 0.0
+    # Zero total count diversity emits NaNs; richness == 1 emits pielou_J == NaN
     div_zero = compute_sample_diversity(
         pd.DataFrame(
             {
@@ -677,4 +677,4 @@ def test_round22_density_proportion_geometry_and_nan_edge_cases():
     assert np.isnan(div_zero.loc["ZeroSample", "pielou_J"])
     assert np.isnan(div_zero.loc["ZeroSample", "simpson_1_minus_D"])
     assert np.isnan(div_zero.loc["ZeroSample", "inverse_simpson"])
-    assert div_zero.loc["MonoSample", "pielou_J"] == pytest.approx(0.0)
+    assert np.isnan(div_zero.loc["MonoSample", "pielou_J"])

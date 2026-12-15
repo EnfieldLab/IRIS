@@ -329,7 +329,7 @@ def test_single_pass_csr_feature_extraction_exact_and_20k_benchmark():
         nuc_m = nuc == cid
         cyto_m = cyto == cid
         whole_m = whole == cid
-        mem_m = find_boundaries(whole_m, mode="inner")
+        mem_m = find_boundaries(whole_m, mode="inner") & (~nuc_m)
 
         for ch_idx, m in enumerate(markers):
             plane = raw[ch_idx].astype(np.float64)

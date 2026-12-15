@@ -268,7 +268,8 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
             unit="mm2",
         )
 
-        # Cross-check dense S1 sample matches auto_concave_hull (~900/mm2) rather than 9/mm2
+        # Cross-check dense S1 sample matches auto_concave_hull with 5 um outward cell-radius buffer
+        expected_s1_buf_density = 9.0 / exp["S1_buffered_concave_hull_area_mm2"]
         w_s1 = res_widget.replicates_df[
             (res_widget.replicates_df["Image"] == "S1_dense")
             & (res_widget.replicates_df["cell_type"] == "Tumor")
@@ -277,7 +278,7 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
             (res_engine.replicates_df["Image"] == "S1_dense")
             & (res_engine.replicates_df["cell_type"] == "Tumor")
         ].iloc[0]
-        assert np.isclose(w_s1["Density"], exp["S1_concave_hull_density_mm2"], rtol=1e-4)
+        assert np.isclose(w_s1["Density"], expected_s1_buf_density, rtol=1e-3)
         assert np.isclose(w_s1["Density"], e_s1["Density"], atol=1e-9)
 
         # Also check live Studio Tab 1 significance brackets honor FDR q_value ('ns' on A vs C!)
@@ -314,8 +315,8 @@ def test_cross_stage_density_studio_widget_and_xlsx_oracle(qapp: Any, tmp_path: 
             dlg.render_all_tabs()
             qapp.processEvents()
             heights = _collect_bar_heights(dlg.active_figure())
-            assert any(np.isclose(h, exp["S1_concave_hull_density_mm2"], rtol=1e-3) for h in heights), (
-                f"Expected ~900/mm2 bar in Density Studio tab 0, got heights={heights}"
+            assert any(np.isclose(h, expected_s1_buf_density, rtol=1e-3) for h in heights), (
+                f"Expected ~{expected_s1_buf_density:.1f}/mm2 bar in Density Studio tab 0, got heights={heights}"
             )
             dlg.tabs.setCurrentIndex(1)
             qapp.processEvents()

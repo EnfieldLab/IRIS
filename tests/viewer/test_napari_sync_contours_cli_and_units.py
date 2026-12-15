@@ -1207,7 +1207,9 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
 
         # Baseline uncalibrated px mode
         assert ctrl.control_widget.is_scale_calibrated() is False
-        assert ctrl.control_widget.lbl_scale_unit_mode.text() == "Unit: px"
+        assert not hasattr(ctrl.control_widget, "lbl_scale_unit_mode")
+        assert not hasattr(ctrl.control_widget, "lbl_scale_status_badge")
+        assert ctrl.control_widget.custom_scale_bar._unit == "px"
         assert ctrl.comparison_widget.lbl_grid_gap.text() == "Grid gap (px):"
         assert ctrl.comparison_widget.get_grid_gap() == 10
         assert ctrl.legend_widget.lbl_centroid_size.text() == "Centroid Size (px):"
@@ -1227,7 +1229,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         ctrl.control_widget.spin_scale.editingFinished.emit()
         qapp.processEvents()
         assert ctrl.control_widget.is_scale_calibrated() is True
-        assert ctrl.control_widget.lbl_scale_unit_mode.text() == "Unit: \u00b5m"
+        assert ctrl.control_widget.custom_scale_bar._unit == "\u00b5m"
         assert ctrl.control_widget.btn_reset_scale_px.isEnabled() is True
         assert ctrl.comparison_widget.lbl_grid_gap.text() == "Grid gap (\u00b5m):"
         assert ctrl.comparison_widget.get_grid_gap() == 10
@@ -1246,7 +1248,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         ctrl.control_widget.activate_um_calibration()
         qapp.processEvents()
         assert ctrl.control_widget.is_scale_calibrated() is True
-        assert ctrl.control_widget.lbl_scale_unit_mode.text() == "Unit: \u00b5m"
+        assert ctrl.control_widget.custom_scale_bar._unit == "\u00b5m"
 
         # Rescale to 0.5 um/px via ViewerController
         ctrl.control_widget.spin_scale.setValue(0.5)
@@ -1298,7 +1300,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
         ctrl.control_widget.reset_scale_to_px()
         qapp.processEvents()
         assert ctrl.control_widget.is_scale_calibrated() is False
-        assert ctrl.control_widget.lbl_scale_unit_mode.text() == "Unit: px"
+        assert ctrl.control_widget.custom_scale_bar._unit == "px"
         assert ctrl.control_widget.spin_scale.value() == pytest.approx(1.0)
 
         assert ctrl.comparison_widget.lbl_grid_gap.text() == "Grid gap (px):"

@@ -150,11 +150,30 @@ class TestMultipleTestingAndFormatting:
         assert format_significance(5e-3) == "**"
         assert format_significance(0.03) == "*"
         assert format_significance(0.12) == "ns"
-        assert format_significance(np.nan) == "ns"
-        assert format_significance(None) == "ns"
+        assert format_significance(np.nan) == "N/A"
+        assert format_significance(None) == "N/A"
         assert format_significance(0.0123, mode="p_value") == "p = 0.012"
         assert format_significance(2e-5, mode="q_value") == "q = 2.00e-05"
         assert "**" in format_significance(0.004, mode="stars_and_p")
+
+        nan_df = pd.DataFrame(
+            {
+                "Image": ["S1", "S2", "S3"],
+                "condition": ["A", "B", "B"],
+                "val": [1.0, 2.0, 3.0],
+            }
+        )
+        nan_res = run_group_comparison(
+            nan_df,
+            value_col="val",
+            group_col="condition",
+            test="welch_t",
+            correction="fdr_bh",
+        )
+        assert len(nan_res) == 1
+        assert np.isnan(nan_res[0].p_value)
+        assert np.isnan(nan_res[0].q_value)
+        assert nan_res[0].significance_label == "N/A"
 
 
 class TestGroupComparisons:

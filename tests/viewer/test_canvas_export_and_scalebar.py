@@ -164,11 +164,22 @@ def test_image_control_widget_set_viewer_late_binding(qapp):
 def test_image_control_widget_ui_labels_and_button_formatting(test_viewer, qapp):
     """Verify updated label names, button styling, and absence of ellipsis on buttons."""
     from qtpy.QtWidgets import QPushButton
+
+    from iris_viewer.widgets.legend import ViewerLegendWidget
+
     widget = ImageControlWidget(viewer=test_viewer)
+    legend_w = ViewerLegendWidget(test_viewer)
     qapp.processEvents()
 
-    assert widget.chk_lock_camera.text() == "Lock Camera View"
+    assert legend_w.view_quick_bar.objectName() == "LegendViewQuickBar"
+    assert legend_w.chk_lock_camera.parentWidget() is legend_w.view_quick_bar
+    assert legend_w.chk_lock_camera.text() == "Lock Camera View"
+    assert legend_w.btn_reset_view.parentWidget() is legend_w.view_quick_bar
+    assert legend_w.btn_reset_view.text() == "Reset View"
+    assert widget.chk_lock_camera.parentWidget() is None
     assert widget.chk_scalebar_in_export.text() == "Include Scale Bar in Screenshot"
+    legend_w.close()
+    legend_w.deleteLater()
     assert widget.spin_legend_opacity.value() == 0.0
     assert widget.spin_sb_opacity.value() == 0.0
 

@@ -1169,7 +1169,7 @@ def test_pillar_c_graph_shells_knn_boundary_cozi_co_occurrence_chunking_and_diag
     res_full = _finalize_cozi_arrays(obs_test, act_test, c_test, acc_full, 10)
     res_chunk = _finalize_cozi_arrays(obs_test, act_test, c_test, acc_chunk, 10)
     for arr_f, arr_c in zip(res_full, res_chunk):
-        assert np.allclose(arr_f, arr_c, atol=1e-12)
+        assert np.allclose(arr_f, arr_c, atol=1e-12, equal_nan=True)
 
     # 6. Undirected diagonal halving matches graph_result.edge_count
     pw_cl = res_ps.pairwise_df

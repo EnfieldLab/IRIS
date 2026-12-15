@@ -241,7 +241,9 @@ class TestExecuteGroupSync:
         execute_group_sync("lock_test", sequence, image, backends, device="cpu", gpu_lock=lock)
         # acquired[0] == True means the lock was HELD when segment() tried to acquire it
         # (which is what we want — execute_group_sync held it before calling segment)
-        assert True  # No deadlock / exception is the primary success criterion
+        assert acquired == [True]
+        assert lock.acquire(blocking=False) is True
+        lock.release()
 
 
 # PipelineService
@@ -3756,13 +3758,24 @@ def test_round18_segmentation_native_upstream_parity_and_step_widget(
     is_backend.segment(img_2ch, nuclear_channel=0, membrane_channel=1, device="cpu")
     assert len(is_calls) == 1
     assert is_calls[0]["pixel_size"] is None
-    assert is_calls[0]["normalise"] is True
-    assert float(is_calls[0]["img"][0, 0, 6, 6]) == pytest.approx(1500.0)
+    assert is_calls[0]["normalise"] is False
+    assert is_calls[0]["img"].dtype == np.float32
+    p_lo_is, p_hi_is = np.percentile(raw_ch, [0.1, 99.9])
+    denom_is = np.float32(max(1e-3, float(p_hi_is) - float(p_lo_is)))
+    expected_is_peak = float((np.float32(1500.0) - np.float32(p_lo_is)) / denom_is)
+    assert float(is_calls[0]["img"][0, 0, 6, 6]) == pytest.approx(expected_is_peak, rel=1e-5)
 
     is_backend.segment(
-        img_2ch, nuclear_channel=0, membrane_channel=1, device="cpu", pixel_size=0.0
+        img_2ch,
+        nuclear_channel=0,
+        membrane_channel=1,
+        device="cpu",
+        pixel_size=0.0,
+        normalise=False,
     )
     assert is_calls[1]["pixel_size"] is None
+    assert is_calls[1]["normalise"] is False
+    assert float(is_calls[1]["img"][0, 0, 6, 6]) == pytest.approx(1500.0)
 
     # CellSAM parity default
     assert CellSAMBackend().get_default_params()["pre_normalize_clip"] is False
@@ -4422,6 +4435,8 @@ def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
     instanseg_inits: List[Any] = []
     lock_states_in_eval: List[bool] = []
     quantile_replaced_in_eval: List[bool] = []
+    eval_normalise_flags: List[Any] = []
+    eval_input_dtypes: List[np.dtype] = []
     raise_in_eval = {"flag": False}
     sentinel_jit = object()
 
@@ -4462,7 +4477,7 @@ def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
         def __init__(self, model_arg, device="cpu", verbosity=0):
             instanseg_inits.append((model_arg, device, verbosity))
 
-        def eval_medium_image(self, inp, **_kw):
+        def eval_medium_image(self, inp, **kw):
             other_thread_acquired: List[bool] = []
 
             def _probe() -> None:
@@ -4476,6 +4491,8 @@ def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
             probe_t.join(timeout=5.0)
             lock_states_in_eval.append(not other_thread_acquired[0])
             quantile_replaced_in_eval.append(fake_torch.quantile is not _orig_quantile)
+            eval_normalise_flags.append(kw.get("normalise"))
+            eval_input_dtypes.append(inp.numpy().dtype)
             if raise_in_eval["flag"]:
                 raise ValueError("synthetic eval failure")
             h, w = inp.numpy().shape[-2:]
@@ -4495,8 +4512,10 @@ def test_round29_instanseg_lock_resolution_and_stepwidget_pixel_size(
     res = be_pt.segment(img, 0, 1, device="cpu", model_name=str(local_pt))
     assert jit_calls == [(str(local_pt), "cpu")]
     assert instanseg_inits == [(sentinel_jit, "cpu", 0)]
-    assert lock_states_in_eval == [True]
-    assert quantile_replaced_in_eval == [True]
+    assert lock_states_in_eval == [False]
+    assert quantile_replaced_in_eval == [False]
+    assert eval_normalise_flags == [False]
+    assert eval_input_dtypes == [np.float32]
     assert fake_torch.quantile is _orig_quantile
     assert set(np.unique(res["nuclear"]).tolist()) == {0, 1}
     assert set(np.unique(res["cytoplasm"]).tolist()) == {0, 1}

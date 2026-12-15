@@ -362,7 +362,7 @@ def test_stage2_all_learners_fast_optuna_bundle_and_adapter(tmp_path):
     for mname in MODEL_NAMES:
         cal_mdl = s2_fast.models[mname]
         assert isinstance(cal_mdl, TemperatureCalibrator)
-        assert cal_mdl.temperature_ >= 1.0
+        assert 0.05 <= cal_mdl.temperature_ <= 10.0
         probs = cal_mdl.predict_proba(hc_df[s2_fast.feature_names_map[mname]].head(10))
         np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-6)
 

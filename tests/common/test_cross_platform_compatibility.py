@@ -511,9 +511,14 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert any(r.name.lower() == "napari" for r in core_reqs)
     zarr_core = [r for r in core_reqs if r.name.lower() == "zarr"]
     assert len(zarr_core) == 1
-    assert zarr_core[0].specifier.contains(Version("2.14"))
+    assert zarr_core[0].specifier.contains(Version("2.16"))
+    assert not zarr_core[0].specifier.contains(Version("2.15"))
     assert zarr_core[0].specifier.contains(Version("2.18.3"))
     assert not zarr_core[0].specifier.contains(Version("3.0.0"))
+    pyqt6_core = [r for r in core_reqs if r.name.lower() == "pyqt6"]
+    assert len(pyqt6_core) == 1
+    assert pyqt6_core[0].specifier.contains(Version("6.5"))
+    assert not pyqt6_core[0].specifier.contains(Version("6.4"))
 
     extras = project["optional-dependencies"]
     hitl_names = {Requirement(spec).name.lower() for spec in extras["hitl"]}
@@ -566,8 +571,12 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert len(parsed_reqs) >= 15
     req_zarr = [r for r in parsed_reqs if r.name.lower() == "zarr"]
     assert len(req_zarr) == 1
-    assert req_zarr[0].specifier.contains(Version("2.14"))
+    assert req_zarr[0].specifier.contains(Version("2.16"))
+    assert not req_zarr[0].specifier.contains(Version("2.15"))
     assert not req_zarr[0].specifier.contains(Version("3.0.0"))
+    req_pyqt6 = [r for r in parsed_reqs if r.name.lower() == "pyqt6"]
+    assert len(req_pyqt6) == 1
+    assert req_pyqt6[0].specifier.contains(Version("6.5"))
 
     env_text = (repo_root / "environment.yml").read_text(encoding="utf-8")
     assert not any(line.strip() == "---" for line in env_text.splitlines())
@@ -584,12 +593,16 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         "anndata>=0.10,<0.12",
         "pyarrow>=12.0",
         "imagecodecs",
-        "zarr>=2.14,<3",
+        "zarr>=2.16,<3",
         "xgboost>=2.0",
         "lightgbm>=4.0",
         "imbalanced-learn>=0.11",
     ):
         assert expected_dep in str_deps
+
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "zarr (`>=2.16,<3`)" in readme_text
+    assert "PyQt6 (`>=6.5`)" in readme_text
 
     pip_blocks = [d["pip"] for d in conda_deps if isinstance(d, dict) and "pip" in d]
     assert len(pip_blocks) == 1

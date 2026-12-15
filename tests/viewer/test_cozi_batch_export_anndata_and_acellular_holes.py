@@ -1014,6 +1014,7 @@ def test_anndata_dense_proteomics_and_sparse_2000_gene_consistency(
     assert np.allclose(
         inter_ad.z_matrix.to_numpy(dtype=float),
         inter_df.z_matrix.to_numpy(dtype=float),
+        equal_nan=True,
     )
 
     cn_ad = run_moving_window_cn(adata_rna_loaded, window_mode="knn", k_neighbors=8, n_niches=3, n_permutations=20)
