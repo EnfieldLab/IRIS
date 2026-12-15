@@ -1,7 +1,8 @@
 # IRIS Core & UI Dependencies
 napari[all]>=0.4.18
 numpy>=1.24
-scipy>=1.10
+scipy>=1.14.1,<1.15; sys_platform == 'darwin'
+scipy>=1.14.0; sys_platform != 'darwin'
 pandas>=2.0
 scikit-image>=0.21
 scikit-learn>=1.3

@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import numpy as np
 import openpyxl
 import pandas as pd
 import pytest
+import scipy
 import yaml
 from packaging.requirements import Requirement
 from packaging.version import Version
@@ -520,6 +522,30 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert pyqt6_core[0].specifier.contains(Version("6.5"))
     assert not pyqt6_core[0].specifier.contains(Version("6.4"))
 
+    def _assert_scipy_platform_pins(reqs: List[Requirement]) -> None:
+        scipy_reqs = [r for r in reqs if r.name.lower() == "scipy"]
+        assert len(scipy_reqs) == 2
+        for py_ver in ("3.10", "3.11", "3.12"):
+            darwin_env = {"sys_platform": "darwin", "python_version": py_ver}
+            darwin_active = [
+                r for r in scipy_reqs if r.marker is None or r.marker.evaluate(darwin_env)
+            ]
+            assert darwin_active
+            assert all(r.specifier.contains(Version("1.14.1")) for r in darwin_active)
+            for rejected in ("1.13.1", "1.15.0", "1.15.3", "1.16.3", "1.17.1", "1.18.1"):
+                assert not all(r.specifier.contains(Version(rejected)) for r in darwin_active)
+        for non_darwin in ("win32", "linux"):
+            other_env = {"sys_platform": non_darwin, "python_version": "3.10"}
+            other_active = [
+                r for r in scipy_reqs if r.marker is None or r.marker.evaluate(other_env)
+            ]
+            assert other_active
+            for accepted in ("1.14.0", "1.14.1", "1.15.3"):
+                assert all(r.specifier.contains(Version(accepted)) for r in other_active)
+            assert not all(r.specifier.contains(Version("1.13.1")) for r in other_active)
+
+    _assert_scipy_platform_pins(core_reqs)
+
     extras = project["optional-dependencies"]
     hitl_names = {Requirement(spec).name.lower() for spec in extras["hitl"]}
     assert {
@@ -577,6 +603,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     req_pyqt6 = [r for r in parsed_reqs if r.name.lower() == "pyqt6"]
     assert len(req_pyqt6) == 1
     assert req_pyqt6[0].specifier.contains(Version("6.5"))
+    _assert_scipy_platform_pins(parsed_reqs)
 
     env_text = (repo_root / "environment.yml").read_text(encoding="utf-8")
     assert not any(line.strip() == "---" for line in env_text.splitlines())
@@ -588,6 +615,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     for expected_dep in (
         "python=3.10",
         "pip",
+        "scipy>=1.14.1,<1.15",
         "shapely>=2.0",
         "openpyxl>=3.1",
         "anndata>=0.10,<0.12",
@@ -601,8 +629,41 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         assert expected_dep in str_deps
 
     readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "scipy (`>=1.14.1,<1.15` on macOS; `>=1.14.0` elsewhere)" in readme_text
     assert "zarr (`>=2.16,<3`)" in readme_text
     assert "PyQt6 (`>=6.5`)" in readme_text
+
+    if platform.system() == "Darwin" and shutil.which("otool"):
+        assert scipy.__file__ is not None
+        so_files = sorted(Path(scipy.__file__).resolve().parent.rglob("*.so"))
+        assert so_files
+        otool_proc = subprocess.run(
+            ["otool", "-l", *[str(p) for p in so_files]],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        bad_thread_bss: List[str] = []
+        current_so = ""
+        otool_lines = otool_proc.stdout.splitlines()
+        for idx, line in enumerate(otool_lines):
+            if not line.startswith((" ", "\t")) and line.endswith(":"):
+                current_so = line[:-1]
+            elif line.strip() == "sectname __thread_bss":
+                offset_val: int | None = None
+                for field in otool_lines[idx + 1 : idx + 12]:
+                    stripped_field = field.strip()
+                    if not field.startswith((" ", "\t")) or stripped_field.startswith(
+                        ("Section", "Load command")
+                    ):
+                        break
+                    if stripped_field.startswith("offset "):
+                        offset_val = int(stripped_field.split()[1], 0)
+                        break
+                assert offset_val is not None, f"Missing offset in __thread_bss of {current_so}"
+                if offset_val != 0:
+                    bad_thread_bss.append(f"{current_so}:offset={offset_val}")
+        assert bad_thread_bss == [], f"Non-zero Mach-O __thread_bss offsets: {bad_thread_bss}"
 
     pip_blocks = [d["pip"] for d in conda_deps if isinstance(d, dict) and "pip" in d]
     assert len(pip_blocks) == 1

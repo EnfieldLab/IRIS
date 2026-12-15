@@ -51,14 +51,14 @@ py -3.10 -m venv .venv
 pip install -e ".[all]"
 ```
 
-*(macOS pip note: on fresh macOS environments, install OpenMP with `brew install libomp` so PyPI `xgboost` and `lightgbm` wheels load `@rpath/libomp.dylib` cleanly; Option A Conda already handles OpenMP dependencies via `conda-forge`.)*
+*(macOS pip note: on fresh macOS environments, install OpenMP with `brew install libomp` so PyPI `xgboost` and `lightgbm` wheels load `@rpath/libomp.dylib` cleanly, while Option A Conda already handles OpenMP dependencies via `conda-forge`; IRIS also pins `scipy` (`>=1.14.1,<1.15`) on macOS across `conda-forge` and `pip` so Mach-O extensions load cleanly under `dyld` across older (Monterey–Sequoia) and newer (15.6+ / Tahoe) macOS releases.)*
 
 *(Windows notes: if using CUDA GPUs, install the matching PyTorch CUDA wheel from `pytorch.org` before `pip install -e ".[segmentation]"` or `".[all]"`; IRIS sets safe OpenMP and TensorFlow GPU growth defaults automatically on both macOS and Windows, and resolves cached Nimbus weights via `IRIS_NIMBUS_CHECKPOINT` or `%LOCALAPPDATA%\iris\nimbus\V1.pt`.)*
 
 ### Optional Dependency Extras
 | Extra | Command | Included Packages |
 | :--- | :--- | :--- |
-| **Core** | `pip install -e .` | napari, numpy, scipy, pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr (`>=2.16,<3`), qtpy, PyQt6 (`>=6.5`), dask, openpyxl, pyarrow, shapely, anndata (`>=0.10,<0.12`), scanpy, umap-learn, python-igraph, leidenalg |
+| **Core** | `pip install -e .` | napari, numpy, scipy (`>=1.14.1,<1.15` on macOS; `>=1.14.0` elsewhere), pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr (`>=2.16,<3`), qtpy, PyQt6 (`>=6.5`), dask, openpyxl, pyarrow, shapely, anndata (`>=0.10,<0.12`), scanpy, umap-learn, python-igraph, leidenalg |
 | **Segmentation** | `pip install -e ".[segmentation]"` | Unified suite: `cellpose>=3.1`, `instanseg-torch>=0.1.0`, `stardist>=0.9.2`, `csbdeep>=0.8.2`, `keras>=3.0`, `tensorflow>=2.16` (excluded on Windows ARM64), `torch>=2.0`, `torchvision`, `requests`, `tqdm` |
 | **Segmentation (Individual)** | `pip install -e ".[cellpose]"`, `".[instanseg]"`, `".[stardist]"` | Install individual backends separately; optional non-PyPI **CellSAM** remains separate (`pip install git+https://github.com/vanvalenlab/cellSAM.git` + `.[cellsam]`) |
 | **HITL Ensemble** | `pip install -e ".[hitl]"` | xgboost, catboost, lightgbm, optuna, imbalanced-learn |
