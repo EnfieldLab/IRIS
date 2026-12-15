@@ -7,7 +7,7 @@ name = "iris-viewer"
 version = "1.0.0"
 description = "IRIS: Interactive Research viewer for Integrated Spatial-omics (Viewer, Phenotyper & Analyzer)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 license = {text = "MIT"}
 authors = [
   {name = "Willie Wu"}
@@ -23,8 +23,10 @@ dependencies = [
     "matplotlib>=3.7",
     "tifffile>=2023.7",
     "imagecodecs",
-    "zarr>=2.14,<3",
+    "zarr>=2.16,<3",
     "qtpy>=2.3",
+    "PyQt6>=6.5",
+    "PyQt6-Qt6>=6.5",
     "dask[array]",
     "openpyxl>=3.1",
     "pyarrow>=12.0",
@@ -35,7 +37,7 @@ dependencies = [
     "networkx",
 
     # Phenotyping & single-cell analysis
-    "anndata>=0.10",
+    "anndata>=0.10,<0.12",
     "scanpy>=1.9",
     "umap-learn>=0.5",
     "python-igraph",
@@ -68,9 +70,9 @@ hitl        = ["xgboost>=2.0", "catboost>=1.2", "lightgbm>=4.0", "optuna>=3.4", 
 astir       = ["torch>=2.0"]
 maps        = ["torch>=2.0"]
 stellar     = ["torch>=2.0"]
-cellsighter = ["torch>=2.0", "torchvision", "opencv-python-headless"]
-nimbus      = ["torch>=2.0", "huggingface-hub", "requests"]
-spatial     = ["squidpy>=1.3"]
+cellsighter = ["torch>=2.0", "torchvision", "opencv-python-headless>=4.8.0"]
+nimbus      = ["torch>=2.0", "huggingface-hub>=0.20.0", "requests"]
+spatial     = ["squidpy>=1.3.0"]
 
 # Master & Dev Extras
 all = [
@@ -87,8 +89,8 @@ all = [
     "imbalanced-learn>=0.11",
     "torch>=2.0",
     "torchvision",
-    "opencv-python-headless",
-    "huggingface-hub",
+    "opencv-python-headless>=4.8.0",
+    "huggingface-hub>=0.20.0",
     "requests",
     "tqdm",
 ]

@@ -10,7 +10,7 @@ dependencies:
   - anndata>=0.10,<0.12
   - pyarrow>=12.0
   - imagecodecs
-  - zarr>=2.14,<3
+  - zarr>=2.16,<3
   - xgboost>=2.0
   - lightgbm>=4.0
   - imbalanced-learn>=0.11
@@ -26,6 +26,6 @@ dependencies:
       - "tensorflow>=2.16; sys_platform != 'win32' or platform_machine != 'ARM64'"
       - catboost>=1.2
       - optuna>=3.4
-      - opencv-python-headless
+      - opencv-python-headless>=4.8.0
       - requests
       - tqdm

@@ -58,12 +58,12 @@ pip install -e ".[all]"
 ### Optional Dependency Extras
 | Extra | Command | Included Packages |
 | :--- | :--- | :--- |
-| **Core** | `pip install -e .` | napari, numpy, scipy, pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr (`<3`), qtpy, dask, openpyxl, pyarrow, shapely, anndata, scanpy, umap-learn, python-igraph, leidenalg |
+| **Core** | `pip install -e .` | napari, numpy, scipy, pandas, scikit-image, scikit-learn, matplotlib, tifffile, imagecodecs, zarr (`>=2.16,<3`), qtpy, PyQt6 (`>=6.5`), dask, openpyxl, pyarrow, shapely, anndata (`>=0.10,<0.12`), scanpy, umap-learn, python-igraph, leidenalg |
 | **Segmentation** | `pip install -e ".[segmentation]"` | Unified suite: `cellpose>=3.1`, `instanseg-torch>=0.1.0`, `stardist>=0.9.2`, `csbdeep>=0.8.2`, `keras>=3.0`, `tensorflow>=2.16` (excluded on Windows ARM64), `torch>=2.0`, `torchvision`, `requests`, `tqdm` |
 | **Segmentation (Individual)** | `pip install -e ".[cellpose]"`, `".[instanseg]"`, `".[stardist]"` | Install individual backends separately; optional non-PyPI **CellSAM** remains separate (`pip install git+https://github.com/vanvalenlab/cellSAM.git` + `.[cellsam]`) |
 | **HITL Ensemble** | `pip install -e ".[hitl]"` | xgboost, catboost, lightgbm, optuna, imbalanced-learn |
-| **Phenotyping** | `pip install -e ".[astir,maps,stellar,cellsighter,nimbus]"` | astir, torch, torchvision, opencv-python-headless, huggingface-hub, requests |
-| **Spatial** | `pip install -e ".[spatial]"` | squidpy, scipy, scikit-learn |
+| **Phenotyping** | `pip install -e ".[astir,maps,stellar,cellsighter,nimbus]"` | astir, torch, torchvision, opencv-python-headless (`>=4.8.0`), huggingface-hub (`>=0.20.0`), requests |
+| **Spatial** | `pip install -e ".[spatial]"` | squidpy (`>=1.3.0`), scipy, scikit-learn |
 | **All Features** | `pip install -e ".[all]"` | Full Cellpose/InstanSeg/StarDist segmentation, phenotyping, HITL (`imbalanced-learn` included), and spatial stack (CellSAM kept separate/optional) |
 | **Development** | `pip install -e ".[dev]"` | pytest, pytest-qt, mypy, ruff, coverage, tomli (Python `<3.11`) |
 
@@ -154,20 +154,24 @@ Activate the `iris` Conda environment (`conda activate iris` on macOS or Windows
 conda activate iris
 # source .venv/bin/activate
 
-# 1. Launch empty Desktop Viewer or resume a saved session
+# 1. Launch empty Desktop Viewer, single image, .h5ad, or resume a saved session
 iris
 iris-viewer
 iris path/to/session.json
+iris path/to/slide.ome.tiff
+iris path/to/cohort.h5ad
 
 # 2. Launch with an image directory, single-cell annotations, calibrated scale, and device
 iris --image-dir path/to/images --annotation path/to/cells.h5ad --scale 0.325 --device auto
 
-# 3. Headless dataset, TIFF/OME-TIFF/QPTIFF, table, or .h5ad inspection
-iris inspect path/to/cohort_or_image_or_table.h5ad
+# 3. Headless dataset, TIFF/SVS/QPTIFF, table, or .h5ad inspection (optional --json)
+iris inspect path/to/cohort_or_image_or_table.h5ad --json
+iris info --json
 
 # 4. Headless spatial batch analysis & export (Density, Proportions, Interactions, Neighborhoods)
 iris analyze path/to/cells.h5ad -o outputs/spatial_batch \
-  --export-mode both --interaction-method cozi --cn-method moving_window --scale 0.325
+  --export-mode both --interaction-method cozi --cn-method moving_window \
+  --coordinate-units auto --scale 0.325
 ```
 
 ```powershell
@@ -177,10 +181,10 @@ conda activate iris
 iris
 ```
 
-Common `iris` GUI startup flags include `--sample NAME[,NAME2]`, `--mask FILE`, `--mask-dir DIR`, `--marker-colors FILE`, `--celltype-colors FILE`, `--scale UM_PER_PX`, `--device {auto,mps,cuda,cpu}`, and logging flags (`--verbosity {detailed,concise,warn,error,silent}`, `-q`/`--quiet`, `--concise`, `--silent`, `--log-file PATH`). IRIS detects your installed Qt binding automatically or respects `QT_API=pyqt6` (`$env:QT_API = "pyqt6"` in Windows PowerShell). Run `iris --help`, `iris analyze --help`, or `iris setup-segmentation --help` for full option lists.
+Common `iris` GUI startup flags include `--sample NAME[,NAME2]`, `--mask FILE`, `--mask-dir DIR`, `--marker-colors FILE`, `--celltype-colors FILE`, `--scale UM_PER_PX`, `--device {auto,mps,cuda,cpu}`, and logging flags (`--verbosity {detailed,concise,warn,error,silent}`, `-q`/`--quiet`, `--concise`, `--silent`, `--log-file PATH`). IRIS detects `PyQt6` cleanly by default or respects `QT_API=pyqt6` (`$env:QT_API = "pyqt6"` in Windows PowerShell). Run `iris --help`, `iris info --help`, `iris inspect --help`, `iris analyze --help`, or `iris setup-segmentation --help` for full option lists.
 
 ### 3. End-to-End Interactive Workflow
-1. **Load Image Data**: In **Control**, load pyramidal OME-TIFF, QPTIFF, multi-page TIFF, or 1-channel-per-TIFF folders; embedded pixel size (`µm/px`) is detected automatically, and external tables/AnnData (`.csv`, `.xlsx`, `.parquet`, `.h5ad`) support `Auto (px / µm)` coordinate normalization.
+1. **Load Image Data**: In **Control**, load pyramidal OME-TIFF, QPTIFF, SVS/BTF, multi-page TIFF, or 1-channel-per-TIFF folders; embedded pixel size (`µm/px`) is normalized automatically (`PixelSizeXUnit` `"px"`/`"pixel"` stays uncalibrated; read-only raw folders transparently route `.iris_*` and `iris_masks` sidecars under `IRIS_DATA_DIR/workspaces/`), and external tables/AnnData (`.csv`, `.xlsx`, `.parquet`, `.h5ad`) support `Auto (px / µm)` coordinate normalization.
 2. **Run Segmentation & QC**: In **Segmentation**, run **Cellpose**, **StarDist**, **InstanSeg**, **CellSAM**, or watershed fallback, mask artifacts in **Artifact QC**, curate disagreements in **Segmentation Studio**, and extract features.
 3. **Phenotype Single Cells**: In **Phenotyper**, run **Manual Gating Studio**, unsupervised clustering (**Leiden** / **PhenoGraph** / **MiniBatchKMeans**), reference methods (**ASTIR**, **MAPS**, **STELLAR**, **CellSighter**, **Nimbus**), or **HITL Ensemble Studio** + **IRIS Grid**.
 4. **Analyze Spatial Microenvironments**: In **Analyzer**, build tissue masks with acellular exclusion holes, compute calibrated densities, CLR/diversity proportions + Local Shannon Diversity, COZI/Classical/CCR/NND/Co-Occurrence interactions, and Moving Window / Spatial-LDA / COZI Neighbor Preference neighborhoods with native napari controls sync.

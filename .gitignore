@@ -59,6 +59,8 @@ ehthumbs.db
 Thumbs.db
 .vscode/
 .idea/
+.agents/
+.agent/
 *.swp
 *.swo
 *.tmp
