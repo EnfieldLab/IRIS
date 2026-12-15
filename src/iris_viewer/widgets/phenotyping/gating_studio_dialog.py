@@ -7,8 +7,9 @@ Full-size interactive pop-up window for flow-cytometry-style gating:
 """
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -70,10 +71,16 @@ from iris_common.widgets.theme import (
     COLOR_WELL_BG,
     CONFIDENCE_HIGH_COLOR,
     DIALOG_DARK_THEME,
+    configure_dark_comboboxes,
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
     style_section_header,
+)
+from iris_phenotyper.gating import (
+    GateDefinition,
+    _eval_1d_comparison,
+    _resolve_marker_column,
 )
 from iris_viewer.widgets.phenotyping.hierarchy import GatingHierarchyNode
 from iris_viewer.widgets.phenotyping.sample_impact_dialog import (
@@ -107,6 +114,52 @@ AUTO_THRESHOLD_METHODS: dict[str, str] = {
 
 
 _PROTECTED_GT_COLS = frozenset({"group", "pathologist_gt"})
+
+
+class _StudioNDGateDefinition(GateDefinition):
+    """GateDefinition subclass supporting N-dimensional (>=3D) boolean threshold rules."""
+
+    def evaluate(self, df: pd.DataFrame) -> np.ndarray:
+        mask = super().evaluate(df)
+        if len(mask) == 0:
+            return mask
+        meta = self.metadata or {}
+        extra_rules = meta.get("extra_rules") or []
+        if not extra_rules:
+            return mask
+        caller = inspect.currentframe()
+        in_recompute = bool(
+            caller is not None
+            and caller.f_back is not None
+            and caller.f_back.f_code.co_name == "recompute_masks"
+        )
+        scale_mode = str(meta.get("scale_mode") or "").strip()
+        cofactor = float(meta.get("cofactor", 5.0) or 5.0)
+        needs_transform = (
+            in_recompute and bool(scale_mode) and ("linear" not in scale_mode.lower())
+        )
+        col_x = _resolve_marker_column(df, self.marker) if self.marker else None
+        col_y = _resolve_marker_column(df, self.marker_y) if self.marker_y else None
+        already_transformed = {c for c in (col_x, col_y) if c is not None}
+
+        for rule in extra_rules:
+            m_extra = str(rule.get("marker") or "").strip()
+            thr_extra = rule.get("threshold")
+            dir_extra = str(rule.get("direction") or "above")
+            upper_extra = rule.get("upper_threshold")
+            if not m_extra or thr_extra is None:
+                continue
+            col_extra = _resolve_marker_column(df, m_extra)
+            if col_extra is None:
+                raise KeyError(f"Marker {m_extra!r} for gate {self.name!r} not found.")
+            vals = pd.to_numeric(df[col_extra], errors="coerce").to_numpy(dtype=np.float64)
+            if needs_transform and col_extra not in already_transformed:
+                vals = np.asarray(
+                    transform_values(vals, scale_mode, cofactor=cofactor),
+                    dtype=np.float64,
+                )
+            mask = mask & _eval_1d_comparison(vals, float(thr_extra), dir_extra, upper_extra)
+        return mask
 
 
 def _make_swatch_icon(hex_color: str, size: int = 12) -> QIcon:
@@ -158,6 +211,7 @@ class GatingStudioDialog(QDialog):
     - Tracks hierarchical sub-gating trees, automated cutoffs, and cohort impact previews.
     """
     gateApplied = Signal(dict)
+    phenotypesUpdated = Signal()
 
     def __init__(self, parent=None, host_widget: Optional["ManualGatingWidget"] = None):
         """Initialize the Manual Gating Studio dialog.
@@ -188,6 +242,7 @@ class GatingStudioDialog(QDialog):
         self._cached_3d: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
         self._build_ui()
+        configure_dark_comboboxes(self)
         self._sync_from_host()
 
     def _build_ui(self):
@@ -367,11 +422,23 @@ class GatingStudioDialog(QDialog):
         row_scale.addWidget(QLabel("Scale Transformation:"))
         self.combo_scale = QComboBox()
         self.combo_scale.addItems(
-            ["Arcsinh (Cofactor = 5)", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"]
+            ["Arcsinh", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"]
         )
-        self.combo_scale.currentIndexChanged.connect(self._on_marker_changed)
+        self.combo_scale.currentIndexChanged.connect(self._on_scale_changed)
         row_scale.addWidget(self.combo_scale)
         layout.addLayout(row_scale)
+
+        row_cofactor = QHBoxLayout()
+        row_cofactor.addWidget(QLabel("Cofactor:"))
+        self.spin_cofactor = QDoubleSpinBox()
+        self.spin_cofactor.setRange(0.1, 5000.0)
+        self.spin_cofactor.setDecimals(2)
+        self.spin_cofactor.setSingleStep(5.0)
+        self.spin_cofactor.setValue(5.0)
+        self.spin_cofactor.setToolTip("5.0 IMC/CyTOF; 150-500 16-bit IF")
+        self.spin_cofactor.valueChanged.connect(self._on_cofactor_changed)
+        row_cofactor.addWidget(self.spin_cofactor, 1)
+        layout.addLayout(row_cofactor)
 
         self.scroll_layout.addWidget(box)
 
@@ -672,6 +739,14 @@ class GatingStudioDialog(QDialog):
             self.combo_scale.setCurrentText(self.host_widget.combo_scale.currentText())
             self.combo_scale.blockSignals(False)
 
+        if hasattr(self.host_widget, "spin_cofactor") and hasattr(self, "spin_cofactor"):
+            self.spin_cofactor.blockSignals(True)
+            self.spin_cofactor.setValue(float(self.host_widget.spin_cofactor.value()))
+            self.spin_cofactor.setEnabled(
+                "arcsinh" in self.combo_scale.currentText().lower()
+            )
+            self.spin_cofactor.blockSignals(False)
+
         if hasattr(self.host_widget, "combo_auto_method") and hasattr(self, "combo_auto_method"):
             self.combo_auto_method.blockSignals(True)
             self.combo_auto_method.setCurrentText(self.host_widget.combo_auto_method.currentText())
@@ -779,6 +854,23 @@ class GatingStudioDialog(QDialog):
                 self.combo_sample.setEnabled(True)
         self._invalidate_caches()
         self._render_plot()
+
+    def _current_cofactor(self) -> float:
+        if hasattr(self, "spin_cofactor"):
+            return max(float(self.spin_cofactor.value()), 0.1)
+        return 5.0
+
+    def _on_scale_changed(self) -> None:
+        if hasattr(self, "spin_cofactor") and hasattr(self, "combo_scale"):
+            self.spin_cofactor.setEnabled(
+                "arcsinh" in self.combo_scale.currentText().lower()
+            )
+        self._on_marker_changed()
+
+    def _on_cofactor_changed(self) -> None:
+        self._invalidate_caches()
+        if hasattr(self, "combo_scale") and "arcsinh" in self.combo_scale.currentText().lower():
+            self._on_marker_changed()
 
     def _on_parent_changed(self):
         self._invalidate_caches()
@@ -1034,7 +1126,9 @@ class GatingStudioDialog(QDialog):
         return df[row_mask]
 
     def _transform_vector(self, arr: np.ndarray) -> np.ndarray:
-        return transform_values(arr, self.combo_scale.currentText())
+        return transform_values(
+            arr, self.combo_scale.currentText(), cofactor=self._current_cofactor()
+        )
 
     def _get_cached_vectors(self) -> Optional[dict]:
         """Return cached transformed vectors keyed by dataframe, scope, markers, and scale."""
@@ -1053,7 +1147,17 @@ class GatingStudioDialog(QDialog):
         parent_key = node.get_path_string() if node is not None else self.combo_parent_pop.currentText().strip()
         scope_key = self._build_scope_key()
         scale_mode = self.combo_scale.currentText()
-        cache_key = (id(raw_df), len(raw_df), parent_key, scope_key, col_x, col_y, scale_mode)
+        cofactor = self._current_cofactor()
+        cache_key = (
+            id(raw_df),
+            len(raw_df),
+            parent_key,
+            scope_key,
+            col_x,
+            col_y,
+            scale_mode,
+            cofactor,
+        )
 
         if (
             self._vector_cache is not None
@@ -1066,10 +1170,14 @@ class GatingStudioDialog(QDialog):
         if node and node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
             row_mask = row_mask & node.cell_mask
 
-        x_raw = transform_values(raw_df[col_x].to_numpy()[row_mask], scale_mode)
+        x_raw = transform_values(
+            raw_df[col_x].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+        )
         vx_1d = np.ascontiguousarray(x_raw[np.isfinite(x_raw)], dtype=np.float64)
         if col_y is not None:
-            y_raw = transform_values(raw_df[col_y].to_numpy()[row_mask], scale_mode)
+            y_raw = transform_values(
+                raw_df[col_y].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            )
             vy_1d = np.ascontiguousarray(y_raw[np.isfinite(y_raw)], dtype=np.float64)
             valid_mask = np.isfinite(x_raw) & np.isfinite(y_raw)
             vx = np.ascontiguousarray(x_raw[valid_mask], dtype=np.float64)
@@ -1156,9 +1264,16 @@ class GatingStudioDialog(QDialog):
                 return
             row_mask = cache["row_mask"]
             scale_mode = self.combo_scale.currentText()
-            x_raw = transform_values(raw_df[cache["col_x"]].to_numpy()[row_mask], scale_mode)
-            y_raw = transform_values(raw_df[cache["col_y"]].to_numpy()[row_mask], scale_mode)
-            z_raw = transform_values(raw_df[col_z].to_numpy()[row_mask], scale_mode)
+            cofactor = self._current_cofactor()
+            x_raw = transform_values(
+                raw_df[cache["col_x"]].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            )
+            y_raw = transform_values(
+                raw_df[cache["col_y"]].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            )
+            z_raw = transform_values(
+                raw_df[col_z].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            )
             valid_3d = np.isfinite(x_raw) & np.isfinite(y_raw) & np.isfinite(z_raw)
             vx3 = x_raw[valid_3d]
             vy3 = y_raw[valid_3d]
@@ -1622,6 +1737,290 @@ class GatingStudioDialog(QDialog):
         self.table_history.setItem(r_idx, 2, QTableWidgetItem(f"{pct:.1f}%"))
         self.table_history.setItem(r_idx, 3, QTableWidgetItem(f"{mx} / {my}"))
 
+    def _current_scale_mode(self) -> str:
+        if hasattr(self, "combo_scale"):
+            return self.combo_scale.currentText() or "Arcsinh"
+        return "Arcsinh"
+
+    def _build_gate_definition(
+        self,
+        *,
+        label_name: str,
+        color: str,
+        parent_node: Optional[GatingHierarchyNode],
+        gate_type: str,
+        mx: str,
+        tx: Optional[float] = None,
+        dir_x: str = "above",
+        my: Optional[str] = None,
+        ty: Optional[float] = None,
+        dir_y: str = "above",
+        mz: Optional[str] = None,
+        tz: Optional[float] = None,
+        dir_z: str = "above",
+        vertices: Optional[np.ndarray] = None,
+    ) -> GateDefinition:
+        parent_path = (
+            parent_node.get_path_string()
+            if (parent_node is not None and parent_node.parent is not None)
+            else None
+        )
+        scale_mode = self._current_scale_mode()
+        cofactor = self._current_cofactor()
+        base_meta: dict[str, Any] = {
+            "gate_type": gate_type,
+            "scale_mode": scale_mode,
+            "cofactor": cofactor,
+        }
+
+        if gate_type == "box" and vertices is not None and len(vertices) == 4:
+            xs = vertices[:, 0]
+            ys = vertices[:, 1]
+            return GateDefinition(
+                name=label_name,
+                marker=mx,
+                threshold=float(xs.min()),
+                direction="range",
+                upper_threshold=float(xs.max()),
+                marker_y=my,
+                threshold_y=float(ys.min()),
+                direction_y="range",
+                upper_threshold_y=float(ys.max()),
+                parent_name=parent_path,
+                color=color,
+                metadata=base_meta,
+            )
+
+        if gate_type == "polygon" and vertices is not None and len(vertices) >= 3:
+            return GateDefinition(
+                name=label_name,
+                marker=mx,
+                marker_y=my,
+                polygon=[(float(pt[0]), float(pt[1])) for pt in vertices],
+                parent_name=parent_path,
+                color=color,
+                metadata=base_meta,
+            )
+
+        if gate_type == "1d" or not my or ty is None:
+            base_meta["gate_type"] = "1d"
+            return GateDefinition(
+                name=label_name,
+                marker=mx,
+                threshold=float(tx if tx is not None else 0.0),
+                direction=dir_x,
+                parent_name=parent_path,
+                color=color,
+                metadata=base_meta,
+            )
+
+        if gate_type == "nd" and mz and tz is not None:
+            nd_rules = [
+                {"marker": mx, "threshold": float(tx if tx is not None else 0.0), "direction": dir_x},
+                {"marker": my, "threshold": float(ty), "direction": dir_y},
+                {"marker": mz, "threshold": float(tz), "direction": dir_z},
+            ]
+            base_meta["nd_rules"] = nd_rules
+            base_meta["extra_rules"] = [nd_rules[2]]
+            base_meta["marker_z"] = mz
+            base_meta["threshold_z"] = float(tz)
+            base_meta["direction_z"] = dir_z
+            return _StudioNDGateDefinition(
+                name=label_name,
+                marker=mx,
+                threshold=float(tx if tx is not None else 0.0),
+                direction=dir_x,
+                marker_y=my,
+                threshold_y=float(ty),
+                direction_y=dir_y,
+                parent_name=parent_path,
+                color=color,
+                metadata=base_meta,
+            )
+
+        base_meta["gate_type"] = "quadrant"
+        return GateDefinition(
+            name=label_name,
+            marker=mx,
+            threshold=float(tx if tx is not None else 0.0),
+            direction=dir_x,
+            marker_y=my,
+            threshold_y=float(ty),
+            direction_y=dir_y,
+            parent_name=parent_path,
+            color=color,
+            metadata=base_meta,
+        )
+
+    def _resolve_single_gate_definition(
+        self,
+        *,
+        label_name: str,
+        color: str,
+        parent_node: Optional[GatingHierarchyNode],
+        mode: str,
+        target_pop: str,
+        mx: str,
+        my: Optional[str],
+        mz: Optional[str],
+        tx: float,
+        ty: float,
+        tz: float,
+        has_y: bool,
+        has_z: bool,
+    ) -> GateDefinition:
+        if "Inside Shape" in target_pop or "Inside Polygon" in target_pop:
+            shape_type = (
+                "box"
+                if (
+                    self._shape_kind == "box"
+                    and self.polygon_vertices is not None
+                    and len(self.polygon_vertices) == 4
+                )
+                else "polygon"
+            )
+            return self._build_gate_definition(
+                label_name=label_name,
+                color=color,
+                parent_node=parent_node,
+                gate_type=shape_type,
+                mx=mx,
+                my=my,
+                vertices=self.polygon_vertices,
+            )
+
+        if mode.startswith("1D") or not has_y or not my:
+            dir_x = "<" if "(Negative)" in target_pop else "above"
+            return self._build_gate_definition(
+                label_name=label_name,
+                color=color,
+                parent_node=parent_node,
+                gate_type="1d",
+                mx=mx,
+                tx=tx,
+                dir_x=dir_x,
+            )
+
+        if mode.startswith("3D") and has_z and mz:
+            if "Triple Positive" in target_pop:
+                dirs = ("above", "above", "above")
+            elif "Triple Negative" in target_pop:
+                dirs = ("<", "<", "<")
+            elif "Double Positive" in target_pop and "Q2" not in target_pop:
+                dirs = ("above", "above", "<")
+            elif "Single Positive" in target_pop:
+                dirs = ("above", "<", "<")
+            elif "Q2" in target_pop:
+                return self._build_gate_definition(
+                    label_name=label_name,
+                    color=color,
+                    parent_node=parent_node,
+                    gate_type="quadrant",
+                    mx=mx,
+                    tx=tx,
+                    dir_x="above",
+                    my=my,
+                    ty=ty,
+                    dir_y="above",
+                )
+            elif "Q1" in target_pop:
+                return self._build_gate_definition(
+                    label_name=label_name,
+                    color=color,
+                    parent_node=parent_node,
+                    gate_type="quadrant",
+                    mx=mx,
+                    tx=tx,
+                    dir_x="<",
+                    my=my,
+                    ty=ty,
+                    dir_y="above",
+                )
+            elif "Q4" in target_pop:
+                return self._build_gate_definition(
+                    label_name=label_name,
+                    color=color,
+                    parent_node=parent_node,
+                    gate_type="quadrant",
+                    mx=mx,
+                    tx=tx,
+                    dir_x="above",
+                    my=my,
+                    ty=ty,
+                    dir_y="<",
+                )
+            elif "Q3" in target_pop:
+                return self._build_gate_definition(
+                    label_name=label_name,
+                    color=color,
+                    parent_node=parent_node,
+                    gate_type="quadrant",
+                    mx=mx,
+                    tx=tx,
+                    dir_x="<",
+                    my=my,
+                    ty=ty,
+                    dir_y="<",
+                )
+            else:
+                dir_x = "<" if "(Negative)" in target_pop else "above"
+                return self._build_gate_definition(
+                    label_name=label_name,
+                    color=color,
+                    parent_node=parent_node,
+                    gate_type="1d",
+                    mx=mx,
+                    tx=tx,
+                    dir_x=dir_x,
+                )
+            return self._build_gate_definition(
+                label_name=label_name,
+                color=color,
+                parent_node=parent_node,
+                gate_type="nd",
+                mx=mx,
+                tx=tx,
+                dir_x=dirs[0],
+                my=my,
+                ty=ty,
+                dir_y=dirs[1],
+                mz=mz,
+                tz=tz,
+                dir_z=dirs[2],
+            )
+
+        if "Double Positive" in target_pop or "Q2" in target_pop:
+            dir_x, dir_y = "above", "above"
+        elif "Single Positive" in target_pop or "Q4" in target_pop:
+            dir_x, dir_y = "above", "<"
+        elif "Q1" in target_pop:
+            dir_x, dir_y = "<", "above"
+        elif "Q3" in target_pop:
+            dir_x, dir_y = "<", "<"
+        else:
+            dir_x = "<" if "(Negative)" in target_pop else "above"
+            return self._build_gate_definition(
+                label_name=label_name,
+                color=color,
+                parent_node=parent_node,
+                gate_type="1d",
+                mx=mx,
+                tx=tx,
+                dir_x=dir_x,
+            )
+        return self._build_gate_definition(
+            label_name=label_name,
+            color=color,
+            parent_node=parent_node,
+            gate_type="quadrant",
+            mx=mx,
+            tx=tx,
+            dir_x=dir_x,
+            my=my,
+            ty=ty,
+            dir_y=dir_y,
+        )
+
     def _commit_single_gate(
         self,
         raw_df: pd.DataFrame,
@@ -1633,6 +2032,7 @@ class GatingStudioDialog(QDialog):
         criteria: str,
         parent_node: Optional[GatingHierarchyNode],
         *,
+        gate_definition: Optional[GateDefinition] = None,
         defer_refresh: bool = False,
     ) -> int:
         cnt = int(np.count_nonzero(mask))
@@ -1649,6 +2049,7 @@ class GatingStudioDialog(QDialog):
                 markers=markers_tuple,
                 criteria_desc=criteria,
                 total_cells_count=cnt,
+                gate_definition=gate_definition,
             )
         pct = (cnt / len(raw_df)) * 100.0
         mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
@@ -1666,30 +2067,34 @@ class GatingStudioDialog(QDialog):
                 "defer_refresh": defer_refresh,
             }
         )
+        if not defer_refresh:
+            self.phenotypesUpdated.emit()
         return cnt
 
     def _apply_subset_batch(
         self,
         raw_df: pd.DataFrame,
         base_mask: np.ndarray,
-        subsets: list[tuple[str, np.ndarray, str, str]],
+        subsets: list[tuple[Any, ...]],
         target_col: str,
         markers_tuple: tuple[str, ...],
         parent_node: Optional[GatingHierarchyNode],
     ) -> int:
-        non_empty: list[tuple[str, np.ndarray, str, str, int]] = []
-        for lbl, s_mask, crit, col_hex in subsets:
+        non_empty: list[tuple[str, np.ndarray, str, str, int, Optional[GateDefinition]]] = []
+        for entry in subsets:
+            lbl, s_mask, crit, col_hex = entry[0], entry[1], entry[2], entry[3]
+            gate_def = entry[4] if len(entry) > 4 else None
             eff_mask = base_mask & s_mask
             cnt = int(np.count_nonzero(eff_mask))
             if cnt > 0:
-                non_empty.append((lbl, eff_mask, crit, col_hex, cnt))
+                non_empty.append((lbl, eff_mask, crit, col_hex, cnt, gate_def))
         if not non_empty:
             return 0
 
         # Persist all labels and hierarchy nodes before triggering the final canvas refresh.
         total_applied = 0
         payloads: list[dict] = []
-        for lbl, eff_mask, crit, col_hex, cnt in non_empty:
+        for lbl, eff_mask, crit, col_hex, cnt, gate_def in non_empty:
             self._assign_df_label(raw_df, eff_mask, target_col, lbl)
             if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
                 p_node = parent_node or self.host_widget.hierarchy_root
@@ -1701,6 +2106,7 @@ class GatingStudioDialog(QDialog):
                     markers=markers_tuple,
                     criteria_desc=crit,
                     total_cells_count=cnt,
+                    gate_definition=gate_def,
                 )
             pct = (cnt / len(raw_df)) * 100.0
             mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
@@ -1723,6 +2129,7 @@ class GatingStudioDialog(QDialog):
         for idx, payload in enumerate(payloads):
             payload["defer_refresh"] = idx < last_idx
             self.gateApplied.emit(payload)
+        self.phenotypesUpdated.emit()
         return total_applied
 
     def _sync_history_table_from_tree(self) -> None:
@@ -1750,7 +2157,14 @@ class GatingStudioDialog(QDialog):
         my = self.combo_y.currentText()
         mz = self.combo_z.currentText()
         if not label_name:
-            label_name = f"{mx}+ {my}+"
+            mode_txt = self.combo_mode.currentText()
+            t_pop = self.combo_target_pop.currentText()
+            if mode_txt.startswith("1D"):
+                label_name = f"{mx}-" if "(Negative)" in t_pop else f"{mx}+"
+            elif mode_txt.startswith("3D"):
+                label_name = f"{mx}+ {my}+ {mz}+"
+            else:
+                label_name = f"{mx}+ {my}+"
 
         raw_df = self._get_raw_data()
         if raw_df is None or raw_df.empty:
@@ -1810,31 +2224,60 @@ class GatingStudioDialog(QDialog):
             self.combo_col.blockSignals(False)
 
         if "All 4 Subsets" in target_pop and col_y is not None:
-            quads = [
+            quad_specs = [
                 (
                     f"{mx}+ {my}+",
                     (vx >= tx) & (vy >= ty),
                     f"{mx} >= {tx:.2f} & {my} >= {ty:.2f}",
                     CONFIDENCE_HIGH_COLOR,
+                    "above",
+                    "above",
                 ),
                 (
                     f"{mx}- {my}+",
                     (vx < tx) & (vy >= ty),
                     f"{mx} < {tx:.2f} & {my} >= {ty:.2f}",
                     COLOR_INFO,
+                    "<",
+                    "above",
                 ),
                 (
                     f"{mx}- {my}-",
                     (vx < tx) & (vy < ty),
                     f"{mx} < {tx:.2f} & {my} < {ty:.2f}",
                     COLOR_MUTED,
+                    "<",
+                    "<",
                 ),
                 (
                     f"{mx}+ {my}-",
                     (vx >= tx) & (vy < ty),
                     f"{mx} >= {tx:.2f} & {my} < {ty:.2f}",
                     COLOR_WARNING,
+                    "above",
+                    "<",
                 ),
+            ]
+            quads = [
+                (
+                    lbl,
+                    s_mask,
+                    crit,
+                    col_hex,
+                    self._build_gate_definition(
+                        label_name=lbl,
+                        color=col_hex,
+                        parent_node=parent_node,
+                        gate_type="quadrant",
+                        mx=mx,
+                        tx=tx,
+                        dir_x=d_x,
+                        my=my,
+                        ty=ty,
+                        dir_y=d_y,
+                    ),
+                )
+                for lbl, s_mask, crit, col_hex, d_x, d_y in quad_specs
             ]
             total_applied = self._apply_subset_batch(
                 raw_df, base_mask, quads, target_col, (mx, my), parent_node
@@ -1862,55 +2305,87 @@ class GatingStudioDialog(QDialog):
             return
 
         if "All 8 Subsets" in target_pop and col_y is not None and vz is not None:
-            octants = [
+            octant_specs = [
                 (
                     f"{mx}+ {my}+ {mz}+",
                     (vx >= tx) & (vy >= ty) & (vz >= tz),
                     f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} >= {tz:.2f}",
                     CONFIDENCE_HIGH_COLOR,
+                    ("above", "above", "above"),
                 ),
                 (
                     f"{mx}+ {my}+ {mz}-",
                     (vx >= tx) & (vy >= ty) & (vz < tz),
                     f"{mx} >= {tx:.2f} & {my} >= {ty:.2f} & {mz} < {tz:.2f}",
                     COLOR_INFO,
+                    ("above", "above", "<"),
                 ),
                 (
                     f"{mx}+ {my}- {mz}+",
                     (vx >= tx) & (vy < ty) & (vz >= tz),
                     f"{mx} >= {tx:.2f} & {my} < {ty:.2f} & {mz} >= {tz:.2f}",
                     COLOR_WARNING,
+                    ("above", "<", "above"),
                 ),
                 (
                     f"{mx}+ {my}- {mz}-",
                     (vx >= tx) & (vy < ty) & (vz < tz),
                     f"{mx} >= {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
                     "#FF6D00",
+                    ("above", "<", "<"),
                 ),
                 (
                     f"{mx}- {my}+ {mz}+",
                     (vx < tx) & (vy >= ty) & (vz >= tz),
                     f"{mx} < {tx:.2f} & {my} >= {ty:.2f} & {mz} >= {tz:.2f}",
                     "#D500F9",
+                    ("<", "above", "above"),
                 ),
                 (
                     f"{mx}- {my}+ {mz}-",
                     (vx < tx) & (vy >= ty) & (vz < tz),
                     f"{mx} < {tx:.2f} & {my} >= {ty:.2f} & {mz} < {tz:.2f}",
                     "#66BB6A",
+                    ("<", "above", "<"),
                 ),
                 (
                     f"{mx}- {my}- {mz}+",
                     (vx < tx) & (vy < ty) & (vz >= tz),
                     f"{mx} < {tx:.2f} & {my} < {ty:.2f} & {mz} >= {tz:.2f}",
                     "#FF0055",
+                    ("<", "<", "above"),
                 ),
                 (
                     f"{mx}- {my}- {mz}-",
                     (vx < tx) & (vy < ty) & (vz < tz),
                     f"{mx} < {tx:.2f} & {my} < {ty:.2f} & {mz} < {tz:.2f}",
                     COLOR_MUTED,
+                    ("<", "<", "<"),
                 ),
+            ]
+            octants = [
+                (
+                    lbl,
+                    s_mask,
+                    crit,
+                    col_hex,
+                    self._build_gate_definition(
+                        label_name=lbl,
+                        color=col_hex,
+                        parent_node=parent_node,
+                        gate_type="nd",
+                        mx=mx,
+                        tx=tx,
+                        dir_x=dirs[0],
+                        my=my,
+                        ty=ty,
+                        dir_y=dirs[1],
+                        mz=mz,
+                        tz=tz,
+                        dir_z=dirs[2],
+                    ),
+                )
+                for lbl, s_mask, crit, col_hex, dirs in octant_specs
             ]
             total_applied = self._apply_subset_batch(
                 raw_df, base_mask, octants, target_col, (mx, my, mz), parent_node
@@ -1958,6 +2433,21 @@ class GatingStudioDialog(QDialog):
             markers_tuple = (mx, my, mz)
         else:
             markers_tuple = (mx, my)
+        gate_def = self._resolve_single_gate_definition(
+            label_name=label_name,
+            color=self.selected_color,
+            parent_node=parent_node,
+            mode=mode,
+            target_pop=target_pop,
+            mx=mx,
+            my=my if col_y is not None else None,
+            mz=mz if vz is not None else None,
+            tx=float(tx),
+            ty=float(ty),
+            tz=float(tz),
+            has_y=(col_y is not None),
+            has_z=(vz is not None),
+        )
         match_count = self._commit_single_gate(
             raw_df,
             final_mask,
@@ -1967,6 +2457,7 @@ class GatingStudioDialog(QDialog):
             markers_tuple,
             criteria,
             parent_node,
+            gate_definition=gate_def,
         )
         if match_count == 0:
             if hasattr(self, "lbl_apply_feedback"):
@@ -2075,7 +2566,8 @@ class GatingStudioDialog(QDialog):
             return
         self._on_tree_item_double_clicked(selected[0], 0)
 
-    def _apply_entire_hierarchy(self):
+    def _sync_hierarchy_to_dataframe(self, *, show_message: bool = False) -> None:
+        """Apply all non-root gating hierarchy nodes to the DataFrame and propagate downstream."""
         if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
             return
         raw_df = self._get_raw_data()
@@ -2098,6 +2590,9 @@ class GatingStudioDialog(QDialog):
         state = getattr(ctx, "state", None) if ctx is not None else None
         color_svc = getattr(ctx, "color_svc", None) if ctx is not None else None
         multi_svc = getattr(ctx, "multi_sample_svc", None) if ctx is not None else None
+
+        if hasattr(self.host_widget.hierarchy_root, "recompute_masks"):
+            self.host_widget.hierarchy_root.recompute_masks(raw_df)
 
         nodes = self.host_widget.hierarchy_root.get_all_nodes()
         for node in nodes:
@@ -2134,11 +2629,45 @@ class GatingStudioDialog(QDialog):
             finally:
                 self.host_widget._updating_canvas = False
 
-        QMessageBox.information(
-            self,
-            "Hierarchy Synced",
-            f"Successfully synced {len(nodes) - 1} hierarchical gates to column '{target_col}'.",
-        )
+        markers_list = (
+            getattr(state, "markers", None) if state is not None else None
+        ) or getattr(self.host_widget, "available_markers", [])
+        marker_widget = getattr(ctx, "marker_widget", None) if ctx is not None else None
+        if marker_widget is not None:
+            try:
+                marker_widget.set_data(
+                    df=raw_df,
+                    markers=markers_list,
+                    celltype_col=target_col,
+                )
+            except Exception:
+                pass
+
+        analyzer_panel = getattr(ctx, "analyzer_panel", None) if ctx is not None else None
+        if analyzer_panel is not None:
+            try:
+                analyzer_panel.set_data(
+                    df=raw_df,
+                    markers=markers_list,
+                    celltype_col=target_col,
+                    ctx=ctx,
+                )
+            except Exception:
+                pass
+
+        self.phenotypesUpdated.emit()
+        if hasattr(self.host_widget, "phenotypesUpdated"):
+            self.host_widget.phenotypesUpdated.emit()
+
+        if show_message:
+            QMessageBox.information(
+                self,
+                "Hierarchy Synced",
+                f"Successfully synced {len(nodes) - 1} hierarchical gates to column '{target_col}'.",
+            )
+
+    def _apply_entire_hierarchy(self):
+        self._sync_hierarchy_to_dataframe(show_message=True)
 
     def _delete_selected_tree_gate(self):
         selected = self.tree_hierarchy.selectedItems()

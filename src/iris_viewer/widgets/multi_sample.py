@@ -27,6 +27,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from iris_common.widgets.theme import configure_dark_combobox
 from iris_viewer.widgets.styles import (
     BUTTON_DANGER,
     BUTTON_STUDIO,
@@ -100,7 +101,9 @@ class MultiSampleComparisonWidget(QWidget):
         self.btn_clear = QPushButton("Clear Canvas")
         self.btn_clear.setMinimumHeight(28)
         self.btn_clear.setStyleSheet(BUTTON_DANGER)
-        self.btn_clear.clicked.connect(self.clearCanvasTriggered.emit)
+        self.btn_clear.clicked.connect(
+            lambda _checked=False: self.clearCanvasTriggered.emit()
+        )
         layout.addWidget(self.btn_clear)
 
         self._main_layout.addWidget(box)
@@ -129,6 +132,7 @@ class MultiSampleComparisonWidget(QWidget):
         self.lbl_coord_units = QLabel("Coord units:")
         row_units.addWidget(self.lbl_coord_units)
         self.combo_coord_units = QComboBox()
+        configure_dark_combobox(self.combo_coord_units)
         self.combo_coord_units.addItem("Auto (px / µm)", "auto")
         self.combo_coord_units.addItem("Pixels (px)", "px")
         self.combo_coord_units.addItem("Micrometers (µm)", "um")

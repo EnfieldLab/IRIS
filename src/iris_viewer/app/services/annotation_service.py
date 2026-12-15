@@ -16,6 +16,7 @@ from qtpy.QtWidgets import QApplication, QMessageBox
 from iris_common.anndata_io import _clean_sample_series as _clean_categorical_sample_series
 from iris_common.anndata_io import _transform_string_series_fast
 from iris_common.logging import iris_log, log_warn
+from iris_common.schema import resolve_data_scale_calibration
 from iris_viewer.io.data_adapter import (
     _CELLTYPE_ALIASES,
     _COORD_X_ALIASES,
@@ -209,33 +210,32 @@ class AnnotationService:
                     force_preserve_categorical=True,
                 )
 
-    def _apply_scale_metadata_from_adata(self, master_adata: Any) -> None:
-        """Sync calibrated pixel scale from AnnData ``uns['iris']`` if not set yet."""
+    def _apply_scale_calibration_to_state(self, scale_factor: float) -> None:
+        """Apply calibrated physical scale factor to ``ctx.state`` and image control widgets."""
         ctx = self.ctx
         cw = getattr(ctx, "control_widget", None)
         comp = getattr(ctx, "comparison_widget", None)
-        if bool(getattr(ctx.state, "scale_calibrated", False)) or master_adata is None:
-            return
-        iris_uns = (getattr(master_adata, "uns", None) or {}).get("iris")
-        if not isinstance(iris_uns, dict) or not bool(iris_uns.get("scale_calibrated", False)):
-            return
-        try:
-            uns_sf = float(iris_uns.get("scale_factor", 1.0))
-        except (TypeError, ValueError):
-            uns_sf = 1.0
-        if not np.isfinite(uns_sf) or uns_sf <= 0.0:
+        if not np.isfinite(scale_factor) or scale_factor <= 0.0:
             return
         if hasattr(ctx.state, "set_scale_calibration"):
-            ctx.state.set_scale_calibration(uns_sf, True)
+            ctx.state.set_scale_calibration(scale_factor, True)
         else:
-            ctx.state.scale_factor = uns_sf
+            ctx.state.scale_factor = scale_factor
             ctx.state.scale_calibrated = True
         if cw is not None and hasattr(cw, "set_scale_calibration"):
-            cw.set_scale_calibration(uns_sf, True, emit=True)
+            cw.set_scale_calibration(scale_factor, True, emit=True)
         elif hasattr(ctx, "image_svc") and hasattr(ctx.image_svc, "update_scale"):
-            ctx.image_svc.update_scale(uns_sf)
+            ctx.image_svc.update_scale(scale_factor)
         if comp is not None and hasattr(comp, "set_scale_calibration"):
-            comp.set_scale_calibration(uns_sf, True)
+            comp.set_scale_calibration(scale_factor, True)
+
+    def _apply_scale_metadata_from_adata(self, master_adata: Any) -> None:
+        """Sync calibrated pixel scale from AnnData ``uns['iris']`` if not set yet."""
+        if bool(getattr(self.ctx.state, "scale_calibrated", False)) or master_adata is None:
+            return
+        uns_sf, uns_cal, _ = resolve_data_scale_calibration(master_adata)
+        if uns_cal:
+            self._apply_scale_calibration_to_state(uns_sf)
 
     def _sync_single_master_anndata(self, adapter: IrisDataAdapter) -> None:
         """Populate ``ctx.state.master_adata`` at most once without redundant resyncs."""
@@ -286,16 +286,26 @@ class AnnotationService:
     ) -> None:
         """Populate viewer state and downstream panels from a parsed *adapter*."""
         ctx = self.ctx
-        if (
+        has_raster_on_canvas = bool(
+            getattr(ctx.state, "file_map", None)
+            or getattr(ctx.state, "raw_image", None) is not None
+            or getattr(ctx.state, "multi_sample_images", None)
+            or getattr(ctx.state, "sample_layers_map", None)
+            or getattr(ctx.state, "mosaic_core_slots", None)
+        )
+        is_um_coords = (
             getattr(adapter, "effective_coordinate_unit", "px") == "um"
             and not getattr(adapter, "coordinates_converted_from_um", False)
-        ):
-            log_warn(
-                "IRIS-Viewer",
-                "Annotation",
-                f"Loaded micrometer (µm) coordinates from {Path(file_path).name} while pixel scale is uncalibrated (1.0). "
-                "Set physical scale (µm/px) to align cell coordinates.",
-            )
+        )
+        if is_um_coords:
+            adapter.normalised.attrs["coordinate_units"] = "um"
+            if has_raster_on_canvas and not bool(getattr(ctx.state, "scale_calibrated", False)):
+                log_warn(
+                    "IRIS-Viewer",
+                    "Annotation",
+                    f"Loaded micrometer (µm) coordinates from {Path(file_path).name} while pixel scale is uncalibrated (1.0). "
+                    "Set physical scale (µm/px) to align cell coordinates.",
+                )
 
         if hasattr(ctx.state, "annotation_path"):
             try:
@@ -307,7 +317,21 @@ class AnnotationService:
         self._normalize_master_categoricals(ctx.state.master_df)
         ctx.state._data_adapter = adapter
 
-        self._apply_scale_metadata_from_adata(getattr(adapter, "_adata", None))
+        if not has_raster_on_canvas and not bool(getattr(ctx.state, "scale_calibrated", False)):
+            data_src = (
+                getattr(adapter, "_adata", None)
+                if getattr(adapter, "_adata", None) is not None
+                else adapter.normalised
+            )
+            data_sf, data_cal, _ = resolve_data_scale_calibration(data_src)
+            if is_um_coords:
+                adapter.normalised.attrs["scale_factor"] = 1.0
+                adapter.normalised.attrs["scale_calibrated"] = True
+                self._apply_scale_calibration_to_state(1.0)
+            elif data_cal:
+                self._apply_scale_calibration_to_state(data_sf)
+        else:
+            self._apply_scale_metadata_from_adata(getattr(adapter, "_adata", None))
         self._sync_single_master_anndata(adapter)
 
         if not ctx.state.markers and adapter.markers:
@@ -316,6 +340,33 @@ class AnnotationService:
                 ctx.segmentation_panel.update_channel_dropdowns(ctx.state.markers)
 
         self._populate_celltype_combos(adapter)
+
+        if not getattr(ctx.state, "file_map", None):
+            anno_samples: List[str] = []
+            if "Image" in ctx.state.master_df.columns:
+                seen_samples: set[str] = set()
+                for raw_s in ctx.state.master_df["Image"].dropna():
+                    s_clean = str(raw_s).strip()
+                    if s_clean and s_clean.lower() not in _NULL_STRINGS and s_clean not in seen_samples:
+                        seen_samples.add(s_clean)
+                        anno_samples.append(s_clean)
+            elif not ctx.state.master_df.empty:
+                stem = Path(file_path).stem.strip()
+                if stem:
+                    anno_samples.append(stem)
+
+            if anno_samples:
+                cw_list = getattr(ctx, "control_widget", None)
+                if cw_list is not None and hasattr(cw_list, "update_sample_list"):
+                    cw_list.update_sample_list(anno_samples)
+                comp_list = getattr(ctx, "comparison_widget", None)
+                if comp_list is not None and hasattr(comp_list, "update_sample_list"):
+                    comp_list.update_sample_list(anno_samples)
+                sp_list = getattr(ctx, "segmentation_panel", None)
+                if sp_list is not None and hasattr(sp_list, "sync_sample_scope"):
+                    sp_list.sync_sample_scope(anno_samples)
+                if not getattr(ctx.state, "current_sample_name", None):
+                    ctx.state.current_sample_name = anno_samples[0]
 
         if hasattr(ctx, "control_widget") and hasattr(ctx.control_widget, "lbl_annotation"):
             ctx.control_widget.lbl_annotation.setText(Path(file_path).name)
@@ -345,7 +396,8 @@ class AnnotationService:
         sample_layers_map = getattr(ctx.state, "sample_layers_map", {}) or {}
         cur_sample = getattr(ctx.state, "current_sample_name", None)
         selected_s = list(sample_layers_map.keys()) or ([cur_sample] if cur_sample else [])
-        if bool(getattr(ctx.state, "scale_calibrated", False)):
+        is_state_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+        if is_state_cal:
             scale_val = (
                 float(cw.spin_scale.value())
                 if cw is not None and hasattr(cw, "spin_scale")
@@ -376,7 +428,8 @@ class AnnotationService:
                 df=adapter.normalised,
                 markers=markers,
                 celltype_col=ref_col,
-                scale_factor=scale_val,
+                scale_factor=scale_val if is_state_cal else None,
+                scale_calibrated=True if is_state_cal else None,
                 ctx=ctx,
             )
 

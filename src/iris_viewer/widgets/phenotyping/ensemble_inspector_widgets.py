@@ -71,12 +71,30 @@ from iris_common.widgets.theme import (
     create_section_card,
     style_section_header,
 )
-from iris_phenotyper.hitl_ensemble.config import ARCSINH_COFACTOR, CONFLICT_VIOLATION_THRESHOLD
+from iris_phenotyper.hitl_ensemble.config import CONFLICT_VIOLATION_THRESHOLD
 from iris_phenotyper.hitl_ensemble.schema_bridge import (
     load_prior_marker_info,
     save_prior_marker_info,
 )
+from iris_phenotyper.hitl_ensemble.stage1_seeds import _is_already_arcsinh
 from iris_viewer.engine.disagreement import compose_multichannel_patch_rgb
+
+_DEFAULT_COFACTOR: float = 5.0
+
+
+def _extract_cal_is_arcsinh(cal_thresh_df: Optional[pd.DataFrame]) -> Optional[bool]:
+    """Extract stored ``is_arcsinh`` boolean flag from *cal_thresh_df* when present."""
+    if (
+        isinstance(cal_thresh_df, pd.DataFrame)
+        and not cal_thresh_df.empty
+        and "is_arcsinh" in cal_thresh_df.columns
+    ):
+        raw_flag = cal_thresh_df["is_arcsinh"].iloc[0]
+        if pd.notna(raw_flag):
+            if isinstance(raw_flag, str):
+                return raw_flag.strip().lower() in ("true", "1", "yes")
+            return bool(raw_flag)
+    return None
 
 _PRIOR_STYLES: Dict[str, Tuple[str, str, str]] = {
     "ignore": ("Ignore", "#2C313C", "#9AA4B2"),
@@ -633,7 +651,7 @@ def draw_quantitative_profile_figure(
     model_vote_cols: Sequence[str] = (),
     prior_row: Optional[Mapping[str, Any]] = None,
     title: str = "",
-    cofactor: float = ARCSINH_COFACTOR,
+    cofactor: float = _DEFAULT_COFACTOR,
     cal_thresh_df: Optional[pd.DataFrame] = None,
     class_names: Sequence[str] = (),
     probs_row: Optional[np.ndarray] = None,
@@ -708,6 +726,32 @@ def draw_quantitative_profile_figure(
         prior_lookup = prior_row.to_dict() if isinstance(prior_row, pd.Series) else prior_row
 
     safe_cof = max(float(cofactor), 1e-6)
+    cal_is_asinh = _extract_cal_is_arcsinh(cal_thresh_df)
+    if df_cluster is not None:
+        avail_cols = [
+            m if m in df_cluster.columns else f"{m}_mean"
+            for m in marker_list
+            if (m in df_cluster.columns or f"{m}_mean" in df_cluster.columns)
+        ]
+        is_asinh = (
+            _is_already_arcsinh(
+                df_cluster[avail_cols].apply(pd.to_numeric, errors="coerce"),
+                already_arcsinh=cal_is_asinh,
+            )
+            if avail_cols
+            else bool(cal_is_asinh)
+        )
+    else:
+        raw_vec = np.array(
+            [
+                float(v)
+                for v in (_extract_first_finite(row_map, (m, f"{m}_mean")) for m in marker_list)
+                if v is not None and np.isfinite(v)
+            ],
+            dtype=float,
+        )
+        is_asinh = _is_already_arcsinh(raw_vec, already_arcsinh=cal_is_asinh)
+
     for m in marker_list:
         if df_cluster is not None:
             col = m if m in df_cluster.columns else (f"{m}_mean" if f"{m}_mean" in df_cluster.columns else None)
@@ -715,7 +759,11 @@ def draw_quantitative_profile_figure(
                 raw_arr = pd.to_numeric(df_cluster[col], errors="coerce").to_numpy(dtype=float)
                 raw_arr = raw_arr[np.isfinite(raw_arr)]
                 if raw_arr.size > 0:
-                    z_arr = np.arcsinh(np.maximum(raw_arr, 0.0) / safe_cof)
+                    z_arr = (
+                        raw_arr.astype(float, copy=False)
+                        if is_asinh
+                        else np.arcsinh(np.maximum(raw_arr, 0.0) / safe_cof)
+                    )
                     z_m = float(np.mean(z_arr))
                     z_sd = float(np.std(z_arr, ddof=1)) if z_arr.size > 1 else 0.0
                 else:
@@ -724,7 +772,8 @@ def draw_quantitative_profile_figure(
                 z_m, z_sd = 0.0, 0.0
         else:
             raw_v = _extract_first_finite(row_map, (m, f"{m}_mean"))
-            z_m = float(np.arcsinh(max(raw_v or 0.0, 0.0) / safe_cof))
+            val_v = float(raw_v) if (raw_v is not None and np.isfinite(raw_v)) else 0.0
+            z_m = val_v if is_asinh else float(np.arcsinh(max(val_v, 0.0) / safe_cof))
             z_sd = 0.0
         z_means.append(z_m)
         z_sds.append(z_sd)
@@ -1113,7 +1162,7 @@ class QuantitativeProfileWidget(QWidget):
         model_vote_cols: Sequence[str] = (),
         prior_row: Optional[Mapping[str, Any]] = None,
         title: str = "",
-        cofactor: float = ARCSINH_COFACTOR,
+        cofactor: float = _DEFAULT_COFACTOR,
         cal_thresh_df: Optional[pd.DataFrame] = None,
         class_names: Sequence[str] = (),
         probs_row: Optional[np.ndarray] = None,
@@ -1261,7 +1310,9 @@ class PriorMarkerMatrixWidget(QWidget):
         self.btn_seed_gating = QPushButton("Populate from Gating")
         self.btn_seed_gating.setStyleSheet(BUTTON_SECONDARY)
         self.btn_seed_gating.setToolTip("Generate prior rows from manual gating hierarchy rules")
-        self.btn_seed_gating.clicked.connect(self.seedFromGatingRequested.emit)
+        self.btn_seed_gating.clicked.connect(
+            lambda _checked=False: self.seedFromGatingRequested.emit()
+        )
         toolbar.addWidget(self.btn_seed_gating)
 
         toolbar.addStretch(1)
@@ -1269,7 +1320,9 @@ class PriorMarkerMatrixWidget(QWidget):
         self.btn_popout_matrix = QPushButton("\u2922 Expand")
         self.btn_popout_matrix.setStyleSheet(POPOUT_BUTTON_STYLE)
         self.btn_popout_matrix.setToolTip("Open Prior Marker Matrix in a full resizable pop-up window")
-        self.btn_popout_matrix.clicked.connect(self.popoutRequested.emit)
+        self.btn_popout_matrix.clicked.connect(
+            lambda _checked=False: self.popoutRequested.emit()
+        )
         toolbar.addWidget(self.btn_popout_matrix)
         root.addLayout(toolbar)
 
@@ -2198,7 +2251,7 @@ class SingleCellEvidenceWidget(QWidget):
         markers: List[str] = list(data["markers"])
         cal_thresh_df: Optional[pd.DataFrame] = data.get("cal_thresh_df")
         prior: Optional[pd.DataFrame] = data.get("prior")
-        cofactor: float = float(data.get("cofactor", ARCSINH_COFACTOR))
+        cofactor: float = float(data.get("cofactor", _DEFAULT_COFACTOR))
         class_names: List[str] = list(data.get("class_names", []))
         probs_row: Optional[np.ndarray] = data.get("probs_row")
         model_names: List[str] = list(data.get("model_names", []))
@@ -2235,7 +2288,7 @@ class SingleCellEvidenceWidget(QWidget):
         markers: Sequence[str],
         cal_thresh_df: Optional[pd.DataFrame] = None,
         prior: Optional[pd.DataFrame] = None,
-        cofactor: float = ARCSINH_COFACTOR,
+        cofactor: float = _DEFAULT_COFACTOR,
         conflict_thresh: float = CONFLICT_VIOLATION_THRESHOLD,
         class_names: Sequence[str] = (),
         probs_row: Optional[np.ndarray] = None,

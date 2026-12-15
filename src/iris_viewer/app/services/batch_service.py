@@ -27,12 +27,11 @@ from iris_viewer.engine.pipeline import (
     resolve_device_safe,
 )
 from iris_viewer.io.exporters import (
-    export_batch_summary,
     export_disagreement_map,
     export_features_csv,
     export_segmentation_mask,
 )
-from iris_viewer.io.loaders import load_multichannel_tiff
+from iris_viewer.io.loaders import load_multichannel_tiff, probe_panel_metadata
 
 
 def _save_companion_mask_safe(
@@ -67,24 +66,49 @@ def _save_companion_mask_safe(
         return out_path
 
 
+def _resolve_writable_mask_root_safe(image_dir: Path, *, create: bool = True) -> Path:
+    try:
+        from iris_viewer.io.mask_store import resolve_writable_mask_root
+
+        return resolve_writable_mask_root(image_dir, create=create)
+    except ImportError:
+        try:
+            from iris_viewer.io.mask_store import get_default_mask_root
+
+            return get_default_mask_root(image_dir)
+        except ImportError:
+            return Path(image_dir) / "iris_masks"
+
+
+def _resolve_sidecar_write_path_safe(source_dir: Path, sidecar_name: str) -> Path:
+    try:
+        from iris_viewer.io.mask_store import resolve_sidecar_write_path
+
+        return resolve_sidecar_write_path(source_dir, sidecar_name)
+    except ImportError:
+        return Path(source_dir) / sidecar_name
+
+
 def _save_mask_to_store(
     image_dir: Path,
     sample_name: str,
     pipeline_name: str,
     nuclear_mask,
     cytoplasm_mask=None,
+    mask_root: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Save a pipeline mask into ``<image_dir>/iris_masks/<sample_name>/``."""
+    """Save a pipeline mask into a writable ``iris_masks/<sample_name>/`` root."""
     try:
-        from iris_viewer.io.mask_store import (
-            get_default_mask_root,
-            save_pipeline_mask_for_sample,
-        )
+        from iris_viewer.io.mask_store import save_pipeline_mask_for_sample
     except ImportError:
         return None
-    mask_root = get_default_mask_root(image_dir)
+    resolved_root = (
+        Path(mask_root)
+        if mask_root is not None
+        else _resolve_writable_mask_root_safe(image_dir, create=True)
+    )
     return save_pipeline_mask_for_sample(
-        mask_root,
+        resolved_root,
         sample_name,
         pipeline_name,
         nuclear_mask,
@@ -93,12 +117,7 @@ def _save_mask_to_store(
 
 
 def _get_default_mask_root_safe(image_dir: Path) -> Path:
-    try:
-        from iris_viewer.io.mask_store import get_default_mask_root
-
-        return get_default_mask_root(image_dir)
-    except ImportError:
-        return Path(image_dir) / "iris_masks"
+    return _resolve_writable_mask_root_safe(image_dir, create=False)
 
 
 def _load_exclusion_mask_safe(
@@ -236,11 +255,37 @@ class BatchService:
         img_path = ctx.state.file_map[sample_name]
 
         # Snapshot all UI configuration on main thread BEFORE entering worker
+        scale_calibrated: bool = bool(getattr(ctx.state, "scale_calibrated", False))
         scale_val: float = (
             float(ctx.control_widget.spin_scale.value())
-            if getattr(ctx, "control_widget", None) is not None
-            else 1.0
+            if scale_calibrated and getattr(ctx, "control_widget", None) is not None
+            else (
+                float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
+                if scale_calibrated
+                else 1.0
+            )
         )
+        ann_map = getattr(ctx.state, "annotated_region_masks", None)
+        snap_ann = ann_map.get(sample_name) if isinstance(ann_map, dict) else None
+        snapshot_annotated_region_mask = (
+            np.asarray(snap_ann) if snap_ann is not None else None
+        )
+        try:
+            from iris_viewer.io.mask_store import coerce_region_classes
+
+            snap_region_classes = coerce_region_classes(
+                getattr(ctx.state, "region_classes", None)
+            )
+            snapshot_region_id_to_name: Optional[Dict[int, str]] = (
+                {
+                    int(rc["id"]): str(rc["name"])
+                    for rc in snap_region_classes
+                    if int(rc["id"]) > 0
+                }
+                or None
+            )
+        except Exception:
+            snapshot_region_id_to_name = None
         markers: list = list(ctx.state.markers)
         preferred = (
             getattr(ctx.state, "compute_device", None)
@@ -333,17 +378,27 @@ class BatchService:
                         elif artifact_classifier is not None:
                             from iris_viewer.engine.artifact_qc import predict_artifact_regions
 
+                            meta_probe = probe_panel_metadata(img_path)
+                            probed_names = meta_probe.get("channel_names")
+                            if not probed_names and (
+                                getattr(raw_image, "ndim", 0) == 3
+                                and len(markers) == int(raw_image.shape[0])
+                            ):
+                                probed_names = markers
                             pred_res = predict_artifact_regions(
                                 raw_image,
                                 artifact_classifier,
                                 prob_threshold=prob_threshold,
                                 min_area_px=min_area_px,
+                                channel_names=probed_names,
                             )
                             excl_mask = pred_res.exclusion_mask
                             mask_root = (
                                 Path(saved_masks_dir)
                                 if saved_masks_dir is not None
-                                else _get_default_mask_root_safe(image_dir or img_path.parent)
+                                else _resolve_writable_mask_root_safe(
+                                    image_dir or img_path.parent, create=True
+                                )
                             )
                             _save_exclusion_mask_safe(
                                 mask_root,
@@ -352,6 +407,11 @@ class BatchService:
                                 pred_res.class_map,
                             )
 
+                sample_mask_root = (
+                    Path(saved_masks_dir)
+                    if saved_masks_dir is not None
+                    else _resolve_writable_mask_root_safe(img_path.parent, create=True)
+                )
                 for grp_name, sequence in group_sequences.items():
                     result = execute_group_sync(
                         group_name=grp_name,
@@ -372,6 +432,7 @@ class BatchService:
                             grp_name,
                             nuc_g,
                             cyto_g,
+                            mask_root=sample_mask_root,
                         )
                         if saved_p is not None:
                             saved_paths[grp_name] = str(saved_p)
@@ -392,22 +453,47 @@ class BatchService:
                 primary_mask = nuc if has_nuc else cyto
                 cyto_arg = cyto if (has_nuc and has_cyto) else None
 
+                ann_mask = snapshot_annotated_region_mask
+                local_region_id_to_name = snapshot_region_id_to_name
+                if ann_mask is None:
+                    try:
+                        from iris_viewer.io.mask_store import load_annotated_regions_mask
+
+                        loaded_ann, loaded_ann_cls = load_annotated_regions_mask(
+                            image_dir or img_path.parent,
+                            sample_name,
+                            mask_root=saved_masks_dir,
+                        )
+                        if loaded_ann is not None:
+                            ann_mask = loaded_ann
+                        if loaded_ann_cls and not local_region_id_to_name:
+                            local_region_id_to_name = {
+                                int(rc["id"]): str(rc["name"])
+                                for rc in loaded_ann_cls
+                                if int(rc["id"]) > 0
+                            }
+                    except Exception:
+                        pass
+
                 features_df = extract_cell_features(
                     mask=primary_mask,
                     raw_image=raw_image,
                     markers=markers,
                     scale_factor=scale_val,
+                    calibrated=scale_calibrated,
                     selected_morphology=selected_morphology,
                     selected_intensity=selected_intensity,
                     cytoplasm_mask=cyto_arg,
                     compartments=compartments,
+                    annotated_region_mask=ann_mask,
+                    region_id_to_name=local_region_id_to_name,
                 )
 
                 out_dir = img_path.parent
                 companion_mask_root = (
                     Path(saved_masks_dir)
                     if saved_masks_dir is not None
-                    else _get_default_mask_root_safe(out_dir)
+                    else _resolve_writable_mask_root_safe(out_dir, create=True)
                 )
                 _save_companion_mask_safe(
                     out_dir,
@@ -417,8 +503,11 @@ class BatchService:
                     mask_root=companion_mask_root,
                     source_pipeline=active_name,
                 )
+                features_out_path = _resolve_sidecar_write_path_safe(
+                    out_dir, f"{sample_name}_features.csv"
+                )
                 export_features_csv(
-                    out_dir / f"{sample_name}_features.csv",
+                    features_out_path,
                     features_df,
                     sample_name,
                 )
@@ -446,8 +535,11 @@ class BatchService:
                             iou_threshold=threshold,
                             selected_methods=selected_qc_methods,
                         )
+                        disagree_out_path = _resolve_sidecar_write_path_safe(
+                            out_dir, f"{sample_name}_disagreement_map.tiff"
+                        )
                         export_disagreement_map(
-                            out_dir / f"{sample_name}_disagreement_map.tiff",
+                            disagree_out_path,
                             report.disagreement_heatmap,
                         )
                         n_split = int(report.category_counts.get("Split", 0))
@@ -589,30 +681,73 @@ class BatchService:
         ctx.control_widget.btn_batch.setText("Batch Process All Samples")
         ctx.control_widget.btn_batch.setEnabled(True)
 
+        summary_path: Optional[Path] = None
         if ctx.state.batch_results and ctx.state.image_dir:
-            summary_path = ctx.state.image_dir / "batch_summary.csv"
-            export_batch_summary(summary_path, ctx.state.batch_results)
-            if summary_path.is_file():
-                rows = []
-                for sample_name, res in ctx.state.batch_results.items():
-                    rows.append({
+            summary_path = _resolve_sidecar_write_path_safe(
+                Path(ctx.state.image_dir), "batch_summary.csv"
+            )
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for sample_name, res in ctx.state.batch_results.items():
+                res_d = res if isinstance(res, dict) else {}
+                err_txt = str(res_d.get("error", "") or "")
+                total_cells = int(res_d.get("total_cells", 0) or 0)
+                status = (
+                    "Error"
+                    if err_txt
+                    else ("OK" if total_cells > 0 else "Empty")
+                )
+                agreed_cells = int(res_d.get("agreed_cells", res_d.get("high_conf", 0)) or 0)
+                flagged_regions = int(
+                    res_d.get("flagged_regions", res_d.get("low_conf", 0)) or 0
+                )
+                mean_iou = float(
+                    res_d.get("mean_iou", res_d.get("mean_confidence", 0.0)) or 0.0
+                )
+                rows.append(
+                    {
                         "Sample": sample_name,
-                        "Active_Method": res.get("active_method", ""),
-                        "Total_Cells": res.get("total_cells", 0),
-                        "Agreed_Cells": res.get("agreed_cells", res.get("high_conf", 0)),
-                        "Flagged_Regions": res.get("flagged_regions", res.get("low_conf", 0)),
-                        "Mean_IoU": res.get("mean_iou", res.get("mean_confidence", 0.0)),
-                        "Split_Count": res.get("split_count", 0),
-                        "Merge_Count": res.get("merge_count", 0),
-                        "Boundary_Shift_Count": res.get("boundary_shift_count", 0),
-                        "Model_Exclusive_Count": res.get("model_exclusive_count", 0),
-                        "Methods_Used": ", ".join(res.get("methods", [])),
-                    })
-                pd.DataFrame(rows).to_csv(str(summary_path), index=False)
+                        "Status": status,
+                        "Error": err_txt,
+                        "Active_Method": res_d.get("active_method", ""),
+                        "Total_Cells": total_cells,
+                        "Agreed_Cells": agreed_cells,
+                        "Flagged_Regions": flagged_regions,
+                        "Mean_IoU": mean_iou,
+                        "Split_Count": int(res_d.get("split_count", 0) or 0),
+                        "Merge_Count": int(res_d.get("merge_count", 0) or 0),
+                        "Boundary_Shift_Count": int(
+                            res_d.get("boundary_shift_count", 0) or 0
+                        ),
+                        "Model_Exclusive_Count": int(
+                            res_d.get("model_exclusive_count", 0) or 0
+                        ),
+                        "High_Confidence_Cells": int(res_d.get("high_conf", agreed_cells) or 0),
+                        "Medium_Confidence_Cells": int(res_d.get("med_conf", 0) or 0),
+                        "Low_Confidence_Cells": int(res_d.get("low_conf", flagged_regions) or 0),
+                        "Mean_Confidence": float(res_d.get("mean_confidence", mean_iou) or 0.0),
+                        "Methods_Used": ", ".join(res_d.get("methods", []) or []),
+                    }
+                )
+            tmp_summary = summary_path.with_name(
+                f".{summary_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                pd.DataFrame(rows).to_csv(str(tmp_summary), index=False, encoding="utf-8")
+                os.replace(tmp_summary, summary_path)
+            except Exception:
+                if tmp_summary.exists():
+                    try:
+                        tmp_summary.unlink()
+                    except OSError:
+                        pass
+                raise
 
         n_samples = len(ctx.state.batch_results)
         n_success = sum(
-            1 for s in ctx.state.batch_results.values() if s and s.get("total_cells", 0) > 0
+            1
+            for s in ctx.state.batch_results.values()
+            if s and int(s.get("total_cells", 0) or 0) > 0 and not s.get("error")
         )
         iris_log(
             "IRIS-Viewer",
@@ -624,12 +759,8 @@ class BatchService:
             ctx.control_widget,
             "Batch Complete",
             f"Processed {n_samples} samples ({n_success} successful).\n"
-            "Results saved alongside source images."
-            + (
-                f"\nSummary: {ctx.state.image_dir / 'batch_summary.csv'}"
-                if ctx.state.image_dir
-                else ""
-            ),
+            "Results saved to writable workspace/image folder."
+            + (f"\nSummary: {summary_path}" if summary_path is not None else ""),
         )
 
     # Helpers

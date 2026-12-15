@@ -1571,17 +1571,17 @@ class _ChannelSelectorMenu(QMenu):
 
         self.btn_top = QPushButton("Top Expressed")
         self.btn_top.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_top.clicked.connect(self.topRequested.emit)
+        self.btn_top.clicked.connect(lambda _checked=False: self.topRequested.emit())
         quick_row.addWidget(self.btn_top)
 
         self.btn_all = QPushButton("All")
         self.btn_all.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_all.clicked.connect(self.allRequested.emit)
+        self.btn_all.clicked.connect(lambda _checked=False: self.allRequested.emit())
         quick_row.addWidget(self.btn_all)
 
         self.btn_none = QPushButton("None")
         self.btn_none.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_none.clicked.connect(self.noneRequested.emit)
+        self.btn_none.clicked.connect(lambda _checked=False: self.noneRequested.emit())
         quick_row.addWidget(self.btn_none)
 
         self.chk_local_contrast = QCheckBox("Local Contrast")

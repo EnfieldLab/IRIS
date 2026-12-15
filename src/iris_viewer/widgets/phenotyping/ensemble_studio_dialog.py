@@ -95,7 +95,6 @@ from iris_common.widgets.theme import (
     style_section_header,
 )
 from iris_phenotyper.hitl_ensemble import (
-    ARCSINH_COFACTOR,
     CONFLICT_VIOLATION_THRESHOLD,
     COSINE_SIM_TOP_PERCENTILE,
     ENSEMBLE_AGREEMENT_THRESHOLD,
@@ -125,11 +124,14 @@ from iris_phenotyper.hitl_ensemble import (
     compute_al_graduation_support,
     detect_available_markers,
     encode_labels,
+    ensure_derived_features,
     evaluate_against_manual_gating,
+    export_condensed_hitl_table,
     fit_prior_calibrator,
     initialize_review_table,
     load_external_cohort_table,
     load_model_bundle,
+    load_multiblock_cohort_tables,
     load_prior_marker_info,
     map_triage_reason_to_category,
     prepare_cohort_dataframe,
@@ -141,6 +143,16 @@ from iris_phenotyper.hitl_ensemble import (
     save_model_bundle,
     split_subtrain_calibration,
     train_stage2_models,
+)
+from iris_phenotyper.hitl_ensemble.schema_bridge import _infer_block_id_from_path
+from iris_phenotyper.hitl_ensemble.stage1_seeds import _is_already_arcsinh
+from iris_phenotyper.hitl_ensemble.stage4_active_learning import (
+    apply_adjudication_log,
+    export_adjudication_log,
+    format_cell_top2_badge,
+    is_nuclear_counterstain_marker,
+    load_adjudication_log,
+    select_cluster_focus_markers,
 )
 from iris_viewer.widgets.phenotyping.canvas_patch_grid import (
     CANVAS_GRID_MODES,
@@ -158,6 +170,7 @@ from iris_viewer.widgets.phenotyping.diagnostics_dialog import PhenotyperDiagnos
 from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
     PriorMarkerMatrixWidget,
     QuantitativeProfileWidget,
+    _extract_cal_is_arcsinh,
     _extract_first_finite,
     draw_quantitative_profile_figure,
     extract_positive_cell_id,
@@ -172,157 +185,6 @@ from iris_viewer.widgets.phenotyping.patch_gallery_widget import (
     _resolve_radius_px,
     _solid_swatch_qss,
 )
-
-try:
-    from iris_phenotyper.hitl_ensemble.stage4_active_learning import format_cell_top2_badge
-except ImportError:  # pragma: no cover
-
-    def format_cell_top2_badge(
-        row: Mapping[str, Any],
-        probs_row: Optional[np.ndarray] = None,
-        class_names: Optional[Sequence[str]] = None,
-        min_second_pct: float = 5.0,
-    ) -> str:
-        _ = probs_row, class_names, min_second_pct
-        top2 = str(row.get("top2_candidates", "") or "").strip()
-        if top2:
-            return top2
-        return str(row.get("candidate_label", row.get("ensemble_label", "")) or "").strip()
-
-
-try:
-    from iris_phenotyper.hitl_ensemble.stage4_active_learning import (
-        is_nuclear_counterstain_marker,
-    )
-except ImportError:  # pragma: no cover
-    _NUCLEAR_EXACT_FALLBACK = frozenset({
-        "dapi",
-        "hoechst",
-        "hoechst33342",
-        "hoechst33258",
-        "dna",
-        "dna1",
-        "dna2",
-        "ir191",
-        "ir193",
-        "191ir",
-        "193ir",
-        "nuclear",
-        "nucleus",
-        "nuclei",
-        "histoneh3",
-        "hh3",
-        "draq5",
-        "sytox",
-        "topro3",
-        "propidiumiodide",
-    })
-    _NUCLEAR_PREFIX_FALLBACK = ("dapi", "hoechst", "dna1", "dna2", "histoneh3")
-
-    def is_nuclear_counterstain_marker(marker: str) -> bool:
-        norm = re.sub(r"[^a-z0-9]", "", str(marker or "").strip().lower())
-        return norm in _NUCLEAR_EXACT_FALLBACK or norm.startswith(_NUCLEAR_PREFIX_FALLBACK)
-
-
-try:
-    from iris_phenotyper.hitl_ensemble.stage4_active_learning import (
-        select_cluster_focus_markers,
-    )
-except ImportError:  # pragma: no cover
-
-    def select_cluster_focus_markers(
-        available_markers: Sequence[str],
-        *,
-        prior_df: Optional[pd.DataFrame] = None,
-        candidate_label: str = "",
-        runner_up_label: str = "",
-        marker_signature: str = "",
-        row_or_df: Any = None,
-        max_lineage_markers: int = 4,
-    ) -> List[str]:
-        avail = [str(m).strip() for m in (available_markers or ()) if str(m).strip()]
-        if not avail:
-            return []
-        lower_map: Dict[str, str] = {}
-        for m in avail:
-            lower_map.setdefault(m.lower(), m)
-
-        def _canon(name: str) -> Optional[str]:
-            clean = str(name or "").strip()
-            return clean if clean in avail else lower_map.get(clean.lower())
-
-        nuclear = [m for m in avail if is_nuclear_counterstain_marker(m)]
-        selected_nuc: List[str] = []
-        for pref in ("dapi", "hoechst"):
-            match = next((m for m in nuclear if pref in m.lower()), None)
-            if match is not None:
-                selected_nuc = [match]
-                break
-        if not selected_nuc and nuclear:
-            selected_nuc = [nuclear[0]]
-
-        lineage: List[str] = []
-        seen_lin: set[str] = set()
-
-        def _add_lin(name: str) -> None:
-            cm = _canon(name)
-            if (
-                cm is not None
-                and cm not in seen_lin
-                and not is_nuclear_counterstain_marker(cm)
-                and len(lineage) < max(0, int(max_lineage_markers))
-            ):
-                seen_lin.add(cm)
-                lineage.append(cm)
-
-        if prior_df is not None and not prior_df.empty:
-            cand = str(candidate_label or "").strip()
-            rup = str(runner_up_label or "").strip()
-            has_cand = cand in prior_df.index
-            has_rup = bool(rup) and rup != cand and rup in prior_df.index
-            if has_cand and has_rup:
-                for col in prior_df.columns:
-                    v_c = pd.to_numeric(prior_df.at[cand, col], errors="coerce")
-                    v_r = pd.to_numeric(prior_df.at[rup, col], errors="coerce")
-                    if (v_c == 1 and v_r != 1) or (v_r == 1 and v_c != 1):
-                        _add_lin(str(col))
-            if has_cand:
-                for col in prior_df.columns:
-                    if pd.to_numeric(prior_df.at[cand, col], errors="coerce") == 1:
-                        _add_lin(str(col))
-            if has_rup:
-                for col in prior_df.columns:
-                    if pd.to_numeric(prior_df.at[rup, col], errors="coerce") == 1:
-                        _add_lin(str(col))
-
-        sig_txt = str(marker_signature or "").strip()
-        if sig_txt and sig_txt.lower() not in ("no markers", "pan-low / negative", "mixed"):
-            for raw_tok in re.split(r"[\s,;]+", sig_txt):
-                tok = re.sub(r"(\+|-dim|-low|\(.*?\))$", "", raw_tok.strip(), flags=re.I)
-                if tok:
-                    _add_lin(tok)
-
-        if len(lineage) < min(3, max(0, int(max_lineage_markers))) and row_or_df is not None:
-            non_nuc = [m for m in avail if not is_nuclear_counterstain_marker(m)]
-            means: List[Tuple[float, str]] = []
-            if isinstance(row_or_df, pd.DataFrame) and not row_or_df.empty:
-                for m in non_nuc:
-                    if m in row_or_df.columns:
-                        val = float(
-                            pd.to_numeric(row_or_df[m], errors="coerce").fillna(0.0).mean()
-                        )
-                        means.append((val, m))
-            elif isinstance(row_or_df, Mapping):
-                for m in non_nuc:
-                    if m in row_or_df:
-                        val = pd.to_numeric(row_or_df[m], errors="coerce")
-                        means.append((0.0 if pd.isna(val) else float(val), m))
-            means.sort(key=lambda pair: -pair[0])
-            for _, m in means:
-                _add_lin(m)
-
-        return [*selected_nuc, *lineage]
-
 
 _MODE_LABEL_TO_KEY: Dict[str, str] = {
     "Optuna Bayesian HPO": "optuna",
@@ -601,6 +463,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self._ctx: Any = ctx
         self._host_panel: Optional[Any] = host_panel
         self.raw_df: Optional[pd.DataFrame] = None
+        self._raw_cohort_df: Optional[pd.DataFrame] = None
         self.adata: Optional[Any] = None
         self.prior_df: Optional[pd.DataFrame] = None
         self.channel_roles: Dict[str, str] = {}
@@ -644,6 +507,17 @@ class HITLEnsembleStudioDialog(QDialog):
         self._all_filtered_queue_indices: List[int] = []
         self._all_clusters: List[HITLMicroCluster] = []
         self._displayed_clusters: List[HITLMicroCluster] = []
+        self._cluster_cache: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        self._cluster_pos_by_id: Dict[str, np.ndarray] = {}
+        self._working_cache_df_id: Optional[int] = None
+        self._working_cache_len: int = -1
+        self._conf_code_arr: Optional[np.ndarray] = None
+        self._rev_code_arr: Optional[np.ndarray] = None
+        self._cid_to_pos: Optional[Dict[Any, int]] = None
+        self._eb_cid_to_pos: Optional[Tuple[int, Dict[Any, int]]] = None
+        self._adjudication_version: int = 0
+        self._graduation_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+        self._syncing_sim_margin: bool = False
         self._queue_page_idx: int = 0
         self._queue_page_size_clusters: int = 50
         self._queue_page_size_cells: int = 200
@@ -1050,7 +924,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_cofactor.setRange(0.01, 1000.0)
         self.spin_cofactor.setDecimals(2)
         self.spin_cofactor.setSingleStep(0.5)
-        self.spin_cofactor.setValue(ARCSINH_COFACTOR)
+        self.spin_cofactor.setValue(5.0)
         adv_cal_form.addRow("Arcsinh Cofactor:", self.spin_cofactor)
 
         self.spin_top_pct = QSpinBox()
@@ -1659,6 +1533,8 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_prior_sim_margin.setSingleStep(0.01)
         self.spin_prior_sim_margin.setValue(MIN_SIMILARITY_MARGIN)
         self.spin_prior_sim_margin.setMinimumHeight(26)
+        self.spin_prior_sim_margin.valueChanged.connect(self._on_prior_sim_margin_changed)
+        self.spin_min_margin.valueChanged.connect(self._on_stage1_min_margin_changed)
         adv_gate_form.addRow("Prior Sim Margin:", self.spin_prior_sim_margin)
 
         self.chk_unanimous_relief = QCheckBox("Unanimous 4/4 Consensus Relief")
@@ -2178,8 +2054,8 @@ class HITLEnsembleStudioDialog(QDialog):
         quick_row.addWidget(self.btn_mark_unassigned)
         adj_lyt.addLayout(quick_row)
 
-        adj_opts_row = QHBoxLayout()
-        adj_opts_row.setSpacing(8)
+        adj_opts_w = QWidget()
+        adj_opts_row = _FlowLayout(adj_opts_w, margin=0, h_spacing=8, v_spacing=4)
         self.chk_apply_selected_tiles_only = QCheckBox("Selected Tiles Only")
         self.chk_apply_selected_tiles_only.setChecked(False)
         self.chk_apply_selected_tiles_only.setToolTip(
@@ -2208,8 +2084,25 @@ class HITLEnsembleStudioDialog(QDialog):
         )
         self.btn_paint_tiles_mode.toggled.connect(self._on_paint_tiles_mode_toggled)
         adj_opts_row.addWidget(self.btn_paint_tiles_mode)
-        adj_opts_row.addStretch(1)
-        adj_lyt.addLayout(adj_opts_row)
+
+        self.btn_import_review_log = QPushButton("Import Review Log")
+        self.btn_import_review_log.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_import_review_log.setMinimumHeight(26)
+        self.btn_import_review_log.setToolTip(
+            "Import a human adjudication review log CSV and apply reviewed phenotypes"
+        )
+        self.btn_import_review_log.clicked.connect(self._on_import_review_log_clicked)
+        adj_opts_row.addWidget(self.btn_import_review_log)
+
+        self.btn_export_review_log = QPushButton("Export Review Log")
+        self.btn_export_review_log.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_export_review_log.setMinimumHeight(26)
+        self.btn_export_review_log.setToolTip(
+            "Export human adjudications to a deterministic review log CSV"
+        )
+        self.btn_export_review_log.clicked.connect(self._on_export_review_log_clicked)
+        adj_opts_row.addWidget(self.btn_export_review_log)
+        adj_lyt.addWidget(adj_opts_w)
 
         assign_row = QHBoxLayout()
         assign_row.setSpacing(5)
@@ -2374,6 +2267,18 @@ class HITLEnsembleStudioDialog(QDialog):
         self.btn_export_bundle.clicked.connect(self._on_save_bundle_clicked)
         btn_flow.addWidget(self.btn_export_bundle)
 
+        self.btn_tab5_export_review_log = QPushButton("Export Review Log")
+        self.btn_tab5_export_review_log.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_tab5_export_review_log.setMinimumHeight(28)
+        self.btn_tab5_export_review_log.clicked.connect(self._on_export_review_log_clicked)
+        btn_flow.addWidget(self.btn_tab5_export_review_log)
+
+        self.btn_tab5_import_review_log = QPushButton("Import Review Log")
+        self.btn_tab5_import_review_log.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_tab5_import_review_log.setMinimumHeight(28)
+        self.btn_tab5_import_review_log.clicked.connect(self._on_import_review_log_clicked)
+        btn_flow.addWidget(self.btn_tab5_import_review_log)
+
         self.btn_conv_figure_studio = QPushButton("Figure Studio")
         self.btn_conv_figure_studio.setStyleSheet(BUTTON_STUDIO)
         self.btn_conv_figure_studio.setMinimumHeight(28)
@@ -2437,15 +2342,42 @@ class HITLEnsembleStudioDialog(QDialog):
     def _selected_model_names(self) -> List[str]:
         return [m for m in MODEL_NAMES if m in self.chk_models and self.chk_models[m].isChecked()]
 
-    def _build_config(self) -> HITLEnsembleConfig:
+    def _on_stage1_min_margin_changed(self, val: float) -> None:
+        if self._syncing_sim_margin or not hasattr(self, "spin_prior_sim_margin"):
+            return
+        self._syncing_sim_margin = True
+        try:
+            self.spin_prior_sim_margin.blockSignals(True)
+            self.spin_prior_sim_margin.setValue(float(val))
+            self.spin_prior_sim_margin.blockSignals(False)
+        finally:
+            self._syncing_sim_margin = False
+
+    def _on_prior_sim_margin_changed(self, val: float) -> None:
+        if self._syncing_sim_margin or not hasattr(self, "spin_min_margin"):
+            return
+        self._syncing_sim_margin = True
+        try:
+            self.spin_min_margin.blockSignals(True)
+            self.spin_min_margin.setValue(float(val))
+            self.spin_min_margin.blockSignals(False)
+        finally:
+            self._syncing_sim_margin = False
+
+    def _build_config(self, *, use_stage3_margin: bool = False) -> HITLEnsembleConfig:
         sel_models = tuple(self._selected_model_names() or list(_DEFAULT_MODEL_NAMES))
+        sim_margin = (
+            float(self.spin_prior_sim_margin.value())
+            if (use_stage3_margin and hasattr(self, "spin_prior_sim_margin"))
+            else float(self.spin_min_margin.value())
+        )
         return HITLEnsembleConfig(
             include_morphology=bool(self.chk_stage1_morph.isChecked()),
             enable_eb_alignment=bool(self.chk_eb_align.isChecked()),
             model_names=sel_models,
             arcsinh_cofactor=float(self.spin_cofactor.value()),
             spillover_quantile=float(self.spin_spillover_q.value()),
-            min_similarity_margin=float(self.spin_min_margin.value()),
+            min_similarity_margin=sim_margin,
             cosine_sim_top_percentile=int(self.spin_top_pct.value()),
             min_cells_per_type=int(self.spin_min_seeds.value()),
             imbalance_strategy=str(self.combo_imbalance.currentText()),
@@ -2764,6 +2696,7 @@ class HITLEnsembleStudioDialog(QDialog):
         resolved = df if df is not None else self._resolve_df_from_context()
         if resolved is None or resolved.empty:
             self.raw_df = None
+            self._raw_cohort_df = None
             self._available_markers = []
             self.channel_roles = {}
             self._populate_channel_roles_table()
@@ -2775,6 +2708,7 @@ class HITLEnsembleStudioDialog(QDialog):
             return
 
         self.raw_df = resolved.copy()
+        self._raw_cohort_df = resolved.copy()
         self._available_markers = detect_available_markers(self.raw_df)
         self._patch_provider.set_default_channel_names(self._available_markers)
         self._sync_patch_provider_counts()
@@ -2803,15 +2737,49 @@ class HITLEnsembleStudioDialog(QDialog):
         self._update_header_status("Synced cohort")
         self._emit_review_state()
 
-    def load_cohort_file(self, path: Union[str, Path]) -> None:
-        """Load an external cohort table (.h5ad, .xlsx, .csv, .tsv, .parquet)."""
-        df_loaded, adata_loaded = load_external_cohort_table(path)
+    def set_cohort_dataframe(self, df: Optional[pd.DataFrame]) -> None:
+        """Load an in-memory single-cell cohort DataFrame and retain an unmodified raw copy."""
+        if df is None or df.empty:
+            self.adata = None
+            self.stage1_res = None
+            self.stage2_res = None
+            self.stage3_res = None
+            self.df_working = None
+            self._invalidate_stage4_caches()
+            self.convergence_df = pd.DataFrame()
+            self.review_round = 0
+            self.refresh_from_iris(None)
+            return
+        self._apply_loaded_cohort_data(
+            df,
+            None,
+            status_label="Loaded cohort table",
+            log_source="DataFrame",
+            raw_cohort_df=df,
+        )
+
+    def _apply_loaded_cohort_data(
+        self,
+        df_loaded: pd.DataFrame,
+        adata_loaded: Optional[Any],
+        *,
+        status_label: str,
+        log_source: str,
+        raw_cohort_df: Optional[pd.DataFrame] = None,
+    ) -> None:
         self.adata = adata_loaded
         self.raw_df = df_loaded.copy()
+        if raw_cohort_df is not None:
+            self._raw_cohort_df = raw_cohort_df.copy()
+        elif adata_loaded is None:
+            self._raw_cohort_df = df_loaded.copy()
+        else:
+            self._raw_cohort_df = None
         self.stage1_res = None
         self.stage2_res = None
         self.stage3_res = None
         self.df_working = None
+        self._invalidate_stage4_caches()
         self.convergence_df = pd.DataFrame()
         self.review_round = 0
         self._predictions_applied_once = False
@@ -2848,7 +2816,6 @@ class HITLEnsembleStudioDialog(QDialog):
         else:
             self.seed_prior_from_gating()
 
-        # Restore pre-existing Stage 3 predictions & AL state when loading annotated .h5ad
         if "ensemble_label" in self.raw_df.columns and "confidence_level" in self.raw_df.columns:
             self.df_working = initialize_review_table(
                 self.raw_df,
@@ -2857,6 +2824,7 @@ class HITLEnsembleStudioDialog(QDialog):
             )
             if "review_status" in self.raw_df.columns:
                 self.df_working["review_status"] = self.raw_df["review_status"].to_numpy()
+            self._invalidate_stage4_caches()
             if adata_loaded is not None and "active_learning" in adata_loaded.uns:
                 self.review_round = int(adata_loaded.uns["active_learning"].get("round", 0))
             self._sync_patch_provider_counts()
@@ -2867,12 +2835,69 @@ class HITLEnsembleStudioDialog(QDialog):
         self._refresh_adjudicate_label_combo()
         self._refresh_stage2_gallery_selectors()
         self._sync_stepper_buttons()
-        self._update_header_status(f"Loaded {Path(path).name}")
+        self._update_header_status(status_label)
         self._emit_review_state()
         iris_log(
             "IRIS-Phenotyper",
             "HITL Ensemble",
-            f"Loaded cohort {path} ({len(self.raw_df):,} cells).",
+            f"Loaded cohort {log_source} ({len(self.raw_df):,} cells).",
+        )
+
+    def load_cohort_file(
+        self, path: Union[str, Path, Sequence[Union[str, Path]]]
+    ) -> None:
+        """Load one or multiple external cohort tables (.h5ad, .xlsx, .csv, .tsv, .parquet)."""
+        if not isinstance(path, (str, Path)):
+            paths = [p for p in path if str(p).strip()]
+            if len(paths) > 1:
+                self.load_cohort_files(paths)
+                return
+            if not paths:
+                return
+            path = paths[0]
+        df_loaded, adata_loaded = load_external_cohort_table(path)
+        self._apply_loaded_cohort_data(
+            df_loaded,
+            adata_loaded,
+            status_label=f"Loaded {Path(path).name}",
+            log_source=str(path),
+            raw_cohort_df=df_loaded if adata_loaded is None else None,
+        )
+
+    def load_cohort_files(self, paths: Sequence[Union[str, Path]]) -> None:
+        """Load one or multiple TMA block cohort tables into a unified single-cell cohort."""
+        clean_paths = [Path(p) for p in paths if str(p).strip()]
+        if not clean_paths:
+            return
+        if len(clean_paths) == 1:
+            self.load_cohort_file(clean_paths[0])
+            return
+        if all(p.suffix.lower() != ".h5ad" for p in clean_paths):
+            raw_frames: List[pd.DataFrame] = []
+            block_map: Dict[str, pd.DataFrame] = {}
+            seen_bids: set[str] = set()
+            for idx, p_obj in enumerate(clean_paths):
+                rdf, _ = load_external_cohort_table(p_obj)
+                bid = _infer_block_id_from_path(p_obj, idx)
+                if bid in seen_bids:
+                    bid = f"Block_{idx + 1}"
+                seen_bids.add(bid)
+                raw_frames.append(rdf)
+                block_map[bid] = rdf
+            raw_concat: Optional[pd.DataFrame] = pd.concat(raw_frames, ignore_index=True)
+            df_loaded = load_multiblock_cohort_tables(block_map)
+        else:
+            raw_concat = None
+            df_loaded = load_multiblock_cohort_tables(clean_paths)
+        names_txt = ", ".join(p.name for p in clean_paths[:3])
+        if len(clean_paths) > 3:
+            names_txt += f" (+{len(clean_paths) - 3} more)"
+        self._apply_loaded_cohort_data(
+            df_loaded,
+            None,
+            status_label=f"Loaded {len(clean_paths)} workbooks ({names_txt})",
+            log_source=f"[{names_txt}]",
+            raw_cohort_df=raw_concat,
         )
 
     def load_results_from_panel(
@@ -2893,11 +2918,13 @@ class HITLEnsembleStudioDialog(QDialog):
             self._on_stage3_done(stage3_res)
         if df_working is not None and not df_working.empty:
             self.df_working = df_working.copy()
+            self._invalidate_stage4_caches()
             self._sync_patch_provider_counts()
             self._refresh_review_filters_and_queue()
             self._refresh_adjudicate_label_combo()
-        if review_round is not None:
+        if review_round is not None and int(review_round) != int(self.review_round):
             self.review_round = int(review_round)
+            self._invalidate_stage4_caches()
         self._sync_stepper_buttons()
         self._emit_review_state()
 
@@ -3040,7 +3067,8 @@ class HITLEnsembleStudioDialog(QDialog):
                 s2 = train_stage2_models(
                     hc_df,
                     prior=prior_cur,
-                    df_full=s1.df_clean,
+                    df_full=s1.df_eb,
+                    cal_thresh_df=s1.cal_thresh_df,
                     markers=s1.phenotyping_markers,
                     model_names=selected_models,
                     mode=eff_mode,
@@ -3106,6 +3134,7 @@ class HITLEnsembleStudioDialog(QDialog):
         else:
             n_pending_low = n_low
 
+        lbl_col = "final_phenotype" if "final_phenotype" in pred_df.columns else "ensemble_label"
         summary: Dict[str, Any] = {
             "target_col": col,
             "n_cells": int(len(pred_df)),
@@ -3114,7 +3143,7 @@ class HITLEnsembleStudioDialog(QDialog):
             "n_pending_low": n_pending_low,
             "n_human_verified": int((conf_s == "HUMAN_VERIFIED").sum()),
             "n_verified_unassigned": int((conf_s == "VERIFIED_UNASSIGNED").sum()),
-            "classes": sorted(pred_df["ensemble_label"].dropna().astype(str).unique().tolist()),
+            "classes": sorted(pred_df[lbl_col].dropna().astype(str).unique().tolist()),
             "round": int(self.review_round),
             "n_seeds": int(self.stage1_res.summary["n_seeds"]) if self.stage1_res else 0,
         }
@@ -3161,25 +3190,18 @@ class HITLEnsembleStudioDialog(QDialog):
             else (self.prior_df if self.prior_df is not None else pd.DataFrame())
         )
         n_high = n_low = n_pending_low = n_hv = n_vu = n_rev = n_auto = 0
-        if self.df_working is not None and "confidence_level" in self.df_working.columns:
-            conf_s = self.df_working["confidence_level"].astype(str)
-            n_high = int((conf_s == "HIGH").sum())
-            n_low = int((conf_s == "LOW").sum())
-            n_hv = int((conf_s == "HUMAN_VERIFIED").sum())
-            n_vu = int((conf_s == "VERIFIED_UNASSIGNED").sum())
-        if self.df_working is not None and "review_status" in self.df_working.columns:
-            rev_s = self.df_working["review_status"].fillna("").astype(str).str.strip().str.lower()
-            n_rev = int((rev_s == "reviewed").sum())
-            n_auto = int((rev_s == "auto_unassigned").sum())
+        if self.df_working is not None and not self.df_working.empty:
+            conf_c, rev_c = self._ensure_working_cache()
+            n_high = int(np.count_nonzero(conf_c == 1))
+            n_low = int(np.count_nonzero(conf_c == 2))
+            n_hv = int(np.count_nonzero(conf_c == 3))
+            n_vu = int(np.count_nonzero(conf_c == 4))
+            n_rev = int(np.count_nonzero(rev_c == 1))
+            n_auto = int(np.count_nonzero(rev_c == 2))
             if "confidence_level" in self.df_working.columns:
-                conf_s = self.df_working["confidence_level"].astype(str)
-                n_pending_low = int(
-                    ((conf_s == "LOW") & (~rev_s.isin(["reviewed", "auto_unassigned"]))).sum()
-                )
-            else:
-                n_pending_low = int((rev_s == "pending").sum())
-        else:
-            n_pending_low = n_low
+                n_pending_low = int(np.count_nonzero((conf_c == 2) & (rev_c == 0)))
+            elif "review_status" in self.df_working.columns:
+                n_pending_low = int(np.count_nonzero(rev_c == 0))
 
         return {
             "n_cells": int(n_cells),
@@ -3331,7 +3353,16 @@ class HITLEnsembleStudioDialog(QDialog):
             markers = [m for m in res.phenotyping_markers if m in hc.columns]
             if hc.empty or not markers:
                 return None, pd.DataFrame(), []
-            z_df = np.arcsinh(hc[markers].clip(lower=0.0) / max(res.cal_ref["cofactor"], 1e-6))
+            cal_is_asinh = (
+                bool(res.cal_ref["is_arcsinh"])
+                if isinstance(res.cal_ref, Mapping) and res.cal_ref.get("is_arcsinh") is not None
+                else _extract_cal_is_arcsinh(res.cal_thresh_df)
+            )
+            hc_mat = hc[markers].apply(pd.to_numeric, errors="coerce")
+            if _is_already_arcsinh(hc_mat, already_arcsinh=cal_is_asinh):
+                z_df = hc_mat.astype(float).copy()
+            else:
+                z_df = np.arcsinh(hc_mat.clip(lower=0.0) / max(res.cal_ref["cofactor"], 1e-6))
             z_df["hc_label"] = hc["hc_label"].astype(str).to_numpy()
             mat = z_df.groupby("hc_label")[markers].mean()
 
@@ -3589,7 +3620,12 @@ class HITLEnsembleStudioDialog(QDialog):
 
         cfg = self._build_config()
         prior_cur = self.stage1_res.prior.copy()
-        df_full = self.stage1_res.df_clean.copy()
+        df_full = self.stage1_res.df_eb.copy()
+        cal_thresh_df = (
+            self.stage1_res.cal_thresh_df.copy()
+            if self.stage1_res.cal_thresh_df is not None
+            else None
+        )
         pheno_markers = list(self.stage1_res.phenotyping_markers)
         run_cv = bool(self.chk_outer_cv.isChecked())
 
@@ -3608,6 +3644,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 hc_df,
                 prior=prior_cur,
                 df_full=df_full,
+                cal_thresh_df=cal_thresh_df,
                 markers=pheno_markers,
                 model_names=selected_models,
                 mode=mode_key,
@@ -3790,8 +3827,44 @@ class HITLEnsembleStudioDialog(QDialog):
             hc_df = self.stage1_res.df_eb[self.stage1_res.df_eb["is_high_confidence"].fillna(False)]
             if hc_df.empty:
                 return None, res.metrics_df, list(res.class_names)
+            eval_feats = list(res.feature_names_map[target_model])
+            eff_prior = (
+                self.stage1_res.prior
+                if self.stage1_res.prior is not None and not self.stage1_res.prior.empty
+                else getattr(res, "prior", None)
+            )
+            eff_cal_thresh = (
+                self.stage1_res.cal_thresh_df
+                if (
+                    self.stage1_res.cal_thresh_df is not None
+                    and not self.stage1_res.cal_thresh_df.empty
+                )
+                else getattr(res, "cal_thresh_df", None)
+            )
+            eff_cofactor = float(self._build_config().arcsinh_cofactor)
+            include_raw = bool(getattr(res, "include_raw_features", True))
+            hc_src = (
+                ensure_derived_features(
+                    hc_df,
+                    eval_feats,
+                    prior=eff_prior,
+                    cal_thresh_df=eff_cal_thresh,
+                    cofactor=eff_cofactor,
+                )
+                if include_raw or any(str(f).startswith("raw::") for f in eval_feats)
+                else hc_df.drop(
+                    columns=[c for c in hc_df.columns if str(c).startswith("raw::")],
+                    errors="ignore",
+                )
+            )
             X_all, _ = prepare_features(
-                hc_df, include_morphology=res.include_morphology, markers=res.phenotyping_markers
+                hc_src,
+                include_morphology=res.include_morphology,
+                markers=res.phenotyping_markers,
+                prior=eff_prior,
+                cal_thresh_df=eff_cal_thresh,
+                include_prior_features=bool(getattr(res, "include_prior_features", True)),
+                cofactor=eff_cofactor,
             )
             le = res.label_encoders[target_model]
             known_mask = hc_df["hc_label"].astype(str).isin(list(le.classes_))
@@ -3814,8 +3887,10 @@ class HITLEnsembleStudioDialog(QDialog):
                 random_state=self._build_config().random_state,
             )
             X_eval, y_eval = (X_cal, y_cal) if len(y_cal) > 0 else (X_known, y_known)
-            eval_feats = res.feature_names_map[target_model]
-            y_pred_int = res.models[target_model].predict(X_eval[eval_feats])
+            avail_feats = [f for f in eval_feats if f in X_eval.columns]
+            if not avail_feats:
+                return None, res.metrics_df, list(res.class_names)
+            y_pred_int = res.models[target_model].predict(X_eval[avail_feats])
             cls_list = [str(c) for c in le.classes_]
             cls_arr = np.asarray(cls_list, dtype=object)
             y_true_arr = np.asarray(cls_arr[np.asarray(y_eval, dtype=int)], dtype=str)
@@ -3862,6 +3937,9 @@ class HITLEnsembleStudioDialog(QDialog):
             )
 
         return _plot, plot_df.reset_index(), cls_list
+
+    def _render_stage2_results(self) -> None:
+        self._render_stage2_plot()
 
     def _render_stage2_plot(self) -> None:
         plot_kind = self.combo_stage2_plot.currentText()
@@ -4106,15 +4184,30 @@ class HITLEnsembleStudioDialog(QDialog):
                     rank_markers = pos_m
             avail_rm = [m for m in rank_markers if m in work_df.columns]
             if avail_rm:
-                cof = max(float(self.spin_cofactor.value()), 1e-6)
-                expr_mat = np.arcsinh(
+                cal_is_asinh = None
+                if self.stage1_res is not None:
+                    cal_is_asinh = (
+                        bool(self.stage1_res.cal_ref["is_arcsinh"])
+                        if isinstance(self.stage1_res.cal_ref, Mapping)
+                        and self.stage1_res.cal_ref.get("is_arcsinh") is not None
+                        else _extract_cal_is_arcsinh(self.stage1_res.cal_thresh_df)
+                    )
+                all_m_cols = [m for m in markers if m in work_df.columns] or avail_rm
+                is_asinh = _is_already_arcsinh(
+                    work_df[all_m_cols].apply(pd.to_numeric, errors="coerce"),
+                    already_arcsinh=cal_is_asinh,
+                )
+                raw_expr = (
                     work_df[avail_rm]
                     .apply(pd.to_numeric, errors="coerce")
                     .fillna(0.0)
-                    .clip(lower=0.0)
                     .to_numpy(dtype=float)
-                    / cof
                 )
+                if is_asinh:
+                    expr_mat = raw_expr
+                else:
+                    cof = max(float(self.spin_cofactor.value()), 1e-6)
+                    expr_mat = np.arcsinh(np.maximum(raw_expr, 0.0) / cof)
                 work_df["_expr_score"] = np.mean(expr_mat, axis=1)
                 sorted_df = work_df.sort_values("_expr_score", ascending=False)
                 sampled = (
@@ -4303,7 +4396,7 @@ class HITLEnsembleStudioDialog(QDialog):
             self._update_header_status("No cohort table loaded for Stage 3", is_error=True)
             return
 
-        cfg = self._build_config()
+        cfg = self._build_config(use_stage3_margin=True)
         s2_res = self.stage2_res
         prior_cur = self.prior_widget.get_prior()
         if prior_cur.empty:
@@ -4351,14 +4444,18 @@ class HITLEnsembleStudioDialog(QDialog):
 
         al_support = None
         if self.df_working is not None and "review_status" in self.df_working.columns:
-            al_support = compute_al_graduation_support(
-                self.df_working,
-                df_eval,
-                cal_thresh_df,
-                prior_cur if not prior_cur.empty else None,
-                cofactor=cfg.arcsinh_cofactor,
-                conflict_thresh=cfg.conflict_violation_threshold,
-            )
+            _, rev_c = self._ensure_working_cache()
+            rev_pos = np.flatnonzero(rev_c == 1)
+            if rev_pos.size > 0:
+                rev_only = self.df_working.iloc[rev_pos]
+                al_support = compute_al_graduation_support(
+                    rev_only,
+                    df_eval,
+                    cal_thresh_df,
+                    prior_cur if not prior_cur.empty else None,
+                    cofactor=cfg.arcsinh_cofactor,
+                    conflict_thresh=cfg.conflict_violation_threshold,
+                )
 
         self._set_busy(True, "Running consensus inference & triage...")
 
@@ -4401,6 +4498,7 @@ class HITLEnsembleStudioDialog(QDialog):
             self.df_working, enabled=bool(checked)
         )
         self.df_working.attrs = attrs
+        self._invalidate_stage4_caches()
         if self.adata is not None and len(self.adata) == len(self.df_working):
             for col in ("review_status", "final_phenotype"):
                 if col in self.df_working.columns:
@@ -4419,6 +4517,7 @@ class HITLEnsembleStudioDialog(QDialog):
         new_df.attrs["ensemble_weights"] = dict(s3_res.ensemble_weights)
         new_df.attrs["ensemble_classes"] = list(s3_res.class_names)
         self.df_working = new_df
+        self._invalidate_stage4_caches()
         self._sync_patch_provider_counts()
 
     def _record_convergence_snapshot(self, df_pred: pd.DataFrame, *, round_num: int) -> None:
@@ -6615,9 +6714,10 @@ class HITLEnsembleStudioDialog(QDialog):
         if self.stage2_res is not None:
             choices.extend(str(c) for c in self.stage2_res.class_names)
         if self.df_working is not None and "human_label" in self.df_working.columns:
-            for lbl in self.df_working["human_label"].dropna().astype(str):
-                if lbl.strip() and lbl.strip() != "Unassigned":
-                    choices.append(lbl.strip())
+            for raw_lbl in self.df_working["human_label"].dropna().unique():
+                s_lbl = str(raw_lbl).strip()
+                if s_lbl and s_lbl != "Unassigned":
+                    choices.append(s_lbl)
         unique_choices = list(dict.fromkeys([c for c in choices if c] + ["Unassigned"]))
         curr = self.combo_adjudicate_label.currentText()
         self.combo_adjudicate_label.blockSignals(True)
@@ -6688,10 +6788,251 @@ class HITLEnsembleStudioDialog(QDialog):
         self._queue_page_idx = 0
         self._refresh_review_queue()
 
+    def _invalidate_stage4_caches(self) -> None:
+        """Clear cached micro-clusters, status code vectors, and lookup tables."""
+        self._cluster_cache.clear()
+        self._cluster_pos_by_id.clear()
+        self._working_cache_df_id = None
+        self._working_cache_len = -1
+        self._conf_code_arr = None
+        self._rev_code_arr = None
+        self._cid_to_pos = None
+        self._adjudication_version += 1
+        self._graduation_cache = None
+
+    def _ensure_working_cache(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Return cached ``(conf_codes, rev_codes)`` uint8 vectors for ``self.df_working``."""
+        df = self.df_working
+        if df is None or df.empty:
+            empty = np.zeros(0, dtype=np.uint8)
+            return empty, empty
+        if (
+            self._working_cache_df_id == id(df)
+            and self._working_cache_len == len(df)
+            and self._conf_code_arr is not None
+            and self._rev_code_arr is not None
+        ):
+            return self._conf_code_arr, self._rev_code_arr
+
+        n = len(df)
+        conf_c = np.full(n, 2, dtype=np.uint8)
+        if "confidence_level" in df.columns:
+            conf_s = df["confidence_level"].fillna("").astype(str).str.strip().str.upper()
+            conf_arr = conf_s.to_numpy()
+            conf_c = np.zeros(n, dtype=np.uint8)
+            conf_c[conf_arr == "HIGH"] = 1
+            conf_c[conf_arr == "LOW"] = 2
+            conf_c[conf_arr == "HUMAN_VERIFIED"] = 3
+            conf_c[conf_arr == "VERIFIED_UNASSIGNED"] = 4
+
+        rev_c = np.zeros(n, dtype=np.uint8)
+        if "review_status" in df.columns:
+            rev_s = df["review_status"].fillna("").astype(str).str.strip().str.lower()
+            rev_arr = rev_s.to_numpy()
+            rev_c[rev_arr == "reviewed"] = 1
+            rev_c[rev_arr == "auto_unassigned"] = 2
+
+        self._cluster_cache.clear()
+        self._cluster_pos_by_id.clear()
+        self._working_cache_df_id = id(df)
+        self._working_cache_len = n
+        self._conf_code_arr = conf_c
+        self._rev_code_arr = rev_c
+        self._cid_to_pos = None
+        self._adjudication_version += 1
+        self._graduation_cache = None
+        return conf_c, rev_c
+
+    @staticmethod
+    def _sort_micro_clusters(
+        clusters: List[HITLMicroCluster], sort_mode: str
+    ) -> List[HITLMicroCluster]:
+        if sort_mode == "Conflict Score":
+            clusters.sort(key=lambda mc: (-mc.mean_conflict, -mc.n_cells))
+        elif sort_mode == "Low Agreement":
+            clusters.sort(key=lambda mc: (mc.mean_agreement, mc.mean_confidence, -mc.n_cells))
+        elif sort_mode == "Narrow Margin":
+            clusters.sort(key=lambda mc: (mc.mean_confidence, -mc.n_cells))
+        else:
+            clusters.sort(
+                key=lambda mc: (
+                    -(
+                        (1.0 - mc.mean_confidence)
+                        + (1.0 - mc.mean_agreement)
+                        + 0.5 * min(max(mc.mean_conflict, 0.0), 4.0)
+                    ),
+                    -mc.n_cells,
+                )
+            )
+        return clusters
+
+    @staticmethod
+    def _clone_micro_cluster_for_mask(
+        base: HITLMicroCluster,
+        orig_pos: np.ndarray,
+        proto_pos_in_members: np.ndarray,
+        keep_mask: np.ndarray,
+    ) -> Optional[HITLMicroCluster]:
+        n_kept = int(np.count_nonzero(keep_mask))
+        if n_kept == 0:
+            return None
+        if n_kept == len(orig_pos):
+            return HITLMicroCluster(
+                cluster_id=base.cluster_id,
+                triage_category=base.triage_category,
+                candidate_label=base.candidate_label,
+                runner_up_label=base.runner_up_label,
+                n_cells=base.n_cells,
+                mean_confidence=base.mean_confidence,
+                mean_agreement=base.mean_agreement,
+                mean_conflict=base.mean_conflict,
+                marker_summary=base.marker_summary,
+                prototype_cell_ids=list(base.prototype_cell_ids),
+                prototype_df_indices=list(base.prototype_df_indices),
+                member_df_indices=list(base.member_df_indices),
+                member_cell_ids=list(base.member_cell_ids),
+                marker_signature=base.marker_signature,
+                top2_summary=base.top2_summary,
+                display_name=base.display_name,
+                candidate_pct=base.candidate_pct,
+                runner_up_pct=base.runner_up_pct,
+                cohesion_score=base.cohesion_score,
+            )
+        kept_slots = np.flatnonzero(keep_mask)
+        kept_df_indices = [base.member_df_indices[int(s)] for s in kept_slots]
+        kept_cids = [base.member_cell_ids[int(s)] for s in kept_slots]
+        proto_df: List[Any] = []
+        proto_cids: List[Any] = []
+        seen_slots: set[int] = set()
+        for slot in proto_pos_in_members:
+            s_i = int(slot)
+            if 0 <= s_i < len(keep_mask) and keep_mask[s_i]:
+                seen_slots.add(s_i)
+                proto_df.append(base.member_df_indices[s_i])
+                proto_cids.append(base.member_cell_ids[s_i])
+        if len(proto_df) < min(16, n_kept):
+            for s_i in kept_slots:
+                si = int(s_i)
+                if si not in seen_slots:
+                    seen_slots.add(si)
+                    proto_df.append(base.member_df_indices[si])
+                    proto_cids.append(base.member_cell_ids[si])
+                    if len(proto_df) >= 16:
+                        break
+        return HITLMicroCluster(
+            cluster_id=base.cluster_id,
+            triage_category=base.triage_category,
+            candidate_label=base.candidate_label,
+            runner_up_label=base.runner_up_label,
+            n_cells=n_kept,
+            mean_confidence=base.mean_confidence,
+            mean_agreement=base.mean_agreement,
+            mean_conflict=base.mean_conflict,
+            marker_summary=base.marker_summary,
+            prototype_cell_ids=proto_cids,
+            prototype_df_indices=proto_df,
+            member_df_indices=kept_df_indices,
+            member_cell_ids=kept_cids,
+            marker_signature=base.marker_signature,
+            top2_summary=base.top2_summary,
+            display_name=base.display_name,
+            candidate_pct=base.candidate_pct,
+            runner_up_pct=base.runner_up_pct,
+            cohesion_score=base.cohesion_score,
+        )
+
+    def _build_and_wrap_cluster_records(
+        self,
+        df: pd.DataFrame,
+        meta_mask: Optional[np.ndarray],
+        status_key: str,
+        resolution: float,
+        cfg: HITLEnsembleConfig,
+    ) -> List[Dict[str, Any]]:
+        sub_for_cluster = df if meta_mask is None else df.loc[meta_mask]
+        markers = (
+            list(self.stage1_res.phenotyping_markers)
+            if self.stage1_res is not None
+            else self._active_phenotyping_markers()
+        )
+        cal_df = self.stage1_res.cal_thresh_df if self.stage1_res is not None else None
+        ens_probs_raw = (
+            self.stage3_res.ensemble_probs
+            if self.stage3_res is not None
+            else df.attrs.get("ensemble_probs")
+        )
+        ens_probs_sub: Optional[np.ndarray] = None
+        if ens_probs_raw is not None:
+            try:
+                ens_arr = np.asarray(ens_probs_raw, dtype=float)
+                if len(ens_arr) == len(df):
+                    ens_probs_sub = ens_arr if meta_mask is None else ens_arr[meta_mask]
+            except Exception:
+                ens_probs_sub = None
+        cls_names = (
+            list(self.stage3_res.class_names)
+            if self.stage3_res is not None
+            else df.attrs.get("ensemble_classes")
+        )
+        try:
+            raw_clusters = build_hitl_micro_clusters(
+                sub_for_cluster,
+                markers,
+                target_total_clusters=cfg.micro_cluster_target_k,
+                n_prototypes=16,
+                cofactor=cfg.arcsinh_cofactor,
+                status_filter=status_key,
+                random_state=cfg.random_state,
+                cal_thresh_df=cal_df,
+                ensemble_probs=ens_probs_sub,
+                class_names=cls_names,
+                resolution=resolution,
+                clustering_mode="expression",
+            )
+        except TypeError:
+            raw_clusters = build_hitl_micro_clusters(
+                sub_for_cluster,
+                markers,
+                target_total_clusters=cfg.micro_cluster_target_k,
+                n_prototypes=16,
+                cofactor=cfg.arcsinh_cofactor,
+                status_filter=status_key,
+                random_state=cfg.random_state,
+            )
+
+        records: List[Dict[str, Any]] = []
+        df_index = df.index
+        for mc in raw_clusters:
+            pos = df_index.get_indexer(mc.member_df_indices)
+            valid_slots = pos >= 0
+            if not np.all(valid_slots):
+                pos = pos[valid_slots]
+                mc.member_df_indices = [
+                    idx for idx, ok in zip(mc.member_df_indices, valid_slots) if ok
+                ]
+                mc.member_cell_ids = [
+                    cid for cid, ok in zip(mc.member_cell_ids, valid_slots) if ok
+                ]
+                mc.n_cells = len(mc.member_df_indices)
+            slot_lookup = {idx_val: s_i for s_i, idx_val in enumerate(mc.member_df_indices)}
+            proto_slots = np.array(
+                [slot_lookup[p_idx] for p_idx in mc.prototype_df_indices if p_idx in slot_lookup],
+                dtype=np.intp,
+            )
+            records.append(
+                {
+                    "base": mc,
+                    "orig_pos": np.asarray(pos, dtype=np.intp),
+                    "proto_slots": proto_slots,
+                }
+            )
+        return records
+
     def _refresh_review_queue(self) -> None:
         df = self.df_working
         if df is None or df.empty:
             self._all_clusters = []
+            self._cluster_pos_by_id.clear()
             self._displayed_clusters = []
             self._all_filtered_queue_indices = []
             self._displayed_queue_indices = []
@@ -6703,15 +7044,16 @@ class HITLEnsembleStudioDialog(QDialog):
             self._clear_stage4_inspectors()
             return
 
-        work = df.copy()
-        if "triage_category" not in work.columns:
-            work["triage_category"] = [
+        if "triage_category" not in df.columns:
+            df["triage_category"] = [
                 map_triage_reason_to_category(r, c)
                 for r, c in zip(
-                    work.get("triage_reason", pd.Series("", index=work.index)),
-                    work.get("confidence_level", pd.Series("LOW", index=work.index)),
+                    df.get("triage_reason", pd.Series("", index=df.index)),
+                    df.get("confidence_level", pd.Series("LOW", index=df.index)),
                 )
             ]
+
+        conf_c, rev_c = self._ensure_working_cache()
 
         status_mode = self.combo_review_status.currentText()
         cat_flt = self.combo_triage_category.currentText()
@@ -6722,28 +7064,26 @@ class HITLEnsembleStudioDialog(QDialog):
         if hasattr(self, "combo_cluster_granularity"):
             self.combo_cluster_granularity.setEnabled(is_cluster_mode)
 
-        rev_s = (
-            work["review_status"].fillna("").astype(str).str.strip().str.lower()
-            if "review_status" in work.columns
-            else pd.Series("pending", index=work.index)
-        )
-        conf_s = (
-            work["confidence_level"].fillna("").astype(str).str.strip().str.upper()
-            if "confidence_level" in work.columns
-            else pd.Series("LOW", index=work.index)
+        has_meta_filter = bool(
+            (cat_flt and cat_flt != "All Categories")
+            or (pheno_flt and pheno_flt != "All Phenotypes")
+            or (sample_flt and sample_flt != "All Samples" and GROUP_COL in df.columns)
         )
 
-        # Common metadata filters (category, phenotype, sample)
-        meta_mask = np.ones(len(work), dtype=bool)
-        if cat_flt and cat_flt != "All Categories":
-            meta_mask &= work["triage_category"].astype(str) == cat_flt
-        if pheno_flt and pheno_flt != "All Phenotypes":
-            meta_mask &= (
-                (work["candidate_label"].astype(str) == pheno_flt)
-                | work["top2_candidates"].astype(str).str.contains(re.escape(pheno_flt), na=False)
-            )
-        if sample_flt and sample_flt != "All Samples" and GROUP_COL in work.columns:
-            meta_mask &= work[GROUP_COL].astype(str) == sample_flt
+        def _compute_meta_mask() -> Optional[np.ndarray]:
+            if not has_meta_filter:
+                return None
+            m_mask = np.ones(len(df), dtype=bool)
+            if cat_flt and cat_flt != "All Categories":
+                m_mask &= (df["triage_category"].astype(str) == cat_flt).to_numpy()
+            if pheno_flt and pheno_flt != "All Phenotypes":
+                m_mask &= (
+                    (df["candidate_label"].astype(str) == pheno_flt)
+                    | df["top2_candidates"].astype(str).str.contains(re.escape(pheno_flt), na=False)
+                ).to_numpy()
+            if sample_flt and sample_flt != "All Samples" and GROUP_COL in df.columns:
+                m_mask &= (df[GROUP_COL].astype(str) == sample_flt).to_numpy()
+            return m_mask
 
         if is_cluster_mode:
             status_map = {
@@ -6753,109 +7093,146 @@ class HITLEnsembleStudioDialog(QDialog):
                 "All": "all",
             }
             status_key = status_map.get(status_mode, "pending")
-            sub_for_cluster = work.loc[meta_mask]
-            markers = (
-                list(self.stage1_res.phenotyping_markers)
-                if self.stage1_res is not None
-                else self._active_phenotyping_markers()
-            )
-            cfg = self._build_config()
-            cal_df = self.stage1_res.cal_thresh_df if self.stage1_res is not None else None
-            ens_probs_raw = (
-                self.stage3_res.ensemble_probs
-                if self.stage3_res is not None
-                else self.df_working.attrs.get("ensemble_probs")
-            )
-            ens_probs_sub: Optional[np.ndarray] = None
-            if ens_probs_raw is not None:
-                try:
-                    ens_arr = np.asarray(ens_probs_raw, dtype=float)
-                    if len(ens_arr) == len(work):
-                        ens_probs_sub = ens_arr[meta_mask]
-                except Exception:
-                    ens_probs_sub = None
-            cls_names = (
-                list(self.stage3_res.class_names)
-                if self.stage3_res is not None
-                else self.df_working.attrs.get("ensemble_classes")
-            )
+            cfg = self._build_config(use_stage3_margin=True)
             resolution = self._cluster_resolution_value()
-            try:
-                clusters = build_hitl_micro_clusters(
-                    sub_for_cluster,
-                    markers,
-                    target_total_clusters=cfg.micro_cluster_target_k,
-                    n_prototypes=16,
-                    cofactor=cfg.arcsinh_cofactor,
-                    status_filter=status_key,
-                    random_state=cfg.random_state,
-                    cal_thresh_df=cal_df,
-                    ensemble_probs=ens_probs_sub,
-                    class_names=cls_names,
-                    resolution=resolution,
-                    clustering_mode="expression",
+            filter_sig = (
+                cat_flt or "All Categories",
+                pheno_flt or "All Phenotypes",
+                (sample_flt or "All Samples") if GROUP_COL in df.columns else "All Samples",
+            )
+            core_key = (
+                int(self.review_round),
+                round(float(resolution), 4),
+                round(float(cfg.arcsinh_cofactor), 4),
+            )
+            cache_key = (
+                *core_key,
+                filter_sig,
+                status_key,
+            )
+
+            clusters: List[HITLMicroCluster] = []
+            self._cluster_pos_by_id.clear()
+
+            if status_key == "reviewed":
+                pending_key = (*core_key, filter_sig, "pending")
+                pending_records = self._cluster_cache.get(pending_key, [])
+                covered_pos: set[int] = set()
+                for rec in pending_records:
+                    orig_pos = rec["orig_pos"]
+                    keep = rev_c[orig_pos] == 1
+                    if np.any(keep):
+                        kept_pos = orig_pos[keep]
+                        covered_pos.update(int(p) for p in kept_pos)
+                        mc_proj = self._clone_micro_cluster_for_mask(
+                            rec["base"], orig_pos, rec["proto_slots"], keep
+                        )
+                        if mc_proj is not None:
+                            clusters.append(mc_proj)
+                            self._cluster_pos_by_id[mc_proj.cluster_id] = kept_pos
+
+                meta_mask = _compute_meta_mask()
+                rev_mask = rev_c == 1
+                if meta_mask is not None:
+                    rev_mask = rev_mask & meta_mask
+                all_rev_pos = np.flatnonzero(rev_mask)
+                uncovered_pos = (
+                    np.array([p for p in all_rev_pos if int(p) not in covered_pos], dtype=np.intp)
+                    if covered_pos
+                    else all_rev_pos
                 )
-            except TypeError:
-                clusters = build_hitl_micro_clusters(
-                    sub_for_cluster,
-                    markers,
-                    target_total_clusters=cfg.micro_cluster_target_k,
-                    n_prototypes=16,
-                    cofactor=cfg.arcsinh_cofactor,
-                    status_filter=status_key,
-                    random_state=cfg.random_state,
-                )
-            if sort_mode == "Conflict Score":
-                clusters.sort(key=lambda mc: (-mc.mean_conflict, -mc.n_cells))
-            elif sort_mode == "Low Agreement":
-                clusters.sort(key=lambda mc: (mc.mean_agreement, mc.mean_confidence, -mc.n_cells))
-            elif sort_mode == "Narrow Margin":
-                clusters.sort(key=lambda mc: (mc.mean_confidence, -mc.n_cells))
+                if uncovered_pos.size > 0:
+                    uncov_key = (*cache_key, "uncovered", tuple(uncovered_pos.tolist()))
+                    uncov_records = self._cluster_cache.get(uncov_key)
+                    if uncov_records is None:
+                        uncov_mask = np.zeros(len(df), dtype=bool)
+                        uncov_mask[uncovered_pos] = True
+                        uncov_records = self._build_and_wrap_cluster_records(
+                            df, uncov_mask, "reviewed", resolution, cfg
+                        )
+                        existing_ids = {c.cluster_id for c in clusters}
+                        offset = len(existing_ids)
+                        for idx_u, rec in enumerate(uncov_records):
+                            cand_id = rec["base"].cluster_id
+                            if cand_id in existing_ids:
+                                cand_id = f"MC-R{offset + idx_u + 1:03d}"
+                                rec["base"].cluster_id = cand_id
+                            existing_ids.add(cand_id)
+                        self._cluster_cache[uncov_key] = uncov_records
+                    for rec in uncov_records:
+                        orig_pos = rec["orig_pos"]
+                        keep = rev_c[orig_pos] == 1
+                        mc_proj = self._clone_micro_cluster_for_mask(
+                            rec["base"], orig_pos, rec["proto_slots"], keep
+                        )
+                        if mc_proj is not None:
+                            clusters.append(mc_proj)
+                            self._cluster_pos_by_id[mc_proj.cluster_id] = orig_pos[keep]
             else:
-                clusters.sort(
-                    key=lambda mc: (
-                        -(
-                            (1.0 - mc.mean_confidence)
-                            + (1.0 - mc.mean_agreement)
-                            + 0.5 * min(max(mc.mean_conflict, 0.0), 4.0)
-                        ),
-                        -mc.n_cells,
+                records = self._cluster_cache.get(cache_key)
+                if records is None:
+                    meta_mask = _compute_meta_mask()
+                    records = self._build_and_wrap_cluster_records(
+                        df, meta_mask, status_key, resolution, cfg
                     )
-                )
+                    self._cluster_cache[cache_key] = records
+
+                for rec in records:
+                    orig_pos = rec["orig_pos"]
+                    if status_key == "pending":
+                        keep = (conf_c[orig_pos] == 2) & (rev_c[orig_pos] == 0)
+                    elif status_key == "auto_unassigned":
+                        keep = rev_c[orig_pos] == 2
+                    else:
+                        keep = np.ones(len(orig_pos), dtype=bool)
+                    mc_proj = self._clone_micro_cluster_for_mask(
+                        rec["base"], orig_pos, rec["proto_slots"], keep
+                    )
+                    if mc_proj is not None:
+                        clusters.append(mc_proj)
+                        self._cluster_pos_by_id[mc_proj.cluster_id] = orig_pos[keep]
+
+            self._sort_micro_clusters(clusters, sort_mode)
             self._all_clusters = clusters
             self._all_filtered_queue_indices = []
         else:
             if status_mode == "Pending LOW":
-                status_mask = (conf_s == "LOW") & (~rev_s.isin(["reviewed", "auto_unassigned"]))
+                status_mask = (conf_c == 2) & (rev_c == 0)
             elif status_mode == "Reviewed":
-                status_mask = rev_s == "reviewed"
+                status_mask = rev_c == 1
             elif status_mode == "Auto-Unassigned":
-                status_mask = rev_s == "auto_unassigned"
+                status_mask = rev_c == 2
             else:
-                status_mask = np.ones(len(work), dtype=bool)
+                status_mask = np.ones(len(df), dtype=bool)
 
-            sub = work.loc[meta_mask & status_mask].copy()
-            if not sub.empty:
-                conf_v = pd.to_numeric(sub["ensemble_confidence"], errors="coerce").fillna(0.0)
-                agr_v = pd.to_numeric(sub["ensemble_agreement"], errors="coerce").fillna(0.0)
-                mrg_v = pd.to_numeric(sub["top2_prob_margin"], errors="coerce").fillna(1.0)
-                cfl_v = pd.to_numeric(sub["max_conflict_score"], errors="coerce").fillna(0.0)
+            meta_mask = _compute_meta_mask()
+            comb_mask = status_mask if meta_mask is None else (meta_mask & status_mask)
+            pos_sel = np.flatnonzero(comb_mask)
+            if pos_sel.size > 0:
+                sub = df.iloc[pos_sel]
+                conf_v = pd.to_numeric(sub["ensemble_confidence"], errors="coerce").fillna(0.0).to_numpy()
+                agr_v = pd.to_numeric(sub["ensemble_agreement"], errors="coerce").fillna(0.0).to_numpy()
+                mrg_v = pd.to_numeric(sub["top2_prob_margin"], errors="coerce").fillna(1.0).to_numpy()
+                cfl_v = pd.to_numeric(sub["max_conflict_score"], errors="coerce").fillna(0.0).to_numpy()
                 if sort_mode == "Conflict Score":
-                    sub["_sort_key"] = -cfl_v
+                    sort_keys = -cfl_v
                 elif sort_mode == "Low Agreement":
-                    sub["_sort_key"] = agr_v + 0.1 * conf_v
+                    sort_keys = agr_v + 0.1 * conf_v
                 elif sort_mode == "Narrow Margin":
-                    sub["_sort_key"] = mrg_v + 0.1 * conf_v
+                    sort_keys = mrg_v + 0.1 * conf_v
                 else:
-                    sub["_sort_key"] = -(
+                    sort_keys = -(
                         (1.0 - conf_v)
                         + (1.0 - agr_v)
                         + 0.5 * np.clip(cfl_v, 0.0, 4.0)
                         - 0.5 * mrg_v
                     )
-                sub = sub.sort_values("_sort_key", ascending=True)
-            self._all_filtered_queue_indices = list(sub.index)
+                order = np.argsort(sort_keys, kind="mergesort")
+                self._all_filtered_queue_indices = list(df.index[pos_sel[order]])
+            else:
+                self._all_filtered_queue_indices = []
             self._all_clusters = []
+            self._cluster_pos_by_id.clear()
 
         self._render_current_queue_page()
 
@@ -6863,19 +7240,10 @@ class HITLEnsembleStudioDialog(QDialog):
         df = self.df_working
         if df is None or df.empty:
             return
-        rev_s = (
-            df["review_status"].fillna("").astype(str).str.strip().str.lower()
-            if "review_status" in df.columns
-            else pd.Series("pending", index=df.index)
-        )
-        conf_s = (
-            df["confidence_level"].fillna("").astype(str).str.strip().str.upper()
-            if "confidence_level" in df.columns
-            else pd.Series("LOW", index=df.index)
-        )
-        n_pending = int(((conf_s == "LOW") & (~rev_s.isin(["reviewed", "auto_unassigned"]))).sum())
-        n_rev = int((rev_s == "reviewed").sum())
-        n_auto = int((rev_s == "auto_unassigned").sum())
+        conf_c, rev_c = self._ensure_working_cache()
+        n_pending = int(np.count_nonzero((conf_c == 2) & (rev_c == 0)))
+        n_rev = int(np.count_nonzero(rev_c == 1))
+        n_auto = int(np.count_nonzero(rev_c == 2))
 
         total_pages = self._queue_total_pages()
         self._queue_page_idx = max(0, min(self._queue_page_idx, total_pages - 1))
@@ -6933,33 +7301,27 @@ class HITLEnsembleStudioDialog(QDialog):
                     )
                     cluster_status = "pending"
                     cluster_assigned = ""
-                    valid_mem = [i for i in mc.member_df_indices if i in df.index]
-                    if valid_mem and has_rev_col:
-                        mem_rev = (
-                            df.loc[valid_mem, "review_status"]
-                            .fillna("")
-                            .astype(str)
-                            .str.strip()
-                            .str.lower()
-                        )
-                        if (mem_rev == "reviewed").all():
+                    mc_pos = self._cluster_pos_by_id.get(mc.cluster_id)
+                    if mc_pos is None:
+                        raw_pos = df.index.get_indexer(mc.member_df_indices)
+                        mc_pos = raw_pos[raw_pos >= 0]
+                    if mc_pos.size > 0 and has_rev_col:
+                        mem_rev_c = rev_c[mc_pos]
+                        if np.all(mem_rev_c == 1):
                             cluster_status = "reviewed"
-                        elif (mem_rev == "reviewed").any():
+                        elif np.any(mem_rev_c == 1):
                             cluster_status = "partial"
-                        elif (mem_rev == "auto_unassigned").all():
+                        elif np.all(mem_rev_c == 2):
                             cluster_status = "auto_unassigned"
-                        if has_hlbl_col:
+                        if has_hlbl_col and np.any(mem_rev_c == 1):
+                            hlbl_col_idx = df.columns.get_loc("human_label")
                             hlbls = [
-                                s
-                                for s in df.loc[valid_mem, "human_label"]
-                                .fillna("")
-                                .astype(str)
-                                .str.strip()
-                                if s
+                                str(v).strip()
+                                for v in df.iloc[mc_pos, hlbl_col_idx].dropna().unique()
+                                if str(v).strip()
                             ]
                             if hlbls:
-                                uniq_h = list(dict.fromkeys(hlbls))
-                                cluster_assigned = uniq_h[0] if len(uniq_h) == 1 else "Mixed"
+                                cluster_assigned = hlbls[0] if len(hlbls) == 1 else "Mixed"
 
                     if show_all_cols:
                         vals = [
@@ -7449,7 +7811,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 model_vote_cols=payload.get("model_vote_cols", ()),
                 prior_row=payload.get("prior_row"),
                 title=payload.get("title", ""),
-                cofactor=payload.get("cofactor", ARCSINH_COFACTOR),
+                cofactor=payload.get("cofactor", 5.0),
                 cal_thresh_df=payload.get("cal_thresh_df"),
                 class_names=payload.get("class_names", ()),
                 probs_row=payload.get("probs_row"),
@@ -7609,19 +7971,16 @@ class HITLEnsembleStudioDialog(QDialog):
         if n_rows <= 0:
             return None
         if self._is_cluster_queue_mode():
+            _, rev_c = self._ensure_working_cache()
             for r_i in range(max(0, start_row), n_rows):
                 mc = self._displayed_clusters[r_i]
-                valid = [i for i in mc.member_df_indices if i in self.df_working.index]
-                if not valid:
+                mc_pos = self._cluster_pos_by_id.get(mc.cluster_id)
+                if mc_pos is None:
+                    raw_pos = self.df_working.index.get_indexer(mc.member_df_indices)
+                    mc_pos = raw_pos[raw_pos >= 0]
+                if mc_pos.size == 0:
                     continue
-                rev_s = (
-                    self.df_working.loc[valid, "review_status"]
-                    .fillna("")
-                    .astype(str)
-                    .str.strip()
-                    .str.lower()
-                )
-                if not (rev_s == "reviewed").all():
+                if not np.all(rev_c[mc_pos] == 1):
                     return r_i
             return min(max(0, start_row), n_rows - 1)
         for r_i in range(max(0, start_row), n_rows):
@@ -7693,51 +8052,81 @@ class HITLEnsembleStudioDialog(QDialog):
         refresh: bool = True,
     ) -> int:
         """Apply expert adjudication *label* to all rows matching *cell_ids*."""
-        if self.df_working is None or self.df_working.empty or not cell_ids:
+        df = self.df_working
+        if df is None or df.empty or not cell_ids:
             return 0
         clean_lbl = str(label).strip()
         if not clean_lbl:
             return 0
 
-        if "cell_id" in self.df_working.columns:
-            target_set = set(cell_ids)
-            match_mask = self.df_working["cell_id"].isin(target_set)
-            # Fall back to index match if cell_ids were DataFrame indices
-            if not match_mask.any():
-                match_mask = self.df_working.index.isin(target_set)
+        conf_c, rev_c = self._ensure_working_cache()
+        if "cell_id" in df.columns:
+            if self._cid_to_pos is None:
+                cids_arr = df["cell_id"].to_numpy()
+                cid_map: Dict[Any, int] = {}
+                for pos_i, raw_v in enumerate(cids_arr):
+                    v_py = raw_v.item() if hasattr(raw_v, "item") else raw_v
+                    cid_map[v_py] = pos_i
+                self._cid_to_pos = cid_map
+            matched_pos_list: List[int] = []
+            seen_pos: set[int] = set()
+            for cid in cell_ids:
+                c_py = cid.item() if hasattr(cid, "item") else cid
+                pos_hit = self._cid_to_pos.get(c_py)
+                if pos_hit is None and isinstance(c_py, (float, np.floating)) and np.isfinite(c_py):
+                    pos_hit = self._cid_to_pos.get(int(round(float(c_py))))
+                if pos_hit is not None and pos_hit not in seen_pos:
+                    seen_pos.add(pos_hit)
+                    matched_pos_list.append(pos_hit)
+            if matched_pos_list:
+                pos_idx = np.asarray(matched_pos_list, dtype=np.intp)
+            else:
+                idx_pos = df.index.get_indexer(list(dict.fromkeys(cell_ids)))
+                pos_idx = idx_pos[idx_pos >= 0]
         else:
-            match_mask = self.df_working.index.isin(set(cell_ids))
+            idx_pos = df.index.get_indexer(list(dict.fromkeys(cell_ids)))
+            pos_idx = idx_pos[idx_pos >= 0]
 
-        n_matched = int(match_mask.sum())
+        n_matched = int(pos_idx.size)
         if n_matched == 0:
             return 0
 
-        self.df_working.loc[match_mask, "review_status"] = "reviewed"
-        self.df_working.loc[match_mask, "human_label"] = clean_lbl
-        self.df_working.loc[match_mask, "final_phenotype"] = clean_lbl
-        self.df_working.loc[match_mask, "reviewed_round"] = int(self.review_round)
-        if notes:
-            self.df_working.loc[match_mask, "review_notes"] = notes
-        if clean_lbl == "Unassigned":
-            self.df_working.loc[match_mask, "ensemble_label"] = "Unassigned"
-            self.df_working.loc[match_mask, "confidence_level"] = "VERIFIED_UNASSIGNED"
-        else:
-            self.df_working.loc[match_mask, "ensemble_label"] = clean_lbl
-            self.df_working.loc[match_mask, "confidence_level"] = "HUMAN_VERIFIED"
+        is_unassigned = clean_lbl == "Unassigned"
+        new_conf_lbl = "VERIFIED_UNASSIGNED" if is_unassigned else "HUMAN_VERIFIED"
+        new_ens_lbl = "Unassigned" if is_unassigned else clean_lbl
 
-        if self.adata is not None and len(self.adata) == len(self.df_working):
-            obs_cols = (
-                "review_status",
-                "human_label",
-                "final_phenotype",
-                "review_notes",
-                "reviewed_round",
-                "ensemble_label",
-                "confidence_level",
-            )
-            for col in obs_cols:
-                if col in self.df_working.columns:
-                    self.adata.obs[col] = self.df_working[col].to_numpy()
+        col_updates: List[Tuple[str, Any]] = [
+            ("review_status", "reviewed"),
+            ("human_label", clean_lbl),
+            ("final_phenotype", clean_lbl),
+            ("reviewed_round", int(self.review_round)),
+            ("ensemble_label", new_ens_lbl),
+            ("confidence_level", new_conf_lbl),
+        ]
+        if notes:
+            col_updates.append(("review_notes", notes))
+
+        for col_name, val in col_updates:
+            if col_name not in df.columns:
+                df[col_name] = "" if isinstance(val, str) else 0
+            col_loc = df.columns.get_loc(col_name)
+            if df[col_name].dtype.name == "category" and val not in df[col_name].cat.categories:
+                df[col_name] = df[col_name].cat.add_categories([val])
+            df.iloc[pos_idx, col_loc] = val
+
+        rev_c[pos_idx] = 1
+        conf_c[pos_idx] = 4 if is_unassigned else 3
+        self._adjudication_version += 1
+        self._graduation_cache = None
+
+        if self.adata is not None and len(self.adata) == len(df):
+            for col_name, val in col_updates:
+                if col_name in self.adata.obs.columns:
+                    obs_col = self.adata.obs[col_name]
+                    if obs_col.dtype.name == "category" and val not in obs_col.cat.categories:
+                        self.adata.obs[col_name] = obs_col.cat.add_categories([val])
+                    col_loc_obs = self.adata.obs.columns.get_loc(col_name)
+                    self.adata.obs.iloc[pos_idx, col_loc_obs] = val
 
         if refresh:
             self._finalize_adjudication_refresh(n_matched)
@@ -7955,7 +8344,8 @@ class HITLEnsembleStudioDialog(QDialog):
         self._adjudicate_selected("custom", custom_label=self.combo_adjudicate_label.currentText())
 
     def _update_graduation_telemetry(self) -> None:
-        if self.df_working is None or self.df_working.empty:
+        df = self.df_working
+        if df is None or df.empty:
             self.lbl_graduation_telemetry.setText(
                 "Verified: 0 biological, 0 Unassigned | Graduated pairs: 0 | Dim-class support: 0"
             )
@@ -7963,18 +8353,61 @@ class HITLEnsembleStudioDialog(QDialog):
             self._sync_retrain_drawer_toggle_text()
             return
 
-        full_eb = self.stage1_res.df_eb if self.stage1_res is not None else self.df_working
-        cal_df = self.stage1_res.cal_thresh_df if self.stage1_res is not None else None
-        prior = self.stage1_res.prior if self.stage1_res is not None else self.prior_df
-        cfg = self._build_config()
-        sup = compute_al_graduation_support(
-            self.df_working,
-            full_eb,
-            cal_df,
-            prior,
-            cofactor=cfg.arcsinh_cofactor,
-            conflict_thresh=cfg.conflict_violation_threshold,
+        _, rev_c = self._ensure_working_cache()
+        cfg = self._build_config(use_stage3_margin=True)
+        rev_pos = np.flatnonzero(rev_c == 1)
+        if rev_pos.size == 0:
+            self.lbl_graduation_telemetry.setText(
+                "Verified: 0 biological, 0 Unassigned "
+                f"(min class={cfg.min_unassigned_class_samples}) | "
+                "Tracked boundary pairs: 0 (graduated=0) | "
+                "Dim-class support: 0"
+            )
+            self._verified_total_count = 0
+            self._sync_retrain_drawer_toggle_text()
+            return
+
+        grad_key = (
+            int(self._adjudication_version),
+            round(float(cfg.arcsinh_cofactor), 4),
+            round(float(cfg.conflict_violation_threshold), 4),
+            id(self.stage1_res),
         )
+        if self._graduation_cache is not None and self._graduation_cache[0] == grad_key:
+            sup = self._graduation_cache[1]
+        else:
+            rev_sub = df.iloc[rev_pos]
+            full_eb = self.stage1_res.df_eb if self.stage1_res is not None else df
+            if full_eb is df or len(full_eb) == len(df):
+                eb_sub = full_eb.iloc[rev_pos]
+            elif "cell_id" in full_eb.columns and "cell_id" in rev_sub.columns:
+                if self._eb_cid_to_pos is None or self._eb_cid_to_pos[0] != id(full_eb):
+                    eb_map: Dict[Any, int] = {}
+                    for p_i, raw_v in enumerate(full_eb["cell_id"].to_numpy()):
+                        v_py = raw_v.item() if hasattr(raw_v, "item") else raw_v
+                        eb_map[v_py] = p_i
+                    self._eb_cid_to_pos = (id(full_eb), eb_map)
+                eb_lookup = self._eb_cid_to_pos[1]
+                eb_pos = [
+                    eb_lookup[v.item() if hasattr(v, "item") else v]
+                    for v in rev_sub["cell_id"].to_numpy()
+                    if (v.item() if hasattr(v, "item") else v) in eb_lookup
+                ]
+                eb_sub = full_eb.iloc[eb_pos] if eb_pos else full_eb.iloc[:0]
+            else:
+                eb_sub = full_eb
+            cal_df = self.stage1_res.cal_thresh_df if self.stage1_res is not None else None
+            prior = self.stage1_res.prior if self.stage1_res is not None else self.prior_df
+            sup = compute_al_graduation_support(
+                rev_sub,
+                eb_sub,
+                cal_df,
+                prior,
+                cofactor=cfg.arcsinh_cofactor,
+                conflict_thresh=cfg.conflict_violation_threshold,
+            )
+            self._graduation_cache = (grad_key, sup)
+
         n_bio = len(sup["verified_human_map"])
         n_un = len(sup["verified_unassigned_ids"])
         grad_pairs = sum(1 for v in sup["pair_counts"].values() if v >= cfg.al_pair_decay_n0)
@@ -8000,11 +8433,10 @@ class HITLEnsembleStudioDialog(QDialog):
         self.progress_stage4.setVisible(True)
         self.lbl_stage4_progress.setVisible(True)
 
-        cfg = self._build_config()
+        cfg = self._build_config(use_stage3_margin=True)
         dry_run = bool(self.chk_al_dry_run.isChecked())
-        reviewed_df = self.df_working[
-            self.df_working["review_status"].astype(str).str.lower() == "reviewed"
-        ].copy()
+        _, rev_c = self._ensure_working_cache()
+        reviewed_df = self.df_working.iloc[np.flatnonzero(rev_c == 1)].copy()
 
         if self.stage1_res is not None:
             full_eb_df = self.stage1_res.df_eb.copy()
@@ -8095,6 +8527,7 @@ class HITLEnsembleStudioDialog(QDialog):
             return
 
         self.review_round = int(al_res.round_num)
+        self._invalidate_stage4_caches()
         self.convergence_df = al_res.convergence_df.copy()
         self._on_stage2_done(al_res.stage2_res)
         self._on_stage3_done(al_res.stage3_res)
@@ -8168,18 +8601,137 @@ class HITLEnsembleStudioDialog(QDialog):
     # File Dialogs & Exports
 
     def _on_browse_cohort_clicked(self) -> None:
-        filepath, _ = QFileDialog.getOpenFileName(
+        filepaths, _ = QFileDialog.getOpenFileNames(
             self,
             "Load Single-Cell Cohort",
             "",
             "Cohort Files (*.h5ad *.csv *.tsv *.xlsx *.xls *.parquet);;All Files (*)",
         )
+        paths = [str(p) for p in (filepaths or []) if str(p).strip()]
+        if not paths:
+            return
+        try:
+            if len(paths) == 1:
+                self.load_cohort_file(paths[0])
+            else:
+                self.load_cohort_files(paths)
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Cohort Failed", f"Could not load cohort: {exc}")
+
+    def export_review_log(self, path: Union[str, Path]) -> Path:
+        """Export current Stage 4 human adjudications to *path*."""
+        src_df = (
+            self.df_working
+            if self.df_working is not None and not self.df_working.empty
+            else (self.stage3_res.df_pred if self.stage3_res is not None else None)
+        )
+        if src_df is None or src_df.empty:
+            raise ValueError("No Stage 3/4 review table is available to export.")
+        saved = export_adjudication_log(src_df, path)
+        self._update_header_status(f"Exported review log to {saved.name}")
+        iris_log("IRIS-Phenotyper", "HITL Ensemble", f"Exported review log to {saved}.")
+        return saved
+
+    def import_review_log(self, path: Union[str, Path]) -> pd.DataFrame:
+        """Load an adjudication ledger CSV from *path* and apply it to ``df_working``."""
+        if self.df_working is None or self.df_working.empty:
+            base_df = (
+                self.stage3_res.df_pred
+                if self.stage3_res is not None and self.stage3_res.df_pred is not None
+                else self.raw_df
+            )
+            if base_df is None or base_df.empty:
+                raise ValueError("Load a cohort or run Stage 3 inference before importing a review log.")
+            self.df_working = initialize_review_table(
+                base_df,
+                base_df if "review_status" in base_df.columns else None,
+                auto_assign_pan_negative=bool(self.chk_auto_pan_neg.isChecked()),
+            )
+        log_df = load_adjudication_log(path)
+        self.df_working = apply_adjudication_log(self.df_working, log_df)
+        if self.adata is not None and len(self.adata) == len(self.df_working):
+            for col_name in (
+                "review_status",
+                "human_label",
+                "final_phenotype",
+                "reviewed_round",
+                "ensemble_label",
+                "confidence_level",
+                "review_notes",
+            ):
+                if col_name in self.df_working.columns:
+                    self.adata.obs[col_name] = self.df_working[col_name].to_numpy()
+        self._invalidate_stage4_caches()
+        self._adjudication_version += 1
+        self._refresh_adjudicate_label_combo()
+        self._refresh_review_filters_and_queue()
+        self._refresh_review_queue()
+        self._sync_stepper_buttons()
+        n_rev = int(
+            (
+                self.df_working["review_status"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.lower()
+                == "reviewed"
+            ).sum()
+        )
+        self._update_header_status(f"Imported review log ({n_rev:,} reviewed cells)")
+        self._emit_review_state()
+        iris_log(
+            "IRIS-Phenotyper",
+            "HITL Ensemble",
+            f"Imported review log from {path} ({len(log_df):,} events; {n_rev:,} reviewed cells).",
+        )
+        return self.df_working
+
+    def _on_export_review_log_clicked(self) -> None:
+        src_df = (
+            self.df_working
+            if self.df_working is not None and not self.df_working.empty
+            else (self.stage3_res.df_pred if self.stage3_res is not None else None)
+        )
+        if src_df is None or src_df.empty:
+            QMessageBox.information(
+                self, "No Review Table", "Run Stage 3 inference or load an annotated cohort first."
+            )
+            return
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export HITL Review Log",
+            "adjudication_log.csv",
+            "CSV File (*.csv)",
+        )
         if not filepath:
             return
         try:
-            self.load_cohort_file(filepath)
+            self.export_review_log(filepath)
         except Exception as exc:
-            QMessageBox.critical(self, "Load Cohort Failed", f"Could not load cohort: {exc}")
+            QMessageBox.critical(self, "Export Review Log Failed", f"Could not export log: {exc}")
+
+    def _on_import_review_log_clicked(self) -> None:
+        if (
+            (self.df_working is None or self.df_working.empty)
+            and (self.stage3_res is None or self.stage3_res.df_pred is None)
+            and (self.raw_df is None or self.raw_df.empty)
+        ):
+            QMessageBox.information(
+                self, "No Cohort", "Load a cohort or run Stage 3 inference first."
+            )
+            return
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import HITL Review Log",
+            "",
+            "CSV File (*.csv);;All Files (*)",
+        )
+        if not filepath:
+            return
+        try:
+            self.import_review_log(filepath)
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Review Log Failed", f"Could not import log: {exc}")
 
     def _on_save_cohort_clicked(self) -> None:
         if self.adata is None:
@@ -8244,19 +8796,31 @@ class HITLEnsembleStudioDialog(QDialog):
         if pred_df is None or pred_df.empty:
             QMessageBox.information(self, "No Predictions", "Run Stage 3 inference first.")
             return
-        filepath, _ = QFileDialog.getSaveFileName(
+        filepath, selected_filter = QFileDialog.getSaveFileName(
             self,
-            "Export HITL Predictions CSV",
+            "Export HITL Predictions",
             "hitl_ensemble_predictions.csv",
-            "CSV File (*.csv)",
+            "CSV Files (*.csv);;Excel Workbook (*.xlsx)",
         )
         if not filepath:
             return
+        if not Path(filepath).suffix:
+            ext = ".xlsx" if "xlsx" in str(selected_filter or "").lower() else ".csv"
+            filepath = f"{filepath}{ext}"
         try:
-            pred_df.to_csv(filepath, index=False)
-            iris_log("IRIS-Phenotyper", "HITL Ensemble", f"Exported predictions CSV to {filepath}.")
+            export_condensed_hitl_table(
+                pred_df,
+                filepath,
+                raw_source_df=self._raw_cohort_df,
+            )
+            self._update_header_status(f"Exported predictions to {Path(filepath).name}")
+            iris_log(
+                "IRIS-Phenotyper",
+                "HITL Ensemble",
+                f"Exported condensed HITL predictions to {filepath}.",
+            )
         except Exception as exc:
-            QMessageBox.critical(self, "Export CSV Failed", f"Could not export CSV: {exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not export predictions: {exc}")
 
     def _on_open_diagnostics_clicked(self) -> None:
         if self.host_panel is not None and hasattr(self.host_panel, "open_phenotyping_diagnostics"):

@@ -27,6 +27,7 @@ from qtpy.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -38,6 +39,8 @@ from qtpy.QtWidgets import (
 )
 from skimage.measure import find_contours
 
+from iris_common.widgets import theme as iris_theme
+from iris_common.widgets.theme import configure_dark_comboboxes
 from iris_viewer.engine.curation import (
     FINAL_CURATED_MASK_NAME,
     MANUAL_CELL_CHOICE,
@@ -988,6 +991,7 @@ class DisagreementPanelWidget(QWidget):
     skipHotspotRequested = Signal()
     hotspotManualPolygonsRequested = Signal(object, int, bool)
     curationStateChanged = Signal()
+    cancelComputeRequested = Signal()
 
     CATEGORY_FILTERS = [
         "All Disagreements",
@@ -1005,6 +1009,7 @@ class DisagreementPanelWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(SHARED_DARK_THEME)
+        self._cancel_requested: bool = False
         self.ctx: Any = None
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
@@ -1062,6 +1067,15 @@ class DisagreementPanelWidget(QWidget):
         self._build_statistics()
         self.main_layout.addStretch()
         self._install_hotspot_event_filters()
+        configure_dark_comboboxes(self)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
+    @cancel_requested.setter
+    def cancel_requested(self, value: bool) -> None:
+        self._cancel_requested = bool(value)
 
     def _build_method_color_key_controls(self) -> None:
         group, gl = create_section_card(
@@ -1070,7 +1084,10 @@ class DisagreementPanelWidget(QWidget):
         )
 
         self.methods_container = QWidget()
-        self.methods_container.setStyleSheet("background-color: transparent;")
+        self.methods_container.setObjectName("irisMethodsContainer")
+        self.methods_container.setStyleSheet(
+            "QWidget#irisMethodsContainer { background-color: transparent; }"
+        )
         self.methods_container_layout = QVBoxLayout(self.methods_container)
         self.methods_container_layout.setContentsMargins(0, 0, 0, 0)
         self.methods_container_layout.setSpacing(4)
@@ -1090,13 +1107,30 @@ class DisagreementPanelWidget(QWidget):
     def _build_disagreement_controls(self) -> None:
         group, gl = create_section_card("Disagreement Benchmark")
 
+        compute_row = QHBoxLayout()
+        compute_row.setSpacing(6)
         self.btn_compute_disagreement = QPushButton("Highlight Model Disagreements")
         self.btn_compute_disagreement.setMinimumHeight(28)
         self.btn_compute_disagreement.setStyleSheet(BUTTON_CTA)
         self.btn_compute_disagreement.clicked.connect(
-            lambda: self.computeDisagreementRequested.emit()
+            lambda _checked=False: self.computeDisagreementRequested.emit()
         )
-        gl.addWidget(self.btn_compute_disagreement)
+        compute_row.addWidget(self.btn_compute_disagreement, stretch=1)
+
+        self.btn_cancel_compute = QPushButton("Cancel")
+        self.btn_cancel_compute.setMinimumHeight(28)
+        self.btn_cancel_compute.setStyleSheet(iris_theme.BUTTON_DANGER)
+        self.btn_cancel_compute.clicked.connect(self._on_cancel_compute_clicked)
+        self.btn_cancel_compute.hide()
+        compute_row.addWidget(self.btn_cancel_compute)
+        gl.addLayout(compute_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.hide()
+        gl.addWidget(self.progress_bar)
 
         self.lbl_compute_status = QLabel("Pending Masks")
         self.lbl_compute_status.setStyleSheet(
@@ -1105,7 +1139,10 @@ class DisagreementPanelWidget(QWidget):
         gl.addWidget(self.lbl_compute_status)
 
         self.qc_sample_row_widget = QWidget()
-        self.qc_sample_row_widget.setStyleSheet("background-color: transparent;")
+        self.qc_sample_row_widget.setObjectName("irisQcSampleRow")
+        self.qc_sample_row_widget.setStyleSheet(
+            "QWidget#irisQcSampleRow { background-color: transparent; }"
+        )
         row_qc_sample = QHBoxLayout(self.qc_sample_row_widget)
         row_qc_sample.setContentsMargins(0, 0, 0, 0)
         row_qc_sample.setSpacing(8)
@@ -1295,7 +1332,10 @@ class DisagreementPanelWidget(QWidget):
 
         # Embedded Hotspot Patch Preview (matches Segmentation Pop-up Hotspot Patch Inspector)
         self.mini_marker_row = QWidget()
-        self.mini_marker_row.setStyleSheet("background-color: transparent;")
+        self.mini_marker_row.setObjectName("irisMiniMarkerRow")
+        self.mini_marker_row.setStyleSheet(
+            "QWidget#irisMiniMarkerRow { background-color: transparent; }"
+        )
         self.mini_marker_pills_layout = QHBoxLayout(self.mini_marker_row)
         self.mini_marker_pills_layout.setContentsMargins(0, 0, 0, 0)
         self.mini_marker_pills_layout.setSpacing(4)
@@ -1317,8 +1357,9 @@ class DisagreementPanelWidget(QWidget):
 
         # Compact Interactive Hotspot Method-Selection Bar
         self.hotspot_curation_bar = QFrame()
+        self.hotspot_curation_bar.setObjectName("irisHotspotCurationBar")
         self.hotspot_curation_bar.setStyleSheet(
-            "QFrame { background-color: #1b1f27; border: 1px solid #3c4352; "
+            "QFrame#irisHotspotCurationBar { background-color: #1b1f27; border: 1px solid #3c4352; "
             "border-radius: 6px; }"
         )
         hb_lyt = QVBoxLayout(self.hotspot_curation_bar)
@@ -1344,9 +1385,12 @@ class DisagreementPanelWidget(QWidget):
         hb_ctrl.addStretch(1)
 
         self.chk_auto_advance = QCheckBox("Auto-advance")
+        self.chk_auto_advance.setObjectName("irisAutoAdvance")
         self.chk_auto_advance.setChecked(True)
         self.chk_auto_advance.setFocusPolicy(Qt.NoFocus)
-        self.chk_auto_advance.setStyleSheet("border: none; background-color: transparent;")
+        self.chk_auto_advance.setStyleSheet(
+            "QCheckBox#irisAutoAdvance { border: none; background-color: transparent; }"
+        )
         hb_ctrl.addWidget(self.chk_auto_advance)
 
         self.btn_skip_hotspot = QPushButton("Skip ->")
@@ -1635,7 +1679,8 @@ class DisagreementPanelWidget(QWidget):
 
         for method_name in self._methods:
             row_w = QWidget()
-            row_w.setStyleSheet("background-color: transparent;")
+            row_w.setObjectName("irisMethodRow")
+            row_w.setStyleSheet("QWidget#irisMethodRow { background-color: transparent; }")
             hl = QHBoxLayout(row_w)
             hl.setContentsMargins(0, 1, 0, 1)
             hl.setSpacing(6)
@@ -2019,21 +2064,123 @@ class DisagreementPanelWidget(QWidget):
 
     # Public API
 
-    def set_computing_state(self, is_computing: bool) -> None:
+    def _on_cancel_compute_clicked(self) -> None:
+        self._cancel_requested = True
+        self.btn_cancel_compute.setEnabled(False)
+        self.lbl_compute_status.setText("Cancelling Disagreement QC...")
+        self.lbl_compute_status.setStyleSheet(
+            f"color: {iris_theme.COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+            "background-color: transparent;"
+        )
+        self.cancelComputeRequested.emit()
+
+    def set_progress(
+        self,
+        value: int,
+        status_text: Optional[str] = None,
+        *,
+        maximum: int = 100,
+    ) -> None:
+        """Show and update progress bar during disagreement QC calculations."""
+        if maximum <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, int(maximum))
+            self.progress_bar.setValue(max(0, min(int(value), int(maximum))))
+            self.progress_bar.setFormat("%p%")
+        self.progress_bar.show()
+        self.btn_cancel_compute.show()
+        if status_text is not None:
+            self.lbl_compute_status.setText(status_text)
+            self.lbl_compute_status.setStyleSheet(
+                f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
+                "background-color: transparent;"
+            )
+
+    def set_computing_state(
+        self,
+        is_computing: bool,
+        was_cancelled: Optional[bool] = None,
+        *,
+        cancelled: Optional[bool] = None,
+    ) -> None:
         """Toggle UI controls while disagreement computation is running."""
         self.btn_compute_disagreement.setEnabled(not is_computing)
+        self.btn_cancel_compute.setVisible(is_computing)
         if is_computing:
+            self._cancel_requested = False
+            self.btn_cancel_compute.setEnabled(True)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("Computing...")
+            self.progress_bar.show()
             self.lbl_compute_status.setText("Computing Model Disagreements...")
             self.lbl_compute_status.setStyleSheet(
                 f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
         else:
-            self.lbl_compute_status.setText("Disagreement QC Ready")
-            self.lbl_compute_status.setStyleSheet(
-                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
-                "background-color: transparent;"
-            )
+            if cancelled is not None:
+                aborted = bool(cancelled)
+            elif was_cancelled is not None:
+                aborted = bool(was_cancelled)
+            else:
+                aborted = bool(self._cancel_requested)
+            self._cancel_requested = False
+            self.progress_bar.hide()
+            self.btn_cancel_compute.setEnabled(True)
+            if aborted:
+                self.lbl_compute_status.setText("Disagreement QC Cancelled")
+                self.lbl_compute_status.setStyleSheet(
+                    f"color: {iris_theme.COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+                    "background-color: transparent;"
+                )
+            else:
+                self.lbl_compute_status.setText("Disagreement QC Ready")
+                self.lbl_compute_status.setStyleSheet(
+                    f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
+                    "background-color: transparent;"
+                )
+
+    def clear_sample_state(self, *, clear_methods: bool = False) -> None:
+        """Reset sample-scoped disagreement KPIs, hotspot review, and curation UI."""
+        if self._threshold_debounce_timer.isActive():
+            self._threshold_debounce_timer.stop()
+        self._pending_threshold_emit = False
+        self._cancel_requested = False
+        self.progress_bar.hide()
+        self.btn_cancel_compute.hide()
+        self.btn_cancel_compute.setEnabled(True)
+        self.btn_compute_disagreement.setEnabled(True)
+        self._set_manual_draw_mode(False, clear=True)
+        self._flicker_pair = None
+        if clear_methods:
+            self.update_available_methods([])
+        else:
+            self.method_cell_counts.clear()
+            self._rebuild_method_rows()
+        self.cached_stats = {
+            "total": 0,
+            "agreed": 0,
+            "flagged": 0,
+            "mean_iou": 0.0,
+            "category_counts": {},
+            "methods": list(self._methods),
+        }
+        self.lbl_total_cells.setText("Reference Cells: -")
+        self.lbl_agreed_cells.setText("Agreed Cells: -")
+        self.lbl_flagged_regions.setText("Flagged Regions: -")
+        self.lbl_issue_count.setText("0 flagged regions")
+        self.lbl_mean_iou.setText("Mean Peer IoU: -")
+        self.lbl_category_breakdown.setText(
+            "Split: 0 | Merge: 0 | Shift: 0 | Exclusive: 0"
+        )
+        self.lbl_compute_status.setText("Pending Masks")
+        self.lbl_compute_status.setStyleSheet(
+            "color: #9AA4B2; font-size: 11px; background-color: transparent;"
+        )
+        self.set_final_mask_status("Final Mask: None", active=False)
+        self.lbl_curation_progress.setText("Curated: 0 / 0")
+        self.clear_region_review()
 
     def set_threshold(self, value: float, *, emit: bool = False) -> None:
         """Set IoU threshold in [0.0, 1.0] across spinbox, slider, and hidden label."""
@@ -2270,6 +2417,13 @@ class DisagreementPanelWidget(QWidget):
         category_counts: Optional[Dict[str, int]] = None,
     ) -> None:
         """Update KPI labels and cached_stats from a DisagreementReport."""
+        self._cancel_requested = False
+        if "cancel" in self.lbl_compute_status.text().lower():
+            self.lbl_compute_status.setText("Disagreement QC Ready")
+            self.lbl_compute_status.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
+                "background-color: transparent;"
+            )
         counts = dict(category_counts or {})
         self.cached_stats = {
             "total": total,

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from qtpy.QtWidgets import (
 
 from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
+from iris_common.widgets import theme as iris_theme
 from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
@@ -160,6 +162,31 @@ class IrisMarkerExpressionWidget(QWidget):
         pg.addWidget(self.canvas, 1)
 
         self.main_layout.addWidget(self.plot_group, 1)
+        self._apply_dark_comboboxes()
+
+    def _apply_dark_comboboxes(self) -> None:
+        cfg = getattr(iris_theme, "configure_dark_combobox", None)
+        role_cls = getattr(QPalette, "ColorRole", QPalette)
+        popup_qss = (
+            "QAbstractItemView { background-color: #2A2E39; color: #E0E0E0; "
+            "selection-background-color: #3A6A9A; selection-color: #FFFFFF; "
+            "border: 1px solid #4B5364; outline: 0px; }"
+        )
+        for combo in self.findChildren(QComboBox):
+            if callable(cfg):
+                cfg(combo)
+                continue
+            view = combo.view()
+            if view is not None:
+                pal = view.palette()
+                pal.setColor(role_cls.Base, QColor("#2A2E39"))
+                pal.setColor(role_cls.Window, QColor("#232832"))
+                pal.setColor(role_cls.Text, QColor("#E0E0E0"))
+                pal.setColor(role_cls.WindowText, QColor("#E0E0E0"))
+                pal.setColor(role_cls.Highlight, QColor("#3A6A9A"))
+                pal.setColor(role_cls.HighlightedText, QColor("#FFFFFF"))
+                view.setPalette(pal)
+                view.setStyleSheet(popup_qss)
 
     def set_data(
         self,
@@ -408,6 +435,7 @@ class IrisMarkerExpressionWidget(QWidget):
                 f"No cells match scope '{self.sample_scope_bar.get_scope_mode()}'."
             )
             return
+        df_work = df_work.copy()
 
         ct_col = self.combo_group_by.currentText().strip() if hasattr(self, 'combo_group_by') and self.combo_group_by.count() > 0 else self.celltype_col
         if not ct_col or ct_col not in df_work.columns:

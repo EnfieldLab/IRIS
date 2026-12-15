@@ -13,6 +13,7 @@ from scipy.ndimage import binary_dilation
 from skimage.segmentation import find_boundaries
 
 from iris_common.logging import iris_log
+from iris_viewer.app.services.image_service import _labels_layer_args
 from iris_viewer.engine.curation import (
     FINAL_CURATED_MASK_NAME,
     NO_CELL_CHOICE,
@@ -32,6 +33,7 @@ from iris_viewer.engine.disagreement import (
     render_disagreement_contours_rgba,
     render_method_comparison_rgba,
 )
+from iris_viewer.io.loaders import build_multiscale_labels_pyramid
 
 
 def _make_disagreement_colormap():
@@ -732,23 +734,25 @@ class ReviewService:
                 dp.ctx = ctx
             dp.show_region_review(item)
 
-        self.show_competing_masks(item.method_cell_ids)
+        self.show_competing_masks(item.method_cell_ids, bbox=item.bbox)
 
     # Multi-Model Isolation View
 
     def show_competing_masks(
         self,
         method_cell_ids: Dict[str, List[int]],
+        bbox: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        """Render each model's masks inside the hotspot in a distinct color."""
+        """Render each model's masks inside a padded hotspot crop positioned via translate."""
         ctx = self.ctx
         state = getattr(ctx, "state", None)
         shape = self._get_image_shape()
         if state is None or shape is None:
             return
 
-        h, w = shape
-        iso = np.zeros((h, w, 4), dtype=np.float32)
+        h, w = int(shape[0]), int(shape[1])
+        if h <= 0 or w <= 0:
+            return
 
         dp = getattr(ctx, "disagreement_panel", None)
         compare_mode = (
@@ -787,28 +791,110 @@ class ReviewService:
             if dp is not None and hasattr(dp, "get_keep_filled_mask")
             else False
         )
+        pad = max(24, thickness + 6)
 
-        used_colors: Dict[str, str] = {}
+        if bbox is None:
+            flagged = getattr(ctx, "flagged_cells", None) or []
+            cur_idx = int(getattr(ctx, "current_issue_idx", -1) or -1)
+            if 0 <= cur_idx < len(flagged):
+                cand_it = flagged[cur_idx]
+                if getattr(cand_it, "method_cell_ids", None) == method_cell_ids:
+                    bbox = getattr(cand_it, "bbox", None)
+            if bbox is None:
+                for cand_it in flagged:
+                    if getattr(cand_it, "method_cell_ids", None) == method_cell_ids:
+                        bbox = getattr(cand_it, "bbox", None)
+                        break
+
+        method_entries: List[Tuple[int, str, List[int], Any, Any]] = []
         for i, m_name in enumerate(sorted(method_cell_ids.keys())):
             cell_ids = method_cell_ids[m_name]
             if not cell_ids or m_name not in state.segmentation_results:
                 continue
-
             seg = state.segmentation_results[m_name]
-            nuc = seg.get("nuclear")
-            cyto = seg.get("cytoplasm")
+            method_entries.append(
+                (i, m_name, list(cell_ids), seg.get("nuclear"), seg.get("cytoplasm"))
+            )
+
+        if bbox is not None:
+            r0 = max(0, min(h - 1, int(bbox[0]) - pad))
+            c0 = max(0, min(w - 1, int(bbox[1]) - pad))
+            r1 = max(r0 + 1, min(h, int(bbox[2]) + pad))
+            c1 = max(c0 + 1, min(w, int(bbox[3]) + pad))
+        else:
+            min_r, min_c, max_r, max_c = h, w, -1, -1
+            for _i, _m_name, cell_ids, nuc, cyto in method_entries:
+                cand_masks = (
+                    [nuc]
+                    if compare_mode == "Nuclear Masks"
+                    else (
+                        [cyto]
+                        if compare_mode == "Cytoplasm Masks"
+                        else ([cyto, nuc] if all_have_cyto else [nuc])
+                    )
+                )
+                for m_arr in cand_masks:
+                    if m_arr is None:
+                        continue
+                    if hasattr(m_arr, "compute"):
+                        import dask.array as da
+
+                        hit = da.isin(m_arr, cell_ids)
+                        row_hit = np.asarray(hit.any(axis=1).compute())
+                        col_hit = np.asarray(hit.any(axis=0).compute())
+                    else:
+                        arr_np = np.asarray(m_arr)
+                        hit_np = np.isin(arr_np, cell_ids)
+                        row_hit = hit_np.any(axis=1)
+                        col_hit = hit_np.any(axis=0)
+                    r_idx = np.flatnonzero(row_hit)
+                    c_idx = np.flatnonzero(col_hit)
+                    if r_idx.size > 0 and c_idx.size > 0:
+                        min_r = min(min_r, int(r_idx[0]))
+                        max_r = max(max_r, int(r_idx[-1]))
+                        min_c = min(min_c, int(c_idx[0]))
+                        max_c = max(max_c, int(c_idx[-1]))
+            if max_r >= min_r and max_c >= min_c:
+                r0 = max(0, min(h - 1, min_r - pad))
+                c0 = max(0, min(w - 1, min_c - pad))
+                r1 = max(r0 + 1, min(h, max_r + 1 + pad))
+                c1 = max(c0 + 1, min(w, max_c + 1 + pad))
+            else:
+                r0, c0 = 0, 0
+                r1, c1 = min(h, 64), min(w, 64)
+
+        iso = np.zeros((max(1, r1 - r0), max(1, c1 - c0), 4), dtype=np.float32)
+
+        used_colors: Dict[str, str] = {}
+        for i, m_name, cell_ids, nuc, cyto in method_entries:
+            nuc_crop = None
+            cyto_crop = None
+            if nuc is not None:
+                nuc_slice = nuc[r0:r1, c0:c1]
+                nuc_crop = np.asarray(
+                    nuc_slice.compute() if hasattr(nuc_slice, "compute") else nuc_slice
+                )
+            if cyto is not None:
+                cyto_slice = cyto[r0:r1, c0:c1]
+                cyto_crop = np.asarray(
+                    cyto_slice.compute() if hasattr(cyto_slice, "compute") else cyto_slice
+                )
 
             if compare_mode == "Nuclear Masks":
-                combined = nuc
+                combined = nuc_crop
             elif compare_mode == "Cytoplasm Masks":
-                combined = cyto
+                combined = cyto_crop
             else:
-                if all_have_cyto:
-                    combined = np.where(cyto > 0, cyto, nuc) if nuc is not None else cyto
+                if all_have_cyto and cyto_crop is not None:
+                    combined = (
+                        np.where(cyto_crop > 0, cyto_crop, nuc_crop)
+                        if nuc_crop is not None
+                        else cyto_crop
+                    )
                 else:
-                    combined = nuc
+                    combined = nuc_crop
 
-            if combined is None:
+            if combined is None or combined.size == 0:
                 continue
 
             hex_c = method_colors_map.get(m_name) or METHOD_QC_COLORS[i % len(METHOD_QC_COLORS)]
@@ -841,12 +927,22 @@ class ReviewService:
         layer_name = "Active Disagreement Isolation"
         scale_val = self._get_scale()
         sample_translate = self._get_sample_translate()
-        iso_meta = {"layer_type": "disagreement_isolation", "method_colors": dict(used_colors)}
+        crop_translate = (
+            float(sample_translate[0]) + float(r0) * float(scale_val),
+            float(sample_translate[1]) + float(c0) * float(scale_val),
+        )
+        iso_meta = {
+            "layer_type": "disagreement_isolation",
+            "method_colors": dict(used_colors),
+            "crop_bbox": (int(r0), int(c0), int(r1), int(c1)),
+        }
         if layer_name in viewer.layers:
             viewer.layers[layer_name].data = iso
             viewer.layers[layer_name].visible = True
             viewer.layers[layer_name].metadata = iso_meta
-            self._apply_layer_position(viewer.layers[layer_name], scale_val, sample_translate)
+            self._apply_layer_position(
+                viewer.layers[layer_name], scale_val, crop_translate
+            )
         else:
             lyr = viewer.add_image(
                 iso,
@@ -856,7 +952,7 @@ class ReviewService:
                 blending="translucent",
                 visible=True,
                 scale=(scale_val, scale_val),
-                translate=sample_translate,
+                translate=crop_translate,
                 metadata=iso_meta,
             )
             self._add_legend_disagreement_row(lyr, layer_name, "#FFFFFF", layer_type="image")
@@ -905,13 +1001,16 @@ class ReviewService:
                 layer_opacity = 0.5 if key == "cytoplasm" else 0.8
                 has_layer = any(get_layer_base_name(lyr) == lname for lyr in viewer.layers)
                 if not has_layer:
-                    lyr = viewer.add_labels(
+                    lbl_data, lbl_kwargs = _labels_layer_args(
                         arr,
-                        name=lname,
-                        opacity=layer_opacity,
-                        visible=(m_name == shown),
-                        scale=(scale_val, scale_val),
+                        {
+                            "name": lname,
+                            "opacity": layer_opacity,
+                            "visible": (m_name == shown),
+                            "scale": (scale_val, scale_val),
+                        },
                     )
+                    lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
                     try:
                         lyr.contour = 0
                     except Exception:
@@ -1009,6 +1108,11 @@ class ReviewService:
             return
 
         y, x = int(data_coord[-2]), int(data_coord[-1])
+        ref_meta = getattr(ref_layer, "metadata", None)
+        if isinstance(ref_meta, dict) and ref_meta.get("crop_bbox"):
+            crop_bb = ref_meta["crop_bbox"]
+            y += int(crop_bb[0])
+            x += int(crop_bb[1])
 
         candidates: List[DisagreementItem] = []
         pool = list(getattr(ctx, "flagged_cells", [])) or list(report.items)
@@ -1100,7 +1204,10 @@ class ReviewService:
 
         if existing_lyr is not None:
             lyr = existing_lyr
-            lyr.data = data
+            if getattr(lyr, "multiscale", False) and not isinstance(data, (list, tuple)):
+                lyr.data = build_multiscale_labels_pyramid(data)
+            else:
+                lyr.data = data
             lyr.opacity = float(opacity)
             lyr.visible = True
             self._apply_layer_position(lyr, scale_val, translate)
@@ -1112,15 +1219,18 @@ class ReviewService:
             }
             if cur_sample:
                 meta["sample_name"] = cur_sample
-            lyr = viewer.add_labels(
+            lbl_data, lbl_kwargs = _labels_layer_args(
                 data,
-                name=layer_name,
-                opacity=float(opacity),
-                visible=True,
-                scale=(scale_val, scale_val),
-                translate=translate,
-                metadata=meta,
+                {
+                    "name": layer_name,
+                    "opacity": float(opacity),
+                    "visible": True,
+                    "scale": (scale_val, scale_val),
+                    "translate": translate,
+                    "metadata": meta,
+                },
             )
+            lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
 
         try:
             lyr.contour = 0

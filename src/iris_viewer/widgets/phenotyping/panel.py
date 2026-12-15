@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -203,6 +203,8 @@ class _ClassOrInstanceMethod:
 class PhenotyperPanelWidget(QWidget):
     """Main dockable container for the Phenotyper tab."""
 
+    phenotypesUpdated = Signal()
+
     def __init__(self, parent=None, ctx=None):
         """Initialize the Phenotyper dock panel widget.
 
@@ -354,6 +356,9 @@ class PhenotyperPanelWidget(QWidget):
         # Manual Gating (Index 0)
         self.manual_gating = ManualGatingWidget(parent=self, ctx=self.ctx)
         self.manual_gating.scopeChanged.connect(self._on_manual_gating_scope_changed)
+        self.manual_gating.phenotypesUpdated.connect(
+            lambda *_a: self.phenotypesUpdated.emit()
+        )
         self.stack.addWidget(self.manual_gating)
 
         # Unsupervised Clustering Subpanel (Index 1)
@@ -3016,6 +3021,7 @@ class PhenotyperPanelWidget(QWidget):
                     )
                 except Exception:
                     pass
+            self.phenotypesUpdated.emit()
 
         self._sync_reference_columns(raw_df)
         if self.diagnostics_dialog is not None and self.diagnostics_dialog.isVisible():
@@ -3516,16 +3522,21 @@ class PhenotyperPanelWidget(QWidget):
             raise ValueError("Could not align HITL predictions back onto active IRIS rows.")
 
         matched = pred_clean.iloc[pred_pos]
-        label_src = (
-            "ensemble_label"
-            if "ensemble_label" in matched.columns
-            else ("cell_type" if "cell_type" in matched.columns else None)
+        label_src = next(
+            (
+                col
+                for col in ("final_phenotype", "ensemble_label", "HITL_Phenotype", "cell_type")
+                if col in matched.columns
+            ),
+            None,
         )
-        labels_arr = (
-            matched[label_src].fillna("Unassigned").astype(str).to_numpy()
-            if label_src is not None
-            else np.full(len(matched), "Unassigned", dtype=object)
-        )
+        if label_src is not None:
+            s_lbl = matched[label_src].replace("", np.nan)
+            if label_src == "final_phenotype" and "ensemble_label" in matched.columns:
+                s_lbl = s_lbl.fillna(matched["ensemble_label"].replace("", np.nan))
+            labels_arr = s_lbl.fillna("Unassigned").astype(str).to_numpy()
+        else:
+            labels_arr = np.full(len(matched), "Unassigned", dtype=object)
         conf_src = (
             "ensemble_confidence"
             if "ensemble_confidence" in matched.columns
@@ -6447,6 +6458,13 @@ class PhenotyperPanelWidget(QWidget):
         min_size = self.spin_pheno_min_size.value()
         kmeans_k = self.spin_kmeans_k.value()
         kmeans_batch = self.spin_kmeans_batch.value()
+        mg = getattr(self, "manual_gating", None)
+        spin_cf = getattr(mg, "spin_cofactor", None) if mg is not None else None
+        cofactor = (
+            max(float(spin_cf.value()), 0.1)
+            if spin_cf is not None and hasattr(spin_cf, "value")
+            else 5.0
+        )
         sub_df = raw_df.loc[mask_cells, marker_cols].copy()
 
         self.btn_run_cluster.setEnabled(False)
@@ -6469,7 +6487,7 @@ class PhenotyperPanelWidget(QWidget):
                 run_phenograph,
             )
 
-            X = arcsinh_transform(sub_df.fillna(0).to_numpy())
+            X = arcsinh_transform(sub_df.fillna(0).to_numpy(), cofactor=cofactor)
             fallback_msg = None
 
             if "Leiden" in method:
@@ -6524,19 +6542,21 @@ class PhenotyperPanelWidget(QWidget):
                 f"Cluster {int(c)}" if c >= 0 else "Noise / Outlier" for c in norm_labels
             ]
 
-            raw_mat = sub_df.to_numpy(dtype=np.float64, copy=False)
-            n_rows_sub, n_cols_sub = raw_mat.shape
+            raw_vals = sub_df.to_numpy(dtype=np.float64, copy=False)
+            x_mat = np.asarray(X, dtype=np.float64)
+            n_rows_sub, n_cols_sub = x_mat.shape
             ddof = 1 if n_rows_sub > 1 else 0
-            if np.isnan(raw_mat).any():
-                m_means = np.nanmean(raw_mat, axis=0)
+            if np.isnan(raw_vals).any():
+                x_mat = np.where(np.isnan(raw_vals), np.nan, x_mat)
+                m_means = np.nanmean(x_mat, axis=0)
                 m_means = np.where(np.isfinite(m_means), m_means, 0.0)
-                m_stds = np.nanstd(raw_mat, axis=0, ddof=ddof)
+                m_stds = np.nanstd(x_mat, axis=0, ddof=ddof)
                 m_stds = np.where(np.isfinite(m_stds) & (m_stds != 0.0), m_stds, 1.0) + 1e-6
             else:
-                m_means = raw_mat.mean(axis=0)
-                m_stds = raw_mat.std(axis=0, ddof=ddof)
+                m_means = x_mat.mean(axis=0)
+                m_stds = x_mat.std(axis=0, ddof=ddof)
                 m_stds = np.where(m_stds == 0.0, 1.0, m_stds) + 1e-6
-            z_mat = (raw_mat - m_means) / m_stds
+            z_mat = (x_mat - m_means) / m_stds
 
             uniq_codes, inv_idx = np.unique(norm_labels, return_inverse=True)
             code_counts = np.bincount(inv_idx, minlength=len(uniq_codes))

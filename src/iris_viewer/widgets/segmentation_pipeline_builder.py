@@ -49,6 +49,7 @@ from iris_common.widgets.sample_scope import (
     SCOPE_SELECTED,
     SampleScopeBar,
 )
+from iris_common.widgets.theme import configure_dark_comboboxes
 from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
@@ -251,9 +252,12 @@ class MultiSelectButton(QPushButton):
         super().__init__(parent)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setObjectName("MultiSelectBtn")
         self.setText("None")
         self.setToolTip("No channels selected")
-        self.setStyleSheet("QPushButton { text-align: left; padding: 4px 8px; }")
+        self.setStyleSheet(
+            "QPushButton#MultiSelectBtn { text-align: left; padding: 4px 8px; }"
+        )
 
         self._channel_groups_provider: Optional[Callable[[], Dict[str, List[str]]]] = None
         self._active_items_provider: Optional[Callable[[], Sequence[str]]] = None
@@ -324,7 +328,10 @@ class MultiSelectButton(QPushButton):
         root.addLayout(quick_row)
 
         self._groups_widget = QWidget()
-        self._groups_widget.setStyleSheet("background-color: transparent;")
+        self._groups_widget.setObjectName("irisGroupsWidget")
+        self._groups_widget.setStyleSheet(
+            "QWidget#irisGroupsWidget { background-color: transparent; }"
+        )
         self._groups_layout = QGridLayout(self._groups_widget)
         self._groups_layout.setContentsMargins(0, 0, 0, 0)
         self._groups_layout.setSpacing(4)
@@ -337,7 +344,10 @@ class MultiSelectButton(QPushButton):
         self.scroll_area.setFrameShape(QFrame.NoFrame)
 
         self._items_container = QWidget()
-        self._items_container.setStyleSheet("background-color: transparent;")
+        self._items_container.setObjectName("irisItemsContainer")
+        self._items_container.setStyleSheet(
+            "QWidget#irisItemsContainer { background-color: transparent; }"
+        )
         self._items_layout = QVBoxLayout(self._items_container)
         self._items_layout.setContentsMargins(2, 2, 2, 2)
         self._items_layout.setSpacing(2)
@@ -597,6 +607,8 @@ class StepWidget(QFrame):
     """Parameter configuration card for a single segmentation step."""
 
     removed = Signal(object)
+    movedUp = Signal(object)
+    movedDown = Signal(object)
     paramsChanged = Signal()
 
     STEP_TYPES = [
@@ -638,12 +650,37 @@ class StepWidget(QFrame):
         self.lbl_status.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 10px; font-weight: bold;")
         row0.addWidget(self.lbl_status)
 
+        move_btn_style = (
+            f"QPushButton {{ background-color: {COLOR_INPUT_BG}; color: {COLOR_TEXT_HEADER}; "
+            f"border: 1px solid {COLOR_INPUT_BORDER}; border-radius: 3px; "
+            "padding: 1px 5px; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #343A48; color: #FFFFFF; } "
+            f"QPushButton:disabled {{ color: {COLOR_MUTED}; }}"
+        )
+        self.btn_move_up = QPushButton("Up")
+        self.btn_move_up.setObjectName("btnStepMoveUp")
+        self.btn_move_up.setFixedHeight(20)
+        self.btn_move_up.setToolTip("Move step up")
+        self.btn_move_up.setStyleSheet(move_btn_style)
+        self.btn_move_up.clicked.connect(lambda _checked=False: self.movedUp.emit(self))
+        row0.addWidget(self.btn_move_up)
+
+        self.btn_move_down = QPushButton("Down")
+        self.btn_move_down.setObjectName("btnStepMoveDown")
+        self.btn_move_down.setFixedHeight(20)
+        self.btn_move_down.setToolTip("Move step down")
+        self.btn_move_down.setStyleSheet(move_btn_style)
+        self.btn_move_down.clicked.connect(lambda _checked=False: self.movedDown.emit(self))
+        row0.addWidget(self.btn_move_down)
+
         self.btn_remove = QPushButton("X")
+        self.btn_remove.setObjectName("btnStepRemove")
         self.btn_remove.setFixedSize(20, 20)
         self.btn_remove.setStyleSheet(
-            f"background-color: {COLOR_DANGER}; color: white; font-weight: bold; border-radius: 3px;"
+            f"QPushButton#btnStepRemove {{ background-color: {COLOR_DANGER}; color: white; "
+            "font-weight: bold; border-radius: 3px; }"
         )
-        self.btn_remove.clicked.connect(lambda: self.removed.emit(self))
+        self.btn_remove.clicked.connect(lambda _checked=False: self.removed.emit(self))
         row0.addWidget(self.btn_remove)
         main_layout.addLayout(row0)
 
@@ -757,6 +794,7 @@ class StepWidget(QFrame):
         self._sync_method_combo_for_step_type()
         self._on_method_changed(self.combo_method.currentText())
         self._on_type_changed(self.combo_type.currentText())
+        configure_dark_comboboxes(self)
 
     def _on_advanced_toggled(self, checked: bool) -> None:
         self.advanced_container.setVisible(bool(checked))
@@ -1752,6 +1790,12 @@ class StepWidget(QFrame):
         )
         mem_names = list(self.combo_mem.get_checked_items())
         mem_indices = [markers.index(m) for m in mem_names if m in markers]
+        serialized_params = copy.deepcopy(step.params)
+        if (
+            "pixel_size" in serialized_params
+            and float(self.spin_is_pixel_size.value()) <= 0.0
+        ):
+            serialized_params["pixel_size"] = None
         return {
             "step_type": self.combo_type.currentText(),
             "rule": step.rule,
@@ -1760,7 +1804,7 @@ class StepWidget(QFrame):
             "nuclear_channel_index": nuc_idx,
             "membrane_channel_names": mem_names,
             "membrane_channel_indices": mem_indices,
-            "params": copy.deepcopy(step.params),
+            "params": serialized_params,
             "advanced_expanded": bool(self.btn_toggle_advanced.isChecked()),
         }
 
@@ -2122,6 +2166,8 @@ class PipelineGroupWidget(QWidget):
     def _add_step(self) -> StepWidget:
         step = StepWidget(self.available_methods, self.markers)
         step.removed.connect(self._remove_step)
+        step.movedUp.connect(lambda sw: self.move_step(sw, -1))
+        step.movedDown.connect(lambda sw: self.move_step(sw, 1))
         step.paramsChanged.connect(self.groupParamsChanged.emit)
         if len(self.step_widgets) == 0:
             step.combo_type.setCurrentText("Nuclear (Base)")
@@ -2134,7 +2180,29 @@ class PipelineGroupWidget(QWidget):
 
         self.step_widgets.append(step)
         self.steps_layout.addWidget(step)
+        self._sync_step_order_buttons()
         return step
+
+    def _sync_step_order_buttons(self) -> None:
+        n = len(self.step_widgets)
+        for idx, sw in enumerate(self.step_widgets):
+            sw.btn_move_up.setEnabled(idx > 0)
+            sw.btn_move_down.setEnabled(idx + 1 < n)
+
+    def move_step(self, step_widget: StepWidget, delta: int) -> None:
+        """Reorder *step_widget* by *delta* positions (-1 for Up, +1 for Down)."""
+        if step_widget not in self.step_widgets:
+            return
+        idx = self.step_widgets.index(step_widget)
+        new_idx = idx + int(delta)
+        if new_idx < 0 or new_idx >= len(self.step_widgets):
+            return
+        self.step_widgets.pop(idx)
+        self.step_widgets.insert(new_idx, step_widget)
+        self.steps_layout.removeWidget(step_widget)
+        self.steps_layout.insertWidget(new_idx, step_widget)
+        self._sync_step_order_buttons()
+        self.groupParamsChanged.emit()
 
     def set_channel_providers(self, groups_provider, active_provider) -> None:
         """Store and propagate channel providers to fallback selector and steps."""
@@ -2187,6 +2255,7 @@ class PipelineGroupWidget(QWidget):
             self.step_widgets.remove(step_widget)
         self.steps_layout.removeWidget(step_widget)
         step_widget.deleteLater()
+        self._sync_step_order_buttons()
         self.groupParamsChanged.emit()
 
     def update_markers(self, markers: List[str]) -> None:
@@ -2212,6 +2281,8 @@ class PipelineGroupWidget(QWidget):
             self._on_auto_complete_toggled(self.chk_auto_complete_cyto.isChecked())
         for sw in self.step_widgets:
             sw.setEnabled(not is_running)
+        if not is_running:
+            self._sync_step_order_buttons()
 
     def _get_fallback_membrane_indices(self) -> List[int]:
         checked = self.combo_fallback_mem.get_checked_items()
@@ -2310,6 +2381,7 @@ class PipelineGroupWidget(QWidget):
                         sw = self._add_step()
                         sw.apply_config_dict(step_cfg, self.markers)
 
+            self._sync_step_order_buttons()
             self._on_auto_complete_toggled(self.chk_auto_complete_cyto.isChecked())
             self._on_fallback_mode_changed(self.combo_fallback_mode.currentText())
         finally:
@@ -2323,6 +2395,7 @@ class PipelineBuilderWidget(QWidget):
     cancelSequence = Signal()
     previewRoiRequested = Signal(str, list)
     drawPreviewRoiRequested = Signal()
+    clearPreviewRoiRequested = Signal()
     loadSavedMasksRequested = Signal()
 
     def __init__(self, parent=None):
@@ -2389,15 +2462,26 @@ class PipelineBuilderWidget(QWidget):
         self.btn_draw_roi = QPushButton("Draw ROI")
         self.btn_draw_roi.setMinimumHeight(28)
         self.btn_draw_roi.setStyleSheet(BUTTON_SECONDARY)
-        self.btn_draw_roi.clicked.connect(lambda: self.drawPreviewRoiRequested.emit())
+        self.btn_draw_roi.clicked.connect(
+            lambda _checked=False: self.drawPreviewRoiRequested.emit()
+        )
 
         self.btn_preview_roi = QPushButton("Preview Active on ROI")
         self.btn_preview_roi.setMinimumHeight(28)
         self.btn_preview_roi.setStyleSheet(BUTTON_STUDIO)
         self.btn_preview_roi.clicked.connect(self._emit_preview_roi)
 
+        self.btn_clear_preview_roi = QPushButton("Clear Preview")
+        self.btn_clear_preview_roi.setMinimumHeight(28)
+        self.btn_clear_preview_roi.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_clear_preview_roi.setToolTip("Clear interactive ROI preview overlay and ROI box")
+        self.btn_clear_preview_roi.clicked.connect(
+            lambda _checked=False: self.clearPreviewRoiRequested.emit()
+        )
+
         roi_btn_row.addWidget(self.btn_draw_roi)
         roi_btn_row.addWidget(self.btn_preview_roi, 1)
+        roi_btn_row.addWidget(self.btn_clear_preview_roi)
         roi_lyt.addLayout(roi_btn_row)
 
         self.chk_auto_preview = QCheckBox("Auto-Preview on parameter change")
@@ -2459,7 +2543,7 @@ class PipelineBuilderWidget(QWidget):
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.setMinimumHeight(28)
         self.btn_cancel.setStyleSheet(BUTTON_DANGER)
-        self.btn_cancel.clicked.connect(lambda: self.cancelSequence.emit())
+        self.btn_cancel.clicked.connect(lambda _checked=False: self.cancelSequence.emit())
         self.btn_cancel.hide()
         main_layout.addWidget(self.btn_cancel)
 
@@ -2473,6 +2557,7 @@ class PipelineBuilderWidget(QWidget):
         self.lbl_disagreement_status = QLabel("Disagreement QC: Ready")
         self.lbl_disagreement_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
         main_layout.addWidget(self.lbl_disagreement_status)
+        configure_dark_comboboxes(self)
 
     @property
     def lbl_consensus_status(self) -> QLabel:
@@ -2651,12 +2736,29 @@ class PipelineBuilderWidget(QWidget):
             if widget is not None and hasattr(widget, "update_available_methods"):
                 widget.update_available_methods(self.available_methods)
 
-    def update_step_status(self, group_name: str, step_idx: int, status: str) -> None:
+    def _resolved_unique_tab_names(self) -> List[str]:
+        """Return one non-empty, collision-free pipeline group name per tab."""
+        used: set[str] = set()
+        names: List[str] = []
         for i in range(self.tab_widget.count()):
-            if self.tab_widget.tabText(i) == group_name:
+            base = self.tab_widget.tabText(i).strip() or f"Pipeline {i + 1}"
+            candidate = base
+            suffix = 2
+            while candidate in used:
+                candidate = f"{base} ({suffix})"
+                suffix += 1
+            used.add(candidate)
+            names.append(candidate)
+        return names
+
+    def update_step_status(self, group_name: str, step_idx: int, status: str) -> None:
+        unique_names = self._resolved_unique_tab_names()
+        for i in range(self.tab_widget.count()):
+            if unique_names[i] == group_name or self.tab_widget.tabText(i) == group_name:
                 group_widget = self.tab_widget.widget(i)
                 if 0 <= step_idx < len(group_widget.step_widgets):
                     group_widget.step_widgets[step_idx].set_status(status)
+                    break
 
     def set_progress(self, current: int, total: int, text: Optional[str] = None) -> None:
         """Show determinate (total > 0) or indeterminate (total <= 0) progress bar."""
@@ -2710,6 +2812,7 @@ class PipelineBuilderWidget(QWidget):
         self.chk_save_masks_to_disk.setEnabled(not is_running)
         self.btn_draw_roi.setEnabled(not is_running)
         self.btn_preview_roi.setEnabled(not is_running)
+        self.btn_clear_preview_roi.setEnabled(not is_running)
         self.sample_scope_bar.setEnabled(not is_running)
         if is_running:
             self.progress_bar.setRange(0, 0)
@@ -2722,26 +2825,26 @@ class PipelineBuilderWidget(QWidget):
 
     def get_all_groups(self) -> Dict[str, List[SegmentationStep]]:
         groups: Dict[str, List[SegmentationStep]] = {}
+        unique_names = self._resolved_unique_tab_names()
         for i in range(self.tab_widget.count()):
-            name = self.tab_widget.tabText(i)
             widget = self.tab_widget.widget(i)
             if widget is None:
                 continue
             steps = widget.get_steps()
             if steps:
-                groups[name] = steps
+                groups[unique_names[i]] = steps
         return groups
 
     def get_all_sequences(self) -> Dict[str, SegmentationSequence]:
         sequences: Dict[str, SegmentationSequence] = {}
+        unique_names = self._resolved_unique_tab_names()
         for i in range(self.tab_widget.count()):
-            name = self.tab_widget.tabText(i)
             widget = self.tab_widget.widget(i)
             if widget is None:
                 continue
             seq = widget.get_sequence()
             if seq.steps:
-                sequences[name] = seq
+                sequences[unique_names[i]] = seq
         return sequences
 
     def get_active_sequence(self) -> Optional[SegmentationSequence]:
@@ -2757,7 +2860,8 @@ class PipelineBuilderWidget(QWidget):
         idx = self.tab_widget.currentIndex()
         if idx < 0:
             return
-        name = self.tab_widget.tabText(idx)
+        unique_names = self._resolved_unique_tab_names()
+        name = unique_names[idx] if idx < len(unique_names) else self.tab_widget.tabText(idx)
         group_widget = self.tab_widget.widget(idx)
         if group_widget is None:
             return
@@ -2769,7 +2873,8 @@ class PipelineBuilderWidget(QWidget):
         idx = self.tab_widget.currentIndex()
         if idx < 0:
             return
-        name = self.tab_widget.tabText(idx)
+        unique_names = self._resolved_unique_tab_names()
+        name = unique_names[idx] if idx < len(unique_names) else self.tab_widget.tabText(idx)
         group_widget = self.tab_widget.widget(idx)
         if group_widget is None:
             return

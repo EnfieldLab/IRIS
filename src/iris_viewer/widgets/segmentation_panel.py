@@ -44,6 +44,7 @@ class SegmentationPanelWidget(QWidget):
     cancelSequence = Signal()
     previewRoiRequested = Signal(str, list)
     drawPreviewRoiRequested = Signal()
+    clearPreviewRoiRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -78,10 +79,10 @@ class SegmentationPanelWidget(QWidget):
 
         nav_row = QHBoxLayout()
         nav_row.setSpacing(6)
-        self.btn_nav_artifact_qc = QPushButton("Artifact QC")
-        self.btn_nav_pipelines = QPushButton("Pipelines")
-        self.btn_nav_disagreement = QPushButton("Disagreements")
-        self.btn_nav_features = QPushButton("Features")
+        self.btn_nav_artifact_qc = QPushButton("1. Tissue QC")
+        self.btn_nav_pipelines = QPushButton("2. Segment")
+        self.btn_nav_disagreement = QPushButton("3. Review")
+        self.btn_nav_features = QPushButton("4. Features")
 
         self.nav_buttons = [
             self.btn_nav_artifact_qc,
@@ -120,6 +121,9 @@ class SegmentationPanelWidget(QWidget):
         self.pipeline_builder.previewRoiRequested.connect(self.previewRoiRequested.emit)
         self.pipeline_builder.drawPreviewRoiRequested.connect(
             self.drawPreviewRoiRequested.emit
+        )
+        self.pipeline_builder.clearPreviewRoiRequested.connect(
+            self._on_clear_preview_roi
         )
         self.pipeline_builder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.addWidget(self.pipeline_builder)
@@ -209,11 +213,63 @@ class SegmentationPanelWidget(QWidget):
         self.artifact_qc_panel.set_channel_providers(groups_provider, active_provider)
         self.pipeline_builder.set_channel_providers(groups_provider, active_provider)
 
+    def clear_preview_roi(self, *, emit_signal: bool = True) -> None:
+        """Clear interactive ROI preview shapes and preview mask overlays if present."""
+        ctx = getattr(self, "ctx", None)
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        if state is not None and hasattr(state, "preview_roi_bbox"):
+            state.preview_roi_bbox = None
+        viewer = getattr(ctx, "viewer", None) if ctx is not None else None
+        if viewer is not None and hasattr(viewer, "layers"):
+            for layer_name in (
+                "Segmentation Preview ROI",
+                "ROI Preview - Nuclear",
+                "ROI Preview - Cytoplasm",
+            ):
+                if layer_name in viewer.layers:
+                    try:
+                        viewer.layers.remove(viewer.layers[layer_name])
+                    except Exception:
+                        pass
+        legend = getattr(ctx, "legend_widget", None) if ctx is not None else None
+        if legend is not None:
+            remove_fn = getattr(legend, "remove_row", None) or getattr(
+                legend, "remove_row_by_name", None
+            )
+            if callable(remove_fn):
+                for layer_name in (
+                    "Segmentation Preview ROI",
+                    "ROI Preview - Nuclear",
+                    "ROI Preview - Cytoplasm",
+                ):
+                    try:
+                        remove_fn(layer_name)
+                    except Exception:
+                        pass
+        if hasattr(self, "pipeline_builder") and hasattr(self.pipeline_builder, "btn_preview_roi"):
+            self.pipeline_builder.btn_preview_roi.setEnabled(True)
+        self.stop_progress("ROI preview cleared")
+        if emit_signal and not getattr(self, "_emitting_clear_preview", False):
+            self._emitting_clear_preview = True
+            try:
+                self.clearPreviewRoiRequested.emit()
+            finally:
+                self._emitting_clear_preview = False
+
+    def _on_clear_preview_roi(self) -> None:
+        self.clear_preview_roi(emit_signal=True)
+
+    def clear_sample_state(self) -> None:
+        """Reset sample-scoped Disagreement QC and Feature Extraction UI states."""
+        self.disagreement_panel.clear_sample_state()
+        self.feature_panel.clear_sample_state()
+
     def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
         """Broadcast spatial calibration state across segmentation sub-panels."""
         self.artifact_qc_panel.set_scale_calibration(scale_factor, calibrated)
         self.pipeline_builder.set_scale_calibration(scale_factor, calibrated)
         self.disagreement_panel.set_scale_calibration(scale_factor, calibrated)
+        self.feature_panel.set_scale_calibration(scale_factor, calibrated)
         if self.popup_dialog is not None:
             self.popup_dialog.set_scale_calibration(scale_factor, calibrated)
 

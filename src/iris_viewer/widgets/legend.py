@@ -43,7 +43,9 @@ from iris_viewer.core.layers import (
     get_layer_type,
     get_viewer_layer_index,
     hex_to_rgba_tuple,
+    is_consolidated_centroid_layer,
     is_phenotype_labels_layer,
+    refresh_consolidated_centroid_layer,
     update_phenotype_labels_colormap,
 )
 from iris_viewer.widgets.styles import (
@@ -152,6 +154,14 @@ _MASK_QUICKBAR_STYLE = f"""
     }}
 """
 
+_VIEW_QUICKBAR_STYLE = f"""
+    QFrame#LegendViewQuickBar {{
+        background-color: {COLOR_CARD_BG};
+        border: 1px solid {COLOR_CARD_BORDER};
+        border-radius: 6px;
+    }}
+"""
+
 
 def _state_matches(raw_state: Any, target: Qt.CheckState) -> bool:
     """Compare Qt stateChanged integer or CheckState safely across Qt5/Qt6."""
@@ -185,13 +195,26 @@ def _clear_layout(layout: QVBoxLayout) -> None:
             _clear_layout(child.layout())
 
 
+def _is_spatial_overlay_layer(layer: Any) -> bool:
+    """Return True when *layer* carries IRIS overlay or colorbar metadata."""
+    if layer is None:
+        return False
+    meta = getattr(layer, "metadata", None)
+    return isinstance(meta, dict) and bool(
+        meta.get("_iris_overlay") or isinstance(meta.get("_iris_colorbar_spec"), dict)
+    )
+
+
 def _is_labels_seg_layer(layer: Any) -> bool:
     """Return True when *layer* behaves as a segmentation Labels layer."""
     if layer is None:
         return False
     meta = getattr(layer, "metadata", None)
     if isinstance(meta, dict) and (
-        meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab")
+        meta.get("iris_neighborhood_overlay")
+        or meta.get("analyzer_tab")
+        or meta.get("_iris_overlay")
+        or isinstance(meta.get("_iris_colorbar_spec"), dict)
     ):
         return False
     l_type = get_layer_type(layer)
@@ -401,13 +424,16 @@ class ViewerLegendRow(QWidget):
         self._layer_type = "image"
         self._shapes_click_wired = False
         self._channel_group_name: Optional[str] = None
+        self._is_active_row: bool = False
 
+        self.setObjectName("LegendRow")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
         self.layout = QHBoxLayout()
         self.layout.setContentsMargins(2, 2, 2, 2)
         self.layout.setSpacing(6)
         self.setLayout(self.layout)
-        self.setStyleSheet("QWidget { background-color: transparent; color: #E0E0E0; }")
+        self.setStyleSheet("QWidget#LegendRow { background-color: transparent; color: #E0E0E0; }")
 
         self.checkbox = _TriStateCheckBox()
         self.checkbox.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed))
@@ -458,6 +484,22 @@ class ViewerLegendRow(QWidget):
     def set_checked_silent(self, checked: bool) -> None:
         """Update checkbox checked boolean without emitting visibilityChanged."""
         self.set_check_state_silent(Qt.Checked if checked else Qt.Unchecked)
+
+    def set_active_highlight(self, active: bool) -> None:
+        """Highlight row when its backing Napari layer is actively selected."""
+        is_act = bool(active)
+        if self._is_active_row == is_act:
+            return
+        self._is_active_row = is_act
+        if is_act:
+            self.setStyleSheet(
+                "QWidget#LegendRow { background-color: rgba(58, 106, 154, 0.28); "
+                "border-radius: 4px; color: #FFFFFF; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QWidget#LegendRow { background-color: transparent; color: #E0E0E0; }"
+            )
 
     def _on_label_click(self, event) -> None:
         if hasattr(event, "button") and event.button() == Qt.LeftButton:
@@ -670,7 +712,10 @@ class _ChannelGroupSection(QFrame):
         outer.setSpacing(4)
 
         self.header_widget = QWidget()
-        self.header_widget.setStyleSheet("background-color: transparent;")
+        self.header_widget.setObjectName("LegendGroupHeader")
+        self.header_widget.setStyleSheet(
+            "QWidget#LegendGroupHeader { background-color: transparent; }"
+        )
         header = QHBoxLayout(self.header_widget)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(5)
@@ -704,7 +749,10 @@ class _ChannelGroupSection(QFrame):
         outer.addWidget(self.header_widget)
 
         self.body_widget = QWidget()
-        self.body_widget.setStyleSheet("background-color: transparent;")
+        self.body_widget.setObjectName("LegendGroupBody")
+        self.body_widget.setStyleSheet(
+            "QWidget#LegendGroupBody { background-color: transparent; }"
+        )
         self.body_layout = QVBoxLayout(self.body_widget)
         self.body_layout.setContentsMargins(10, 2, 2, 2)
         self.body_layout.setSpacing(2)
@@ -839,7 +887,10 @@ class _SampleMaskGroupWidget(QFrame):
         outer.addLayout(header)
 
         self.body_widget = QWidget()
-        self.body_widget.setStyleSheet("background-color: transparent;")
+        self.body_widget.setObjectName("SampleMaskGroupBody")
+        self.body_widget.setStyleSheet(
+            "QWidget#SampleMaskGroupBody { background-color: transparent; }"
+        )
         self.body_layout = QVBoxLayout(self.body_widget)
         self.body_layout.setContentsMargins(10, 2, 2, 2)
         self.body_layout.setSpacing(2)
@@ -979,6 +1030,8 @@ class ViewerLegendWidget(QWidget):
     sampleZoomRequested = Signal(str)
     centroidSizeChanged = Signal(float)
     outerContourChanged = Signal(bool, str, int)
+    viewLockToggled = Signal(bool)
+    resetViewRequested = Signal()
 
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
@@ -1012,11 +1065,41 @@ class ViewerLegendWidget(QWidget):
         self._suspend_refresh_depth: int = 0
         self._canvas_legend_dirty: bool = False
         self._dirty_phenotype_layers: List[Any] = []
+        self._active_layer: Any = None
+        self._reset_view_handled_externally: bool = False
 
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(6, 8, 6, 8)
         self.main_layout.setSpacing(6)
         self.setLayout(self.main_layout)
+
+        self.view_quick_bar = QFrame()
+        self.view_quick_bar.setObjectName("LegendViewQuickBar")
+        self.view_quick_bar.setStyleSheet(_VIEW_QUICKBAR_STYLE)
+        view_bar_layout = QHBoxLayout(self.view_quick_bar)
+        view_bar_layout.setContentsMargins(8, 5, 8, 5)
+        view_bar_layout.setSpacing(6)
+
+        self.chk_lock_camera = QCheckBox("Lock Camera View")
+        self.chk_lock_camera.setStyleSheet(
+            "QCheckBox { font-size: 11px; font-weight: bold; spacing: 4px; background-color: transparent; }"
+        )
+        self.chk_lock_camera.setToolTip("Lock canvas camera pan and zoom")
+        self.chk_lock_camera.toggled.connect(
+            lambda locked: self.viewLockToggled.emit(bool(locked))
+        )
+        view_bar_layout.addWidget(self.chk_lock_camera)
+
+        view_bar_layout.addStretch(1)
+
+        self.btn_reset_view = QPushButton("Reset View")
+        self.btn_reset_view.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_reset_view.setFixedHeight(22)
+        self.btn_reset_view.setToolTip("Reset canvas camera zoom and center to fit data")
+        self.btn_reset_view.clicked.connect(self._on_reset_view_clicked)
+        view_bar_layout.addWidget(self.btn_reset_view)
+
+        self.main_layout.addWidget(self.view_quick_bar)
 
         self.scroll = QScrollArea()
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1081,6 +1164,11 @@ class ViewerLegendWidget(QWidget):
         self.cn_group, self.cn_layout, self.cn_rows = self._create_group(
             "Cellular Neighborhoods"
         )
+        (
+            self.spatial_overlay_group,
+            self.spatial_overlay_layout,
+            self.spatial_overlay_rows,
+        ) = self._create_group("Spatial Overlays")
 
     def sizeHint(self) -> QSize:
         """Return compact default dock dimensions for the left Legend panel."""
@@ -1089,6 +1177,113 @@ class ViewerLegendWidget(QWidget):
     def minimumSizeHint(self) -> QSize:
         """Keep minimum dock width compact so narrow panes do not squeeze the canvas."""
         return QSize(185, 200)
+
+    def _on_reset_view_clicked(self) -> None:
+        """Emit resetViewRequested and reset viewer camera directly when standalone."""
+        self.resetViewRequested.emit()
+        if (
+            not self._reset_view_handled_externally
+            and self.viewer is not None
+            and hasattr(self.viewer, "reset_view")
+        ):
+            self.viewer.reset_view()
+
+    def set_active_layer(self, active_layer: Any) -> None:
+        """Highlight legend rows corresponding to the actively selected Napari layer."""
+        self._active_layer = active_layer
+        active_base = get_layer_base_name(active_layer) if active_layer is not None else ""
+        active_global = (
+            _resolve_seg_global_name(active_layer, str(getattr(active_layer, "name", "") or ""))
+            if active_layer is not None
+            else ""
+        )
+
+        for marker, mirrors in self._channel_row_mirrors.items():
+            entry = self._channel_registry.get(marker) or {}
+            is_match = active_layer is not None and (
+                entry.get("layer") is active_layer
+                or any(lyr is active_layer for lyr in entry.get("layers", ()))
+                or marker == active_base
+            )
+            for row in mirrors:
+                row.set_active_highlight(is_match)
+
+        for row in self.seg_rows:
+            is_match = active_layer is not None and (
+                row._bound_layer is active_layer
+                or any(lyr is active_layer for lyr in (getattr(row, "_bound_layers", ()) or ()))
+                or row.name == active_global
+            )
+            row.set_active_highlight(is_match)
+
+        for sg in self.sample_group_widgets.values():
+            for disp_name in list(dict.keys(sg.child_rows)):
+                c_row = dict.__getitem__(sg.child_rows, disp_name)
+                s_lyrs = sg.child_layers.get(disp_name, ())
+                c_row.set_active_highlight(
+                    active_layer is not None
+                    and (
+                        c_row._bound_layer is active_layer
+                        or any(lyr is active_layer for lyr in s_lyrs)
+                    )
+                )
+
+        for row_list, match_by_base in (
+            (self.disagreement_rows, True),
+            (self.disagreement_method_rows, False),
+            (self.ref_ct_rows, False),
+            (self.cn_rows, False),
+            (self.spatial_overlay_rows, True),
+        ):
+            for row in row_list:
+                bound_match = active_layer is not None and (
+                    row._bound_layer is active_layer
+                    or any(
+                        lyr is active_layer
+                        for lyr in (getattr(row, "_bound_layers", ()) or ())
+                    )
+                )
+                if not match_by_base and row_list in (self.ref_ct_rows, self.cn_rows):
+                    # Shared multi-category layers only match directly named per-category layers
+                    is_match = active_layer is not None and row.name == active_base
+                else:
+                    is_match = bound_match or (
+                        match_by_base and bool(active_base) and row.name == active_base
+                    )
+                row.set_active_highlight(is_match)
+
+    def sync_seg_quick_controls_from_layer(self, layer: Any, prop_name: str) -> None:
+        """Reflect native Napari Labels opacity or contour edits in the Legend quick-bar."""
+        if not _is_labels_seg_layer(layer):
+            return
+        if prop_name == "opacity" and hasattr(layer, "opacity"):
+            l_name = str(getattr(layer, "name", "") or "").lower()
+            l_base = get_layer_base_name(layer).lower()
+            target_spin = (
+                self.spin_cyto_opacity
+                if ("cyto" in l_name or "cyto" in l_base)
+                else self.spin_nuc_opacity
+            )
+            try:
+                val = max(0.0, min(1.0, float(layer.opacity)))
+            except (TypeError, ValueError):
+                return
+            if abs(float(target_spin.value()) - val) > 1e-3:
+                target_spin.blockSignals(True)
+                target_spin.setValue(val)
+                target_spin.blockSignals(False)
+        elif prop_name == "contour" and hasattr(layer, "contour"):
+            try:
+                is_outline = int(getattr(layer, "contour", 0) or 0) > 0
+            except (TypeError, ValueError):
+                return
+            self._mask_render_mode = "outline" if is_outline else "filled"
+            self.btn_mask_filled.blockSignals(True)
+            self.btn_mask_outline.blockSignals(True)
+            self.btn_mask_filled.setChecked(not is_outline)
+            self.btn_mask_outline.setChecked(is_outline)
+            self.btn_mask_filled.blockSignals(False)
+            self.btn_mask_outline.blockSignals(False)
 
     @property
     def celltype_rows(self) -> List[ViewerLegendRow]:
@@ -1342,7 +1537,10 @@ class ViewerLegendWidget(QWidget):
 
         # Tier 2 — Searchable Collapsible Per-Sample Accordion (below Tier 1 seg_layout)
         self.sample_masks_section = QWidget()
-        self.sample_masks_section.setStyleSheet("background-color: transparent;")
+        self.sample_masks_section.setObjectName("SampleMasksSection")
+        self.sample_masks_section.setStyleSheet(
+            "QWidget#SampleMasksSection { background-color: transparent; }"
+        )
         sample_vbox = QVBoxLayout(self.sample_masks_section)
         sample_vbox.setContentsMargins(0, 6, 0, 0)
         sample_vbox.setSpacing(5)
@@ -1391,7 +1589,10 @@ class ViewerLegendWidget(QWidget):
     def _init_phenotype_controls(self, card_vbox: QVBoxLayout) -> None:
         """Insert compact Centroid Size control inside the Phenotypes card."""
         self.centroid_size_container = QWidget()
-        self.centroid_size_container.setStyleSheet("background-color: transparent;")
+        self.centroid_size_container.setObjectName("CentroidSizeContainer")
+        self.centroid_size_container.setStyleSheet(
+            "QWidget#CentroidSizeContainer { background-color: transparent; }"
+        )
         row = QHBoxLayout(self.centroid_size_container)
         row.setContentsMargins(0, 0, 0, 2)
         row.setSpacing(4)
@@ -3038,6 +3239,14 @@ class ViewerLegendWidget(QWidget):
         layer_type: str = "labels",
     ) -> None:
         """Register a per-sample mask/bounds/boundary layer in Tier 2 (collapsed) and Tier 1."""
+        if _is_spatial_overlay_layer(layer):
+            self.add_spatial_overlay_row(
+                layer,
+                display_name,
+                initial_color=color or "#44AAFF",
+                layer_type=layer_type,
+            )
+            return
         clean_sample = str(sample_name or "").strip()
         if not clean_sample:
             return
@@ -3169,6 +3378,26 @@ class ViewerLegendWidget(QWidget):
         for sample_name, sg in self.sample_group_widgets.items():
             sg.setVisible(not query or query in sample_name.lower())
 
+    def add_spatial_overlay_row(
+        self,
+        layer: Any,
+        name: str,
+        initial_color: Optional[str] = "#44AAFF",
+        layer_type: str = "image",
+    ) -> None:
+        """Add a scalar/continuous overlay entry to the Spatial Overlays section."""
+        eff_name = _resolve_seg_global_name(layer, name)
+        resolved_color = initial_color or "#44AAFF"
+        self._add_layer_row(
+            layer,
+            eff_name,
+            resolved_color,
+            self.spatial_overlay_group,
+            self.spatial_overlay_layout,
+            self.spatial_overlay_rows,
+            layer_type=layer_type,
+        )
+
     def add_segmentation_row(
         self,
         layer: Any,
@@ -3177,6 +3406,14 @@ class ViewerLegendWidget(QWidget):
         layer_type: str = "labels",
     ) -> None:
         """Add a single-cell segmentation mask or ROI entry to the segmentation section."""
+        if _is_spatial_overlay_layer(layer):
+            self.add_spatial_overlay_row(
+                layer,
+                name,
+                initial_color=initial_color or "#44AAFF",
+                layer_type=layer_type,
+            )
+            return
         resolved_color = initial_color or "#888888"
         global_name = _resolve_seg_global_name(layer, name)
         self._upsert_tier1_seg_row(
@@ -3200,6 +3437,14 @@ class ViewerLegendWidget(QWidget):
         layer_type: str = "labels",
     ) -> None:
         """Add a segmentation/reference/bounds/boundary row to the segmentation section."""
+        if _is_spatial_overlay_layer(layer):
+            self.add_spatial_overlay_row(
+                layer,
+                name,
+                initial_color=initial_color or "#44AAFF",
+                layer_type=layer_type,
+            )
+            return
         self.add_segmentation_row(
             layer,
             name,
@@ -3444,6 +3689,13 @@ class ViewerLegendWidget(QWidget):
                         _apply_phenotype_vis_change(lyr, n, vis)
                         toggled_ids.add(id(lyr))
                         continue
+                    if is_consolidated_centroid_layer(lyr) and target_list is self.ref_ct_rows:
+                        c_meta = getattr(lyr, "metadata", None)
+                        if isinstance(c_meta, dict):
+                            c_meta.setdefault("phenotype_visible", {})[n] = vis
+                            refresh_consolidated_centroid_layer(lyr, sync_visibility=True)
+                        toggled_ids.add(id(lyr))
+                        continue
                     meta = getattr(lyr, "metadata", None)
                     is_shared_discrete_cn = (
                         isinstance(meta, dict)
@@ -3471,6 +3723,7 @@ class ViewerLegendWidget(QWidget):
                         extra_candidates.extend(layer_idx.get_by_base_name(n))
                         if target_list is self.ref_ct_rows:
                             extra_candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+                            extra_candidates.extend(layer_idx.get_by_base_name("Centroids"))
                     else:
                         extra_candidates = list(self.viewer.layers)
                     for lyr in extra_candidates:
@@ -3482,6 +3735,17 @@ class ViewerLegendWidget(QWidget):
                                 p_meta.get("phenotype_visible") or {}
                             ):
                                 _apply_phenotype_vis_change(lyr, n, vis)
+                                toggled_ids.add(id(lyr))
+                            continue
+                        if is_consolidated_centroid_layer(lyr) and target_list is self.ref_ct_rows:
+                            c_meta = getattr(lyr, "metadata", None)
+                            if isinstance(c_meta, dict) and n in (
+                                c_meta.get("_iris_phenotype_legend") or {}
+                            ):
+                                c_meta.setdefault("phenotype_visible", {})[n] = vis
+                                refresh_consolidated_centroid_layer(
+                                    lyr, sync_visibility=True
+                                )
                                 toggled_ids.add(id(lyr))
                             continue
                         meta = getattr(lyr, "metadata", None)
@@ -3523,6 +3787,16 @@ class ViewerLegendWidget(QWidget):
                     if isinstance(p_meta, dict):
                         p_meta.setdefault("type_to_rgba", {})[n] = hex_to_rgba_tuple(hex_c)
                         update_phenotype_labels_colormap(
+                            target_layer, sync_visibility=True
+                        )
+                    return
+                if is_consolidated_centroid_layer(target_layer) and target_list is self.ref_ct_rows:
+                    c_meta = getattr(target_layer, "metadata", None)
+                    if isinstance(c_meta, dict):
+                        leg = c_meta.setdefault("_iris_phenotype_legend", {})
+                        if isinstance(leg, dict):
+                            leg[n] = hex_c
+                        refresh_consolidated_centroid_layer(
                             target_layer, sync_visibility=True
                         )
                     return
@@ -3579,6 +3853,7 @@ class ViewerLegendWidget(QWidget):
                     extra_col_targets.extend(layer_idx.get_by_base_name(n))
                     if target_list is self.ref_ct_rows:
                         extra_col_targets.extend(layer_idx.get_by_base_name("Phenotypes"))
+                        extra_col_targets.extend(layer_idx.get_by_base_name("Centroids"))
                 else:
                     extra_col_targets = list(self.viewer.layers)
                 for target_layer in extra_col_targets:
@@ -3589,6 +3864,12 @@ class ViewerLegendWidget(QWidget):
                         if n in (p_meta.get("type_to_rgba") or {}) or n in (
                             p_meta.get("phenotype_visible") or {}
                         ):
+                            seen_targets.add(id(target_layer))
+                            _apply_to_target(target_layer)
+                        continue
+                    if is_consolidated_centroid_layer(target_layer) and target_list is self.ref_ct_rows:
+                        c_meta = getattr(target_layer, "metadata", None) or {}
+                        if n in (c_meta.get("_iris_phenotype_legend") or {}):
                             seen_targets.add(id(target_layer))
                             _apply_to_target(target_layer)
                         continue
@@ -3820,6 +4101,7 @@ class ViewerLegendWidget(QWidget):
                     if layer_idx is not None:
                         candidates.extend(layer_idx.get_by_base_name(name))
                         candidates.extend(layer_idx.get_by_base_name("Phenotypes"))
+                        candidates.extend(layer_idx.get_by_base_name("Centroids"))
                     else:
                         candidates = list(self.viewer.layers)
                     seen_u: set[int] = set()
@@ -3839,6 +4121,17 @@ class ViewerLegendWidget(QWidget):
                                 update_phenotype_labels_colormap(
                                     lyr, sync_visibility=True
                                 )
+                        elif is_consolidated_centroid_layer(lyr):
+                            c_meta = getattr(lyr, "metadata", None)
+                            if isinstance(c_meta, dict) and name in (
+                                c_meta.get("_iris_phenotype_legend") or {}
+                            ):
+                                leg = c_meta.get("_iris_phenotype_legend")
+                                if isinstance(leg, dict):
+                                    leg[name] = hex_color
+                                refresh_consolidated_centroid_layer(
+                                    lyr, sync_visibility=True
+                                )
                         elif get_layer_base_name(lyr) == name:
                             if _is_points_layer(lyr):
                                 self._apply_seg_layer_color(lyr, hex_color, "points")
@@ -3856,12 +4149,373 @@ class ViewerLegendWidget(QWidget):
             if row.name == name:
                 self._on_seg_color_changed(name, hex_color, row._layer_type)
                 return
-        for row_list in (self.disagreement_rows, self.cn_rows):
+        for row_list in (
+            self.disagreement_rows,
+            self.disagreement_method_rows,
+            self.cn_rows,
+            self.spatial_overlay_rows,
+        ):
             for row in row_list:
                 if row.name == name:
                     row.update_swatch_display(hex_color)
+                    if row_list in (self.disagreement_rows, self.spatial_overlay_rows):
+                        targets = list(getattr(row, "_bound_layers", ()) or ())
+                        if row._bound_layer is not None and all(
+                            lyr is not row._bound_layer for lyr in targets
+                        ):
+                            targets.insert(0, row._bound_layer)
+                        for target_lyr in targets:
+                            self._apply_seg_layer_color(
+                                target_lyr,
+                                hex_color,
+                                getattr(row, "_layer_type", "image"),
+                            )
                     self._refresh_canvas_legend_if_present()
                     return
+
+    def rename_row(
+        self, old_base: str, new_base: str, layer: Any = None
+    ) -> bool:
+        """Rename matching legend entries across channel, mask, QC, and overlay cards."""
+        old_name = str(old_base or "").strip()
+        new_name = str(new_base or "").strip()
+        if not new_name:
+            return False
+
+        if not old_name and layer is not None:
+            for m_key, entry in self._channel_registry.items():
+                if entry.get("layer") is layer or any(
+                    lyr is layer for lyr in entry.get("layers", ())
+                ):
+                    old_name = m_key
+                    break
+            if not old_name:
+                for row_list in (
+                    self.seg_rows,
+                    self.disagreement_rows,
+                    self.ref_ct_rows,
+                    self.cn_rows,
+                    self.spatial_overlay_rows,
+                ):
+                    for row in row_list:
+                        if row._bound_layer is layer or any(
+                            lyr is layer
+                            for lyr in (getattr(row, "_bound_layers", ()) or ())
+                        ):
+                            old_name = row.name
+                            break
+                    if old_name:
+                        break
+
+        if not old_name or old_name == new_name:
+            return False
+
+        renamed = False
+        if old_name in self._channel_registry:
+            rebuilt_reg: Dict[str, Dict[str, Any]] = {}
+            old_entry = self._channel_registry[old_name]
+            for m_key, entry in self._channel_registry.items():
+                if m_key == old_name:
+                    if new_name in rebuilt_reg:
+                        merged = list(rebuilt_reg[new_name].get("layers", []))
+                        for lyr in entry.get("layers", []):
+                            if all(x is not lyr for x in merged):
+                                merged.append(lyr)
+                        rebuilt_reg[new_name]["layers"] = merged
+                    else:
+                        rebuilt_reg[new_name] = dict(old_entry)
+                elif m_key == new_name and new_name in rebuilt_reg:
+                    merged = list(rebuilt_reg[new_name].get("layers", []))
+                    for lyr in entry.get("layers", []):
+                        if all(x is not lyr for x in merged):
+                            merged.append(lyr)
+                    rebuilt_reg[new_name]["layers"] = merged
+                else:
+                    rebuilt_reg[m_key] = entry
+            self._channel_registry = rebuilt_reg
+
+            for g_name, members in list(self.channel_groups.items()):
+                if old_name in members:
+                    self.channel_groups[g_name] = _unique_ordered(
+                        [new_name if m == old_name else m for m in members]
+                    )
+
+            renamed_layers = list(self._channel_registry[new_name].get("layers", []))
+            for lyr in renamed_layers:
+                for idx in range(len(self._bound_channel_layers) - 1, -1, -1):
+                    b_lyr, b_cb = self._bound_channel_layers[idx]
+                    if b_lyr is lyr:
+                        self._disconnect_layer_callback(b_lyr, b_cb)
+                        self._bound_channel_layers.pop(idx)
+                self._bind_channel_layer_visibility(new_name, lyr)
+
+            self._rebuild_channel_panel()
+            renamed = True
+
+        if old_name in self._global_seg_layers:
+            moved_layers = self._global_seg_layers.pop(old_name)
+            dest_layers = self._global_seg_layers.setdefault(new_name, [])
+            for lyr in moved_layers:
+                if all(x is not lyr for x in dest_layers):
+                    dest_layers.append(lyr)
+
+        existing_new_seg = next(
+            (r for r in self.seg_rows if r.name == new_name), None
+        )
+        for row in list(self.seg_rows):
+            if row.name == old_name:
+                if existing_new_seg is not None and existing_new_seg is not row:
+                    self._unbind_layer_visibility(row)
+                    self.seg_rows.remove(row)
+                    self.seg_layout.removeWidget(row)
+                    row.hide()
+                    row.setParent(None)
+                    row.deleteLater()
+                else:
+                    row.name = new_name
+                    row.label.setText(new_name)
+                renamed = True
+
+        for sg in self.sample_group_widgets.values():
+            if old_name in sg.child_layers:
+                s_moved = sg.child_layers.pop(old_name)
+                s_dest = sg.child_layers.setdefault(new_name, [])
+                for lyr in s_moved:
+                    if all(x is not lyr for x in s_dest):
+                        s_dest.append(lyr)
+            if dict.__contains__(sg.child_rows, old_name):
+                c_row = dict.pop(sg.child_rows, old_name)
+                if dict.__contains__(sg.child_rows, new_name):
+                    sg.body_layout.removeWidget(c_row)
+                    c_row.hide()
+                    c_row.setParent(None)
+                    c_row.deleteLater()
+                else:
+                    c_row.name = new_name
+                    c_row.label.setText(new_name)
+                    dict.__setitem__(sg.child_rows, new_name, c_row)
+                renamed = True
+            elif old_name in sg._pending_specs:
+                spec = sg._pending_specs.pop(old_name)
+                sg._pending_specs.setdefault(new_name, spec)
+                renamed = True
+
+        for row_list in (
+            self.disagreement_rows,
+            self.disagreement_method_rows,
+            self.ref_ct_rows,
+            self.cn_rows,
+            self.spatial_overlay_rows,
+        ):
+            for row in list(row_list):
+                if row.name == old_name:
+                    row.name = new_name
+                    row.label.setText(new_name)
+                    renamed = True
+
+        if renamed and self._active_layer is not None:
+            self.set_active_layer(self._active_layer)
+        return renamed
+
+    def on_viewer_layer_removed(self, layer: Any) -> None:
+        """Prune *layer* from all legend registries and remove orphaned rows cleanly."""
+        if layer is None:
+            return
+
+        for idx in range(len(self._bound_channel_layers) - 1, -1, -1):
+            b_lyr, b_cb = self._bound_channel_layers[idx]
+            if b_lyr is layer:
+                self._disconnect_layer_callback(b_lyr, b_cb)
+                self._bound_channel_layers.pop(idx)
+
+        for idx in range(len(self._bound_seg_layers) - 1, -1, -1):
+            b_lyr, b_cb = self._bound_seg_layers[idx]
+            if b_lyr is layer:
+                self._disconnect_layer_callback(b_lyr, b_cb)
+                self._bound_seg_layers.pop(idx)
+
+        has_viewer_layers = self.viewer is not None and hasattr(self.viewer, "layers")
+        live_layers = (
+            [lyr for lyr in list(self.viewer.layers) if lyr is not layer]
+            if has_viewer_layers
+            else []
+        )
+        live_ids = {id(lyr) for lyr in live_layers}
+
+        def _is_live(cand: Any) -> bool:
+            if cand is None or cand is layer:
+                return False
+            if has_viewer_layers:
+                return id(cand) in live_ids
+            return True
+
+        channels_removed = False
+        for m_key, entry in list(self._channel_registry.items()):
+            had_layer = entry.get("layer") is layer or any(
+                lyr is layer for lyr in entry.get("layers", ())
+            )
+            rem_layers = [lyr for lyr in entry.get("layers", ()) if _is_live(lyr)]
+            for lyr in live_layers:
+                if (
+                    get_layer_type(lyr) == "channel"
+                    and get_layer_base_name(lyr) == m_key
+                    and all(x is not lyr for x in rem_layers)
+                ):
+                    rem_layers.append(lyr)
+            if rem_layers:
+                if had_layer or not _is_live(entry.get("layer")):
+                    entry["layers"] = rem_layers
+                    entry["layer"] = rem_layers[0]
+                    entry["visible"] = any(
+                        bool(getattr(lyr, "visible", True)) for lyr in rem_layers
+                    )
+                    for row in self._channel_row_mirrors.get(m_key, []):
+                        row._bound_layer = entry["layer"]
+                        row._bound_layers = list(rem_layers)
+                        row.set_checked_silent(bool(entry["visible"]))
+            elif had_layer or has_viewer_layers:
+                self._channel_registry.pop(m_key, None)
+                channels_removed = True
+
+        if channels_removed:
+            self._rebuild_channel_panel()
+        else:
+            self._refresh_channel_group_headers()
+
+        live_samples_on_canvas = {
+            str(get_layer_metadata(lyr, "sample_name") or "").strip()
+            for lyr in live_layers
+        }
+        live_samples_on_canvas.discard("")
+
+        for sn, sg in list(self.sample_group_widgets.items()):
+            for disp_name in list(sg.child_layers.keys()):
+                rem_s = [
+                    lyr for lyr in sg.child_layers.get(disp_name, ()) if _is_live(lyr)
+                ]
+                if rem_s:
+                    sg.child_layers[disp_name] = rem_s
+                    if dict.__contains__(sg.child_rows, disp_name):
+                        cr = dict.__getitem__(sg.child_rows, disp_name)
+                        cr._bound_layers = list(rem_s)
+                        if not _is_live(cr._bound_layer):
+                            cr._bound_layer = rem_s[0]
+                    elif disp_name in sg._pending_specs:
+                        sg._pending_specs[disp_name]["layer"] = rem_s[0]
+                else:
+                    sg.child_layers.pop(disp_name, None)
+                    c_row = sg.remove_child_entry(disp_name)
+                    if c_row is not None:
+                        sg.body_layout.removeWidget(c_row)
+                        c_row.hide()
+                        c_row.setParent(None)
+                        c_row.deleteLater()
+
+            is_mosaic_only = not sg.btn_expand.isVisible()
+            should_drop_sg = (
+                (not sg.child_rows and not is_mosaic_only)
+                or (is_mosaic_only and has_viewer_layers and sn not in live_samples_on_canvas and not live_layers)
+            )
+            if should_drop_sg:
+                self.sample_group_widgets.pop(sn, None)
+                self.sample_accordion_layout.removeWidget(sg)
+                sg.hide()
+                sg.setParent(None)
+                sg.deleteLater()
+            else:
+                sg.refresh_master_state()
+
+        self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
+        if not self.sample_group_widgets:
+            self.sample_masks_section.hide()
+
+        for g_name in list(self._global_seg_layers.keys()):
+            self._global_seg_layers[g_name] = [
+                lyr for lyr in self._global_seg_layers[g_name] if _is_live(lyr)
+            ]
+
+        for row in list(self.seg_rows):
+            rem_g = [
+                lyr for lyr in self._find_matching_global_layers(row.name) if _is_live(lyr)
+            ]
+            if rem_g:
+                row._bound_layers = rem_g
+                if not _is_live(row._bound_layer):
+                    row._bound_layer = rem_g[0]
+            else:
+                self._unbind_layer_visibility(row)
+                self.seg_rows.remove(row)
+                self.seg_layout.removeWidget(row)
+                row.hide()
+                row.setParent(None)
+                row.deleteLater()
+                self._global_seg_layers.pop(row.name, None)
+
+        self._refresh_tier1_seg_checkboxes()
+        if not self.seg_rows and not self.sample_group_widgets:
+            self.seg_group.hide()
+
+        for group, layout, row_list in [
+            (self.disagreement_group, self.disagreement_layout, self.disagreement_rows),
+            (self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows),
+            (self.cn_group, self.cn_layout, self.cn_rows),
+            (
+                self.spatial_overlay_group,
+                self.spatial_overlay_layout,
+                self.spatial_overlay_rows,
+            ),
+        ]:
+            for row in list(row_list):
+                old_bound = list(getattr(row, "_bound_layers", ()) or ())
+                was_bound = row._bound_layer is layer or any(
+                    lyr is layer for lyr in old_bound
+                )
+                rem_b = [lyr for lyr in old_bound if _is_live(lyr)]
+                if _is_live(row._bound_layer) and all(
+                    lyr is not row._bound_layer for lyr in rem_b
+                ):
+                    rem_b.insert(0, row._bound_layer)
+                if not rem_b and has_viewer_layers:
+                    for lyr in live_layers:
+                        if row_list is self.ref_ct_rows and is_phenotype_labels_layer(lyr):
+                            p_meta = getattr(lyr, "metadata", None) or {}
+                            if row.name in (p_meta.get("type_to_rgba") or {}):
+                                rem_b.append(lyr)
+                        elif row_list is self.ref_ct_rows and is_consolidated_centroid_layer(lyr):
+                            c_meta = getattr(lyr, "metadata", None) or {}
+                            if row.name in (c_meta.get("_iris_phenotype_legend") or {}):
+                                rem_b.append(lyr)
+                        elif get_layer_base_name(lyr) == row.name:
+                            rem_b.append(lyr)
+                if rem_b:
+                    if was_bound:
+                        row._bound_layers = rem_b
+                        row._bound_layer = rem_b[0]
+                        self._bind_layer_visibility(row, rem_b[0], layers=rem_b)
+                elif was_bound or (has_viewer_layers and not live_layers):
+                    self._unbind_layer_visibility(row)
+                    row_list.remove(row)
+                    layout.removeWidget(row)
+                    row.hide()
+                    row.setParent(None)
+                    row.deleteLater()
+
+            if group is self.disagreement_group:
+                for row in list(self.disagreement_method_rows):
+                    if row._bound_layer is layer or (has_viewer_layers and not live_layers):
+                        self._unbind_layer_visibility(row)
+                        self.disagreement_method_rows.remove(row)
+                        layout.removeWidget(row)
+                        row.hide()
+                        row.setParent(None)
+                        row.deleteLater()
+                if not self.disagreement_rows and not self.disagreement_method_rows:
+                    group.hide()
+            elif not row_list:
+                group.hide()
+
+        if self._active_layer is layer:
+            self.set_active_layer(None)
 
     def remove_row(self, layer_name: str) -> None:
         """Remove a specific row by its layer name."""
@@ -3923,6 +4577,11 @@ class ViewerLegendWidget(QWidget):
             (self.disagreement_group, self.disagreement_layout, self.disagreement_rows),
             (self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows),
             (self.cn_group, self.cn_layout, self.cn_rows),
+            (
+                self.spatial_overlay_group,
+                self.spatial_overlay_layout,
+                self.spatial_overlay_rows,
+            ),
         ]:
             for row in list(row_list):
                 if row.name == layer_name:
@@ -3984,6 +4643,11 @@ class ViewerLegendWidget(QWidget):
             (self.disagreement_group, self.disagreement_layout, self.disagreement_rows),
             (self.ref_ct_group, self.ref_ct_layout, self.ref_ct_rows),
             (self.cn_group, self.cn_layout, self.cn_rows),
+            (
+                self.spatial_overlay_group,
+                self.spatial_overlay_layout,
+                self.spatial_overlay_rows,
+            ),
         ]:
             for row in row_list:
                 self._unbind_layer_visibility(row)

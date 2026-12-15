@@ -407,17 +407,30 @@ class ColorService:
             updated = 0
             lw = getattr(ctx, "legend_widget", None)
             if lw:
-                row_lists = [getattr(lw, "channel_rows", [])]
-                if hasattr(lw, "custom_channel_groups") and "Channels" in lw.custom_channel_groups:
-                    _, _, custom_rows = lw.custom_channel_groups["Channels"]
-                    row_lists.append(custom_rows)
+                chan_reg = getattr(lw, "_channel_registry", None)
+                if isinstance(chan_reg, dict):
+                    for reg_marker, entry in chan_reg.items():
+                        if reg_marker.lower() in color_map and isinstance(entry, dict):
+                            entry["color"] = color_map[reg_marker.lower()]
 
-                for r_list in row_lists:
-                    for row in r_list:
-                        r_name = getattr(row, "name", "")
-                        if r_name.lower() in color_map:
-                            c = color_map[r_name.lower()]
-                            row.update_swatch_display(c)
+                mirrors_map = getattr(lw, "_channel_row_mirrors", None)
+                all_rows = list(getattr(lw, "channel_rows", []) or [])
+                if isinstance(mirrors_map, dict):
+                    seen_row_ids = {id(r) for r in all_rows}
+                    for mirror_list in mirrors_map.values():
+                        for m_row in mirror_list:
+                            if id(m_row) not in seen_row_ids:
+                                seen_row_ids.add(id(m_row))
+                                all_rows.append(m_row)
+
+                emitted_markers: set[str] = set()
+                for row in all_rows:
+                    r_name = getattr(row, "name", "")
+                    if r_name.lower() in color_map:
+                        c = color_map[r_name.lower()]
+                        row.update_swatch_display(c)
+                        if r_name not in emitted_markers:
+                            emitted_markers.add(r_name)
                             row.colorChanged.emit(row.name, c)
                             updated += 1
 
@@ -496,6 +509,9 @@ class ColorService:
                     getattr(lw, "ref_ct_rows", []),
                     getattr(lw, "seg_rows", []),
                     getattr(lw, "channel_rows", []),
+                    getattr(lw, "cn_rows", []),
+                    getattr(lw, "spatial_overlay_rows", []),
+                    getattr(lw, "disagreement_rows", []),
                 ]:
                     for row in r_list:
                         r_name = getattr(row, "name", "")

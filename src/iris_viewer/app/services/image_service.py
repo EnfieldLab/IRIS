@@ -14,7 +14,7 @@ import numpy as np
 from napari.qt import thread_worker
 from napari.utils.colormaps import Colormap
 from qtpy.QtCore import Qt
-from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
+from qtpy.QtWidgets import QMessageBox, QProgressDialog, QWidget
 
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.app.services.color_service import ColorService
@@ -27,6 +27,7 @@ from iris_viewer.io.loaders import (
     build_multiscale_labels_pyramid,
     deduplicate_marker_names,
     discover_sample_sources,
+    discover_single_file_sample_source,
     load_existing_mask,
     load_multichannel_tiff_pyramid,
     probe_channel_count,
@@ -183,10 +184,17 @@ def _resolve_standardization_target_path(
     src: SampleImageSource,
 ) -> Path:
     """Resolve standardized/subset target path without stacking ``_subset`` suffixes."""
+    out_dir = Path(src.output_dir)
+    try:
+        from iris_viewer.io.mask_store import resolve_writable_workspace_dir
+
+        out_dir = resolve_writable_workspace_dir(out_dir, create=True)
+    except ImportError:
+        pass
     if getattr(src, "is_standardized", False):
         clean_stem = strip_subset_suffix(sample_name) or sample_name
-        return Path(src.output_dir) / f"{clean_stem}_subset_image.tiff"
-    return Path(src.standardized_image_path)
+        return out_dir / f"{clean_stem}_subset_image.tiff"
+    return out_dir / Path(src.standardized_image_path).name
 
 
 def _can_reuse_existing_standardized_target(
@@ -386,6 +394,46 @@ class ImageService:
 
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
+        self._sample_load_seq: int = 0
+
+    @staticmethod
+    def _close_pyramid_safe(pyr: Any) -> None:
+        if pyr is None:
+            return
+        close_stores_fn = getattr(pyr, "close_stores", None)
+        if callable(close_stores_fn):
+            try:
+                close_stores_fn()
+            except Exception:
+                pass
+            return
+        for st in getattr(pyr, "_zarr_stores", ()) or ():
+            close_fn = getattr(st, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _lookup_persistent_layer_settings(
+        self, name: str, *, case_insensitive: bool = True
+    ) -> Dict[str, Any]:
+        ps = getattr(getattr(self.ctx, "state", None), "persistent_settings", None)
+        if not isinstance(ps, dict):
+            return {}
+        keys = (
+            (name, name.lower(), name.upper())
+            if case_insensitive
+            else (name,)
+        )
+        merged: Dict[str, Any] = {}
+        for k in keys:
+            cfg = ps.get(k)
+            if isinstance(cfg, dict):
+                for prop, val in cfg.items():
+                    if prop not in merged and val is not None:
+                        merged[prop] = val
+        return merged
 
     def get_marker_color(self, marker: str) -> str | Colormap:
         """Resolve hex or named colour for a marker, respecting user overrides."""
@@ -517,7 +565,6 @@ class ImageService:
                     progress_dlg.setCancelButton(None)
                     progress_dlg.setMinimumDuration(0)
                     progress_dlg.show()
-                    QApplication.processEvents()
             except Exception:
                 progress_dlg = None
 
@@ -530,7 +577,6 @@ class ImageService:
                 progress_dlg.setLabelText(
                     f"Standardizing {sample_name} ({done + 1}/{total})..."
                 )
-            QApplication.processEvents()
 
         std_error: Optional[Exception] = None
         file_map: Dict[str, Path] = {}
@@ -655,11 +701,189 @@ class ImageService:
             ctx.control_widget.combo_sample.setCurrentIndex(0)
             self.on_sample_selected(sample_names[0])
 
+    def on_load_file(
+        self,
+        filepath: str,
+        *,
+        selected_indices: Optional[Sequence[int]] = None,
+        markers_override: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Load a single multiplexed TIFF / OME-TIFF image without scanning siblings."""
+        ctx = self.ctx
+        target_file = Path(filepath).expanduser()
+        if not target_file.is_file():
+            QMessageBox.warning(
+                _resolve_qt_parent(ctx),
+                "File Not Found",
+                f"Image file not found:\n{filepath}",
+            )
+            return
+
+        try:
+            src = discover_single_file_sample_source(target_file)
+        except Exception as exc:
+            log_warn("IRIS-Viewer", "ImageLoader", f"Could not open '{filepath}': {exc}")
+            QMessageBox.warning(
+                _resolve_qt_parent(ctx),
+                "Image Load Error",
+                f"Unable to open selected image:\n{exc}",
+            )
+            return
+
+        sample_name = str(src.sample_name)
+        sources: Dict[str, SampleImageSource] = {sample_name: src}
+        probed_meta = probe_panel_metadata(
+            src, directory=None, scan_directory=False
+        )
+        num_channels = max(1, int((probed_meta or {}).get("num_channels") or 1))
+        probed_names = [
+            str(m)
+            for m in ((probed_meta or {}).get("channel_names") or [])
+            if str(m).strip()
+        ]
+        sel_indices: Optional[Sequence[int]] = selected_indices
+        if markers_override is not None:
+            resolved_markers = deduplicate_marker_names(list(markers_override))
+        elif len(probed_names) == num_channels:
+            resolved_markers = deduplicate_marker_names(probed_names)
+        elif probed_meta and probed_meta.get("is_rgb"):
+            resolved_markers = ["Red", "Green", "Blue"][:num_channels]
+        else:
+            cw = getattr(ctx, "control_widget", None)
+            is_interactive = bool(cw is not None and callable(getattr(cw, "isVisible", None)) and cw.isVisible())
+            if is_interactive and not bool(getattr(ctx.state, "markers", None)):
+                dialog = ViewerPanelConfigDialog(
+                    num_channels,
+                    parent=_resolve_qt_parent(ctx),
+                    initial_markers=probed_names,
+                )
+                if dialog.exec():
+                    resolved_markers = list(dialog.marker_panel)
+                    sel_indices = list(dialog.selected_channel_indices)
+                else:
+                    return
+            elif getattr(ctx.state, "markers", None) and len(ctx.state.markers) == num_channels:
+                resolved_markers = list(ctx.state.markers)
+            else:
+                resolved_markers = [f"Ch_{i + 1}" for i in range(num_channels)]
+
+        if probed_meta and probed_meta.get("pixel_size_um") is not None:
+            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
+
+        sel_list = [int(i) for i in sel_indices] if sel_indices is not None else None
+        try:
+            file_map = standardize_directory_samples(
+                sources,
+                sel_indices,
+                resolved_markers,
+            )
+        except (IndexError, ValueError) as exc:
+            QMessageBox.warning(
+                _resolve_qt_parent(ctx),
+                "Image Standardization Error",
+                f"Unable to prepare image '{target_file.name}':\n{exc}",
+            )
+            return
+
+        ctx.state.image_dir = target_file.parent
+        ctx.state.markers = resolved_markers
+        ctx.state._directory_loaded_once = True
+        ctx.state.file_map = file_map
+        ctx.state.sample_sources = sources
+        virtual_sel_map: Dict[str, List[int]] = {}
+        if sel_list is not None:
+            hw = _sample_hw(src)
+            if hw is not None and max(hw) > 4096 and sel_list != list(range(_sample_channel_count(src))):
+                virtual_sel_map[sample_name] = list(sel_list)
+        setattr(ctx.state, "selected_channel_indices_map", virtual_sel_map)
+        setattr(
+            ctx.state,
+            "selected_channel_indices",
+            list(sel_list) if sel_list is not None else None,
+        )
+
+        if ctx.state.markers:
+            if hasattr(ctx, "segmentation_panel") and hasattr(
+                ctx.segmentation_panel, "update_channel_dropdowns"
+            ):
+                ctx.segmentation_panel.update_channel_dropdowns(ctx.state.markers)
+            if hasattr(ctx, "expression_widget") and hasattr(
+                ctx.expression_widget, "set_data"
+            ):
+                ctx.expression_widget.set_data(markers=ctx.state.markers)
+            if hasattr(ctx, "phenotyper_panel") and hasattr(
+                ctx.phenotyper_panel, "set_data"
+            ):
+                ctx.phenotyper_panel.set_data(markers=ctx.state.markers)
+
+        if hasattr(ctx, "control_widget"):
+            if hasattr(ctx.control_widget, "lbl_dir_path"):
+                ctx.control_widget.lbl_dir_path.setText(str(target_file))
+            ctx.control_widget.update_sample_list([sample_name])
+        if hasattr(ctx, "comparison_widget"):
+            ctx.comparison_widget.update_sample_list([sample_name])
+        if hasattr(ctx, "segmentation_panel") and hasattr(
+            ctx.segmentation_panel, "sync_sample_scope"
+        ):
+            ctx.segmentation_panel.sync_sample_scope(
+                [sample_name], active_samples=[sample_name]
+            )
+
+        mask_root, discovered_masks = _discover_masks_safe(
+            target_file.parent,
+            sample_names=[sample_name],
+        )
+        if hasattr(ctx.state, "saved_masks_dir"):
+            ctx.state.saved_masks_dir = mask_root
+        if hasattr(ctx.state, "saved_mask_index"):
+            ctx.state.saved_mask_index.clear()
+            ctx.state.saved_mask_index.update(discovered_masks)
+
+        iris_log(
+            "IRIS-Viewer",
+            "ImageLoader",
+            f"Loaded single image '{target_file.name}' as sample '{sample_name}'.",
+        )
+        if hasattr(ctx, "control_widget") and hasattr(ctx.control_widget, "combo_sample"):
+            ctx.control_widget.combo_sample.setCurrentIndex(0)
+        self.on_sample_selected(sample_name)
+
     def on_sample_selected(self, sample_name: str) -> None:
         """Clear the current view and asynchronously load the selected sample."""
         ctx = self.ctx
-        if not sample_name or sample_name not in ctx.state.file_map:
+        if not sample_name:
             return
+        if sample_name not in ctx.state.file_map:
+            # Support annotation-only single-sample selection when file_map is empty
+            m_df = getattr(ctx.state, "master_df", None)
+            if (
+                not ctx.state.file_map
+                and m_df is not None
+                and not m_df.empty
+                and hasattr(ctx, "multi_sample_svc")
+                and ctx.multi_sample_svc is not None
+            ):
+                has_anno_sample = (
+                    any(str(x).strip() == sample_name for x in m_df["Image"].dropna().unique())
+                    if "Image" in m_df.columns
+                    else True
+                )
+                if has_anno_sample:
+                    self._sample_load_seq += 1
+                    ctx.viewer.layers.clear()
+                    ctx.legend_widget.clear()
+                    ctx.added_legend_entries.clear()
+                    if hasattr(ctx.multi_sample_svc, "_added_master_legends"):
+                        ctx.multi_sample_svc._added_master_legends.clear()
+                    ctx.state.sample_layers_map.clear()
+                    ctx.state.reset_sample_state()
+                    setattr(ctx.state, "raw_image_pyramid", [])
+                    ctx.state.current_sample_name = sample_name
+                    ctx.multi_sample_svc.update_phenotypes_on_canvas()
+            return
+
+        load_seq = self._sample_load_seq + 1
+        self._sample_load_seq = load_seq
 
         ctx.viewer.layers.clear()
         ctx.legend_widget.clear()
@@ -688,22 +912,51 @@ class ImageService:
 
         @thread_worker
         def _load() -> tuple:
-            pyramid, _names = load_multichannel_tiff_pyramid(img_path)
-            if sel_indices is not None:
-                pyramid = [lvl[sel_indices] for lvl in pyramid]
-            return pyramid, int(pyramid[0].shape[0])
+            try:
+                pyramid, _names = load_multichannel_tiff_pyramid(
+                    img_path,
+                    compute_contrast=False,
+                    selected_channels=sel_indices,
+                )
+            except TypeError:
+                pyramid, _names = load_multichannel_tiff_pyramid(img_path)
+                if sel_indices is not None:
+                    orig_stores = list(getattr(pyramid, "_zarr_stores", ()) or ())
+                    pyramid = [lvl[sel_indices] for lvl in pyramid]
+                    if orig_stores and pyramid:
+                        try:
+                            pyramid[0]._zarr_stores = orig_stores
+                        except Exception:
+                            pass
+            n_ch = int(pyramid[0].shape[0])
+            precomputed_clims: Dict[int, List[float]] = {}
+            for ch_idx in range(n_ch):
+                precomputed_clims[ch_idx] = _compute_contrast_limits(
+                    [lvl[ch_idx] for lvl in pyramid]
+                )
+            return pyramid, n_ch, precomputed_clims
 
         worker = _load()
-        worker.returned.connect(lambda res: self._on_image_loaded(res, sample_name))
+        worker.returned.connect(
+            lambda res, seq=load_seq: self._on_image_loaded(
+                res, sample_name, load_seq=seq
+            )
+        )
         if callable(getattr(ctx, "track_worker", None)):
             ctx.track_worker(
                 worker,
-                on_error=lambda exc: self._on_image_load_error(exc, sample_name),
+                on_error=lambda exc, seq=load_seq: self._on_image_load_error(
+                    exc, sample_name, load_seq=seq
+                ),
                 error_title="Image Load Error",
                 error_prefix=f"Failed to load image for sample '{sample_name}'",
             )
         else:
-            worker.errored.connect(lambda exc: self._on_image_load_error(exc, sample_name))
+            worker.errored.connect(
+                lambda exc, seq=load_seq: self._on_image_load_error(
+                    exc, sample_name, load_seq=seq
+                )
+            )
             if hasattr(ctx, "active_workers"):
                 ctx.active_workers.append(worker)
         worker.start()
@@ -713,8 +966,16 @@ class ImageService:
         """Compute contrast limits from the coarsest pyramid level."""
         return _compute_contrast_limits(chan_or_pyramid)
 
-    def _on_image_load_error(self, exc: Exception, sample_name: str) -> None:
+    def _on_image_load_error(
+        self,
+        exc: Exception,
+        sample_name: str,
+        *,
+        load_seq: Optional[int] = None,
+    ) -> None:
         """Handle image loading failure gracefully with user feedback."""
+        if load_seq is not None and load_seq != self._sample_load_seq:
+            return
         ctx = self.ctx
         log_error("IRIS-Viewer", "ImageLoader", f"Failed to load sample '{sample_name}': {exc}")
         if hasattr(ctx, "control_widget"):
@@ -724,16 +985,38 @@ class ImageService:
                 f"Failed to load image for sample '{sample_name}':\n{exc}"
             )
 
-    def _on_image_loaded(self, result: tuple, sample_name: str) -> None:
+    def _on_image_loaded(
+        self,
+        result: tuple,
+        sample_name: str,
+        *,
+        load_seq: Optional[int] = None,
+    ) -> None:
         """Add multi-channel layers to the viewer after the dask array is loaded."""
         ctx = self.ctx
-        first, second = result
+        if len(result) >= 3:
+            first, second, precomputed_clims = result[0], result[1], result[2]
+        else:
+            first, second = result[0], result[1]
+            precomputed_clims = None
+
+        if load_seq is not None and (
+            load_seq != self._sample_load_seq
+            or getattr(ctx.state, "current_sample_name", None) != sample_name
+        ):
+            self._close_pyramid_safe(first)
+            return
+
         if isinstance(first, (list, tuple)):
             pyramid = list(first)
             raw_image = pyramid[0]
         else:
             raw_image = first
             pyramid = [raw_image]
+        if hasattr(ctx.state, "register_open_pyramid"):
+            ctx.state.register_open_pyramid(first)
+            ctx.state.register_open_pyramid(raw_image)
+
         n_channels = (
             int(second)
             if isinstance(second, (int, np.integer))
@@ -751,15 +1034,47 @@ class ImageService:
                 break
 
             chan_pyramid = [lvl[i] for lvl in pyramid]
-            clims = self._compute_contrast_limits(chan_pyramid)
+            saved_cfg = self._lookup_persistent_layer_settings(
+                marker, case_insensitive=True
+            )
+            saved_clims = saved_cfg.get("contrast_limits")
+            if (
+                isinstance(saved_clims, (list, tuple))
+                and len(saved_clims) >= 2
+                and np.isfinite(float(saved_clims[0]))
+                and np.isfinite(float(saved_clims[1]))
+                and float(saved_clims[0]) < float(saved_clims[1])
+            ):
+                clims = [float(saved_clims[0]), float(saved_clims[1])]
+            elif isinstance(precomputed_clims, dict) and i in precomputed_clims:
+                clims = list(precomputed_clims[i])
+            else:
+                clims = self._compute_contrast_limits(chan_pyramid)
             ctx.state.channel_contrast_limits[marker] = clims
 
             cname = self.get_marker_color(marker)
-            is_vis = marker.upper() in {
+            default_vis = marker.upper() in {
                 'DAPI', 'HOECHST', 'CK', 'PANCK', 'ASMA', 'SMA', 'CD45'
             }
+            is_vis = (
+                bool(saved_cfg["visible"])
+                if "visible" in saved_cfg
+                else default_vis
+            )
+            opacity_val = (
+                float(saved_cfg["opacity"])
+                if "opacity" in saved_cfg
+                else 1.0
+            )
+            blending_val = (
+                str(saved_cfg["blending"])
+                if "blending" in saved_cfg
+                else "additive"
+            )
 
-            if isinstance(cname, Colormap):
+            if "colormap" in saved_cfg and saved_cfg["colormap"] is not None:
+                cmap = saved_cfg["colormap"]
+            elif isinstance(cname, Colormap):
                 cmap = cname
             elif isinstance(cname, str) and (
                 cname.startswith("#")
@@ -777,7 +1092,8 @@ class ImageService:
             add_kwargs: Dict[str, Any] = {
                 "name": marker,
                 "colormap": cmap,
-                "blending": "additive",
+                "blending": blending_val,
+                "opacity": opacity_val,
                 "visible": is_vis,
                 "contrast_limits": clims,
                 "scale": (scale_val, scale_val),
@@ -788,11 +1104,16 @@ class ImageService:
             layer = ctx.viewer.add_image(layer_data, **add_kwargs)
             ctx.state.sample_layers_map[sample_name].append(layer)
 
-            # Persist layer colormap so it survives sample switching
+            # Persist layer styling so it survives sample switching
             if hasattr(ctx.state, "persistent_settings"):
-                ctx.state.persistent_settings.setdefault(marker, {})["colormap"] = layer.colormap
-                ctx.state.persistent_settings.setdefault(marker.lower(), {})["colormap"] = layer.colormap
-                ctx.state.persistent_settings.setdefault(marker.upper(), {})["colormap"] = layer.colormap
+                for p_key in (marker, marker.lower(), marker.upper()):
+                    entry = ctx.state.persistent_settings.setdefault(p_key, {})
+                    entry["colormap"] = layer.colormap
+                    entry.setdefault("visible", bool(layer.visible))
+                    entry.setdefault("opacity", float(layer.opacity))
+                    entry.setdefault("blending", str(layer.blending))
+                    if "contrast_limits" in saved_cfg:
+                        entry.setdefault("contrast_limits", list(clims))
 
             if marker not in ctx.added_legend_entries:
                 if isinstance(cname, str) and (cname.startswith("#") or mcolors.is_color_like(cname)):
@@ -811,18 +1132,40 @@ class ImageService:
         ):
             ctx.legend_widget.set_channel_groups(ctx.state.channel_groups, emit=False)
 
-        # Auto-load companion mask if it exists alongside the image
+        # Auto-load companion mask if it exists alongside the image or in workspace cache
         img_path = ctx.state.file_map[sample_name]
         mask_path = img_path.with_name(f"{sample_name}_mask.tiff")
         if not mask_path.exists():
             alt_mask_path = img_path.with_name(f"{sample_name}_mask.tif")
             if alt_mask_path.exists():
                 mask_path = alt_mask_path
+        if not mask_path.exists():
+            try:
+                from iris_viewer.io.mask_store import resolve_sidecar_read_path
+
+                ws_mask = (
+                    resolve_sidecar_read_path(img_path.parent, f"{sample_name}_mask.tiff")
+                    or resolve_sidecar_read_path(img_path.parent, f"{sample_name}_mask.tif")
+                )
+                if ws_mask is not None and ws_mask.exists():
+                    mask_path = ws_mask
+            except ImportError:
+                pass
         if mask_path.exists():
             self.load_and_display_mask(mask_path, sample_name, scale_val)
 
-        # Auto-load companion tissue boundary if it exists
-        boundary_path = img_path.with_name(f"{sample_name}_boundary.json")
+        # Auto-load companion tissue boundary if it exists alongside image or in workspace cache
+        boundary_name = f"{sample_name}_boundary.json"
+        boundary_path = img_path.with_name(boundary_name)
+        if not boundary_path.exists():
+            try:
+                from iris_viewer.io.mask_store import resolve_sidecar_read_path
+
+                ws_bnd = resolve_sidecar_read_path(img_path.parent, boundary_name)
+                if ws_bnd is not None and ws_bnd.exists():
+                    boundary_path = ws_bnd
+            except ImportError:
+                pass
         if boundary_path.exists():
             try:
                 import json
@@ -924,25 +1267,39 @@ class ImageService:
         if mask_data is None:
             return
 
-        def _add_labels(data: np.ndarray, name: str, opacity: float = 0.8):
-            lbl_data, lbl_kwargs = _labels_layer_args(
-                data,
-                {
-                    "name": name,
-                    "opacity": opacity,
-                    "visible": True,
-                    "scale": (scale_val, scale_val),
-                    "metadata": {
-                        "sample_name": sample_name,
-                        "layer_type": "segmentation",
-                        "base_name": name,
-                        "segmentation_name": name,
-                    },
-                },
+        def _add_labels(data: np.ndarray, name: str, opacity: float = 0.8, default_vis: bool = True):
+            saved_m_cfg = self._lookup_persistent_layer_settings(
+                name, case_insensitive=False
             )
+            eff_opacity = (
+                float(saved_m_cfg["opacity"])
+                if "opacity" in saved_m_cfg
+                else opacity
+            )
+            eff_vis = (
+                bool(saved_m_cfg["visible"])
+                if "visible" in saved_m_cfg
+                else default_vis
+            )
+            eff_contour = int(saved_m_cfg.get("contour", 0) or 0)
+            m_kwargs: Dict[str, Any] = {
+                "name": name,
+                "opacity": eff_opacity,
+                "visible": eff_vis,
+                "scale": (scale_val, scale_val),
+                "metadata": {
+                    "sample_name": sample_name,
+                    "layer_type": "segmentation",
+                    "base_name": name,
+                    "segmentation_name": name,
+                },
+            }
+            if "blending" in saved_m_cfg:
+                m_kwargs["blending"] = str(saved_m_cfg["blending"])
+            lbl_data, lbl_kwargs = _labels_layer_args(data, m_kwargs)
             layer = ctx.viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
-                layer.contour = 0
+                layer.contour = eff_contour
             except Exception:
                 pass
             if sample_name not in ctx.state.sample_layers_map:
@@ -960,19 +1317,16 @@ class ImageService:
                 if ch == 0:
                     lname = "Nuclear Segmentation"
                     opac = 0.8
+                    def_vis = not (not has_ch0 and has_ch1)
                 elif ch == 1:
                     lname = "Cytoplasm Segmentation"
                     opac = 0.5
+                    def_vis = bool(not has_ch0 and has_ch1)
                 else:
                     lname = f"Segmentation Ch{ch}"
                     opac = 0.5
-                lyr = _add_labels(mask_data[ch], lname, opacity=opac)
-                if ch == 0 and not has_ch0 and has_ch1:
-                    lyr.visible = False
-                elif ch == 1 and not has_ch0 and has_ch1:
-                    lyr.visible = True
-                elif ch > 0:
-                    lyr.visible = False
+                    def_vis = False
+                _add_labels(mask_data[ch], lname, opacity=opac, default_vis=def_vis)
             ctx.state.segmentation_results["Loaded"] = {
                 'nuclear': mask_data[0],
                 'cytoplasm': mask_data[1] if mask_data.shape[0] > 1 else None,

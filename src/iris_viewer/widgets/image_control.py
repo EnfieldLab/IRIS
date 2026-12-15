@@ -12,7 +12,7 @@ import platform
 import sys
 from typing import List, Optional, Tuple
 
-from qtpy.QtCore import Signal
+from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,6 +30,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from iris_common.widgets.theme import configure_dark_combobox
 from iris_viewer.widgets.canvas_legend import CanvasLegendOverlay
 from iris_viewer.widgets.canvas_scalebar import CanvasScaleBarOverlay
 from iris_viewer.widgets.multi_sample import MultiSampleComparisonWidget
@@ -167,6 +168,7 @@ class ImageControlWidget(QWidget):
 
     # Signals
     loadDirectoryTriggered = Signal(str)
+    fileSelected = Signal(str)
     sampleSelected = Signal(str)
     scaleFactorChanged = Signal(float)
     scaleCalibrationChanged = Signal(float, bool)
@@ -198,6 +200,9 @@ class ImageControlWidget(QWidget):
         self.canvas_legend = None
         self._scale_calibrated: bool = False
         self._suppress_scale_editing_finished: bool = False
+        self._scale_user_edited_text: bool = False
+        self._scale_return_pressed: bool = False
+        self._suppress_untouched_focus_out: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
 
         self.scroll_area = QScrollArea()
@@ -237,12 +242,21 @@ class ImageControlWidget(QWidget):
     def _build_input_group(self):
         box, layout = create_section_card("Image Input")
 
-        # Directory selection button
+        # Directory and single-file selection buttons
         self.btn_load_dir = QPushButton("Select Image Directory")
         self.btn_load_dir.setStyleSheet(BUTTON_PRIMARY)
         self.btn_load_dir.setMinimumHeight(28)
         self.btn_load_dir.clicked.connect(self._on_load_dir_clicked)
         layout.addWidget(self.btn_load_dir)
+
+        self.btn_load_file = QPushButton("Load Single Image")
+        self.btn_load_file.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_load_file.setMinimumHeight(26)
+        self.btn_load_file.setToolTip(
+            "Load a single multiplexed TIFF / OME-TIFF image without scanning a folder"
+        )
+        self.btn_load_file.clicked.connect(self._on_load_file_clicked)
+        layout.addWidget(self.btn_load_file)
 
         self.lbl_dir_path = QLabel("No directory selected")
         self.lbl_dir_path.setStyleSheet(SECTION_SUBTITLE_STYLE)
@@ -257,6 +271,7 @@ class ImageControlWidget(QWidget):
         row_sample.addWidget(lbl_sample)
 
         self.combo_sample = QComboBox()
+        configure_dark_combobox(self.combo_sample)
         self.combo_sample.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_sample.currentTextChanged.connect(
             lambda s: self.sampleSelected.emit(s) if s else None
@@ -303,13 +318,17 @@ class ImageControlWidget(QWidget):
         self.btn_save_session = QPushButton("Save Session")
         self.btn_save_session.setStyleSheet(BUTTON_SECONDARY)
         self.btn_save_session.setToolTip("Save current workspace session metadata to JSON")
-        self.btn_save_session.clicked.connect(self.saveSessionTriggered.emit)
+        self.btn_save_session.clicked.connect(
+            lambda _checked=False: self.saveSessionTriggered.emit()
+        )
         row_session.addWidget(self.btn_save_session)
 
         self.btn_load_session = QPushButton("Load Session")
         self.btn_load_session.setStyleSheet(BUTTON_SECONDARY)
         self.btn_load_session.setToolTip("Load saved workspace session metadata from JSON")
-        self.btn_load_session.clicked.connect(self.loadSessionTriggered.emit)
+        self.btn_load_session.clicked.connect(
+            lambda _checked=False: self.loadSessionTriggered.emit()
+        )
         row_session.addWidget(self.btn_load_session)
         layout.addLayout(row_session)
 
@@ -339,6 +358,7 @@ class ImageControlWidget(QWidget):
         row_units.addWidget(lbl_units)
 
         self.combo_coord_units = QComboBox()
+        configure_dark_combobox(self.combo_coord_units)
         self.combo_coord_units.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_coord_units.addItem("Auto (px / µm)", "auto")
         self.combo_coord_units.addItem("Pixels (px)", "px")
@@ -359,6 +379,7 @@ class ImageControlWidget(QWidget):
         row_col.addWidget(lbl_pheno)
 
         self.combo_ref = QComboBox()
+        configure_dark_combobox(self.combo_ref)
         self.combo_ref.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_ref.currentIndexChanged.connect(self.on_col_change)
         row_col.addWidget(self.combo_ref)
@@ -372,6 +393,7 @@ class ImageControlWidget(QWidget):
         row_curate.addWidget(self.chk_quick_curate)
 
         self.combo_quick_type = QComboBox()
+        configure_dark_combobox(self.combo_quick_type)
         self.combo_quick_type.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         row_curate.addWidget(self.combo_quick_type)
         layout.addLayout(row_curate)
@@ -416,6 +438,11 @@ class ImageControlWidget(QWidget):
         self.spin_scale.setSingleStep(0.1)
         self.spin_scale.valueChanged.connect(self._on_scale_changed)
         self.spin_scale.editingFinished.connect(self._on_scale_editing_finished)
+        self.spin_scale.installEventFilter(self)
+        scale_le = self.spin_scale.lineEdit()
+        if scale_le is not None:
+            scale_le.installEventFilter(self)
+            scale_le.textEdited.connect(lambda _t: setattr(self, "_scale_user_edited_text", True))
         row_scale.addWidget(self.spin_scale)
 
         self.btn_reset_scale_px = QPushButton("Reset to px")
@@ -427,10 +454,7 @@ class ImageControlWidget(QWidget):
         self.btn_reset_scale_px.clicked.connect(self.reset_scale_to_px)
         row_scale.addWidget(self.btn_reset_scale_px)
         layout.addLayout(row_scale)
-
-        self.lbl_scale_unit_mode = QLabel("Unit: px")
-        self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
-        layout.addWidget(self.lbl_scale_unit_mode)
+        self._update_scale_unit_indicators()
 
         layout.addSpacing(4)
 
@@ -459,6 +483,19 @@ class ImageControlWidget(QWidget):
         row_sb_toggles.addStretch(1)
         layout.addLayout(row_sb_toggles)
 
+        row_sb_number = QHBoxLayout()
+        row_sb_number.setContentsMargins(0, 0, 0, 0)
+        row_sb_number.setSpacing(4)
+        self.chk_show_scalebar_text = QCheckBox("Show Scale Number")
+        self.chk_show_scalebar_text.setChecked(True)
+        self.chk_show_scalebar_text.setStyleSheet(compact_chk_qss)
+        self.chk_show_scalebar_text.setToolTip(
+            "Show or hide the numeric length label above the scale bar"
+        )
+        row_sb_number.addWidget(self.chk_show_scalebar_text)
+        row_sb_number.addStretch(1)
+        layout.addLayout(row_sb_number)
+
         row_sb_row1 = QHBoxLayout()
         row_sb_row1.setSpacing(8)
         lbl_pos = QLabel("Pos:")
@@ -466,6 +503,7 @@ class ImageControlWidget(QWidget):
         row_sb_row1.addWidget(lbl_pos)
 
         self.combo_sb_pos = QComboBox()
+        configure_dark_combobox(self.combo_sb_pos)
         self.combo_sb_pos.addItems(["bottom_left", "bottom_right", "top_left", "top_right"])
         self.combo_sb_pos.setCurrentText("bottom_left")
         row_sb_row1.addWidget(self.combo_sb_pos)
@@ -559,6 +597,7 @@ class ImageControlWidget(QWidget):
         row_size_preset.addWidget(lbl_preset)
 
         self.combo_canvas_size = QComboBox()
+        configure_dark_combobox(self.combo_canvas_size)
         self.combo_canvas_size.addItems([
             "Auto (Fit Window)",
             "800 × 800 px (Square)",
@@ -607,7 +646,6 @@ class ImageControlWidget(QWidget):
 
         self.chk_lock_camera = QCheckBox("Lock Camera View")
         self.chk_lock_camera.toggled.connect(self._on_lock_camera_toggled)
-        layout.addWidget(self.chk_lock_camera)
 
         self.lbl_canvas_size_status = QLabel("Canvas: Auto (Fit Window)")
         self.lbl_canvas_size_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
@@ -656,6 +694,7 @@ class ImageControlWidget(QWidget):
         row_fmt.addWidget(lbl_fmt)
 
         self.combo_export_format = QComboBox()
+        configure_dark_combobox(self.combo_export_format)
         self.combo_export_format.addItem("Default (TIFF / CSV)", "")
         self.combo_export_format.addItem("OME-TIFF (*.ome.tif)", ".ome.tif")
         self.combo_export_format.addItem("PNG Image (*.png)", ".png")
@@ -763,11 +802,13 @@ class ImageControlWidget(QWidget):
                 self.spin_scale.value(),
                 calibrated=self._scale_calibrated,
             )
+            self.custom_scale_bar.set_show_text(self.chk_show_scalebar_text.isChecked())
             self.custom_scale_bar.setVisible(self.chk_show_scalebar.isChecked())
             self.combo_sb_pos.currentTextChanged.connect(self.custom_scale_bar.set_position)
             self.spin_sb_size.valueChanged.connect(self.custom_scale_bar.set_font_size)
             self.spin_sb_thick.valueChanged.connect(self.custom_scale_bar.set_thickness)
             self.spin_sb_opacity.valueChanged.connect(self.custom_scale_bar.set_opacity)
+            self.chk_show_scalebar_text.toggled.connect(self.custom_scale_bar.set_show_text)
             self.chk_show_scalebar.toggled.connect(self.custom_scale_bar.setVisible)
 
         if not hasattr(self, 'canvas_legend') or self.canvas_legend is None:
@@ -1022,6 +1063,7 @@ class ImageControlWidget(QWidget):
         row_dev.addWidget(lbl_dev)
 
         self.combo_compute_device = QComboBox()
+        configure_dark_combobox(self.combo_compute_device)
         self.combo_compute_device.addItem("Auto (Best Available)", "auto")
         if has_cuda:
             self.combo_compute_device.addItem("CUDA (GPU)", "cuda")
@@ -1094,6 +1136,18 @@ class ImageControlWidget(QWidget):
             self.lbl_dir_path.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
             self.loadDirectoryTriggered.emit(dir_path)
 
+    def _on_load_file_clicked(self) -> None:
+        fname, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Single Image",
+            "",
+            "TIFF Images (*.ome.tiff *.ome.tif *.qptiff *.tiff *.tif);;All Files (*)",
+        )
+        if fname:
+            self.lbl_dir_path.setText(fname)
+            self.lbl_dir_path.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
+            self.fileSelected.emit(fname)
+
     def _on_load_marker_color_clicked(self):
         fname, _ = QFileDialog.getOpenFileName(self, "Load Marker Color", "", "Data Tables (*.csv *.xlsx)")
         if fname:
@@ -1133,15 +1187,36 @@ class ImageControlWidget(QWidget):
         return bool(self._scale_calibrated)
 
     def _update_scale_unit_indicators(self) -> None:
-        if self._scale_calibrated:
-            self.lbl_scale_unit_mode.setText("Unit: µm")
-            self.lbl_scale_unit_mode.setStyleSheet(
-                f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold;"
-            )
-        else:
-            self.lbl_scale_unit_mode.setText("Unit: px")
-            self.lbl_scale_unit_mode.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.btn_reset_scale_px.setEnabled(self._scale_calibrated)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        scale_edit = self.spin_scale.lineEdit() if hasattr(self, "spin_scale") else None
+        if obj in (getattr(self, "spin_scale", None), scale_edit):
+            etype = event.type()
+            if etype == QEvent.FocusIn:
+                self._scale_user_edited_text = False
+                self._scale_return_pressed = False
+                self._suppress_untouched_focus_out = False
+            elif etype == QEvent.KeyPress:
+                key = getattr(event, "key", lambda: None)()
+                if key in (Qt.Key_Return, Qt.Key_Enter):
+                    self._scale_return_pressed = True
+            elif etype == QEvent.FocusOut:
+                if (
+                    not self._scale_calibrated
+                    and not self._scale_user_edited_text
+                    and not self._scale_return_pressed
+                    and abs(float(self.spin_scale.value()) - 1.0) <= 1e-6
+                ):
+                    self._suppress_untouched_focus_out = True
+                    try:
+                        QTimer.singleShot(
+                            0,
+                            lambda: setattr(self, "_suppress_untouched_focus_out", False),
+                        )
+                    except RuntimeError:
+                        pass
+        return super().eventFilter(obj, event)
 
     def _commit_um_calibration(self, scale_val: float) -> None:
         """Activate calibrated µm mode for *scale_val* and broadcast scale signals."""
@@ -1167,6 +1242,11 @@ class ImageControlWidget(QWidget):
         """Activate calibrated µm mode when user confirms a scale entry (including 1.0)."""
         if getattr(self, "_suppress_scale_editing_finished", False):
             return
+        if getattr(self, "_suppress_untouched_focus_out", False):
+            self._suppress_untouched_focus_out = False
+            return
+        self._scale_user_edited_text = False
+        self._scale_return_pressed = False
         if not self._scale_calibrated:
             self.activate_um_calibration()
 

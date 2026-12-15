@@ -12,7 +12,8 @@ import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, QTimer
+from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,6 +37,7 @@ from qtpy.QtWidgets import (
 
 from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
+from iris_common.widgets import theme as iris_theme
 from iris_common.widgets.publication_studio import create_safe_navigation_toolbar
 from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
@@ -135,8 +137,14 @@ class MarkerExpressionDialog(QDialog):
         self.pub_studio_dialog = None
 
         self.setStyleSheet(DIALOG_DARK_THEME)
+        self._pending_recluster: bool = False
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.setInterval(120)
+        self._redraw_timer.timeout.connect(self._flush_debounced_redraw)
 
         self._build_ui()
+        self._apply_dark_comboboxes()
         self._sync_available_samples()
         self._sync_grouping_dropdown()
         self.recompute_and_render()
@@ -185,7 +193,7 @@ class MarkerExpressionDialog(QDialog):
 
         self.chk_values = QCheckBox("Show Values")
         self.chk_values.setChecked(False)
-        self.chk_values.toggled.connect(self.render_heatmap)
+        self.chk_values.toggled.connect(lambda _c=False: self._schedule_redraw())
         top_bar1.addWidget(self.chk_values)
 
         self.chk_dendrograms = QCheckBox("Show Dendrograms")
@@ -197,14 +205,14 @@ class MarkerExpressionDialog(QDialog):
         self.spin_font = QSpinBox()
         self.spin_font.setRange(7, 20)
         self.spin_font.setValue(10)
-        self.spin_font.valueChanged.connect(self.render_heatmap)
+        self.spin_font.valueChanged.connect(lambda _v=0: self._schedule_redraw())
         top_bar1.addWidget(self.spin_font)
 
         top_bar1.addWidget(QLabel("Angle:"))
         self.spin_angle = QSpinBox()
         self.spin_angle.setRange(0, 90)
         self.spin_angle.setValue(45)
-        self.spin_angle.valueChanged.connect(self.render_heatmap)
+        self.spin_angle.valueChanged.connect(lambda _v=0: self._schedule_redraw())
         top_bar1.addWidget(self.spin_angle)
 
         top_bar1.addStretch(1)
@@ -912,15 +920,49 @@ class MarkerExpressionDialog(QDialog):
         self.col_linkage = None
         self.recompute_and_render()
 
-    def _on_mode_changed(self, mode: str) -> None:
-        self.current_mode = mode
-        if self.chk_dendrograms.isChecked():
+    def _apply_dark_comboboxes(self) -> None:
+        cfg = getattr(iris_theme, "configure_dark_combobox", None)
+        role_cls = getattr(QPalette, "ColorRole", QPalette)
+        popup_qss = (
+            "QAbstractItemView { background-color: #2A2E39; color: #E0E0E0; "
+            "selection-background-color: #3A6A9A; selection-color: #FFFFFF; "
+            "border: 1px solid #4B5364; outline: 0px; }"
+        )
+        for combo in self.findChildren(QComboBox):
+            if callable(cfg):
+                cfg(combo)
+                continue
+            view = combo.view()
+            if view is not None:
+                pal = view.palette()
+                pal.setColor(role_cls.Base, QColor("#2A2E39"))
+                pal.setColor(role_cls.Window, QColor("#232832"))
+                pal.setColor(role_cls.Text, QColor("#E0E0E0"))
+                pal.setColor(role_cls.WindowText, QColor("#E0E0E0"))
+                pal.setColor(role_cls.Highlight, QColor("#3A6A9A"))
+                pal.setColor(role_cls.HighlightedText, QColor("#FFFFFF"))
+                view.setPalette(pal)
+                view.setStyleSheet(popup_qss)
+
+    def _schedule_redraw(self, *, recluster: bool = False) -> None:
+        if recluster:
+            self._pending_recluster = True
+        self._redraw_timer.start()
+
+    def _flush_debounced_redraw(self) -> None:
+        need_recluster = self._pending_recluster
+        self._pending_recluster = False
+        if need_recluster and self.chk_dendrograms.isChecked():
             self._perform_hierarchical_clustering()
         self.render_heatmap()
 
+    def _on_mode_changed(self, mode: str) -> None:
+        self.current_mode = mode
+        self._schedule_redraw(recluster=bool(self.chk_dendrograms.isChecked()))
+
     def _on_cmap_changed(self, cmap: str) -> None:
         self.current_cmap = cmap
-        self.render_heatmap()
+        self._schedule_redraw(recluster=False)
 
     def recompute_and_render(self) -> None:
         """Filters data, computes raw mean matrix, populates order lists, and renders."""

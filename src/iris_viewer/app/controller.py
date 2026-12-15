@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from napari.qt import thread_worker
 from napari.utils.colormaps import Colormap
-from qtpy.QtCore import QObject, QSize, Qt, QTimer
+from qtpy.QtCore import QObject, Qt, QTimer
 from qtpy.QtGui import QMovie
 from qtpy.QtWidgets import (
     QApplication,
@@ -31,7 +31,7 @@ from qtpy.QtWidgets import (
 )
 
 from iris_analyzer.widgets import IrisAnalyzerPanelWidget
-from iris_common.logging import iris_log, log_error
+from iris_common.logging import iris_log, log_error, log_warn
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
 from iris_viewer.app.services import (
     AnnotationService,
@@ -45,6 +45,7 @@ from iris_viewer.app.services import (
 )
 from iris_viewer.app.services.image_service import (
     _discover_masks_safe,
+    _labels_layer_args,
     resolve_napari_scale_bar,
     standardize_directory_samples,
 )
@@ -59,8 +60,10 @@ from iris_viewer.core.layers import (
     bind_napari_layer_property_sync,
     get_viewer_layer_index,
     hex_to_rgba_tuple,
+    is_consolidated_centroid_layer,
     is_phenotype_labels_layer,
     layer_prop_differs,
+    refresh_consolidated_centroid_layer,
     update_phenotype_labels_colormap,
 )
 from iris_viewer.engine.artifact_qc import (
@@ -97,10 +100,13 @@ from iris_viewer.io.exporters import (
     export_segmentation_mask,
 )
 from iris_viewer.io.loaders import (
+    build_multiscale_labels_pyramid,
     deduplicate_marker_names,
     discover_sample_sources,
+    discover_single_file_sample_source,
     load_existing_mask,
     load_multichannel_tiff,
+    load_multichannel_tiff_pyramid,
     probe_panel_metadata,
 )
 from iris_viewer.io.mask_store import (
@@ -116,6 +122,7 @@ from iris_viewer.io.mask_store import (
     load_region_annotations_for_sample,
     load_saved_pipeline_mask,
     load_saved_sample_masks,
+    resolve_writable_mask_root,
     save_annotated_regions_mask_for_sample,
     save_companion_sample_mask,
     save_exclusion_mask_for_sample,
@@ -125,6 +132,7 @@ from iris_viewer.io.mask_store import (
 )
 from iris_viewer.widgets import (
     ImageControlWidget,
+    IrisCanvasLogoOverlay,
     IrisMarkerExpressionWidget,
     PhenotyperPanelWidget,
     SegmentationPanelWidget,
@@ -169,6 +177,13 @@ class ViewerController:
         self._last_propagated_scale_cal: Optional[Tuple[float, bool]] = None
         self._syncing_napari_style: bool = False
         self._welcome_hidden: bool = False
+        self._syncing_sample_switch: bool = False
+        self._feature_worker: Any = None
+        self._feature_task_seq: int = 0
+        self._disagreement_worker: Any = None
+        self._disagreement_task_seq: int = 0
+        self._artifact_qc_worker: Any = None
+        self._artifact_qc_task_seq: int = 0
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
@@ -331,13 +346,16 @@ class ViewerController:
         self._ctx.track_worker = self.track_worker
         self._ctx.sync_segmentation_sources = self._sync_segmentation_sources
         self._ctx.sync_welcome_overlay = self._sync_iris_welcome_overlay
+        self._ctx.sync_downstream_panels = self._sync_downstream_panels
         self._ctx.refresh_outer_contours = self._refresh_outer_contour_layers
         self._ctx.on_napari_layer_style_changed = self._on_napari_layer_style_changed
         self._ctx.artifact_qc_panel = self.artifact_qc_panel
         self._ctx._has_controller_artifact_qc_sync = True
         self.legend_widget.ctx = self._ctx
         self.segmentation_panel.ctx = self._ctx
+        self.artifact_qc_panel.ctx = self._ctx
         self.disagreement_panel.ctx = self._ctx
+        self.feature_panel.ctx = self._ctx
         self.phenotyper_panel.ctx = self._ctx
         self.analyzer_panel.ctx = self._ctx
 
@@ -355,9 +373,12 @@ class ViewerController:
         orig_on_image_loaded = getattr(self.image_svc, "_on_image_loaded", None)
         if callable(orig_on_image_loaded):
 
-            def _wrapped_on_image_loaded(result: tuple, sample_name: str) -> None:
-                orig_on_image_loaded(result, sample_name)
-                self._sync_artifact_qc_canvas_for_sample(sample_name)
+            def _wrapped_on_image_loaded(
+                result: tuple, sample_name: str, *args: Any, **kwargs: Any
+            ) -> None:
+                orig_on_image_loaded(result, sample_name, *args, **kwargs)
+                if getattr(self.state, "current_sample_name", None) == sample_name:
+                    self._sync_artifact_qc_canvas_for_sample(sample_name)
 
             self.image_svc._on_image_loaded = _wrapped_on_image_loaded
 
@@ -406,43 +427,34 @@ class ViewerController:
         except Exception:
             pass
 
-        # Initialize centered IRIS branding animation canvas overlay
+        # Initialize borderless centered IRIS eye animation overlay
         canvas_native = self.viewer.window._qt_viewer.canvas.native
-
-        self.iris_welcome = QLabel()
-        self.iris_welcome.setStyleSheet("background-color: black;")
-        self.iris_welcome.setAlignment(Qt.AlignCenter)
-        self.iris_welcome.setAttribute(Qt.WA_TransparentForMouseEvents)
-
-        gif_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../../image/iris_blink.gif")
+        canvas_parent = (
+            canvas_native.parentWidget()
+            if callable(getattr(canvas_native, "parentWidget", None))
+            else None
         )
-        movie = QMovie(gif_path)
+        welcome_parent = canvas_parent if canvas_parent is not None else canvas_native
+        self.iris_welcome = IrisCanvasLogoOverlay(
+            parent=welcome_parent,
+            target_canvas=canvas_native,
+        )
+        if welcome_parent is canvas_native:
+            layout = canvas_native.layout()
+            if not layout:
+                layout = QVBoxLayout(canvas_native)
+                layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(self.iris_welcome)
+        else:
+            self.iris_welcome.sync_geometry_to_canvas()
 
-        movie.start()
-        movie.jumpToFrame(0)
-        orig_size = movie.currentImage().size()
-        if not orig_size.isEmpty():
-            scale_factor = 0.5
-            movie.setScaledSize(
-                QSize(
-                    int(orig_size.width() * scale_factor),
-                    int(orig_size.height() * scale_factor),
-                )
-            )
-
-        self.iris_welcome.setMovie(movie)
-        self.iris_welcome._movie = movie
-
-        layout = canvas_native.layout()
-        if not layout:
-            layout = QVBoxLayout(canvas_native)
-            layout.setContentsMargins(0, 0, 0, 0)
-
-        layout.addWidget(self.iris_welcome)
-
+        self.viewer.layers.events.removed.connect(self._on_napari_layer_removed)
         self.viewer.layers.events.inserted.connect(self._sync_iris_welcome_overlay)
         self.viewer.layers.events.removed.connect(self._sync_iris_welcome_overlay)
+        sel_events = getattr(getattr(self.viewer.layers, "selection", None), "events", None)
+        active_ev = getattr(sel_events, "active", None)
+        if active_ev is not None and hasattr(active_ev, "connect"):
+            active_ev.connect(self._on_active_layer_changed)
         for existing_lyr in getattr(self.viewer, "layers", []):
             self._bind_napari_layer_property_sync(existing_lyr)
         self.viewer.layers.events.inserted.connect(self._bind_napari_layer_property_sync)
@@ -483,6 +495,7 @@ class ViewerController:
             qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
         except RuntimeError:
             return
+        canvas_native = None
         if qt_viewer is not None:
             if getattr(qt_viewer, "show_welcome_screen", False):
                 try:
@@ -499,6 +512,7 @@ class ViewerController:
                     for child in canvas_native.findChildren(QWidget):
                         if (
                             "Welcome" in type(child).__name__
+                            and child is not getattr(self, "iris_welcome", None)
                             and child not in welcome_widgets
                         ):
                             welcome_widgets.append(child)
@@ -517,18 +531,51 @@ class ViewerController:
 
         try:
             if n_layers == 0:
-                movie = getattr(iris_welcome, "_movie", None)
-                if movie is not None:
-                    running_state = getattr(
-                        getattr(QMovie, "MovieState", QMovie), "Running", QMovie.Running
-                    )
-                    if movie.state() != running_state:
-                        movie.start()
+                if hasattr(iris_welcome, "sync_geometry_to_canvas"):
+                    iris_welcome.sync_geometry_to_canvas()
+                if hasattr(iris_welcome, "resume_animation"):
+                    iris_welcome.resume_animation()
+                else:
+                    movie = getattr(iris_welcome, "_movie", None)
+                    if (
+                        movie is not None
+                        and callable(getattr(movie, "isValid", None))
+                        and movie.isValid()
+                    ):
+                        paused_state = getattr(
+                            getattr(QMovie, "MovieState", QMovie), "Paused", QMovie.Paused
+                        )
+                        running_state = getattr(
+                            getattr(QMovie, "MovieState", QMovie), "Running", QMovie.Running
+                        )
+                        if movie.state() == paused_state:
+                            movie.setPaused(False)
+                        elif movie.state() != running_state:
+                            movie.start()
                 iris_welcome.show()
                 iris_welcome.raise_()
                 self._welcome_hidden = False
             else:
                 iris_welcome.hide()
+                if hasattr(iris_welcome, "pause_animation"):
+                    iris_welcome.pause_animation()
+                else:
+                    movie = getattr(iris_welcome, "_movie", None)
+                    if (
+                        movie is not None
+                        and callable(getattr(movie, "isValid", None))
+                        and movie.isValid()
+                    ):
+                        movie.setPaused(True)
+                if canvas_native is not None and hasattr(canvas_native, "update"):
+                    canvas_native.update()
+                parent = (
+                    iris_welcome.parentWidget()
+                    if callable(getattr(iris_welcome, "parentWidget", None))
+                    else None
+                )
+                if parent is not None and hasattr(parent, "update"):
+                    parent.update()
                 self._welcome_hidden = True
         except Exception:
             pass
@@ -545,11 +592,11 @@ class ViewerController:
         cw.loadDirectoryTriggered.connect(self.image_svc.on_load_directory)
         if hasattr(self, "_sync_sample_scope_bars"):
             cw.loadDirectoryTriggered.connect(lambda _d: self._sync_sample_scope_bars())
-        cw.sampleSelected.connect(self.image_svc.on_sample_selected)
-        cw.sampleSelected.connect(lambda _s: self._sync_segmentation_sources())
-        if hasattr(self, "_sync_sample_scope_bars"):
-            cw.sampleSelected.connect(lambda _s: self._sync_sample_scope_bars())
-        cw.sampleSelected.connect(lambda _s: self._sync_downstream_panels())
+        if hasattr(cw, "fileSelected") and hasattr(self.image_svc, "on_load_file"):
+            cw.fileSelected.connect(self.image_svc.on_load_file)
+            if hasattr(self, "_sync_sample_scope_bars"):
+                cw.fileSelected.connect(lambda _f: self._sync_sample_scope_bars())
+        cw.sampleSelected.connect(self._on_control_sample_selected)
         cw.loadExistingMaskTriggered.connect(self.image_svc.on_load_existing_mask)
         cw.loadExistingMaskTriggered.connect(lambda _p: self._sync_segmentation_sources())
         if hasattr(cw, "loadMaskDirectoryTriggered"):
@@ -593,13 +640,33 @@ class ViewerController:
             cw.computeDeviceChanged.connect(self._on_compute_device_changed)
 
         lw = getattr(self, "legend_widget", None)
-        if lw is not None and hasattr(lw, "celltypeColorChanged"):
-            lw.celltypeColorChanged.connect(self._on_legend_celltype_color_changed)
+        if lw is not None:
+            if hasattr(lw, "celltypeColorChanged"):
+                lw.celltypeColorChanged.connect(self._on_legend_celltype_color_changed)
+            if hasattr(lw, "chk_lock_camera") and hasattr(lw, "viewLockToggled"):
+                cw.chk_lock_camera = lw.chk_lock_camera
+                lw.viewLockToggled.connect(cw._on_lock_camera_toggled)
+            if hasattr(lw, "resetViewRequested"):
+                lw._reset_view_handled_externally = True
+                lw.resetViewRequested.connect(self._on_reset_view_requested)
 
         ap = getattr(self, "analyzer_panel", None)
         nw = getattr(ap, "neighborhoods_widget", None) if ap is not None else None
         if nw is not None and hasattr(nw, "analysisCompleted"):
             nw.analysisCompleted.connect(self._on_neighborhoods_updated)
+
+        pp = getattr(self, "phenotyper_panel", None)
+        if pp is not None:
+            for sig_name in ("phenotypesUpdated", "clustersUpdated", "gatingApplied"):
+                sig = getattr(pp, sig_name, None)
+                if sig is not None and hasattr(sig, "connect"):
+                    sig.connect(lambda *_a: self._sync_downstream_panels())
+            mg = getattr(pp, "manual_gating", None)
+            if mg is not None:
+                for sig_name in ("phenotypesUpdated", "gateApplied"):
+                    sig = getattr(mg, sig_name, None)
+                    if sig is not None and hasattr(sig, "connect"):
+                        sig.connect(lambda *_a: self._sync_downstream_panels())
 
     def _on_legend_celltype_color_changed(self, cell_type: str, hex_color: str) -> None:
         """Sync ``Legend -> Phenotypes`` swatch edits to state and linked canvas layers."""
@@ -987,6 +1054,10 @@ class ViewerController:
         self.segmentation_panel.runSequence.connect(self._run_segmentation_pipeline)
         self.segmentation_panel.cancelSequence.connect(self._cancel_segmentation)
         self.segmentation_panel.drawPreviewRoiRequested.connect(self._create_or_focus_preview_roi)
+        if hasattr(self.segmentation_panel, "clearPreviewRoiRequested") and hasattr(
+            self, "_clear_preview_roi"
+        ):
+            self.segmentation_panel.clearPreviewRoiRequested.connect(self._clear_preview_roi)
         self.segmentation_panel.previewRoiRequested.connect(self._run_roi_preview)
         pb = getattr(self.segmentation_panel, "pipeline_builder", None)
         if pb is not None and hasattr(pb, "loadSavedMasksRequested"):
@@ -1006,6 +1077,10 @@ class ViewerController:
     def _bind_disagreement_signals(self) -> None:
         dp = self.disagreement_panel
         dp.computeDisagreementRequested.connect(self._compute_disagreement)
+        if hasattr(dp, "cancelComputeRequested") and hasattr(
+            self, "_cancel_disagreement_compute"
+        ):
+            dp.cancelComputeRequested.connect(self._cancel_disagreement_compute)
         dp.thresholdChanged.connect(self.review_svc.update_disagreement_overlay)
         dp.activeMethodChanged.connect(self._on_active_segmentation_method_changed)
         dp.hotspotSelected.connect(self.review_svc.jump_to_issue)
@@ -1173,6 +1248,7 @@ class ViewerController:
         )
         if state is not None and hasattr(state, "centroid_point_size"):
             state.centroid_point_size = pt_size
+            setattr(state, "_centroid_size_user_set", True)
         viewer = getattr(self, "viewer", None)
         if viewer is None:
             return
@@ -1183,7 +1259,11 @@ class ViewerController:
                 and isinstance(meta, dict)
                 and meta.get("representation") == "centroid"
             )
-            if is_centroid_pheno and hasattr(lyr, "size"):
+            if is_consolidated_centroid_layer(lyr):
+                refresh_consolidated_centroid_layer(
+                    lyr, sync_visibility=False, size_px=float(clamped)
+                )
+            elif is_centroid_pheno and hasattr(lyr, "size"):
                 prev_sync = getattr(lyr, "_iris_prop_syncing", False)
                 lyr._iris_prop_syncing = True
                 try:
@@ -1192,18 +1272,69 @@ class ViewerController:
                     data = getattr(lyr, "data", None)
                     if data is None or len(data) > 0:
                         lyr.size = float(clamped)
+                    if hasattr(lyr, "refresh"):
+                        lyr.refresh()
                 except Exception:
                     pass
                 finally:
                     lyr._iris_prop_syncing = prev_sync
 
     def _bind_napari_layer_property_sync(self, event: Any) -> None:
-        """Bind two-way native Napari Points/Shapes property sync on inserted layers."""
+        """Bind two-way native Napari property sync on inserted layers."""
         lyr = getattr(event, "value", event)
         if lyr is not None:
+            lyr._iris_last_base_name = get_layer_base_name(lyr)
             bind_napari_layer_property_sync(
                 lyr, on_style_changed=self._on_napari_layer_style_changed
             )
+
+    def _on_active_layer_changed(self, event: Any = None) -> None:
+        """Highlight active legend row(s) matching Napari's selected active layer."""
+        lw = getattr(self, "legend_widget", None)
+        if lw is None or not hasattr(lw, "set_active_layer"):
+            return
+        viewer = getattr(self, "viewer", None)
+        sel = getattr(getattr(viewer, "layers", None), "selection", None)
+        active = getattr(event, "value", getattr(sel, "active", None))
+        lw.set_active_layer(active)
+
+    def _on_napari_layer_removed(self, event: Any) -> None:
+        """Prune state maps, legend tracking sets, and legend rows when a layer is removed."""
+        layer = getattr(event, "value", None)
+        if layer is None:
+            return
+        state = getattr(self, "state", None)
+        if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
+            sl_map = state.sample_layers_map
+            multi_imgs = getattr(state, "multi_sample_images", None) or {}
+            mosaic_slots = getattr(state, "mosaic_core_slots", None) or {}
+            for sn in list(sl_map.keys()):
+                sl_map[sn] = [x for x in sl_map[sn] if x is not layer]
+                if not sl_map[sn] and sn not in multi_imgs and sn not in mosaic_slots:
+                    sl_map.pop(sn, None)
+
+        viewer = getattr(self, "viewer", None)
+        live_bases = {
+            get_layer_base_name(lyr)
+            for lyr in getattr(viewer, "layers", [])
+            if lyr is not layer
+        }
+        old_base = str(getattr(layer, "_iris_last_base_name", "") or "").strip()
+        cur_base = get_layer_base_name(layer)
+        raw_name = str(getattr(layer, "name", "") or "").strip()
+        for key in {k for k in (old_base, cur_base, raw_name) if k}:
+            if key not in live_bases:
+                if isinstance(getattr(self, "added_legend_entries", None), set):
+                    self.added_legend_entries.discard(key)
+                msvc = getattr(self, "multi_sample_svc", None)
+                if msvc is not None and isinstance(
+                    getattr(msvc, "_added_master_legends", None), set
+                ):
+                    msvc._added_master_legends.discard(key)
+
+        lw = getattr(self, "legend_widget", None)
+        if lw is not None and hasattr(lw, "on_viewer_layer_removed"):
+            lw.on_viewer_layer_removed(layer)
 
     @staticmethod
     def _extract_layer_style_hex(layer: Any, prop_name: str) -> Optional[str]:
@@ -1284,6 +1415,22 @@ class ViewerController:
             elif hasattr(overlay, "_update_legend") and callable(overlay._update_legend):
                 overlay._update_legend()
 
+    def _schedule_canvas_legend_refresh(self) -> None:
+        """Schedule a coalesced single-shot redraw on the on-canvas legend overlay."""
+        cw = getattr(self, "control_widget", None)
+        if cw is None:
+            return
+        seen: set[int] = set()
+        for attr in ("canvas_legend", "custom_legend", "legend_overlay"):
+            overlay = getattr(cw, attr, None)
+            if overlay is None or id(overlay) in seen:
+                continue
+            seen.add(id(overlay))
+            if hasattr(overlay, "_schedule_refresh") and callable(overlay._schedule_refresh):
+                overlay._schedule_refresh()
+            elif hasattr(overlay, "refresh") and callable(overlay.refresh):
+                overlay.refresh()
+
     def _sync_legend_swatch_for_layer(self, layer: Any, hex_c: str) -> None:
         """Propagate layer color updates back to Legend rows, color_svc, and sibling layers."""
         lw = getattr(self, "legend_widget", None)
@@ -1303,11 +1450,29 @@ class ViewerController:
         elif ltype == "tissue_boundary" or lname.startswith("Boundary - "):
             seg_names.add("Tissue Boundaries")
 
+        is_channel_match = ltype == "channel"
         if lw is not None:
+            chan_reg = getattr(lw, "_channel_registry", None)
+            if isinstance(chan_reg, dict):
+                for c_key in cand_names:
+                    if c_key in chan_reg and isinstance(chan_reg[c_key], dict):
+                        chan_reg[c_key]["color"] = hex_c
+                        is_channel_match = True
+            mirrors_map = getattr(lw, "_channel_row_mirrors", None)
+            if isinstance(mirrors_map, dict):
+                for c_key in cand_names:
+                    for m_row in mirrors_map.get(c_key, ()):
+                        if hasattr(m_row, "update_swatch_display"):
+                            m_row.update_swatch_display(hex_c)
+
             for row_list, target_names in (
+                (getattr(lw, "channel_rows", []), cand_names),
                 (getattr(lw, "ref_ct_rows", []), cand_names),
                 (getattr(lw, "cn_rows", []), cand_names),
                 (getattr(lw, "seg_rows", []), seg_names),
+                (getattr(lw, "spatial_overlay_rows", []), seg_names),
+                (getattr(lw, "disagreement_rows", []), cand_names),
+                (getattr(lw, "disagreement_method_rows", []), cand_names),
             ):
                 for row in row_list:
                     if getattr(row, "name", None) in target_names and hasattr(
@@ -1318,12 +1483,36 @@ class ViewerController:
             s_groups = getattr(lw, "sample_group_widgets", {}) or {}
             if sample_name and sample_name in s_groups:
                 sg = s_groups[sample_name]
-                for disp_name, child_row in getattr(sg, "child_rows", {}).items():
-                    if (
-                        getattr(child_row, "_bound_layer", None) is layer
-                        or disp_name in cand_names
-                    ):
-                        child_row.update_swatch_display(hex_c)
+                for disp_name in (
+                    sg.iter_child_keys()
+                    if hasattr(sg, "iter_child_keys")
+                    else list(getattr(sg, "child_rows", {}).keys())
+                ):
+                    s_lyrs = (getattr(sg, "child_layers", {}) or {}).get(disp_name, ())
+                    if disp_name in cand_names or any(x is layer for x in s_lyrs):
+                        if hasattr(sg, "set_child_color_display"):
+                            sg.set_child_color_display(disp_name, hex_c)
+                        elif disp_name in getattr(sg, "child_rows", {}):
+                            sg.child_rows[disp_name].update_swatch_display(hex_c)
+
+        if is_channel_match and lbase:
+            state = getattr(self, "state", None)
+            if state is not None and hasattr(state, "channel_colors"):
+                state.channel_colors[lbase] = hex_c
+                state.channel_colors[lbase.lower()] = hex_c
+                state.channel_colors[lbase.upper()] = hex_c
+            csvc = getattr(self, "color_svc", None)
+            if csvc is not None and hasattr(csvc, "default_colors"):
+                csvc.default_colors[lbase] = hex_c
+                csvc.default_colors[lbase.lower()] = hex_c
+                csvc.default_colors[lbase.upper()] = hex_c
+            msvc = getattr(self, "multi_sample_svc", None)
+            if msvc is not None and hasattr(msvc, "DEFAULT_COLORS"):
+                msvc.DEFAULT_COLORS[lbase] = hex_c
+                msvc.DEFAULT_COLORS[lbase.lower()] = hex_c
+                msvc.DEFAULT_COLORS[lbase.upper()] = hex_c
+            if hasattr(self, "_schedule_hotspot_marker_visuals"):
+                self._schedule_hotspot_marker_visuals()
 
         if ltype == "phenotype" and lbase:
             state = getattr(self, "state", None)
@@ -1390,7 +1579,9 @@ class ViewerController:
             if csvc is not None and hasattr(csvc, "refresh_phenotype_linked_layers"):
                 csvc.refresh_phenotype_linked_layers()
 
-    def _on_napari_layer_style_changed(self, layer: Any, prop_name: str) -> None:
+    def _on_napari_layer_style_changed(
+        self, layer: Any, prop_name: str, _value: Any = None
+    ) -> None:
         """Handle two-way style updates triggered from native Napari layer controls."""
         if layer is None or getattr(self, "_syncing_napari_style", False):
             return
@@ -1399,13 +1590,102 @@ class ViewerController:
             meta = getattr(layer, "metadata", None)
             ltype = get_layer_type(layer)
             lbase = get_layer_base_name(layer)
+
+            if prop_name == "name":
+                old_base = str(getattr(layer, "_iris_last_base_name", "") or "").strip()
+                new_base = lbase
+                layer._iris_last_base_name = new_base
+                lw = getattr(self, "legend_widget", None)
+                if lw is not None and hasattr(lw, "rename_row"):
+                    lw.rename_row(old_base, new_base, layer=layer)
+
+                if old_base and new_base and old_base != new_base:
+                    state = getattr(self, "state", None)
+                    if state is not None:
+                        if ltype == "channel":
+                            cc = getattr(state, "channel_colors", None)
+                            if isinstance(cc, dict):
+                                old_col = (
+                                    cc.pop(old_base, None)
+                                    or cc.pop(old_base.lower(), None)
+                                    or cc.pop(old_base.upper(), None)
+                                )
+                                if old_col:
+                                    cc[new_base] = old_col
+                                    cc[new_base.lower()] = old_col
+                                    cc[new_base.upper()] = old_col
+                            if isinstance(getattr(state, "markers", None), list):
+                                state.markers = [
+                                    new_base if m == old_base else m
+                                    for m in state.markers
+                                ]
+                        ps = getattr(state, "persistent_settings", None)
+                        if isinstance(ps, dict) and old_base in ps:
+                            moved_cfg = ps.pop(old_base)
+                            ps.setdefault(new_base, {}).update(moved_cfg)
+                            if ltype == "channel":
+                                for k_old, k_new in (
+                                    (old_base.lower(), new_base.lower()),
+                                    (old_base.upper(), new_base.upper()),
+                                ):
+                                    if k_old in ps:
+                                        ps.setdefault(k_new, {}).update(ps.pop(k_old))
+
+                    if isinstance(getattr(self, "added_legend_entries", None), set):
+                        if old_base in self.added_legend_entries:
+                            self.added_legend_entries.discard(old_base)
+                            self.added_legend_entries.add(new_base)
+                    msvc = getattr(self, "multi_sample_svc", None)
+                    if msvc is not None and isinstance(
+                        getattr(msvc, "_added_master_legends", None), set
+                    ):
+                        if old_base in msvc._added_master_legends:
+                            msvc._added_master_legends.discard(old_base)
+                            msvc._added_master_legends.add(new_base)
+
+                    viewer = getattr(self, "viewer", None)
+                    layer_idx = get_viewer_layer_index(viewer) if viewer is not None else None
+                    if viewer is not None:
+                        for sib in list(getattr(viewer, "layers", [])):
+                            if sib is layer or get_layer_base_name(sib) != old_base:
+                                continue
+                            if type(sib).__name__ != type(layer).__name__:
+                                continue
+                            prev_sync = getattr(sib, "_iris_prop_syncing", False)
+                            sib._iris_prop_syncing = True
+                            try:
+                                smeta = getattr(sib, "metadata", None)
+                                if isinstance(smeta, dict):
+                                    smeta["base_name"] = new_base
+                                    if smeta.get("marker") == old_base:
+                                        smeta["marker"] = new_base
+                                    if smeta.get("segmentation_name") == old_base:
+                                        smeta["segmentation_name"] = new_base
+                                sib._iris_last_base_name = new_base
+                                sib_sn = get_layer_sample_name(sib)
+                                sib_raw = str(getattr(sib, "name", "") or "")
+                                if sib_sn and sib_raw.endswith(f" - {sib_sn}"):
+                                    sib.name = f"{new_base} - {sib_sn}"
+                                else:
+                                    sib.name = new_base
+                                if layer_idx is not None:
+                                    layer_idx.refresh_layer(sib)
+                            except Exception:
+                                pass
+                            finally:
+                                sib._iris_prop_syncing = prev_sync
+
+                self._schedule_canvas_legend_refresh()
+                return
+
             is_centroid_pheno = (
                 ltype == "phenotype"
                 and isinstance(meta, dict)
                 and meta.get("representation") == "centroid"
             )
+            is_consolidated_cent = is_consolidated_centroid_layer(layer)
 
-            if prop_name == "size" and is_centroid_pheno:
+            if prop_name == "size" and (is_centroid_pheno or is_consolidated_cent):
                 try:
                     raw_sz = float(np.mean(getattr(layer, "size", 6.0)))
                 except (TypeError, ValueError):
@@ -1420,14 +1700,21 @@ class ViewerController:
                 )
                 if hasattr(self, "state") and hasattr(self.state, "centroid_point_size"):
                     self.state.centroid_point_size = pt_val
+                    setattr(self.state, "_centroid_size_user_set", True)
 
                 viewer = getattr(self, "viewer", None)
                 if viewer is not None and lbase:
                     for sib in getattr(viewer, "layers", []):
+                        if sib is layer:
+                            continue
+                        if is_consolidated_centroid_layer(sib):
+                            refresh_consolidated_centroid_layer(
+                                sib, sync_visibility=False, size_px=clamped
+                            )
+                            continue
                         sib_meta = getattr(sib, "metadata", None)
                         if (
-                            sib is layer
-                            or get_layer_type(sib) != "phenotype"
+                            get_layer_type(sib) != "phenotype"
                             or get_layer_base_name(sib) != lbase
                             or not isinstance(sib_meta, dict)
                             or sib_meta.get("representation") != "centroid"
@@ -1464,22 +1751,24 @@ class ViewerController:
                 hex_c = self._extract_layer_style_hex(layer, prop_name)
                 if hex_c:
                     self._sync_legend_swatch_for_layer(layer, hex_c)
-                self._refresh_canvas_legend()
+                self._schedule_canvas_legend_refresh()
                 return
 
-            if prop_name in ("border_color", "symbol") and is_centroid_pheno and lbase:
+            if prop_name in ("border_color", "symbol") and (
+                is_centroid_pheno or is_consolidated_cent
+            ) and lbase:
                 viewer = getattr(self, "viewer", None)
                 if viewer is None:
                     return
                 for sib in getattr(viewer, "layers", []):
                     sib_meta = getattr(sib, "metadata", None)
-                    if (
-                        sib is layer
-                        or get_layer_type(sib) != "phenotype"
-                        or get_layer_base_name(sib) != lbase
-                        or not isinstance(sib_meta, dict)
-                        or sib_meta.get("representation") != "centroid"
-                    ):
+                    sib_is_cent = is_consolidated_centroid_layer(sib) or (
+                        get_layer_type(sib) == "phenotype"
+                        and get_layer_base_name(sib) == lbase
+                        and isinstance(sib_meta, dict)
+                        and sib_meta.get("representation") == "centroid"
+                    )
+                    if sib is layer or not sib_is_cent:
                         continue
                     prev_sync = getattr(sib, "_iris_prop_syncing", False)
                     sib._iris_prop_syncing = True
@@ -1534,9 +1823,22 @@ class ViewerController:
                     and ltype not in skip_persist_types
                     and hasattr(layer, prop_name)
                 ):
-                    state.persistent_settings.setdefault(lbase, {})[prop_name] = getattr(
-                        layer, prop_name
-                    )
+                    p_val = getattr(layer, prop_name)
+                    state.persistent_settings.setdefault(lbase, {})[prop_name] = p_val
+                    if ltype == "channel":
+                        state.persistent_settings.setdefault(lbase.lower(), {})[
+                            prop_name
+                        ] = p_val
+                        state.persistent_settings.setdefault(lbase.upper(), {})[
+                            prop_name
+                        ] = p_val
+
+                if prop_name in ("opacity", "contour"):
+                    lw = getattr(self, "legend_widget", None)
+                    if lw is not None and hasattr(
+                        lw, "sync_seg_quick_controls_from_layer"
+                    ):
+                        lw.sync_seg_quick_controls_from_layer(layer, prop_name)
 
                 viewer = getattr(self, "viewer", None)
                 if viewer is not None and lbase:
@@ -1582,7 +1884,8 @@ class ViewerController:
                         except Exception:
                             pass
 
-                self._refresh_canvas_legend()
+                if prop_name != "opacity":
+                    self._schedule_canvas_legend_refresh()
         finally:
             self._syncing_napari_style = False
 
@@ -1938,6 +2241,10 @@ class ViewerController:
 
     def _bind_feature_signals(self) -> None:
         self.feature_panel.extractTriggered.connect(self._run_feature_extraction)
+        if hasattr(self.feature_panel, "cancelTriggered") and hasattr(
+            self, "_cancel_feature_extraction"
+        ):
+            self.feature_panel.cancelTriggered.connect(self._cancel_feature_extraction)
         self.feature_panel.exportTriggered.connect(self._export_features)
         self.feature_panel.maskSourceChanged.connect(self._on_active_segmentation_method_changed)
 
@@ -2002,6 +2309,10 @@ class ViewerController:
             self, "_on_load_region_annotations"
         ):
             ap.loadAnnotationsRequested.connect(self._on_load_region_annotations)
+        if hasattr(ap, "cancelRequested") and hasattr(
+            self, "_cancel_artifact_qc_task"
+        ):
+            ap.cancelRequested.connect(self._cancel_artifact_qc_task)
 
     def _bind_multi_sample_signals(self) -> None:
         """Wire the MultiSampleComparisonWidget signals to MultiSampleService and state."""
@@ -2013,13 +2324,6 @@ class ViewerController:
             cw.clearCanvasTriggered.connect(lambda: self._sync_sample_scope_bars())
         if hasattr(self, "_refresh_artifact_qc_summaries"):
             cw.clearCanvasTriggered.connect(lambda: self._refresh_artifact_qc_summaries())
-        if hasattr(self, "_sync_iris_welcome_overlay"):
-            cw.clearCanvasTriggered.connect(
-                lambda: (
-                    self._sync_iris_welcome_overlay(),
-                    QTimer.singleShot(0, self._sync_iris_welcome_overlay),
-                )
-            )
 
     def _bind_curation_signals(self) -> None:
         """Bind mouse drag callbacks for curation interactions."""
@@ -2107,6 +2411,7 @@ class ViewerController:
             "ref_ct_rows",
             "disagreement_rows",
             "disagreement_method_rows",
+            "spatial_overlay_rows",
             "channel_rows",
         ):
             rows_pool.extend(getattr(lw, attr, ()) or ())
@@ -2275,6 +2580,13 @@ class ViewerController:
                 dock.raise_()
             except Exception:
                 pass
+
+    def _on_reset_view_requested(self) -> None:
+        """Reset Napari camera pan/zoom to fit active canvas bounds."""
+        try:
+            self.viewer.reset_view()
+        except Exception:
+            pass
 
     def _toggle_view_lock(self, is_locked: bool) -> None:
         """Lock or unlock canvas pan and zoom interactions."""
@@ -2537,6 +2849,42 @@ class ViewerController:
         self.state.preview_roi_bbox = bbox
         return bbox
 
+    def _clear_preview_roi(self) -> None:
+        """Remove ROI preview rectangle and preview segmentation layers from canvas."""
+        self.state.preview_roi_bbox = None
+        preview_names = (
+            "Segmentation Preview ROI",
+            "ROI Preview - Nuclear",
+            "ROI Preview - Cytoplasm",
+        )
+        viewer = getattr(self, "viewer", None)
+        lw = getattr(self, "legend_widget", None)
+        entries = getattr(self, "added_legend_entries", None)
+        for lname in preview_names:
+            if viewer is not None and lname in viewer.layers:
+                try:
+                    viewer.layers.remove(viewer.layers[lname])
+                except Exception:
+                    pass
+            if lw is not None and hasattr(lw, "remove_row"):
+                lw.remove_row(lname)
+            if isinstance(entries, set):
+                entries.discard(lname)
+        pb = getattr(getattr(self, "segmentation_panel", None), "pipeline_builder", None)
+        if pb is not None and hasattr(pb, "btn_preview_roi"):
+            pb.btn_preview_roi.setEnabled(True)
+        sp = getattr(self, "segmentation_panel", None)
+        if sp is not None and hasattr(sp, "stop_progress"):
+            sp.stop_progress("ROI preview cleared")
+
+    @staticmethod
+    def _assign_labels_layer_data(layer: Any, data: Any) -> None:
+        """Assign 2-D or multiscale label data safely respecting layer.multiscale."""
+        if getattr(layer, "multiscale", False) and not isinstance(data, (list, tuple)):
+            layer.data = build_multiscale_labels_pyramid(data)
+        else:
+            layer.data = data
+
     def _bring_layer_to_top(self, layer: Any) -> None:
         """Move *layer* to the top of napari's layer stack when supported."""
         if not hasattr(self.viewer.layers, "move"):
@@ -2570,7 +2918,7 @@ class ViewerController:
             cand_sample = get_layer_sample_name(cand)
             target_sample = metadata.get("sample_name") if isinstance(metadata, dict) else None
             if metadata is None or cand_sample in (target_sample, None):
-                cand.data = data
+                ViewerController._assign_labels_layer_data(cand, data)
                 cand.scale = (scale_val, scale_val)
                 cand.translate = translate
                 cand.opacity = resolved_opacity
@@ -2584,7 +2932,7 @@ class ViewerController:
                 ViewerController._bring_layer_to_top(self, cand)
                 return cand
 
-        kwargs = {
+        kwargs: Dict[str, Any] = {
             "name": layer_name,
             "opacity": resolved_opacity,
             "visible": visible,
@@ -2594,7 +2942,8 @@ class ViewerController:
         if metadata is not None:
             kwargs["metadata"] = metadata
 
-        lyr = self.viewer.add_labels(data, **kwargs)
+        lbl_data, lbl_kwargs = _labels_layer_args(data, kwargs)
+        lyr = self.viewer.add_labels(lbl_data, **lbl_kwargs)
         try:
             lyr.contour = 0
         except Exception:
@@ -2856,9 +3205,11 @@ class ViewerController:
         if getattr(self.state, "saved_masks_dir", None) is not None:
             return Path(self.state.saved_masks_dir)
         if getattr(self.state, "image_dir", None) is not None:
-            return get_default_mask_root(Path(self.state.image_dir))
+            return resolve_writable_mask_root(Path(self.state.image_dir), create=False)
         if sample_name and sample_name in getattr(self.state, "file_map", {}):
-            return get_default_mask_root(Path(self.state.file_map[sample_name]).parent)
+            return resolve_writable_mask_root(
+                Path(self.state.file_map[sample_name]).parent, create=False
+            )
         return None
 
     def _should_persist_masks_to_disk(self, sample_name: Optional[str] = None) -> bool:
@@ -3508,7 +3859,7 @@ class ViewerController:
             Path(self.state.saved_masks_dir)
             if getattr(self.state, "saved_masks_dir", None) is not None
             else (
-                get_default_mask_root(Path(self.state.image_dir))
+                resolve_writable_mask_root(Path(self.state.image_dir), create=True)
                 if getattr(self.state, "image_dir", None) is not None
                 else None
             )
@@ -3538,7 +3889,9 @@ class ViewerController:
 
                 sample_mask_root = default_mask_root
                 if sample_mask_root is None and img_path is not None:
-                    sample_mask_root = get_default_mask_root(Path(img_path).parent)
+                    sample_mask_root = resolve_writable_mask_root(
+                        Path(img_path).parent, create=True
+                    )
                 sample_excl = excl_snapshot.get(sample_name) if apply_excl else None
 
                 for group_name, seq in groups_snapshot.items():
@@ -3688,7 +4041,7 @@ class ViewerController:
                     break
 
             if existing_lyr is not None:
-                existing_lyr.data = mask_arr
+                ViewerController._assign_labels_layer_data(existing_lyr, mask_arr)
                 existing_lyr.translate = translate
                 existing_lyr.scale = (scale_val, scale_val)
                 existing_lyr.opacity = layer_opacity
@@ -4117,9 +4470,36 @@ class ViewerController:
 
         self._sync_segmentation_sources()
         cur_s = self.state.current_sample_name
+        if cur_s:
+            b_entry = self.state.batch_results.get(cur_s)
+            if not isinstance(b_entry, dict):
+                b_entry = {}
+                self.state.batch_results[cur_s] = b_entry
+            b_entry.update(masks)
+
         if hasattr(self.disagreement_panel, "update_available_samples"):
+            all_qc_samples: List[str] = []
+            seen_qc: set[str] = set()
+            qc_combo = getattr(self.disagreement_panel, "combo_qc_sample", None)
+            if qc_combo is not None and hasattr(qc_combo, "count"):
+                for idx in range(qc_combo.count()):
+                    txt = str(qc_combo.itemText(idx) or "").strip()
+                    if txt and txt not in seen_qc:
+                        seen_qc.add(txt)
+                        all_qc_samples.append(txt)
+            for sn, val in getattr(self.state, "batch_results", {}).items():
+                if sn and sn not in seen_qc and isinstance(val, dict) and val:
+                    seen_qc.add(sn)
+                    all_qc_samples.append(sn)
+            for sn in sorted(getattr(self.state, "saved_mask_index", {}).keys()):
+                if sn and sn not in seen_qc:
+                    seen_qc.add(sn)
+                    all_qc_samples.append(sn)
+            if cur_s and cur_s not in seen_qc:
+                seen_qc.add(cur_s)
+                all_qc_samples.append(cur_s)
             self.disagreement_panel.update_available_samples(
-                [cur_s] if cur_s else [], active_sample=cur_s
+                all_qc_samples, active_sample=cur_s
             )
         n = len(masks)
         active = self.state.active_segmentation_method or next(iter(masks))
@@ -4185,110 +4565,302 @@ class ViewerController:
 
     # Active Mask & Disagreement QC
 
-    def _on_qc_sample_changed(self, sample_name: str) -> None:
-        sample_name = str(sample_name).strip()
-        if not sample_name:
-            return
-        entry = self.state.batch_results.get(sample_name)
-        sample_seg: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
-        if isinstance(entry, dict):
-            sample_seg = {
-                g: res
-                for g, res in entry.items()
-                if isinstance(res, dict)
-                and (res.get("nuclear") is not None or res.get("cytoplasm") is not None)
-            }
-
-        saved_entries = getattr(self.state, "saved_mask_index", {}).get(sample_name, {})
-        missing_saved = isinstance(saved_entries, dict) and any(
-            p_name not in sample_seg for p_name in saved_entries.keys()
-        )
-        if (not sample_seg or missing_saved) and (
-            sample_name in getattr(self.state, "saved_mask_index", {})
-            or (
-                getattr(self.state, "saved_masks_dir", None) is not None
-                and (Path(self.state.saved_masks_dir) / sample_name).is_dir()
-            )
-        ):
-            self._load_saved_masks_into_sample(
-                sample_name,
-                add_layers=False,
-                preserve_existing=True,
-                target_dict=sample_seg,
-            )
-
-        if not sample_seg:
-            return
-
-        had_report = self.state.disagreement_report is not None
-        is_multi_canvas = bool(getattr(self.state, "multi_sample_images", None))
-        if (
-            not is_multi_canvas
-            and sample_name in getattr(self.state, "file_map", {})
-            and (self.state.current_sample_name != sample_name or self.state.raw_image is None)
-        ):
-            raw_arr, _ = load_multichannel_tiff(Path(self.state.file_map[sample_name]))
-            self.state.raw_image = raw_arr
-
-        self.state.current_sample_name = sample_name
-        self.state.segmentation_results.clear()
-        self.state.segmentation_results.update(sample_seg)
+    def _clear_sample_dependent_qc_and_feature_state(self) -> None:
+        """Clear stale disagreement hotspots, QC overlays, and feature export state."""
         self.state.disagreement_report = None
         self.state.disagreement_heatmap = None
-        self._ctx.flagged_cells = []
-        self._ctx.current_issue_idx = -1
+        if hasattr(self, "_ctx") and self._ctx is not None:
+            self._ctx.flagged_cells = []
+            self._ctx.current_issue_idx = -1
 
-        self._sync_segmentation_sources()
-
-        dp = self.disagreement_panel
-        if hasattr(dp, "set_final_mask_status"):
-            cur_states = getattr(getattr(self, "review_svc", None), "_curated_states", {})
-            self.state.curated_mask_state = cur_states.get(sample_name)
-            self.state._curated_sample_name = sample_name
-            if sample_name in cur_states:
-                curated = cur_states[sample_name]
-                n_cells = (
-                    int(np.sum(np.unique(curated.nuclear) > 0))
-                    if curated.nuclear.size > 0
-                    else 0
-                )
-                dp.set_final_mask_status(
-                    f"Final Mask: {FINAL_CURATED_MASK_NAME} "
-                    f"({n_cells:,} cells | base={curated.base_method} | "
-                    f"{curated.curated_regions_count} region(s) curated)",
-                    active=True,
-                )
-            elif FINAL_CURATED_MASK_NAME in sample_seg:
-                nuc_c = sample_seg[FINAL_CURATED_MASK_NAME].get("nuclear")
-                n_cells = int(np.sum(np.unique(nuc_c) > 0)) if nuc_c is not None else 0
-                dp.set_final_mask_status(
-                    f"Final Mask: {FINAL_CURATED_MASK_NAME} ({n_cells:,} cells)",
-                    active=True,
-                )
-            else:
-                dp.set_final_mask_status("Final Mask: None", active=False)
-        if had_report and hasattr(self, "review_svc") and self.review_svc is not None:
-            self.review_svc.update_disagreement_overlay(dp.get_threshold())
-        else:
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None and hasattr(viewer, "layers"):
             for lname in (
                 "Disagreement Heatmap",
                 "Disagreement Contours",
                 "Method Comparison Overlay",
                 "Active Disagreement Isolation",
             ):
-                if lname in self.viewer.layers:
-                    self.viewer.layers[lname].visible = False
-            if "Review BBox" in self.viewer.layers:
+                if lname in viewer.layers:
+                    viewer.layers[lname].visible = False
+            if "Review BBox" in viewer.layers:
                 try:
-                    self.viewer.layers["Review BBox"].data = []
+                    viewer.layers["Review BBox"].data = []
                 except Exception:
                     pass
-            if hasattr(dp, "clear_region_review"):
-                dp.clear_region_review()
 
-        sp = getattr(self, "segmentation_panel", None)
-        if sp is not None and sp.popup_dialog is not None and sp.popup_dialog.isVisible():
-            sp.popup_dialog.refresh_data()
+        dp = getattr(self, "disagreement_panel", None)
+        if dp is not None:
+            if hasattr(dp, "clear_sample_state") and callable(dp.clear_sample_state):
+                dp.clear_sample_state()
+            else:
+                if hasattr(dp, "clear_region_review"):
+                    dp.clear_region_review()
+                if hasattr(dp, "table_hotspots"):
+                    dp.table_hotspots.setRowCount(0)
+                if hasattr(dp, "lbl_issue_count"):
+                    dp.lbl_issue_count.setText("0 hotspots")
+
+        self.state.features_df = None
+        if hasattr(self.state, "features_adata"):
+            self.state.features_adata = None
+        fp = getattr(self, "feature_panel", None)
+        if fp is not None:
+            if hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
+                fp.clear_sample_state()
+            elif hasattr(fp, "populate_preview"):
+                fp.populate_preview(pd.DataFrame())
+
+    def _stash_current_sample_in_batch_results(self) -> None:
+        """Preserve outgoing sample's in-memory segmentation pipelines in batch_results."""
+        prev_s = getattr(self.state, "current_sample_name", None)
+        if not prev_s or not getattr(self.state, "segmentation_results", None):
+            return
+        live_masks = {
+            m: r
+            for m, r in self.state.segmentation_results.items()
+            if m != "Loaded"
+            and isinstance(r, dict)
+            and (r.get("nuclear") is not None or r.get("cytoplasm") is not None)
+        }
+        if not live_masks:
+            return
+        b_entry = self.state.batch_results.get(prev_s)
+        if not isinstance(b_entry, dict):
+            b_entry = {}
+            self.state.batch_results[prev_s] = b_entry
+        b_entry.update(live_masks)
+
+    def _on_control_sample_selected(self, sample_name: str) -> None:
+        """Handle Control sample dropdown change and keep Disagreement QC synchronized."""
+        sample_name = str(sample_name or "").strip()
+        if not sample_name or getattr(self, "_syncing_sample_switch", False):
+            return
+        self._syncing_sample_switch = True
+        try:
+            self._stash_current_sample_in_batch_results()
+            self._clear_sample_dependent_qc_and_feature_state()
+            self.image_svc.on_sample_selected(sample_name)
+
+            cached_entry = self.state.batch_results.get(sample_name)
+            if isinstance(cached_entry, dict):
+                in_mem = {
+                    g: res
+                    for g, res in cached_entry.items()
+                    if isinstance(res, dict)
+                    and (res.get("nuclear") is not None or res.get("cytoplasm") is not None)
+                }
+                if in_mem:
+                    for g, res in in_mem.items():
+                        self.state.segmentation_results.setdefault(g, res)
+
+            dp = getattr(self, "disagreement_panel", None)
+            qc_combo = getattr(dp, "combo_qc_sample", None) if dp is not None else None
+            if qc_combo is not None and hasattr(qc_combo, "findText"):
+                idx = qc_combo.findText(sample_name)
+                if idx >= 0:
+                    qc_combo.blockSignals(True)
+                    qc_combo.setCurrentIndex(idx)
+                    qc_combo.blockSignals(False)
+
+            self._sync_segmentation_sources()
+            if hasattr(self, "_sync_sample_scope_bars"):
+                self._sync_sample_scope_bars()
+            self._sync_downstream_panels()
+        finally:
+            self._syncing_sample_switch = False
+
+    def _on_qc_sample_changed(self, sample_name: str) -> None:
+        sample_name = str(sample_name).strip()
+        if not sample_name or getattr(self, "_syncing_sample_switch", False):
+            return
+
+        self._syncing_sample_switch = True
+        try:
+            prev_sample = getattr(self.state, "current_sample_name", None)
+            if prev_sample and prev_sample != sample_name:
+                ViewerController._stash_current_sample_in_batch_results(self)
+
+            entry = self.state.batch_results.get(sample_name)
+            sample_seg: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
+            if isinstance(entry, dict):
+                sample_seg = {
+                    g: res
+                    for g, res in entry.items()
+                    if isinstance(res, dict)
+                    and (res.get("nuclear") is not None or res.get("cytoplasm") is not None)
+                }
+
+            saved_entries = getattr(self.state, "saved_mask_index", {}).get(sample_name, {})
+            missing_saved = isinstance(saved_entries, dict) and any(
+                p_name not in sample_seg for p_name in saved_entries.keys()
+            )
+            if (not sample_seg or missing_saved) and (
+                sample_name in getattr(self.state, "saved_mask_index", {})
+                or (
+                    getattr(self.state, "saved_masks_dir", None) is not None
+                    and (Path(self.state.saved_masks_dir) / sample_name).is_dir()
+                )
+            ):
+                self._load_saved_masks_into_sample(
+                    sample_name,
+                    add_layers=False,
+                    preserve_existing=True,
+                    target_dict=sample_seg,
+                )
+
+            cw = getattr(self, "control_widget", None)
+            combo_s = getattr(cw, "combo_sample", None) if cw is not None else None
+            if combo_s is not None and hasattr(combo_s, "findText"):
+                idx = combo_s.findText(sample_name)
+                if idx >= 0:
+                    combo_s.blockSignals(True)
+                    combo_s.setCurrentIndex(idx)
+                    combo_s.blockSignals(False)
+
+            is_multi_canvas = bool(getattr(self.state, "multi_sample_images", None)) or (
+                len(getattr(self.state, "sample_layers_map", {}) or {}) > 1
+            )
+            file_map = getattr(self.state, "file_map", {}) or {}
+
+            if not sample_seg:
+                if not is_multi_canvas and sample_name in file_map and hasattr(self, "image_svc"):
+                    ViewerController._clear_sample_dependent_qc_and_feature_state(self)
+                    self.image_svc.on_sample_selected(sample_name)
+                    self._sync_segmentation_sources()
+                    if hasattr(self, "_sync_sample_scope_bars"):
+                        self._sync_sample_scope_bars()
+                    self._sync_downstream_panels()
+                return
+
+            if (
+                not is_multi_canvas
+                and sample_name in file_map
+                and (prev_sample != sample_name or self.state.raw_image is None)
+            ):
+                img_p = Path(file_map[sample_name])
+                img_svc = getattr(self, "image_svc", None)
+                viewer = getattr(self, "viewer", None)
+                lw = getattr(self, "legend_widget", None)
+                if (
+                    img_svc is not None
+                    and hasattr(img_svc, "_on_image_loaded")
+                    and viewer is not None
+                    and hasattr(viewer, "layers")
+                    and img_p.is_file()
+                ):
+                    if hasattr(img_svc, "_sample_load_seq"):
+                        img_svc._sample_load_seq += 1
+                    viewer.layers.clear()
+                    if lw is not None and hasattr(lw, "clear"):
+                        lw.clear()
+                    if hasattr(self, "added_legend_entries"):
+                        self.added_legend_entries.clear()
+                    msvc = getattr(self, "multi_sample_svc", None)
+                    if msvc is not None and hasattr(msvc, "_added_master_legends"):
+                        msvc._added_master_legends.clear()
+                    self.state.sample_layers_map.clear()
+                    self.state.reset_sample_state()
+                    self.state.current_sample_name = sample_name
+                    sel_map = getattr(self.state, "selected_channel_indices_map", None) or {}
+                    pyr, _ = load_multichannel_tiff_pyramid(
+                        img_p,
+                        compute_contrast=False,
+                        selected_channels=sel_map.get(sample_name),
+                    )
+                    img_svc._on_image_loaded((pyr, int(pyr[0].shape[0])), sample_name)
+                    if "Loaded" not in sample_seg:
+                        for dup_name in ("Nuclear Segmentation", "Cytoplasm Segmentation"):
+                            if dup_name in viewer.layers:
+                                viewer.layers.remove(viewer.layers[dup_name])
+                else:
+                    raw_arr, _ = load_multichannel_tiff(img_p)
+                    self.state.raw_image = raw_arr
+            elif is_multi_canvas and hasattr(self, "_on_zoom_to_sample"):
+                self._on_zoom_to_sample(sample_name)
+
+            self.state.current_sample_name = sample_name
+            self.state.segmentation_results.clear()
+            self.state.segmentation_results.update(sample_seg)
+            ViewerController._clear_sample_dependent_qc_and_feature_state(self)
+
+            if not is_multi_canvas and hasattr(self, "_upsert_labels_layer"):
+                viewer = getattr(self, "viewer", None)
+                lw = getattr(self, "legend_widget", None)
+                scale_val = ViewerController._get_scale_val(self)
+                if viewer is not None and hasattr(viewer, "layers"):
+                    existing_bases = {get_layer_base_name(l) for l in viewer.layers}
+                    for g_name, res in sample_seg.items():
+                        for key, sfx, opac in (
+                            ("nuclear", "Nuclear Mask", 0.8),
+                            ("cytoplasm", "Cyto Mask", 0.5),
+                        ):
+                            arr = res.get(key) if isinstance(res, dict) else None
+                            if arr is None:
+                                continue
+                            lname = f"{g_name} {sfx}"
+                            if lname in existing_bases:
+                                continue
+                            meta = {
+                                "sample_name": sample_name,
+                                "layer_type": "segmentation",
+                                "base_name": lname,
+                                "segmentation_name": lname,
+                            }
+                            lyr = self._upsert_labels_layer(
+                                arr,
+                                layer_name=lname,
+                                scale_val=scale_val,
+                                translate=(0.0, 0.0),
+                                visible=False,
+                                metadata=meta,
+                                opacity=opac,
+                            )
+                            self.state.sample_layers_map.setdefault(sample_name, []).append(lyr)
+                            if lw is not None and hasattr(lw, "add_segmentation_row"):
+                                lw.add_segmentation_row(lyr, lname, "#888888")
+                                if isinstance(getattr(self, "added_legend_entries", None), set):
+                                    self.added_legend_entries.add(lname)
+
+            self._sync_segmentation_sources()
+            if hasattr(self, "_sync_sample_scope_bars"):
+                self._sync_sample_scope_bars()
+            if hasattr(self, "_sync_downstream_panels"):
+                self._sync_downstream_panels()
+
+            dp = self.disagreement_panel
+            if hasattr(dp, "set_final_mask_status"):
+                cur_states = getattr(getattr(self, "review_svc", None), "_curated_states", {})
+                self.state.curated_mask_state = cur_states.get(sample_name)
+                self.state._curated_sample_name = sample_name
+                if sample_name in cur_states:
+                    curated = cur_states[sample_name]
+                    n_cells = (
+                        int(np.sum(np.unique(curated.nuclear) > 0))
+                        if curated.nuclear.size > 0
+                        else 0
+                    )
+                    dp.set_final_mask_status(
+                        f"Final Mask: {FINAL_CURATED_MASK_NAME} "
+                        f"({n_cells:,} cells | base={curated.base_method} | "
+                        f"{curated.curated_regions_count} region(s) curated)",
+                        active=True,
+                    )
+                elif FINAL_CURATED_MASK_NAME in sample_seg:
+                    nuc_c = sample_seg[FINAL_CURATED_MASK_NAME].get("nuclear")
+                    n_cells = int(np.sum(np.unique(nuc_c) > 0)) if nuc_c is not None else 0
+                    dp.set_final_mask_status(
+                        f"Final Mask: {FINAL_CURATED_MASK_NAME} ({n_cells:,} cells)",
+                        active=True,
+                    )
+                else:
+                    dp.set_final_mask_status("Final Mask: None", active=False)
+
+            sp = getattr(self, "segmentation_panel", None)
+            if sp is not None and sp.popup_dialog is not None and sp.popup_dialog.isVisible():
+                sp.popup_dialog.refresh_data()
+        finally:
+            self._syncing_sample_switch = False
 
     def _on_active_segmentation_method_changed(self, method: str) -> None:
         method = str(method).strip()
@@ -4408,6 +4980,10 @@ class ViewerController:
             "Disagreement QC",
             f"Comparing {len(seg_results)} method(s) ({compare_mode}, IoU>={iou_threshold:.2f})...",
         )
+        task_seq = getattr(self, "_disagreement_task_seq", 0) + 1
+        self._disagreement_task_seq = task_seq
+        if hasattr(dp, "_cancel_requested"):
+            dp._cancel_requested = False
         dp.set_computing_state(True)
 
         @thread_worker
@@ -4421,16 +4997,44 @@ class ViewerController:
             )
 
         worker = _run()
-        worker.returned.connect(self._on_disagreement_complete)
+        self._disagreement_worker = worker
+        worker.returned.connect(
+            lambda rep, seq=task_seq: self._on_disagreement_complete(
+                rep, task_seq=seq
+            )
+        )
         self.track_worker(
             worker,
-            on_error=self._on_disagreement_error,
+            on_error=lambda exc, seq=task_seq: self._on_disagreement_error(
+                exc, task_seq=seq
+            ),
             error_title="Disagreement Error",
             error_prefix="Failed to compute model disagreements",
         )
         worker.start()
 
-    def _on_disagreement_error(self, exc: Exception) -> None:
+    def _cancel_disagreement_compute(self) -> None:
+        """Cancel an in-flight model disagreement worker and reset panel state."""
+        self._disagreement_task_seq = getattr(self, "_disagreement_task_seq", 0) + 1
+        worker = getattr(self, "_disagreement_worker", None)
+        self._disagreement_worker = None
+        if worker is not None and callable(getattr(worker, "quit", None)):
+            try:
+                worker.quit()
+            except Exception:
+                pass
+        if hasattr(self, "disagreement_panel") and self.disagreement_panel is not None:
+            self.disagreement_panel.set_computing_state(False)
+        iris_log("IRIS-Viewer", "Disagreement QC", "Disagreement computation cancelled.")
+
+    def _on_disagreement_error(
+        self, exc: Exception, *, task_seq: Optional[int] = None
+    ) -> None:
+        if task_seq is not None and task_seq != getattr(
+            self, "_disagreement_task_seq", task_seq
+        ):
+            return
+        self._disagreement_worker = None
         self.disagreement_panel.set_computing_state(False)
         log_error("IRIS-Viewer", "Disagreement QC", f"Failed to compute disagreements: {exc}")
         QMessageBox.critical(
@@ -4439,7 +5043,17 @@ class ViewerController:
             f"Failed to compute model disagreements:\n{exc}",
         )
 
-    def _on_disagreement_complete(self, report: Any) -> None:
+    def _on_disagreement_complete(
+        self, report: Any, *, task_seq: Optional[int] = None
+    ) -> None:
+        if task_seq is not None and task_seq != getattr(
+            self, "_disagreement_task_seq", task_seq
+        ):
+            return
+        if bool(getattr(self.disagreement_panel, "cancel_requested", False)):
+            self.disagreement_panel.set_computing_state(False)
+            return
+        self._disagreement_worker = None
         self.disagreement_panel.set_computing_state(False)
         self.state.disagreement_report = report
         self.state.disagreement_heatmap = report.disagreement_heatmap
@@ -4544,6 +5158,10 @@ class ViewerController:
             raw_img = self.state.raw_image
             ann_mask_single = getattr(self.state, "annotated_region_masks", {}).get(sample_tag)
 
+            task_seq = getattr(self, "_feature_task_seq", 0) + 1
+            self._feature_task_seq = task_seq
+            if hasattr(self.feature_panel, "_cancel_requested"):
+                self.feature_panel._cancel_requested = False
             self.feature_panel.set_extracting_state(True)
             iris_log(
                 "IRIS-Viewer",
@@ -4587,10 +5205,17 @@ class ViewerController:
                 return df
 
             worker = _extract_single()
-            worker.returned.connect(self._on_features_extracted)
+            self._feature_worker = worker
+            worker.returned.connect(
+                lambda df, seq=task_seq: self._on_features_extracted(
+                    df, task_seq=seq
+                )
+            )
             self.track_worker(
                 worker,
-                on_error=self._on_features_extraction_error,
+                on_error=lambda exc, seq=task_seq: self._on_features_extraction_error(
+                    exc, task_seq=seq
+                ),
                 error_title="Feature Extraction Error",
                 error_prefix="Failed to extract features",
             )
@@ -4745,6 +5370,10 @@ class ViewerController:
             )
             return
 
+        task_seq = getattr(self, "_feature_task_seq", 0) + 1
+        self._feature_task_seq = task_seq
+        if hasattr(self.feature_panel, "_cancel_requested"):
+            self.feature_panel._cancel_requested = False
         self.feature_panel.set_extracting_state(True)
         iris_log(
             "IRIS-Viewer",
@@ -4760,6 +5389,10 @@ class ViewerController:
         @thread_worker
         def _extract_multi():
             def _extract_one(job):
+                if getattr(self, "_feature_task_seq", 0) != task_seq or bool(
+                    getattr(fp, "cancel_requested", False)
+                ):
+                    return None
                 sn, img_src, nuc_src, cyto_src = job
                 raw_arr = None
                 nuc_arr = None
@@ -4883,16 +5516,42 @@ class ViewerController:
             return pd.concat(dfs, ignore_index=True)
 
         worker = _extract_multi()
-        worker.returned.connect(self._on_features_extracted)
+        self._feature_worker = worker
+        worker.returned.connect(
+            lambda df, seq=task_seq: self._on_features_extracted(df, task_seq=seq)
+        )
         self.track_worker(
             worker,
-            on_error=self._on_features_extraction_error,
+            on_error=lambda exc, seq=task_seq: self._on_features_extraction_error(
+                exc, task_seq=seq
+            ),
             error_title="Feature Extraction Error",
             error_prefix="Failed to extract features",
         )
         worker.start()
 
-    def _on_features_extraction_error(self, exc: Exception) -> None:
+    def _cancel_feature_extraction(self) -> None:
+        """Cancel an in-flight feature extraction worker and reset panel state."""
+        self._feature_task_seq = getattr(self, "_feature_task_seq", 0) + 1
+        worker = getattr(self, "_feature_worker", None)
+        self._feature_worker = None
+        if worker is not None and callable(getattr(worker, "quit", None)):
+            try:
+                worker.quit()
+            except Exception:
+                pass
+        if hasattr(self, "feature_panel") and self.feature_panel is not None:
+            self.feature_panel.set_extracting_state(False)
+        iris_log("IRIS-Viewer", "Features", "Feature extraction cancelled.")
+
+    def _on_features_extraction_error(
+        self, exc: Exception, *, task_seq: Optional[int] = None
+    ) -> None:
+        if task_seq is not None and task_seq != getattr(
+            self, "_feature_task_seq", task_seq
+        ):
+            return
+        self._feature_worker = None
         self.feature_panel.set_extracting_state(False)
         log_error("IRIS-Viewer", "Features", f"Feature extraction failed: {exc}")
         QMessageBox.critical(
@@ -4901,7 +5560,17 @@ class ViewerController:
             f"Failed to extract features:\n{exc}",
         )
 
-    def _on_features_extracted(self, df) -> None:
+    def _on_features_extracted(
+        self, df, *, task_seq: Optional[int] = None
+    ) -> None:
+        if task_seq is not None and task_seq != getattr(
+            self, "_feature_task_seq", task_seq
+        ):
+            return
+        if bool(getattr(self.feature_panel, "cancel_requested", False)):
+            self.feature_panel.set_extracting_state(False)
+            return
+        self._feature_worker = None
         self.state.features_df = df
         if hasattr(self.state, "features_adata"):
             self.state.features_adata = None
@@ -5105,13 +5774,17 @@ class ViewerController:
         if filepath:
             ref_col = self.control_widget.combo_ref.currentText().strip()
             df_export = self.state.master_df.copy()
-            updated_col_name = f"{ref_col}_updated" if ref_col else "phenotype_updated"
 
             if "Verified_CellType" in df_export.columns:
-                df_export[updated_col_name] = df_export["Verified_CellType"]
-                df_export.drop(columns=["Verified_CellType"], inplace=True)
-            elif ref_col and ref_col in df_export.columns:
-                df_export[updated_col_name] = df_export[ref_col]
+                if ref_col and ref_col in df_export.columns:
+                    df_export[ref_col] = df_export["Verified_CellType"]
+                    if ref_col != "Verified_CellType":
+                        df_export.drop(columns=["Verified_CellType"], inplace=True)
+                else:
+                    updated_col_name = f"{ref_col}_updated" if ref_col else "phenotype_updated"
+                    df_export[updated_col_name] = df_export["Verified_CellType"]
+                    if updated_col_name != "Verified_CellType":
+                        df_export.drop(columns=["Verified_CellType"], inplace=True)
 
             try:
                 out_path = Path(filepath)
@@ -5253,6 +5926,16 @@ class ViewerController:
             if "opacity" in cfg and hasattr(lyr, "opacity"):
                 try:
                     lyr.opacity = float(cfg["opacity"])
+                except Exception:
+                    pass
+            if "blending" in cfg and hasattr(lyr, "blending"):
+                try:
+                    lyr.blending = str(cfg["blending"])
+                except Exception:
+                    pass
+            if "contour" in cfg and hasattr(lyr, "contour"):
+                try:
+                    lyr.contour = int(cfg["contour"])
                 except Exception:
                     pass
             if "visible" in cfg and hasattr(lyr, "visible"):
@@ -5398,6 +6081,10 @@ class ViewerController:
                         cfg["visible"] = bool(lyr.visible)
                     if hasattr(lyr, "opacity"):
                         cfg["opacity"] = float(lyr.opacity)
+                    if hasattr(lyr, "blending"):
+                        cfg["blending"] = str(lyr.blending)
+                    if hasattr(lyr, "contour"):
+                        cfg["contour"] = int(lyr.contour)
                     if ltype in ("channel", None) and hasattr(lyr, "contrast_limits"):
                         try:
                             clims = list(lyr.contrast_limits)
@@ -5501,6 +6188,8 @@ class ViewerController:
                 restored_pt_size = 6
             if hasattr(self.state, "centroid_point_size"):
                 self.state.centroid_point_size = restored_pt_size
+                if "centroid_point_size" in raw_data:
+                    setattr(self.state, "_centroid_size_user_set", True)
             if lw is not None:
                 if hasattr(lw, "set_centroid_size_px") and callable(lw.set_centroid_size_px):
                     lw.set_centroid_size_px(float(restored_pt_size), emit=False)
@@ -5678,13 +6367,25 @@ class ViewerController:
             target_current_sample = getattr(restored, "current_sample_name", None)
             restored_mask_dir = getattr(restored, "saved_masks_dir", None)
             restored_ann_path = getattr(restored, "annotation_path", None)
+            restored_file_map = {
+                str(sn): Path(p)
+                for sn, p in (getattr(restored, "file_map", None) or {}).items()
+                if p is not None
+            }
             samples_to_load: List[str] = []
+            missing_paths: List[str] = []
 
             if restored.image_dir and Path(restored.image_dir).is_dir():
                 img_dir_path = Path(restored.image_dir)
                 if hasattr(self, "_on_directory_loaded_artifact_qc"):
                     self._on_directory_loaded_artifact_qc(str(img_dir_path))
                 sources = discover_sample_sources(img_dir_path)
+                for sn, f_path in restored_file_map.items():
+                    if sn not in sources and f_path.is_file():
+                        try:
+                            sources[sn] = discover_single_file_sample_source(f_path)
+                        except Exception:
+                            pass
                 self.state.image_dir = img_dir_path
                 self.state.sample_sources = sources
                 sample_names = sorted(sources.keys())
@@ -5704,86 +6405,140 @@ class ViewerController:
                         sources, None, self.state.markers
                     )
                     self.state._directory_loaded_once = True
-
-                    if cw is not None:
-                        if hasattr(cw, "lbl_dir_path"):
-                            cw.lbl_dir_path.setText(str(img_dir_path))
-                        if hasattr(cw, "update_sample_list"):
-                            cw.update_sample_list(sample_names)
-                    if comp is not None and hasattr(comp, "update_sample_list"):
-                        comp.update_sample_list(sample_names)
-                    if sp is not None and self.state.markers:
-                        if hasattr(sp, "update_channel_dropdowns"):
-                            sp.update_channel_dropdowns(self.state.markers)
-
-                    valid_active = [
-                        s for s in target_active_samples if s in self.state.file_map
-                    ]
-                    if valid_active:
-                        samples_to_load = valid_active
-                    elif (
-                        target_current_sample
-                        and target_current_sample in self.state.file_map
-                    ):
-                        samples_to_load = [target_current_sample]
-                    else:
-                        samples_to_load = [sample_names[0]]
-
-                    if sp is not None and hasattr(sp, "sync_sample_scope"):
-                        sp.sync_sample_scope(
-                            sample_names,
-                            active_samples=(
-                                samples_to_load
-                                if len(samples_to_load) > 1
-                                else samples_to_load[:1]
-                            ),
-                        )
-
-                    if (
-                        restored_mask_dir is not None
-                        and Path(restored_mask_dir).is_dir()
-                        and hasattr(self, "_on_load_saved_masks_requested")
-                    ):
-                        self._on_load_saved_masks_requested(Path(restored_mask_dir))
-                    else:
-                        mask_root, discovered_masks = _discover_masks_safe(
-                            img_dir_path, sample_names=sample_names
-                        )
-                        if hasattr(self.state, "saved_masks_dir"):
-                            self.state.saved_masks_dir = mask_root
-                        if hasattr(self.state, "saved_mask_index"):
-                            self.state.saved_mask_index.clear()
-                            self.state.saved_mask_index.update(discovered_masks)
-                        if dp is not None and hasattr(dp, "update_available_samples"):
-                            qc_s = sorted(discovered_masks.keys())
-                            dp.update_available_samples(
-                                qc_s, active_sample=qc_s[0] if qc_s else None
-                            )
-                        fp = getattr(self, "feature_panel", None)
-                        if fp is not None and hasattr(fp, "update_mask_sources"):
-                            saved_methods = []
-                            seen_m: set[str] = set()
-                            for p_map in discovered_masks.values():
-                                for p_name in p_map.keys():
-                                    if p_name and p_name not in seen_m:
-                                        seen_m.add(p_name)
-                                        saved_methods.append(p_name)
-                            if saved_methods:
-                                fp.update_mask_sources(saved_methods)
                 else:
                     self.state.file_map = {}
-            elif (
-                restored_mask_dir is not None
-                and Path(restored_mask_dir).is_dir()
-                and hasattr(self, "_on_load_saved_masks_requested")
-            ):
-                self._on_load_saved_masks_requested(Path(restored_mask_dir))
+            elif restored_file_map:
+                existing_sources = {}
+                for sn, f_path in restored_file_map.items():
+                    if f_path.is_file():
+                        try:
+                            existing_sources[sn] = discover_single_file_sample_source(f_path)
+                        except Exception:
+                            missing_paths.append(str(f_path))
+                    else:
+                        missing_paths.append(str(f_path))
+                if restored.image_dir and not Path(restored.image_dir).is_dir() and not existing_sources:
+                    missing_paths.append(str(restored.image_dir))
+                if existing_sources:
+                    sample_names = sorted(existing_sources.keys())
+                    first_dir = Path(existing_sources[sample_names[0]].primary_path).parent
+                    if hasattr(self, "_on_directory_loaded_artifact_qc"):
+                        self._on_directory_loaded_artifact_qc(str(first_dir))
+                    self.state.image_dir = first_dir
+                    self.state.sample_sources = existing_sources
+                    if not self.state.markers:
+                        meta = probe_panel_metadata(
+                            existing_sources[sample_names[0]],
+                            directory=None,
+                            scan_directory=False,
+                        )
+                        probed = list(meta.get("channel_names") or [])
+                        if probed:
+                            self.state.markers = deduplicate_marker_names(probed)
+                        else:
+                            n_ch = int(meta.get("num_channels") or 1)
+                            self.state.markers = [f"Ch_{i + 1}" for i in range(n_ch)]
+                    self.state.file_map = standardize_directory_samples(
+                        existing_sources, None, self.state.markers
+                    )
+                    self.state._directory_loaded_once = True
+                else:
+                    sample_names = []
+                    self.state.file_map = {}
+            else:
+                sample_names = []
+                if restored.image_dir and not Path(restored.image_dir).is_dir():
+                    missing_paths.append(str(restored.image_dir))
+                if (
+                    restored_mask_dir is not None
+                    and Path(restored_mask_dir).is_dir()
+                    and hasattr(self, "_on_load_saved_masks_requested")
+                ):
+                    self._on_load_saved_masks_requested(Path(restored_mask_dir))
+
+            for sn, f_path in restored_file_map.items():
+                resolved_p = self.state.file_map.get(sn)
+                if resolved_p is None or not Path(resolved_p).exists():
+                    if not f_path.is_file():
+                        missing_paths.append(str(f_path))
+
+            if sample_names and self.state.file_map:
+                if cw is not None:
+                    if hasattr(cw, "lbl_dir_path"):
+                        cw.lbl_dir_path.setText(str(self.state.image_dir))
+                    if hasattr(cw, "update_sample_list"):
+                        cw.update_sample_list(sample_names)
+                if comp is not None and hasattr(comp, "update_sample_list"):
+                    comp.update_sample_list(sample_names)
+                if sp is not None and self.state.markers:
+                    if hasattr(sp, "update_channel_dropdowns"):
+                        sp.update_channel_dropdowns(self.state.markers)
+
+                valid_active = [
+                    s for s in target_active_samples if s in self.state.file_map
+                ]
+                if valid_active:
+                    samples_to_load = valid_active
+                elif (
+                    target_current_sample
+                    and target_current_sample in self.state.file_map
+                ):
+                    samples_to_load = [target_current_sample]
+                else:
+                    samples_to_load = [sample_names[0]]
+
+                if sp is not None and hasattr(sp, "sync_sample_scope"):
+                    sp.sync_sample_scope(
+                        sample_names,
+                        active_samples=(
+                            samples_to_load
+                            if len(samples_to_load) > 1
+                            else samples_to_load[:1]
+                        ),
+                    )
+
+                if (
+                    restored_mask_dir is not None
+                    and Path(restored_mask_dir).is_dir()
+                    and hasattr(self, "_on_load_saved_masks_requested")
+                ):
+                    self._on_load_saved_masks_requested(Path(restored_mask_dir))
+                else:
+                    mask_root, discovered_masks = _discover_masks_safe(
+                        self.state.image_dir, sample_names=sample_names
+                    )
+                    if hasattr(self.state, "saved_masks_dir"):
+                        self.state.saved_masks_dir = mask_root
+                    if hasattr(self.state, "saved_mask_index"):
+                        self.state.saved_mask_index.clear()
+                        self.state.saved_mask_index.update(discovered_masks)
+                    if dp is not None and hasattr(dp, "update_available_samples"):
+                        qc_s = sorted(discovered_masks.keys())
+                        dp.update_available_samples(
+                            qc_s, active_sample=qc_s[0] if qc_s else None
+                        )
+                    fp = getattr(self, "feature_panel", None)
+                    if fp is not None and hasattr(fp, "update_mask_sources"):
+                        saved_methods = []
+                        seen_m: set[str] = set()
+                        for p_map in discovered_masks.values():
+                            for p_name in p_map.keys():
+                                if p_name and p_name not in seen_m:
+                                    seen_m.add(p_name)
+                                    saved_methods.append(p_name)
+                        if saved_methods:
+                            fp.update_mask_sources(saved_methods)
+
+            if restored_mask_dir is not None and not Path(restored_mask_dir).is_dir():
+                missing_paths.append(str(restored_mask_dir))
 
             has_ann_file = (
                 restored_ann_path is not None
                 and Path(restored_ann_path).is_file()
                 and hasattr(self, "annotation_svc")
             )
+            if restored_ann_path is not None and not Path(restored_ann_path).is_file():
+                missing_paths.append(str(restored_ann_path))
 
             if len(samples_to_load) > 1 and hasattr(self, "multi_sample_svc"):
                 if hasattr(self, "viewer") and self.viewer is not None:
@@ -5816,7 +6571,25 @@ class ViewerController:
                     self._apply_restored_phenotype_col(
                         restored_pheno_col, refresh_canvas=False
                     )
-                self.multi_sample_svc.add_samples_to_canvas(samples_to_load)
+                def _on_multi_session_loaded() -> None:
+                    self.state.persistent_settings.update(
+                        copy.deepcopy(saved_persistent)
+                    )
+                    self._apply_persistent_settings_to_layers(saved_persistent)
+                    if lw is not None and hasattr(lw, "set_channel_groups"):
+                        lw.set_channel_groups(self.state.channel_groups, emit=False)
+                    if hasattr(self, "_sync_iris_welcome_overlay"):
+                        self._sync_iris_welcome_overlay()
+                    if hasattr(self, "_refresh_outer_contour_layers"):
+                        self._refresh_outer_contour_layers()
+
+                try:
+                    self.multi_sample_svc.add_samples_to_canvas(
+                        samples_to_load, on_finished=_on_multi_session_loaded
+                    )
+                except TypeError:
+                    self.multi_sample_svc.add_samples_to_canvas(samples_to_load)
+                    _on_multi_session_loaded()
             elif len(samples_to_load) == 1 and hasattr(self, "image_svc"):
                 single_s = samples_to_load[0]
                 if hasattr(self, "viewer") and self.viewer is not None:
@@ -5841,8 +6614,13 @@ class ViewerController:
                         cw.combo_sample.setCurrentIndex(idx)
                         cw.combo_sample.blockSignals(False)
 
-                res = load_multichannel_tiff(self.state.file_map[single_s])
-                self.image_svc._on_image_loaded(res, single_s)
+                single_img_path = Path(self.state.file_map[single_s])
+                if single_img_path.is_file():
+                    pyramid, _ = load_multichannel_tiff_pyramid(single_img_path)
+                    res = (pyramid, int(pyramid[0].shape[0]))
+                    self.image_svc._on_image_loaded(res, single_s)
+                else:
+                    missing_paths.append(str(single_img_path))
                 if hasattr(self, "_sync_segmentation_sources"):
                     self._sync_segmentation_sources()
 
@@ -5882,7 +6660,21 @@ class ViewerController:
             if hasattr(self, "_refresh_outer_contour_layers"):
                 self._refresh_outer_contour_layers()
 
-            if interactive:
+            unique_missing = list(dict.fromkeys(missing_paths))
+            if unique_missing:
+                log_warn(
+                    "IRIS-Viewer",
+                    "Session",
+                    f"Missing path(s) while loading session '{filepath}': {', '.join(unique_missing)}",
+                )
+                if interactive:
+                    QMessageBox.warning(
+                        self.control_widget,
+                        "Session Loaded With Missing Paths",
+                        "Session restored, but the following path(s) were not found:\n\n"
+                        + "\n".join(unique_missing),
+                    )
+            elif interactive:
                 QMessageBox.information(
                     self.control_widget,
                     "Session Loaded",
@@ -6587,7 +7379,7 @@ class ViewerController:
         }
 
         if target_lyr is not None:
-            target_lyr.data = disp
+            ViewerController._assign_labels_layer_data(target_lyr, disp)
             if getattr(target_lyr, "name", "") != layer_name:
                 try:
                     target_lyr.name = layer_name
@@ -6626,7 +7418,8 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lyr = viewer.add_labels(disp, **kwargs)
+            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs)
+            lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0
             except Exception:
@@ -6749,7 +7542,7 @@ class ViewerController:
         }
 
         if target_lyr is not None:
-            target_lyr.data = disp
+            ViewerController._assign_labels_layer_data(target_lyr, disp)
             if getattr(target_lyr, "name", "") != layer_name:
                 try:
                     target_lyr.name = layer_name
@@ -6787,7 +7580,8 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lyr = viewer.add_labels(disp, **kwargs)
+            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs)
+            lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0
             except Exception:
@@ -7420,7 +8214,11 @@ class ViewerController:
             )
             return
 
+        task_seq = getattr(self, "_artifact_qc_task_seq", 0) + 1
+        self._artifact_qc_task_seq = task_seq
         if ap is not None:
+            if hasattr(ap, "_cancel_requested"):
+                ap._cancel_requested = False
             ap.set_busy(True, f"Training {classifier_type}...")
         iris_log(
             "IRIS-Viewer",
@@ -7432,6 +8230,10 @@ class ViewerController:
         def _train():
             loaded_images: Dict[str, Any] = {}
             for sn, src in sample_sources.items():
+                if getattr(self, "_artifact_qc_task_seq", 0) != task_seq or bool(
+                    getattr(ap, "cancel_requested", False)
+                ):
+                    return None
                 if isinstance(src, (str, Path)):
                     img_arr, _ = load_multichannel_tiff(Path(src))
                     loaded_images[sn] = img_arr
@@ -7447,7 +8249,14 @@ class ViewerController:
                 region_classes=region_classes_cfg,
             )
 
-        def _on_done(model: ArtifactClassifierModel) -> None:
+        def _on_done(model: Optional[ArtifactClassifierModel], seq: int = task_seq) -> None:
+            if seq != getattr(self, "_artifact_qc_task_seq", seq) or model is None:
+                return
+            if bool(getattr(ap, "cancel_requested", False)):
+                if ap is not None:
+                    ap.set_busy(False)
+                return
+            self._artifact_qc_worker = None
             self.state.artifact_classifier = model
             if getattr(model, "region_classes", None):
                 self._merge_region_classes_into_state(model.region_classes, sync_panel=True)
@@ -7463,7 +8272,10 @@ class ViewerController:
                 ap.update_classifier_status(status_txt, trained=True)
             iris_log("IRIS-Viewer", "Artifact QC", f"Classifier ready: {status_txt}.")
 
-        def _on_err(exc: Exception) -> None:
+        def _on_err(exc: Exception, seq: int = task_seq) -> None:
+            if seq != getattr(self, "_artifact_qc_task_seq", seq):
+                return
+            self._artifact_qc_worker = None
             if ap is not None:
                 ap.set_busy(False)
                 ap.update_classifier_status(f"Training failed: {exc}", trained=False)
@@ -7474,6 +8286,7 @@ class ViewerController:
             )
 
         worker = _train()
+        self._artifact_qc_worker = worker
         worker.returned.connect(_on_done)
         self.track_worker(
             worker,
@@ -7494,21 +8307,28 @@ class ViewerController:
                 "Train or load an artifact classifier before saving.",
             )
             return
+        selected_filter = ""
         if not filepath or isinstance(filepath, bool):
-            chosen, _ = QFileDialog.getSaveFileName(
+            chosen, selected_filter = QFileDialog.getSaveFileName(
                 self.control_widget,
                 "Save Artifact Classifier",
-                "artifact_classifier.joblib",
-                "Joblib Model (*.joblib *.pkl);;All Files (*)",
+                "artifact_classifier.iris_qc.npz",
+                "IRIS Tissue Classifier (*.iris_qc.npz *.npz);;Joblib Classifier (*.joblib *.pkl)",
             )
             if not chosen:
                 return
             filepath = chosen
-        save_artifact_classifier(model, Path(filepath))
+        out_path = Path(filepath)
+        if not out_path.suffix:
+            if "joblib" in str(selected_filter or "").lower():
+                out_path = Path(f"{out_path}.joblib")
+            else:
+                out_path = Path(f"{out_path}.iris_qc.npz")
+        save_artifact_classifier(model, out_path)
         iris_log(
             "IRIS-Viewer",
             "Artifact QC",
-            f"Saved artifact classifier to {Path(filepath).name}.",
+            f"Saved artifact classifier to {out_path.name}.",
         )
 
     def _on_load_artifact_classifier(
@@ -7519,7 +8339,7 @@ class ViewerController:
                 self.control_widget,
                 "Load Artifact Classifier",
                 "",
-                "Joblib Model (*.joblib *.pkl);;All Files (*)",
+                "IRIS Tissue Classifier (*.iris_qc.npz *.npz);;Joblib Classifier (*.joblib *.pkl)",
             )
             if not chosen:
                 return
@@ -7542,16 +8362,26 @@ class ViewerController:
             if model.validation_score is not None
             else "Loaded"
         )
+        ch_names = [
+            str(c) for c in (getattr(model, "channel_names", None) or []) if str(c).strip()
+        ]
+        ch_txt = f" | Channels: {', '.join(ch_names)}" if ch_names else ""
         ap = getattr(self, "artifact_qc_panel", None)
         if ap is not None:
             ap.update_classifier_status(
-                f"{model.classifier_type}: {score_txt} ({Path(filepath).name})",
+                f"{model.classifier_type} ({model.downsample}x): {score_txt}{ch_txt} ({Path(filepath).name})",
                 trained=True,
             )
             if hasattr(ap, "combo_classifier"):
                 idx = ap.combo_classifier.findText(model.classifier_type)
                 if idx >= 0:
                     ap.combo_classifier.setCurrentIndex(idx)
+            if hasattr(ap, "combo_downsample"):
+                ds_prefix = f"{int(getattr(model, 'downsample', 4))}x"
+                for i in range(ap.combo_downsample.count()):
+                    if ap.combo_downsample.itemText(i).strip().lower().startswith(ds_prefix):
+                        ap.combo_downsample.setCurrentIndex(i)
+                        break
 
     def _on_predict_artifact_exclusions(
         self, config: Optional[Dict[str, Any]] = None
@@ -7619,7 +8449,11 @@ class ViewerController:
             for sn, entries in getattr(self.state, "artifact_annotations", {}).items()
             if entries
         }
+        task_seq = getattr(self, "_artifact_qc_task_seq", 0) + 1
+        self._artifact_qc_task_seq = task_seq
         if ap is not None:
+            if hasattr(ap, "_cancel_requested"):
+                ap._cancel_requested = False
             ap.set_busy(True)
             ap.update_exclusion_summary(
                 f"Predicting regions across {len(sample_sources)} sample(s)...",
@@ -7630,7 +8464,12 @@ class ViewerController:
 
         @thread_worker
         def _predict():
+            marker_snapshot = list(self.state.markers)
             for sn, img, img_path in sample_sources:
+                if getattr(self, "_artifact_qc_task_seq", 0) != task_seq or bool(
+                    getattr(ap, "cancel_requested", False)
+                ):
+                    break
                 loaded_from_disk = img is None and img_path is not None
                 if loaded_from_disk:
                     img, _ = load_multichannel_tiff(Path(img_path))
@@ -7643,12 +8482,19 @@ class ViewerController:
                         prob_threshold=prob_threshold,
                         min_area_px=min_area_px,
                         region_classes=region_classes_cfg,
+                        channel_names=marker_snapshot,
                     )
+                    if getattr(self, "_artifact_qc_task_seq", 0) != task_seq or bool(
+                        getattr(ap, "cancel_requested", False)
+                    ):
+                        break
                     res_classes = getattr(res, "region_classes", None) or region_classes_cfg
                     ann_mask = getattr(res, "annotated_mask", None)
                     s_root = default_mask_root
                     if s_root is None and img_path is not None:
-                        s_root = get_default_mask_root(Path(img_path).parent)
+                        s_root = resolve_writable_mask_root(
+                            Path(img_path).parent, create=True
+                        )
                     if s_root is not None:
                         if ann_mask is not None and np.any(np.asarray(ann_mask) > 0):
                             save_annotated_regions_mask_for_sample(
@@ -7682,7 +8528,11 @@ class ViewerController:
                     if loaded_from_disk:
                         img = None
 
-        def _on_yield(item: tuple) -> None:
+        def _on_yield(item: tuple, seq: int = task_seq) -> None:
+            if seq != getattr(self, "_artifact_qc_task_seq", seq) or bool(
+                getattr(ap, "cancel_requested", False)
+            ):
+                return
             sn, res, is_disp = item
             if getattr(res, "region_classes", None):
                 self._merge_region_classes_into_state(res.region_classes, sync_panel=True)
@@ -7700,7 +8550,10 @@ class ViewerController:
                     sn, res.class_map, res.exclusion_mask, default_visible=True
                 )
 
-        def _on_done() -> None:
+        def _on_done(seq: int = task_seq) -> None:
+            if seq != getattr(self, "_artifact_qc_task_seq", seq):
+                return
+            self._artifact_qc_worker = None
             if ap is not None:
                 ap.set_busy(False)
             self._set_artifact_annotations_visible(False)
@@ -7717,7 +8570,10 @@ class ViewerController:
                 f"Predicted region & exclusion masks for {len(predicted_samples)} sample(s).",
             )
 
-        def _on_err(exc: Exception) -> None:
+        def _on_err(exc: Exception, seq: int = task_seq) -> None:
+            if seq != getattr(self, "_artifact_qc_task_seq", seq):
+                return
+            self._artifact_qc_worker = None
             if ap is not None:
                 ap.set_busy(False)
             self._refresh_artifact_qc_summaries()
@@ -7728,6 +8584,7 @@ class ViewerController:
             )
 
         worker = _predict()
+        self._artifact_qc_worker = worker
         worker.yielded.connect(_on_yield)
         worker.finished.connect(_on_done)
         self.track_worker(
@@ -7737,6 +8594,22 @@ class ViewerController:
             error_prefix="Failed to predict artifact exclusions",
         )
         worker.start()
+
+    def _cancel_artifact_qc_task(self) -> None:
+        """Cancel an in-flight Artifact QC training or prediction worker."""
+        self._artifact_qc_task_seq = getattr(self, "_artifact_qc_task_seq", 0) + 1
+        worker = getattr(self, "_artifact_qc_worker", None)
+        self._artifact_qc_worker = None
+        if worker is not None and callable(getattr(worker, "quit", None)):
+            try:
+                worker.quit()
+            except Exception:
+                pass
+        ap = getattr(self, "artifact_qc_panel", None)
+        if ap is not None:
+            ap.set_busy(False)
+        self._refresh_artifact_qc_summaries()
+        iris_log("IRIS-Viewer", "Artifact QC", "Artifact QC operation cancelled.")
 
     def _on_clear_artifact_exclusion(self) -> None:
         active_samples = self._resolve_active_qc_samples()

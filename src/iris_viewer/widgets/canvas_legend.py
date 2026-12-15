@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
 import napari
 import numpy as np
 from qtpy.QtCore import QEvent, Qt, QTimer
+from qtpy.QtGui import QColor, QLinearGradient, QPainter, QPen
 from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from iris_viewer.widgets.styles import COLOR_MUTED
@@ -138,15 +140,145 @@ def _color_alpha(color_val) -> float:
             arr = color_val
             if arr.size == 0:
                 return 0.0
+            if arr.ndim >= 2 and arr.shape[1] >= 4:
+                return float(np.max(arr[:, 3]))
             sample = arr[0] if arr.ndim >= 2 else arr
             return float(mcolors.to_rgba(sample)[3])
         if isinstance(color_val, (list, tuple)) and color_val and isinstance(
             color_val[0], (list, tuple, np.ndarray)
         ):
-            return float(mcolors.to_rgba(color_val[0])[3])
+            alphas = [float(mcolors.to_rgba(item)[3]) for item in color_val]
+            return max(alphas) if alphas else 0.0
         return float(mcolors.to_rgba(color_val)[3])
     except Exception:
         return 0.0
+
+
+def _relative_luminance(rgb: tuple[float, float, float]) -> float:
+    return 0.2126 * float(rgb[0]) + 0.7152 * float(rgb[1]) + 0.0722 * float(rgb[2])
+
+
+def _ensure_visible_swatch_hex(color_hex: str) -> str:
+    """Enforce a minimum perceptual luminance floor on near-black swatches."""
+    try:
+        r, g, b = mcolors.to_rgb(color_hex)
+    except Exception:
+        return "#94A3B8"
+    luma = _relative_luminance((r, g, b))
+    if luma < 0.05 and max(r, g, b) < 0.25:
+        floor = 0.62
+        if max(r, g, b) <= 1e-6:
+            return mcolors.to_hex((0.62, 0.68, 0.76), keep_alpha=False)
+        scale = floor / max(luma, 1e-4)
+        lifted = tuple(min(1.0, max(0.35, c * scale)) for c in (r, g, b))
+        return mcolors.to_hex(lifted, keep_alpha=False)
+    return mcolors.to_hex((r, g, b), keep_alpha=False)
+
+
+def _ensure_visible_text_hex(color_hex: str, *, min_luma: float = 0.40) -> str:
+    """Ensure legend text never renders dark-on-dark over the frosted dark card."""
+    try:
+        r, g, b = mcolors.to_rgb(color_hex)
+    except Exception:
+        return "#E6EDF3"
+    luma = _relative_luminance((r, g, b))
+    if luma >= min_luma:
+        return mcolors.to_hex((r, g, b), keep_alpha=False)
+    # Blend toward crisp slate-white #E6EDF3 preserving hue without washing saturated blues
+    target = (0.902, 0.929, 0.953)
+    target_luma = _relative_luminance(target)
+    t = min(1.0, max(0.0, (min_luma - luma) / max(1e-4, target_luma - luma)))
+    blended = tuple(c + t * (tc - c) for c, tc in zip((r, g, b), target))
+    return mcolors.to_hex(blended, keep_alpha=False)
+
+
+class _ColorbarGradientWidget(QWidget):
+    """Lightweight horizontal gradient bar for continuous spatial overlays."""
+
+    def __init__(self, stops: list[str], parent=None) -> None:
+        super().__init__(parent)
+        self._stops = list(stops) or ["#161b22", "#3b82f6", "#f59e0b"]
+        self.setFixedSize(144, 10)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        grad = QLinearGradient(0.0, 0.0, float(max(1, self.width() - 1)), 0.0)
+        n = len(self._stops)
+        if n == 1:
+            grad.setColorAt(0.0, QColor(self._stops[0]))
+            grad.setColorAt(1.0, QColor(self._stops[0]))
+        else:
+            for idx, col in enumerate(self._stops):
+                grad.setColorAt(idx / float(n - 1), QColor(col))
+        painter.setBrush(grad)
+        painter.setPen(QColor(148, 163, 184, 120))
+        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 2, 2)
+
+
+def _resolve_colorbar_stops(spec: dict, layer: object) -> list[str]:
+    """Sample crisp gradient stops, preferring live Napari layer colormap over static spec."""
+    layer_cmap = getattr(layer, "colormap", None)
+    if layer_cmap is not None:
+        color_dict = getattr(layer_cmap, "color_dict", None)
+        is_direct = (
+            type(layer_cmap).__name__ == "DirectLabelColormap"
+            or isinstance(color_dict, dict)
+        )
+        colors = getattr(layer_cmap, "colors", None) if not is_direct else None
+        if colors is not None and len(colors) > 0:
+            start_idx = 0
+            try:
+                if (
+                    len(colors) > 2
+                    and len(colors[0]) >= 4
+                    and float(colors[0][3]) <= 1e-6
+                    and float(colors[-1][3]) > 0.05
+                ):
+                    start_idx = 1
+            except Exception:
+                start_idx = 0
+            span = max(1, len(colors) - start_idx)
+            indices = np.linspace(
+                start_idx, len(colors) - 1, min(9, max(2, span))
+            ).astype(int)
+            stops = []
+            for idx in indices:
+                try:
+                    stops.append(mcolors.to_hex(colors[idx][:3], keep_alpha=False))
+                except Exception:
+                    pass
+            if len(stops) >= 2:
+                return stops
+
+    cmap_name = str(
+        spec.get("cmap") or spec.get("colormap") or spec.get("cmap_name") or ""
+    ).strip()
+    if cmap_name:
+        try:
+            cmap = plt.colormaps.get_cmap(cmap_name)
+            return [
+                mcolors.to_hex(cmap(pos), keep_alpha=False)
+                for pos in np.linspace(0.0, 1.0, 9)
+            ]
+        except Exception:
+            pass
+    return ["#0f172a", "#1d4ed8", "#10b981", "#facc15"]
+
+
+def _format_cbar_bound(val: object) -> str:
+    """Format colorbar vmin/vmax bounds cleanly."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if not np.isfinite(f):
+        return "0"
+    if abs(f) >= 1000 or (0.0 < abs(f) < 0.01):
+        return f"{f:.2e}"
+    if abs(f - round(f)) < 1e-6:
+        return f"{int(round(f))}"
+    return f"{f:.2f}".rstrip("0").rstrip(".")
 
 
 def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_type) -> str:
@@ -160,16 +292,16 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
 
     meta = getattr(layer, "metadata", None)
     if isinstance(meta, dict) and meta.get("legend_color"):
-        meta_hex = _color_value_to_hex(meta.get("legend_color"), min_alpha=0.0)
+        meta_hex = _color_value_to_hex(meta.get("legend_color"), min_alpha=0.051)
         if meta_hex:
-            return meta_hex
+            return _ensure_visible_swatch_hex(meta_hex)
 
     if hasattr(layer, "face_color") and not hasattr(layer, "shape_type"):
-        pts_hex = _color_value_to_hex(getattr(layer, "face_color", None))
+        pts_hex = _color_value_to_hex(getattr(layer, "face_color", None), min_alpha=0.051)
         if not pts_hex:
-            pts_hex = _color_value_to_hex(getattr(layer, "current_face_color", None))
+            pts_hex = _color_value_to_hex(getattr(layer, "current_face_color", None), min_alpha=0.051)
         if pts_hex:
-            return pts_hex
+            return _ensure_visible_swatch_hex(pts_hex)
 
     if hasattr(layer, "shape_type"):
         shape_types = {str(st).lower() for st in (getattr(layer, "shape_type", None) or [])}
@@ -178,28 +310,25 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
             bool(shape_types) and shape_types <= {"line", "path"}
         )
         if is_line:
-            line_hex = _color_value_to_hex(getattr(layer, "edge_color", None))
+            line_hex = _color_value_to_hex(getattr(layer, "edge_color", None), min_alpha=0.051)
             if not line_hex:
-                line_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None))
+                line_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None), min_alpha=0.051)
             if line_hex:
-                return line_hex
-        elif shapes_style == "filled_polygon":
-            fill_hex = _color_value_to_hex(getattr(layer, "face_color", None))
-            if not fill_hex:
-                fill_hex = _color_value_to_hex(getattr(layer, "current_face_color", None))
-            if fill_hex:
-                return fill_hex
+                return _ensure_visible_swatch_hex(line_hex)
         else:
             face_val = getattr(layer, "face_color", None)
-            if _color_alpha(face_val) >= 0.15:
-                fill_hex = _color_value_to_hex(face_val)
+            if _color_alpha(face_val) > 0.05:
+                fill_hex = _color_value_to_hex(face_val, min_alpha=0.051)
                 if fill_hex:
-                    return fill_hex
-            edge_hex = _color_value_to_hex(getattr(layer, "edge_color", None))
+                    return _ensure_visible_swatch_hex(fill_hex)
+            edge_hex = _color_value_to_hex(getattr(layer, "edge_color", None), min_alpha=0.051)
             if not edge_hex:
-                edge_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None))
+                edge_hex = _color_value_to_hex(getattr(layer, "current_edge_color", None), min_alpha=0.051)
             if edge_hex:
-                return edge_hex
+                return _ensure_visible_swatch_hex(edge_hex)
+            cur_face_hex = _color_value_to_hex(getattr(layer, "current_face_color", None), min_alpha=0.051)
+            if cur_face_hex:
+                return _ensure_visible_swatch_hex(cur_face_hex)
 
     if hasattr(layer, "colormap"):
         cmap = layer.colormap
@@ -213,7 +342,7 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
             for key in positive_keys:
                 key_hex = _color_value_to_hex(color_dict[key])
                 if key_hex:
-                    return key_hex
+                    return _ensure_visible_swatch_hex(key_hex)
             return "#FFFFFF"
         if not is_direct:
             try:
@@ -221,7 +350,7 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
                 if colors is not None and len(colors) > 0:
                     cmap_hex = _color_value_to_hex(colors[-1], min_alpha=0.0)
                     if cmap_hex:
-                        return cmap_hex
+                        return _ensure_visible_swatch_hex(cmap_hex)
             except Exception:
                 pass
 
@@ -229,14 +358,14 @@ def _resolve_layer_color_hex(layer, effective_base: str, base_name: str, layer_t
         if 1 in layer.color:
             c1_hex = _color_value_to_hex(layer.color[1])
             if c1_hex:
-                return c1_hex
+                return _ensure_visible_swatch_hex(c1_hex)
         for key in sorted(
             (k for k in layer.color.keys() if k is not None and k != 0),
             key=lambda k: (0, int(k)) if isinstance(k, (int, np.integer)) else (1, str(k)),
         ):
             ck_hex = _color_value_to_hex(layer.color[key])
             if ck_hex:
-                return ck_hex
+                return _ensure_visible_swatch_hex(ck_hex)
 
     return "#FFFFFF"
 
@@ -263,11 +392,11 @@ class CanvasLegendOverlay(QWidget):
 
         self.viewer = viewer
         self.setAttribute(Qt.WA_TransparentForMouseEvents)  # Let clicks pass through to canvas
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
 
         # UI Layout
         self.layout = QVBoxLayout()
-        self.layout.setContentsMargins(5, 5, 5, 5)
+        self.layout.setContentsMargins(9, 9, 9, 9)
         self.layout.setSpacing(2)
         self.layout.setSizeConstraint(QVBoxLayout.SetFixedSize)
         self.setLayout(self.layout)
@@ -308,25 +437,25 @@ class CanvasLegendOverlay(QWidget):
         self.move(20, 20)
         self.raise_()
 
+    def paintEvent(self, event):  # noqa: N802
+        if self._opacity > 0.0:
+            alpha = int(round(max(0.0, min(1.0, float(self._opacity))) * 255))
+            if alpha > 0:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                border_alpha = int(round(alpha * 0.75))
+                painter.setBrush(QColor(15, 20, 28, alpha))
+                if border_alpha > 0:
+                    painter.setPen(QPen(QColor(148, 163, 184, border_alpha), 1.0))
+                else:
+                    painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 8, 8)
+        super().paintEvent(event)
+
     def update_style(self):
-        # Dynamic style based on opacity
-        alpha = int(self._opacity * 255)
+        self._opacity = max(0.0, min(1.0, float(self._opacity)))
         self.setObjectName("CanvasLegendOverlay")
-        if alpha == 0:
-            self.setStyleSheet("""
-                QWidget#CanvasLegendOverlay {
-                    background-color: transparent;
-                    border: none;
-                }
-            """)
-        else:
-            self.setStyleSheet(f"""
-                QWidget#CanvasLegendOverlay {{
-                    background-color: rgba(30, 30, 40, {alpha});
-                    border-radius: 5px;
-                    border: 1px solid rgba(100, 100, 100, {alpha});
-                }}
-            """)
+        self.update()
 
     def set_font_size(self, size: int):
         self._font_size = size
@@ -335,7 +464,7 @@ class CanvasLegendOverlay(QWidget):
         self._update_legend()
 
     def set_opacity(self, opacity: float):
-        self._opacity = opacity
+        self._opacity = max(0.0, min(1.0, float(opacity)))
         self.update_style()
 
     def set_visible(self, visible: bool):
@@ -373,6 +502,7 @@ class CanvasLegendOverlay(QWidget):
             "visible",
             "colormap",
             "color",
+            "contrast_limits",
             "name",
             "data",
             "face_color",
@@ -447,7 +577,7 @@ class CanvasLegendOverlay(QWidget):
         clear_layout(self.layout)
 
         title = QLabel("Active Legend")
-        title.setStyleSheet("color: white; font-weight: bold; font-size: 16px;")
+        title.setStyleSheet("color: white; font-weight: bold; font-size: 16px; background: transparent;")
         self.layout.addWidget(title)
 
         has_items = False
@@ -457,9 +587,11 @@ class CanvasLegendOverlay(QWidget):
 
         def _append_legend_row(label_text: str, color_hex: str) -> None:
             nonlocal has_items
-            if (label_text, color_hex) in added_channels:
+            swatch_hex = _ensure_visible_swatch_hex(color_hex)
+            text_hex = _ensure_visible_text_hex(swatch_hex)
+            if (label_text, swatch_hex) in added_channels:
                 return
-            added_channels.add((label_text, color_hex))
+            added_channels.add((label_text, swatch_hex))
 
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
@@ -468,12 +600,12 @@ class CanvasLegendOverlay(QWidget):
             color_box = QLabel()
             color_box.setFixedSize(12, 12)
             color_box.setStyleSheet(
-                f"background-color: {color_hex}; border: 1px solid #AAA; border-radius: 2px;"
+                f"background-color: {swatch_hex}; border: 1px solid #94A3B8; border-radius: 2px;"
             )
 
             name_lbl = QLabel(label_text)
             name_lbl.setStyleSheet(
-                f"color: {color_hex}; font-size: {self._font_size}px; font-weight: bold;"
+                f"color: {text_hex}; font-size: {self._font_size}px; font-weight: bold; background: transparent;"
             )
 
             row.addWidget(color_box)
@@ -481,6 +613,67 @@ class CanvasLegendOverlay(QWidget):
             row.addStretch()
 
             self.layout.addLayout(row)
+            has_items = True
+
+        def _append_colorbar_row(spec: dict, target_layer: object, fallback_name: str) -> None:
+            nonlocal has_items
+            cbar_title = str(spec.get("title") or fallback_name or "Overlay").strip()
+            unit = str(spec.get("unit") or "").strip()
+            if unit and f"({unit})" not in cbar_title:
+                cbar_title = f"{cbar_title} ({unit})"
+            vmin = spec.get("vmin", 0.0)
+            vmax = spec.get("vmax", 1.0)
+            live_clims = getattr(target_layer, "contrast_limits", None)
+            if live_clims is not None:
+                try:
+                    if len(live_clims) >= 2:
+                        lo = float(live_clims[0])
+                        hi = float(live_clims[1])
+                        if np.isfinite(lo) and np.isfinite(hi):
+                            vmin, vmax = lo, hi
+                except Exception:
+                    pass
+            stops = _resolve_colorbar_stops(spec, target_layer)
+            key = (
+                "__colorbar__",
+                cbar_title,
+                _format_cbar_bound(vmin),
+                _format_cbar_bound(vmax),
+                tuple(stops),
+            )
+            if key in added_channels:
+                return
+            added_channels.add(key)
+
+            card = QWidget()
+            card.setObjectName("CanvasLegendColorbarCard")
+            card.setStyleSheet("QWidget#CanvasLegendColorbarCard { background-color: transparent; }")
+            vbox = QVBoxLayout(card)
+            vbox.setContentsMargins(0, 3, 0, 3)
+            vbox.setSpacing(2)
+
+            lbl_title = QLabel(cbar_title)
+            lbl_title.setStyleSheet(
+                f"color: #E6EDF3; font-size: {max(10, int(self._font_size) - 2)}px; font-weight: bold; background: transparent;"
+            )
+            vbox.addWidget(lbl_title)
+
+            vbox.addWidget(_ColorbarGradientWidget(stops, parent=card))
+
+            bounds_row = QHBoxLayout()
+            bounds_row.setContentsMargins(0, 0, 0, 0)
+            bounds_row.setSpacing(4)
+            lbl_min = QLabel(_format_cbar_bound(vmin))
+            lbl_min.setStyleSheet("color: #CBD5E1; font-size: 10px; background: transparent;")
+            lbl_max = QLabel(_format_cbar_bound(vmax))
+            lbl_max.setAlignment(Qt.AlignRight)
+            lbl_max.setStyleSheet("color: #CBD5E1; font-size: 10px; background: transparent;")
+            bounds_row.addWidget(lbl_min)
+            bounds_row.addStretch()
+            bounds_row.addWidget(lbl_max)
+            vbox.addLayout(bounds_row)
+
+            self.layout.addWidget(card)
             has_items = True
 
         # Pre-group all consolidatable mask layers (visible and hidden) by effective_base
@@ -526,10 +719,33 @@ class CanvasLegendOverlay(QWidget):
                 layer_type == "centroids"
                 or base_name == "Centroids"
                 or effective_base == "Centroids"
-            ) and (
-                has_visible_phenotypes
-                or (isinstance(meta, dict) and "cell_phenotypes" in meta)
             ):
+                pheno_legend = meta.get("_iris_phenotype_legend") if isinstance(meta, dict) else None
+                if not has_visible_phenotypes and pheno_legend:
+                    vis_map = (meta.get("phenotype_visible") or {}) if isinstance(meta, dict) else {}
+                    entries = (
+                        pheno_legend.items()
+                        if isinstance(pheno_legend, dict)
+                        else [
+                            (
+                                item.get("label") or item.get("name"),
+                                item.get("color") or item.get("hex"),
+                            )
+                            if isinstance(item, dict)
+                            else tuple(item[:2])
+                            for item in pheno_legend
+                        ]
+                    )
+                    for p_name, p_hex in entries:
+                        if p_name and vis_map.get(p_name, True):
+                            _append_legend_row(str(p_name), str(p_hex or "#FFFFFF"))
+                    continue
+                if has_visible_phenotypes or (isinstance(meta, dict) and "cell_phenotypes" in meta):
+                    continue
+
+            cbar_spec = meta.get("_iris_colorbar_spec") if isinstance(meta, dict) else None
+            if isinstance(cbar_spec, dict):
+                _append_colorbar_row(cbar_spec, layer, base_name)
                 continue
 
             if (
@@ -648,7 +864,9 @@ class CanvasLegendOverlay(QWidget):
 
         if not has_items:
             empty = QLabel("No active layers")
-            empty.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; font-style: italic;")
+            empty.setStyleSheet(
+                f"color: {COLOR_MUTED}; font-size: 11px; font-style: italic; background: transparent;"
+            )
             self.layout.addWidget(empty)
 
 

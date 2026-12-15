@@ -53,8 +53,10 @@ from iris_common.widgets.theme import (
     CONFIDENCE_HIGH_COLOR,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
+    configure_dark_comboboxes,
     create_section_card,
 )
+from iris_phenotyper.gating import GateDefinition
 from iris_viewer.widgets.phenotyping.gating_studio_dialog import (
     AUTO_THRESHOLD_METHODS,
     GATING_MODES,
@@ -86,6 +88,7 @@ class ManualGatingWidget(QWidget):
     """
 
     scopeChanged = Signal(str)
+    phenotypesUpdated = Signal()
 
     def __init__(self, parent=None, ctx=None):
         """Initialize the Manual Gating dock panel.
@@ -139,6 +142,14 @@ class ManualGatingWidget(QWidget):
             margins=(10, 6, 10, 10),
             spacing=8,
         )
+
+        row_parent = QHBoxLayout()
+        row_parent.addWidget(QLabel("Parent Gate:"))
+        self.combo_parent_pop = QComboBox()
+        self.combo_parent_pop.addItem("Root (All Cells)", "Root (All Cells)")
+        self.combo_parent_pop.currentIndexChanged.connect(self._on_params_changed)
+        row_parent.addWidget(self.combo_parent_pop)
+        bl_proj.addLayout(row_parent)
 
         # Sample Scope & Selection Row
         self.scope_bar = SampleScopeBar(self, default_mode=SCOPE_ALL, label="")
@@ -202,11 +213,23 @@ class ManualGatingWidget(QWidget):
         row_scale.addWidget(QLabel("Scale Transformation:"))
         self.combo_scale = QComboBox()
         self.combo_scale.addItems(
-            ["Arcsinh (Cofactor = 5)", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"]
+            ["Arcsinh", "Log10(1 + x)", "Linear (Raw)", "Min-Max Normalized"]
         )
-        self.combo_scale.currentIndexChanged.connect(self._on_params_changed)
+        self.combo_scale.currentIndexChanged.connect(self._on_scale_changed)
         row_scale.addWidget(self.combo_scale)
         bl_proj.addLayout(row_scale)
+
+        row_cofactor = QHBoxLayout()
+        row_cofactor.addWidget(QLabel("Cofactor:"))
+        self.spin_cofactor = QDoubleSpinBox()
+        self.spin_cofactor.setRange(0.1, 5000.0)
+        self.spin_cofactor.setDecimals(2)
+        self.spin_cofactor.setSingleStep(5.0)
+        self.spin_cofactor.setValue(5.0)
+        self.spin_cofactor.setToolTip("5.0 IMC/CyTOF; 150-500 16-bit IF")
+        self.spin_cofactor.valueChanged.connect(self._on_cofactor_changed)
+        row_cofactor.addWidget(self.spin_cofactor, 1)
+        bl_proj.addLayout(row_cofactor)
 
         row_auto = QHBoxLayout()
         row_auto.addWidget(QLabel("Auto Method:"))
@@ -363,14 +386,6 @@ class ManualGatingWidget(QWidget):
         row_name.addWidget(self.btn_color)
         bl_class.addLayout(row_name)
 
-        row_parent = QHBoxLayout()
-        row_parent.addWidget(QLabel("Parent Gate:"))
-        self.combo_parent_pop = QComboBox()
-        self.combo_parent_pop.addItem("Root (All Cells)", "Root (All Cells)")
-        self.combo_parent_pop.currentIndexChanged.connect(self._on_params_changed)
-        row_parent.addWidget(self.combo_parent_pop)
-        bl_class.addLayout(row_parent)
-
         btn_row_apply = QHBoxLayout()
         self.btn_apply = QPushButton("Apply Gate to Cells")
         self.btn_apply.setAutoDefault(False)
@@ -402,6 +417,23 @@ class ManualGatingWidget(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
+        configure_dark_comboboxes(self)
+
+    def _current_cofactor(self) -> float:
+        if hasattr(self, "spin_cofactor"):
+            return max(float(self.spin_cofactor.value()), 0.1)
+        return 5.0
+
+    def _on_scale_changed(self) -> None:
+        if hasattr(self, "spin_cofactor") and hasattr(self, "combo_scale"):
+            is_asinh = "arcsinh" in self.combo_scale.currentText().lower()
+            self.spin_cofactor.setEnabled(is_asinh)
+        self._on_params_changed()
+
+    def _on_cofactor_changed(self) -> None:
+        self._invalidate_caches()
+        if hasattr(self, "combo_scale") and "arcsinh" in self.combo_scale.currentText().lower():
+            self._on_params_changed()
 
     def _invalidate_caches(self, *, clear_samples: bool = False) -> None:
         self._full_vec_cache = None
@@ -868,9 +900,10 @@ class ManualGatingWidget(QWidget):
         scale_mode = (
             self.combo_scale.currentText()
             if hasattr(self, "combo_scale")
-            else "Arcsinh (Cofactor = 5)"
+            else "Arcsinh"
         )
-        key = (id(raw_df), len(raw_df), col_x, col_y, scale_mode)
+        cofactor = self._current_cofactor()
+        key = (id(raw_df), len(raw_df), col_x, col_y, scale_mode, cofactor)
         if (
             self._full_vec_cache is not None
             and self._full_vec_cache[0] == key
@@ -880,11 +913,13 @@ class ManualGatingWidget(QWidget):
             return cached["vx"], cached["vy"]
 
         vx = np.ascontiguousarray(
-            transform_values(raw_df[col_x].to_numpy(), scale_mode), dtype=np.float64
+            transform_values(raw_df[col_x].to_numpy(), scale_mode, cofactor=cofactor),
+            dtype=np.float64,
         )
         if col_y is not None:
             vy = np.ascontiguousarray(
-                transform_values(raw_df[col_y].to_numpy(), scale_mode), dtype=np.float64
+                transform_values(raw_df[col_y].to_numpy(), scale_mode, cofactor=cofactor),
+                dtype=np.float64,
             )
         else:
             vy = np.zeros_like(vx)
@@ -935,9 +970,10 @@ class ManualGatingWidget(QWidget):
         scale_mode = (
             self.combo_scale.currentText()
             if hasattr(self, "combo_scale")
-            else "Arcsinh (Cofactor = 5)"
+            else "Arcsinh"
         )
-        key = (id(raw_df), len(raw_df), p_key, scope_key, col_x, col_y, scale_mode)
+        cofactor = self._current_cofactor()
+        key = (id(raw_df), len(raw_df), p_key, scope_key, col_x, col_y, scale_mode, cofactor)
         if (
             self._preview_vec_cache is not None
             and self._preview_vec_cache[0] == key
@@ -949,10 +985,14 @@ class ManualGatingWidget(QWidget):
         if node and node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
             row_mask = row_mask & node.cell_mask
 
-        x_raw = transform_values(raw_df[col_x].to_numpy()[row_mask], scale_mode)
+        x_raw = transform_values(
+            raw_df[col_x].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+        )
         vx_1d = np.ascontiguousarray(x_raw[np.isfinite(x_raw)], dtype=np.float64)
         if col_y is not None:
-            y_raw = transform_values(raw_df[col_y].to_numpy()[row_mask], scale_mode)
+            y_raw = transform_values(
+                raw_df[col_y].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            )
             vy_1d = np.ascontiguousarray(y_raw[np.isfinite(y_raw)], dtype=np.float64)
             valid_mask = np.isfinite(x_raw) & np.isfinite(y_raw)
             vx = np.ascontiguousarray(x_raw[valid_mask], dtype=np.float64)
@@ -1000,9 +1040,9 @@ class ManualGatingWidget(QWidget):
         scale_mode = (
             self.combo_scale.currentText()
             if hasattr(self, "combo_scale")
-            else "Arcsinh (Cofactor = 5)"
+            else "Arcsinh"
         )
-        return transform_values(arr, scale_mode)
+        return transform_values(arr, scale_mode, cofactor=self._current_cofactor())
 
     def _auto_threshold(self, axis: str, method: Optional[str] = None):
         raw_df = self.get_active_dataframe()
@@ -1395,14 +1435,49 @@ class ManualGatingWidget(QWidget):
                 )
             return
 
+        scale_mode = (
+            self.combo_scale.currentText()
+            if hasattr(self, "combo_scale")
+            else "Arcsinh"
+        )
+        cofactor = self._current_cofactor()
+        is_1d = self.combo_mode.currentText().startswith("1D")
+        dir_x = (
+            "<"
+            if ("Negative" in target_pop or "Q1" in target_pop or "Q3" in target_pop)
+            else "above"
+        )
+        dir_y = "<" if ("Q3" in target_pop or "Q4" in target_pop) else "above"
+        resolved_parent_name = (
+            p_node.get_path_string()
+            if (p_node is not None and p_node.parent is not None)
+            else None
+        )
+        gate_def = GateDefinition(
+            name=label_name,
+            marker=mx,
+            threshold=float(tx),
+            direction=dir_x,
+            marker_y=None if is_1d else my,
+            threshold_y=None if is_1d else float(ty),
+            direction_y=dir_y,
+            parent_name=resolved_parent_name,
+            color=self.selected_color,
+            metadata={
+                "gate_type": "1d" if is_1d else "quadrant",
+                "scale_mode": scale_mode,
+                "cofactor": cofactor,
+            },
+        )
         GatingHierarchyNode(
             name=label_name,
             parent=p_node or self.hierarchy_root,
             cell_mask=final_mask,
             color=self.selected_color,
-            markers=(mx,) if self.combo_mode.currentText().startswith("1D") else (mx, my),
+            markers=(mx,) if is_1d else (mx, my),
             criteria_desc=self._format_dock_criteria(mx, my, tx, ty, target_pop),
             total_cells_count=match_cnt,
+            gate_definition=gate_def,
         )
         self._refresh_dock_hierarchy_tree()
 
@@ -1464,13 +1539,15 @@ class ManualGatingWidget(QWidget):
         Args:
             gate_info: Dictionary containing ``label``, ``color``, and ``target_col``.
         """
-        if self.ctx is None:
-            return
-
         label_name = str(gate_info.get("label") or "").strip()
         color = gate_info.get("color", "#00E5FF")
         target_col = gate_info.get("target_col", "CellType")
         defer_refresh = bool(gate_info.get("defer_refresh", False))
+
+        if self.ctx is None:
+            if not defer_refresh:
+                self.phenotypesUpdated.emit()
+            return
 
         state = getattr(self.ctx, "state", None)
         if label_name:
@@ -1509,16 +1586,33 @@ class ManualGatingWidget(QWidget):
         elif hasattr(self.ctx, "legend_widget") and self.ctx.legend_widget and label_name:
             self.ctx.legend_widget.add_ref_ct_row(None, label_name, color)
 
+        df = self.get_active_dataframe()
+        markers_list = (
+            getattr(state, "markers", None) if state is not None else None
+        ) or self.available_markers
         if hasattr(self.ctx, "marker_widget") and self.ctx.marker_widget:
             try:
-                df = self.get_active_dataframe()
                 self.ctx.marker_widget.set_data(
                     df=df,
-                    markers=self.ctx.state.markers,
+                    markers=markers_list,
                     celltype_col=target_col,
                 )
             except Exception:
                 pass
+
+        analyzer_panel = getattr(self.ctx, "analyzer_panel", None)
+        if analyzer_panel is not None:
+            try:
+                analyzer_panel.set_data(
+                    df=df,
+                    markers=markers_list,
+                    celltype_col=target_col,
+                    ctx=self.ctx,
+                )
+            except Exception:
+                pass
+
+        self.phenotypesUpdated.emit()
 
     def _on_impact_sample_selected(self, sample_name: str) -> None:
         if self.ctx and hasattr(self.ctx, "control_widget") and self.ctx.control_widget:

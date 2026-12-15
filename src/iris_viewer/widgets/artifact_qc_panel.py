@@ -5,7 +5,6 @@ pixel classifier training/persistence, and downstream exclusion controls.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 from qtpy.QtCore import Qt, Signal
@@ -20,6 +19,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -29,136 +29,17 @@ from qtpy.QtWidgets import (
 )
 
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SampleScopeBar
-
-try:
-    from iris_viewer.engine.artifact_qc import (
-        CUSTOM_COMPARTMENT_PALETTE,
-        LEGACY_QC_CLASS_ALIASES,
-        QC_CLASS_COLORS,
-        QC_CLASS_VALID,
-        QC_CLASSES,
-        RegionClassSpec,
-        coerce_region_classes,
-        default_region_classes,
-        normalize_qc_class_name,
-    )
-except ImportError:
-    QC_CLASS_VALID = "Valid Tissue"
-    QC_CLASSES = ("Valid Tissue", "Artifact/Fold/Bubble", "Necrosis")
-    QC_CLASS_COLORS = {
-        "Valid Tissue": "#34C759",
-        "Artifact/Fold/Bubble": "#FF3B30",
-        "Necrosis": "#FF9F0A",
-    }
-    CUSTOM_COMPARTMENT_PALETTE = (
-        "#AF52DE",
-        "#00E5FF",
-        "#FFD60A",
-        "#FF2D55",
-        "#5E5CE6",
-        "#64D2FF",
-        "#30D158",
-        "#AC8E68",
-    )
-    LEGACY_QC_CLASS_ALIASES = {
-        "Artifact / Fold": "Artifact/Fold/Bubble",
-        "Artifact / Fold / Bubble": "Artifact/Fold/Bubble",
-        "Bubble": "Artifact/Fold/Bubble",
-        "Bubble / Detachment": "Artifact/Fold/Bubble",
-        "Necrosis / Debris": "Necrosis",
-    }
-
-    @dataclass
-    class RegionClassSpec:  # type: ignore[no-redef]
-        """Fallback specification for a tissue compartment or excluded region class."""
-
-        class_id: int
-        name: str
-        color: str
-        is_excluded: bool = False
-        builtin: bool = False
-
-        def to_dict(self) -> Dict[str, Any]:
-            return {
-                "class_id": int(self.class_id),
-                "name": str(self.name),
-                "color": str(self.color),
-                "is_excluded": bool(self.is_excluded),
-                "builtin": bool(self.builtin),
-            }
-
-        @classmethod
-        def from_dict(cls, data: Dict[str, Any]) -> "RegionClassSpec":
-            return cls(
-                class_id=int(data.get("class_id", 0)),
-                name=str(data.get("name", "")).strip(),
-                color=str(data.get("color", "#FFFFFF")).strip() or "#FFFFFF",
-                is_excluded=bool(data.get("is_excluded", False)),
-                builtin=bool(data.get("builtin", False)),
-            )
-
-    def default_region_classes() -> List[RegionClassSpec]:  # type: ignore[no-redef]
-        return [
-            RegionClassSpec(1, "Valid Tissue", "#34C759", is_excluded=False, builtin=True),
-            RegionClassSpec(2, "Artifact/Fold/Bubble", "#FF3B30", is_excluded=True, builtin=True),
-            RegionClassSpec(3, "Necrosis", "#FF9F0A", is_excluded=True, builtin=True),
-        ]
-
-    def normalize_qc_class_name(  # type: ignore[no-redef]
-        name: Any,
-        region_classes: Optional[Sequence[Any]] = None,
-    ) -> str:
-        raw = str(name or "").strip()
-        if not raw:
-            return ""
-        lower_aliases = {k.lower(): v for k, v in LEGACY_QC_CLASS_ALIASES.items()}
-        if raw.lower() in lower_aliases:
-            return lower_aliases[raw.lower()]
-        for b in QC_CLASSES:
-            if b.lower() == raw.lower():
-                return b
-        if region_classes:
-            for item in region_classes:
-                item_name = item.name if hasattr(item, "name") else str(item.get("name", ""))
-                if item_name.lower() == raw.lower():
-                    return item_name
-        return raw
-
-    def coerce_region_classes(region_classes: Any = None) -> List[RegionClassSpec]:  # type: ignore[no-redef]
-        specs = default_region_classes()
-        seen = {s.name: s for s in specs}
-        used_ids = {s.class_id for s in specs}
-        if region_classes:
-            for item in region_classes:
-                if isinstance(item, RegionClassSpec):
-                    spec = RegionClassSpec(**item.to_dict())
-                elif isinstance(item, dict):
-                    spec = RegionClassSpec.from_dict(item)
-                else:
-                    continue
-                if not spec.name:
-                    continue
-                canon = LEGACY_QC_CLASS_ALIASES.get(spec.name, spec.name)
-                if canon in seen:
-                    existing = seen[canon]
-                    existing.color = spec.color or existing.color
-                    if not existing.builtin:
-                        existing.is_excluded = bool(spec.is_excluded)
-                    continue
-                cid = int(spec.class_id)
-                if cid <= 3 or cid in used_ids:
-                    cid = max(used_ids, default=3) + 1
-                used_ids.add(cid)
-                custom = RegionClassSpec(
-                    class_id=cid,
-                    name=canon,
-                    color=spec.color or CUSTOM_COMPARTMENT_PALETTE[0],
-                    is_excluded=bool(spec.is_excluded),
-                    builtin=False,
-                )
-                specs.append(custom)
-                seen[canon] = custom
-        return specs
+from iris_common.widgets.theme import COLOR_WARNING, configure_dark_comboboxes
+from iris_viewer.engine.artifact_qc import (
+    CUSTOM_COMPARTMENT_PALETTE,
+    LEGACY_QC_CLASS_ALIASES,
+    QC_CLASS_COLORS,
+    QC_CLASS_VALID,
+    RegionClassSpec,
+    coerce_region_classes,
+    default_region_classes,
+    normalize_qc_class_name,
+)
 from iris_viewer.widgets.segmentation_pipeline_builder import MultiSelectButton
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
@@ -259,9 +140,11 @@ class ArtifactQCPanelWidget(QWidget):
     regionClassesChanged = Signal(list)
     saveAnnotationsRequested = Signal()
     loadAnnotationsRequested = Signal()
+    cancelRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._cancel_requested: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -308,6 +191,15 @@ class ArtifactQCPanelWidget(QWidget):
         self._build_training_card()
         self._build_prediction_card()
         self.main_layout.addStretch()
+        configure_dark_comboboxes(self)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
+    @cancel_requested.setter
+    def cancel_requested(self, value: bool) -> None:
+        self._cancel_requested = bool(value)
 
     def _build_annotation_card(self) -> None:
         card, gl = create_section_card(
@@ -589,6 +481,23 @@ class ArtifactQCPanelWidget(QWidget):
         act_row.addWidget(self.btn_predict_exclusions, stretch=1)
         act_row.addWidget(self.btn_clear_exclusion)
         gl.addLayout(act_row)
+
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(6)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.hide()
+        prog_row.addWidget(self.progress_bar, stretch=1)
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setMinimumHeight(26)
+        self.btn_cancel.setStyleSheet(BUTTON_DANGER)
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        self.btn_cancel.hide()
+        prog_row.addWidget(self.btn_cancel)
+        gl.addLayout(prog_row)
 
         self.chk_apply_exclusion = QCheckBox(
             "Exclude Regions in Segmentation & Tissue Area"
@@ -1012,8 +921,63 @@ class ArtifactQCPanelWidget(QWidget):
         finally:
             self.spin_min_area.blockSignals(False)
 
-    def set_busy(self, busy: bool, status_text: Optional[str] = None) -> None:
+    def _on_cancel_clicked(self) -> None:
+        self._cancel_requested = True
+        self.btn_cancel.setEnabled(False)
+        self.lbl_classifier_status.setText("Cancelling Artifact QC task...")
+        self.lbl_classifier_status.setStyleSheet(
+            f"color: {COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+            "background-color: transparent;"
+        )
+        self.cancelRequested.emit()
+
+    def set_progress(
+        self,
+        value: int,
+        status_text: Optional[str] = None,
+        *,
+        maximum: int = 100,
+    ) -> None:
+        """Show and update progress bar for long-running Artifact QC operations."""
+        if maximum <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, int(maximum))
+            self.progress_bar.setValue(max(0, min(int(value), int(maximum))))
+            self.progress_bar.setFormat("%p%")
+        self.progress_bar.show()
+        self.btn_cancel.show()
+        if status_text is not None:
+            self.lbl_classifier_status.setText(status_text)
+
+    def set_busy(
+        self,
+        busy: bool,
+        status_text: Optional[str] = None,
+        was_cancelled: Optional[bool] = None,
+        *,
+        cancelled: Optional[bool] = None,
+    ) -> None:
         enabled = not bool(busy)
+        aborted = False
+        if busy:
+            self._cancel_requested = False
+            self.btn_cancel.setEnabled(True)
+            self.btn_cancel.show()
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("Running...")
+            self.progress_bar.show()
+        else:
+            if cancelled is not None:
+                aborted = bool(cancelled)
+            elif was_cancelled is not None:
+                aborted = bool(was_cancelled)
+            else:
+                aborted = bool(self._cancel_requested)
+            self._cancel_requested = False
+            self.progress_bar.hide()
+            self.btn_cancel.hide()
+            self.btn_cancel.setEnabled(True)
         for btn in self.class_buttons.values():
             btn.setEnabled(enabled)
         for btn in self.class_color_buttons.values():
@@ -1050,6 +1014,26 @@ class ArtifactQCPanelWidget(QWidget):
             widget.setEnabled(enabled)
         if status_text is not None:
             self.lbl_classifier_status.setText(status_text)
+        elif not busy and aborted:
+            self.lbl_classifier_status.setText("Artifact QC Cancelled")
+            self.lbl_classifier_status.setStyleSheet(
+                f"color: {COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+                "background-color: transparent;"
+            )
+
+    def set_computing_state(
+        self,
+        is_computing: bool,
+        was_cancelled: Optional[bool] = None,
+        *,
+        cancelled: Optional[bool] = None,
+    ) -> None:
+        """Alias for ``set_busy`` matching sibling panel APIs."""
+        self.set_busy(
+            is_computing,
+            was_cancelled=was_cancelled,
+            cancelled=cancelled,
+        )
 
     def update_channel_dropdowns(self, markers: Sequence[str]) -> None:
         clean_markers = [str(m) for m in markers if str(m).strip()]
@@ -1109,6 +1093,7 @@ class ArtifactQCPanelWidget(QWidget):
         )
 
     def update_classifier_status(self, text: str, trained: bool = False) -> None:
+        self._cancel_requested = False
         self.lbl_classifier_status.setText(text)
         if trained:
             self.lbl_classifier_status.setStyleSheet(

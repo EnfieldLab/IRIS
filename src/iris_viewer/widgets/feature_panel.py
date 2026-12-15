@@ -16,6 +16,7 @@ from qtpy.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -23,12 +24,15 @@ from qtpy.QtWidgets import (
 )
 
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SampleScopeBar
+from iris_common.widgets.theme import configure_dark_comboboxes
 from iris_viewer.engine.feature_extraction import INTENSITY_FEATURES, MORPHOLOGY_FEATURES
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
+    BUTTON_DANGER,
     BUTTON_PRIMARY,
     BUTTON_SECONDARY,
     COLOR_INFO,
+    COLOR_WARNING,
     CONFIDENCE_HIGH_COLOR,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
@@ -57,12 +61,15 @@ class FeaturePanelWidget(QWidget):
 
     # Signals
     extractTriggered = Signal(list, list)   # selected_morphology, selected_intensity
+    cancelTriggered = Signal()
     exportTriggered = Signal()
     dataExtracted = Signal(object)          # df
     maskSourceChanged = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._cancel_requested: bool = False
+        self._completed_current_run: bool = False
         self.setStyleSheet(SHARED_DARK_THEME)
         self.cached_df = None
         self._scale_factor: float = 1.0
@@ -201,6 +208,7 @@ class FeaturePanelWidget(QWidget):
         intensity_display = {
             "mean": "Mean Intensity",
             "median": "Median Intensity",
+            "std": "Std Intensity",
             "min": "Min Intensity",
             "max": "Max Intensity",
             "sum": "Sum Intensity",
@@ -225,18 +233,57 @@ class FeaturePanelWidget(QWidget):
         self.btn_extract.clicked.connect(self._emit_extract_signal)
         row.addWidget(self.btn_extract)
 
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setMinimumHeight(30)
+        self.btn_cancel.setStyleSheet(BUTTON_DANGER)
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        self.btn_cancel.hide()
+        row.addWidget(self.btn_cancel)
+
         self.btn_export = QPushButton("Export CSV")
         self.btn_export.setMinimumHeight(30)
         self.btn_export.setStyleSheet(BUTTON_PRIMARY)
-        self.btn_export.clicked.connect(lambda: self.exportTriggered.emit())
+        self.btn_export.clicked.connect(lambda _checked=False: self.exportTriggered.emit())
         self.btn_export.setEnabled(False)
         row.addWidget(self.btn_export)
 
         self.main_layout.addLayout(row)
 
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.hide()
+        self.main_layout.addWidget(self.progress_bar)
+
         self.lbl_extract_status = QLabel("No features extracted yet")
         self.lbl_extract_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.main_layout.addWidget(self.lbl_extract_status)
+
+        self.lbl_feature_preview = QLabel("")
+        self.lbl_feature_preview.setStyleSheet(SECTION_SUBTITLE_STYLE)
+        self.lbl_feature_preview.setWordWrap(True)
+        self.lbl_feature_preview.hide()
+        self.main_layout.addWidget(self.lbl_feature_preview)
+        configure_dark_comboboxes(self)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
+    @cancel_requested.setter
+    def cancel_requested(self, value: bool) -> None:
+        self._cancel_requested = bool(value)
+
+    def _on_cancel_clicked(self) -> None:
+        self._cancel_requested = True
+        self.btn_cancel.setEnabled(False)
+        self.lbl_extract_status.setText("Cancelling feature extraction...")
+        self.lbl_extract_status.setStyleSheet(
+            f"color: {COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+            "background-color: transparent;"
+        )
+        self.cancelTriggered.emit()
 
     def _toggle_compartment_checks(self, state: bool) -> None:
         for chk in self.compartment_checkboxes.values():
@@ -255,10 +302,17 @@ class FeaturePanelWidget(QWidget):
         intensity = [k for k, chk in self.intensity_checkboxes.items() if chk.isChecked()]
         self.extractTriggered.emit(morph, intensity)
 
-    def set_scale_calibration(self, scale_factor: float, calibrated: bool) -> None:
+    def set_scale_calibration(
+        self,
+        scale_factor: float = 1.0,
+        calibrated: bool = False,
+        *,
+        microns_per_pixel: Optional[float] = None,
+    ) -> None:
         """Update morphology checkbox unit labels and the spatial unit status indicator."""
+        raw_val = microns_per_pixel if microns_per_pixel is not None else scale_factor
         try:
-            val = float(scale_factor)
+            val = float(raw_val)
         except (TypeError, ValueError):
             val = 1.0
         if val <= 0.0:
@@ -333,35 +387,130 @@ class FeaturePanelWidget(QWidget):
             df: Single-cell morphological and intensity feature DataFrame.
             max_rows: Maximum rows for preview table display.
         """
+        self._completed_current_run = True
+        self._cancel_requested = False
         self.cached_df = df
+        self.btn_extract.setEnabled(True)
+        self.sample_scope_bar.setEnabled(True)
+        self.btn_cancel.hide()
+        self.btn_cancel.setEnabled(True)
+        self.progress_bar.hide()
         if df is None or df.empty:
             self.lbl_extract_status.setText("No data extracted")
+            self.lbl_feature_preview.setText("")
+            self.lbl_feature_preview.hide()
             return
 
         _, n_cols = df.shape
         n_samples = int(df["Image"].nunique()) if "Image" in df.columns else 1
         sample_txt = f" across {n_samples} sample(s)" if n_samples > 1 else ""
-        self.lbl_extract_status.setText(
-            f"Extracted {len(df):,} cells{sample_txt} x {n_cols} features"
-        )
+        summary_txt = f"Extracted {len(df):,} cells{sample_txt} x {n_cols} features"
+        self.lbl_extract_status.setText(summary_txt)
         self.lbl_extract_status.setStyleSheet(
             f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
             "background-color: transparent;"
         )
+        preview_cols = [str(c) for c in df.columns[:6]]
+        more_txt = f" (+{n_cols - 6} more)" if n_cols > 6 else ""
+        self.lbl_feature_preview.setText(
+            f"Table Summary: {len(df):,} cells x {n_cols} features | Columns: "
+            + ", ".join(preview_cols)
+            + more_txt
+        )
+        self.lbl_feature_preview.show()
         self.btn_export.setEnabled(True)
         self.dataExtracted.emit(df)
 
-    def set_extracting_state(self, is_extracting: bool) -> None:
+    def set_progress(
+        self, current: int, total: int = 100, text: Optional[str] = None
+    ) -> None:
+        """Update extraction progress bar and status text."""
+        if total <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, int(total))
+            self.progress_bar.setValue(max(0, min(int(current), int(total))))
+            self.progress_bar.setFormat("%p%")
+        self.progress_bar.show()
+        if text:
+            self.lbl_extract_status.setText(text)
+            self.lbl_extract_status.setStyleSheet(
+                f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
+                "background-color: transparent;"
+            )
+
+    def set_extracting_state(
+        self,
+        is_extracting: bool,
+        was_cancelled: Optional[bool] = None,
+        *,
+        cancelled: Optional[bool] = None,
+    ) -> None:
         """Toggle UI between active computation and idle states.
 
         Args:
             is_extracting: True while feature extraction worker thread is running.
+            was_cancelled: Optional explicit flag indicating abort prior to completion.
+            cancelled: Keyword alias for *was_cancelled*.
         """
         self.btn_extract.setEnabled(not is_extracting)
         self.sample_scope_bar.setEnabled(not is_extracting)
+        self.btn_cancel.setVisible(is_extracting)
         if is_extracting:
+            self._cancel_requested = False
+            self._completed_current_run = False
+            self.btn_cancel.setEnabled(True)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("Extracting...")
+            self.progress_bar.show()
             self.lbl_extract_status.setText("Extracting features...")
             self.lbl_extract_status.setStyleSheet(
                 f"color: {COLOR_INFO}; font-weight: bold; font-size: 11px; "
                 "background-color: transparent;"
             )
+        else:
+            if cancelled is not None:
+                aborted = bool(cancelled)
+            elif was_cancelled is not None:
+                aborted = bool(was_cancelled)
+            else:
+                aborted = bool(self._cancel_requested) and not self._completed_current_run
+            self._cancel_requested = False
+            self.progress_bar.hide()
+            self.btn_cancel.setEnabled(True)
+            if aborted:
+                self.lbl_extract_status.setText("Feature extraction cancelled")
+                self.lbl_extract_status.setStyleSheet(
+                    f"color: {COLOR_WARNING}; font-weight: bold; font-size: 11px; "
+                    "background-color: transparent;"
+                )
+
+    def set_computing_state(
+        self,
+        is_computing: bool,
+        was_cancelled: Optional[bool] = None,
+        *,
+        cancelled: Optional[bool] = None,
+    ) -> None:
+        """Alias for ``set_extracting_state`` matching sibling panel APIs."""
+        self.set_extracting_state(
+            is_computing,
+            was_cancelled=was_cancelled,
+            cancelled=cancelled,
+        )
+
+    def clear_sample_state(self) -> None:
+        """Reset cached feature table, export button, and extraction status on sample switch."""
+        self._cancel_requested = False
+        self._completed_current_run = False
+        self.cached_df = None
+        self.progress_bar.hide()
+        self.btn_cancel.hide()
+        self.btn_cancel.setEnabled(True)
+        self.btn_extract.setEnabled(True)
+        self.sample_scope_bar.setEnabled(True)
+        self.btn_export.setEnabled(False)
+        self.lbl_extract_status.setText("No features extracted yet")
+        self.lbl_extract_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
+        self.lbl_feature_preview.setText("")
+        self.lbl_feature_preview.hide()

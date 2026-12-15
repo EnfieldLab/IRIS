@@ -28,12 +28,15 @@ from iris_viewer.core.layers import (
     get_layer_type,
     get_viewer_layer_index,
     hex_to_rgba_tuple,
+    is_consolidated_centroid_layer,
     is_phenotype_labels_layer,
+    refresh_consolidated_centroid_layer,
+    resolve_points_blending,
     update_phenotype_labels_colormap,
 )
 from iris_viewer.engine.geometry import ensure_spatial_coordinates
 from iris_viewer.engine.pipeline import _has_positive_labels
-from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
+from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE, SHARED_DARK_THEME
 
 
 class CurationService:
@@ -268,7 +271,7 @@ class CurationService:
                     return min_dist, cand_id, sample_name
 
         for lyr in layers:
-            if not self._is_centroid_phenotype_layer(lyr, sample_name):
+            if not (self._is_centroid_phenotype_layer(lyr, sample_name) or is_consolidated_centroid_layer(lyr)):
                 continue
             pts = np.asarray(getattr(lyr, "data", np.empty((0, 2))), dtype=np.float64)
             if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] < 2:
@@ -421,13 +424,7 @@ class CurationService:
             or (self.ctx.viewer.window._qt_window if hasattr(self.ctx.viewer, "window") else None)
         )
         menu = QMenu(parent_widget)
-        menu.setStyleSheet(
-            "QMenu { background-color: #232832; color: #F0F2F5; border: 1px solid #4B5364; "
-            "border-radius: 4px; padding: 4px; } "
-            "QMenu::item { padding: 5px 18px 5px 8px; border-radius: 3px; } "
-            "QMenu::item:selected { background-color: #3A6A9A; color: #FFFFFF; } "
-            "QMenu::separator { height: 1px; background-color: #3c4352; margin: 4px 6px; }"
-        )
+        menu.setStyleSheet(SHARED_DARK_THEME)
 
         sample_label = f"{sample_name} | " if sample_name else ""
         title_action = menu.addAction(f"{sample_label}Cell #{obj_id} | Phenotype: {current_type}")
@@ -555,6 +552,14 @@ class CurationService:
                     return b_name
         else:
             for lyr in s_layers:
+                if is_consolidated_centroid_layer(lyr):
+                    meta = getattr(lyr, "metadata", None) or {}
+                    oid_list = meta.get("object_ids")
+                    phenos = meta.get("cell_phenotypes") or []
+                    if isinstance(oid_list, list) and obj_id in oid_list:
+                        idx = oid_list.index(obj_id)
+                        if idx < len(phenos) and phenos[idx]:
+                            return str(phenos[idx])
                 if self._is_centroid_phenotype_layer(lyr, sample_name):
                     meta = getattr(lyr, "metadata", None)
                     oid_list = meta.get("object_ids") if isinstance(meta, dict) else None
@@ -790,14 +795,47 @@ class CurationService:
             elif not handled_by_pheno_labels:
                 self._create_phenotype_layer(sample_name, new_type, mask_bool, s_layers)
         elif not handled_by_pheno_labels:
-            self._move_cell_between_centroid_layers(
-                obj_id=int(obj_id),
-                new_type=new_type,
-                sample_name=sample_name,
-                s_layers=s_layers,
-            )
+            consolidated_lyrs = [
+                lyr for lyr in s_layers if is_consolidated_centroid_layer(lyr)
+            ]
+            if consolidated_lyrs and not any(
+                self._is_centroid_phenotype_layer(lyr, sample_name) for lyr in s_layers
+            ):
+                new_hex = self._resolve_phenotype_color(new_type)
+                for c_lyr in consolidated_lyrs:
+                    c_meta = getattr(c_lyr, "metadata", None)
+                    if not isinstance(c_meta, dict):
+                        continue
+                    oid_list = c_meta.get("object_ids")
+                    phenos = list(c_meta.get("cell_phenotypes") or ())
+                    if isinstance(oid_list, list) and int(obj_id) in oid_list:
+                        idx = oid_list.index(int(obj_id))
+                        if idx < len(phenos):
+                            phenos[idx] = new_type
+                            c_meta["cell_phenotypes"] = phenos
+                    leg = c_meta.setdefault("_iris_phenotype_legend", {})
+                    if isinstance(leg, dict):
+                        leg[new_type] = new_hex
+                    c_meta.setdefault("phenotype_visible", {})[new_type] = True
+                    refresh_consolidated_centroid_layer(c_lyr, sync_visibility=True)
+                    lw = getattr(self.ctx, "legend_widget", None)
+                    if lw is not None and hasattr(lw, "add_ref_ct_row"):
+                        if not any(
+                            getattr(r, "name", "") == new_type
+                            for r in getattr(lw, "ref_ct_rows", ())
+                        ):
+                            lw.add_ref_ct_row(
+                                c_lyr, new_type, new_hex, layers=[c_lyr]
+                            )
+            else:
+                self._move_cell_between_centroid_layers(
+                    obj_id=int(obj_id),
+                    new_type=new_type,
+                    sample_name=sample_name,
+                    s_layers=s_layers,
+                )
 
-        # 6. Trigger metrics and expression widget refresh
+        # 6. Trigger metrics, expression, phenotyper, and analyzer sync
         iris_log(
             "IRIS-Viewer",
             "Curation",
@@ -807,6 +845,33 @@ class CurationService:
             self.ctx._update_dashboard_metrics()
         if hasattr(self.ctx, "expression_widget") and hasattr(self.ctx.expression_widget, "refresh"):
             self.ctx.expression_widget.refresh()
+        active_df = (
+            getattr(self.ctx.state, "master_df", None)
+            if (
+                getattr(self.ctx.state, "master_df", None) is not None
+                and not self.ctx.state.master_df.empty
+            )
+            else getattr(self.ctx.state, "current_mapped_df", None)
+        )
+        sync_fn = getattr(self.ctx, "sync_downstream_panels", None)
+        if callable(sync_fn):
+            sync_fn(df=active_df, col=ref_col)
+        else:
+            ap = getattr(self.ctx, "analyzer_panel", None)
+            if ap is not None and hasattr(ap, "set_data") and active_df is not None:
+                cw = getattr(self.ctx, "control_widget", None)
+                scale_val = (
+                    float(cw.spin_scale.value())
+                    if cw is not None and hasattr(cw, "spin_scale")
+                    else float(getattr(self.ctx.state, "scale_factor", 1.0) or 1.0)
+                )
+                ap.set_data(
+                    df=active_df,
+                    markers=list(getattr(self.ctx.state, "markers", []) or []),
+                    celltype_col=ref_col,
+                    scale_factor=scale_val,
+                    ctx=self.ctx,
+                )
 
     def _resolve_phenotype_color(self, type_name: str) -> str:
         """Resolve and persist hex color for *type_name*."""
@@ -884,7 +949,7 @@ class CurationService:
     ) -> None:
         """Move *obj_id* coordinates between maskless per-phenotype Points layers."""
         coords_yx = self._resolve_cell_coords_yx(obj_id, sample_name, s_layers)
-        pt_size = int(getattr(self.ctx.state, "centroid_point_size", 6) or 6)
+        pt_size = float(getattr(self.ctx.state, "centroid_point_size", 6) or 6)
 
         for lyr in list(s_layers):
             if not self._is_centroid_phenotype_layer(lyr, sample_name):
@@ -908,6 +973,11 @@ class CurationService:
                         lyr.size = pt_size
                     if hasattr(lyr, "face_color"):
                         lyr.face_color = src_hex
+                except Exception:
+                    pass
+            if hasattr(lyr, "refresh"):
+                try:
+                    lyr.refresh()
                 except Exception:
                     pass
 
@@ -945,10 +1015,17 @@ class CurationService:
                         new_layer.current_face_color = target_hex
                     if hasattr(new_layer, "face_color"):
                         new_layer.face_color = target_hex
+                    if hasattr(new_layer, "border_color"):
+                        new_layer.border_color = "transparent"
                     if hasattr(new_layer, "border_width"):
-                        new_layer.border_width = 0
+                        new_layer.border_width = 0.05
                 except Exception:
                     pass
+                if hasattr(new_layer, "refresh"):
+                    try:
+                        new_layer.refresh()
+                    except Exception:
+                        pass
             new_layer.visible = True
         else:
             self._create_centroid_phenotype_layer(
@@ -1003,27 +1080,33 @@ class CurationService:
         ) or (s_layers[0] if s_layers else None)
         scale_val = ref_lyr.scale if ref_lyr is not None else (1.0, 1.0)
         translation = ref_lyr.translate if ref_lyr is not None else (0.0, 0.0)
-        pt_size = int(getattr(ctx.state, "centroid_point_size", 6) or 6)
-
-        lyr = ctx.viewer.add_points(
-            coords,
-            name=type_name,
-            size=pt_size,
-            face_color=hex_color,
-            border_width=0,
-            opacity=0.9,
-            visible=True,
-            scale=scale_val,
-            translate=translation,
-            metadata={
+        pt_size = float(getattr(ctx.state, "centroid_point_size", 6) or 6)
+        blending_mode = resolve_points_blending()
+        pts_kwargs = {
+            "name": type_name,
+            "size": pt_size,
+            "face_color": hex_color,
+            "border_width": 0.05,
+            "border_width_is_relative": True,
+            "border_color": "transparent",
+            "opacity": 0.9,
+            "visible": True,
+            "scale": scale_val,
+            "translate": translation,
+            "metadata": {
                 "sample_name": sample_name,
                 "cell_type": type_name,
                 "base_name": type_name,
                 "layer_type": "phenotype",
                 "representation": "centroid",
+                "_iris_phenotype_legend": {type_name: hex_color},
                 "object_ids": list(obj_ids),
             },
-        )
+        }
+        try:
+            lyr = ctx.viewer.add_points(coords, blending=blending_mode, **pts_kwargs)
+        except Exception:
+            lyr = ctx.viewer.add_points(coords, blending="translucent", **pts_kwargs)
         try:
             lyr.translate = translation
         except Exception:

@@ -18,6 +18,7 @@ from iris_common.widgets.theme import (
     CONFIDENCE_LOW_COLOR,
     CONFIDENCE_MEDIUM_COLOR,
 )
+from iris_phenotyper.gating import compute_auto_threshold
 
 
 def arcsinh_transform(arr: np.ndarray, cofactor: float = 5.0) -> np.ndarray:
@@ -47,13 +48,18 @@ def log10_transform(arr: np.ndarray) -> np.ndarray:
     return np.log10(np.maximum(arr_clean, 0.0) + 1.0)
 
 
-def transform_values(arr: np.ndarray, scale_mode: str) -> np.ndarray:
+def transform_values(
+    arr: np.ndarray,
+    scale_mode: str,
+    cofactor: float = 5.0,
+) -> np.ndarray:
     """Transform intensity values according to the selected scale mode.
 
     Args:
         arr: Raw intensity vector or array.
         scale_mode: Display scale identifier (``"Arcsinh (Cofactor = 5)"``,
             ``"Log10(1 + x)"``, ``"Linear (Raw)"``, or ``"Min-Max Normalized"``).
+        cofactor: Arcsinh cofactor used when *scale_mode* is arcsinh.
 
     Returns:
         Scaled float array.
@@ -61,7 +67,7 @@ def transform_values(arr: np.ndarray, scale_mode: str) -> np.ndarray:
     arr_clean = np.asarray(arr, dtype=float)
     mode = (scale_mode or "").lower()
     if "arcsinh" in mode:
-        return arcsinh_transform(arr_clean, cofactor=5.0)
+        return arcsinh_transform(arr_clean, cofactor=cofactor)
     if "log10" in mode:
         return log10_transform(arr_clean)
     if "min-max" in mode or "minmax" in mode:
@@ -115,67 +121,51 @@ def resolve_marker_col(
     return None
 
 
-def compute_optimal_threshold(arr: np.ndarray, method: str = "otsu") -> float:
+def compute_optimal_threshold(
+    arr: np.ndarray,
+    method: str = "otsu",
+    *,
+    cofactor: float = 5.0,
+    quantile: float = 0.75,
+    mad_k: float = 3.0,
+    bins: int = 256,
+    apply_arcsinh: bool = False,
+) -> float:
     """Compute an automated positivity cutoff for a 1D intensity vector.
+
+    Delegates core thresholding math to :func:`iris_phenotyper.gating.compute_auto_threshold`
+    covering ``'otsu'`` (bin midpoint), ``'gmm'``, ``'mad'`` (zero-inflated guard),
+    ``'quantile'``, ``'valley'``, ``'percentile95'``, ``'percentile98'``, and ``'median'``.
 
     Args:
         arr: Transformed or raw 1D intensity values.
-        method: Thresholding strategy among ``'otsu'``, ``'valley'``,
-            ``'percentile95'``, ``'percentile98'``, ``'mad'``, and ``'median'``.
+        method: Thresholding strategy key.
+        cofactor: Arcsinh cofactor used when *apply_arcsinh* is enabled.
+        quantile: Target quantile in ``[0, 1]`` for ``method='quantile'``.
+        mad_k: MAD multiplier for ``method='mad'``.
+        bins: Histogram bin count for ``method='otsu'``.
+        apply_arcsinh: If True, apply arcsinh before computing cutoff.
 
     Returns:
-        Scalar cutoff value in the units of *arr*.
+        Scalar cutoff value in the thresholded domain.
     """
-    valid = arr[np.isfinite(arr)]
-    if len(valid) == 0:
+    arr_clean = np.asarray(arr, dtype=float)
+    valid = arr_clean[np.isfinite(arr_clean)]
+    if valid.size == 0:
         return 0.0
-    mn, mx = float(np.min(valid)), float(np.max(valid))
-    if mn == mx:
-        return mn
-
-    if method == "percentile95":
-        return float(np.percentile(valid, 95))
-    elif method == "percentile98":
-        return float(np.percentile(valid, 98))
-    elif method == "mad":
-        med = float(np.median(valid))
-        mad = float(np.median(np.abs(valid - med)))
-        return float(med + 2.5 * 1.4826 * mad)
-    elif method == "median":
-        return float(np.median(valid))
-    elif method == "valley":
-        hist, bin_edges = np.histogram(valid, bins=128)
-        window = np.array([1, 4, 6, 4, 1], dtype=float) / 16.0
-        smoothed = np.convolve(hist, window, mode="same")
-        peaks = []
-        for i in range(1, len(smoothed) - 1):
-            if smoothed[i] > smoothed[i - 1] and smoothed[i] > smoothed[i + 1]:
-                peaks.append(i)
-        if len(peaks) >= 2:
-            sorted_peaks = sorted(peaks, key=lambda p: smoothed[p], reverse=True)[:2]
-            p1, p2 = min(sorted_peaks), max(sorted_peaks)
-            if p2 - p1 > 2:
-                valley_idx = p1 + int(np.argmin(smoothed[p1:p2 + 1]))
-                return float((bin_edges[valley_idx] + bin_edges[valley_idx + 1]) / 2.0)
-        method = "otsu"
-
-    if method == "otsu":
-        hist, bin_edges = np.histogram(valid, bins=256)
-        bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
-        hist = hist.astype(float)
-        weight1 = np.cumsum(hist)
-        weight2 = np.cumsum(hist[::-1])[::-1]
-        mean1 = np.cumsum(hist * bin_centers) / np.maximum(weight1, 1e-12)
-        mean2 = (np.cumsum((hist * bin_centers)[::-1]) / np.maximum(weight2[::-1], 1e-12))[::-1]
-        variance = weight1[:-1] * weight2[1:] * (mean1[:-1] - mean2[1:]) ** 2
-        variance = np.nan_to_num(variance, nan=0.0)
-        max_var = float(np.max(variance))
-        best_idxs = np.where(np.isclose(variance, max_var, rtol=1e-12, atol=1e-12))[0]
-        if best_idxs.size > 0:
-            return float(np.mean(bin_centers[best_idxs]))
-        return float(bin_centers[int(np.argmax(variance))])
-
-    return float(np.median(valid))
+    try:
+        thr = compute_auto_threshold(
+            valid,
+            method=method or "otsu",
+            cofactor=cofactor,
+            quantile=quantile,
+            mad_k=mad_k,
+            bins=bins,
+            apply_arcsinh=apply_arcsinh,
+        )
+    except ValueError:
+        thr = float(np.median(valid))
+    return float(thr) if np.isfinite(thr) else 0.0
 
 
 def assess_gating_quality(vx: np.ndarray, tx: float) -> Tuple[str, str, float]:

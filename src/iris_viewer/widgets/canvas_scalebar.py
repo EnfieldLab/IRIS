@@ -1,5 +1,5 @@
 import napari
-from qtpy.QtCore import QEvent, Qt
+from qtpy.QtCore import QEvent, Qt, QTimer
 from qtpy.QtGui import QColor, QPainter
 from qtpy.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -40,14 +40,19 @@ class CanvasScaleBarOverlay(QWidget):
         self._font_size = 26
         self._thickness = 10
         self._bg_opacity = 0.0
+        self._show_text = True
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(30)
+        self._zoom_timer.timeout.connect(self._update_scale_bar)
         self._update_style()
 
-        # Hook into viewer zoom changes
+        # Hook into viewer zoom changes (coalesced at 30 ms for smooth interaction)
         camera = getattr(self.viewer.scene, 'camera', None) if hasattr(self.viewer, 'scene') else getattr(self.viewer, 'camera', None)
         if camera and hasattr(camera, 'events') and hasattr(camera.events, 'zoom'):
-            camera.events.zoom.connect(self._update_scale_bar)
+            camera.events.zoom.connect(self._on_camera_zoom)
         elif hasattr(self.viewer, 'camera') and hasattr(self.viewer.camera.events, 'zoom'):
-            self.viewer.camera.events.zoom.connect(self._update_scale_bar)
+            self.viewer.camera.events.zoom.connect(self._on_camera_zoom)
 
         # We need to position it manually on resize events of the parent
         if self.parent():
@@ -89,10 +94,32 @@ class CanvasScaleBarOverlay(QWidget):
         self._position = pos
         self._reposition()
 
+    def set_show_text(self, show: bool) -> None:
+        """Toggle visibility of the numeric scale bar text label."""
+        self._show_text = bool(show)
+        self.lbl_text.setVisible(self._show_text)
+        self.adjustSize()
+        self._reposition()
+
+    def _on_camera_zoom(self, *_args) -> None:
+        """Coalesce rapid camera zoom bursts via a 30 ms single-shot timer."""
+        try:
+            self._zoom_timer.start(30)
+        except RuntimeError:
+            pass
+
+    def flush_pending_update(self) -> None:
+        """Synchronously flush any queued scalebar zoom recalculation."""
+        if getattr(self, "_zoom_timer", None) is not None and self._zoom_timer.isActive():
+            self._zoom_timer.stop()
+        self._update_scale_bar()
+
     def set_calibrated(self, calibrated: bool) -> None:
         """Set whether physical unit calibration (um) or pixel units are active."""
         self._calibrated = bool(calibrated)
         self._unit = "µm" if self._calibrated else "px"
+        if getattr(self, "_zoom_timer", None) is not None and self._zoom_timer.isActive():
+            self._zoom_timer.stop()
         self._update_scale_bar()
 
     def set_physical_scale(
@@ -105,6 +132,8 @@ class CanvasScaleBarOverlay(QWidget):
             self._calibrated = bool(calibrated)
         self._scale_val = float(scale_val)
         self._unit = "µm" if self._calibrated else "px"
+        if getattr(self, "_zoom_timer", None) is not None and self._zoom_timer.isActive():
+            self._zoom_timer.stop()
         self._update_scale_bar()
 
     def eventFilter(self, obj, event):
@@ -183,6 +212,7 @@ class CanvasScaleBarOverlay(QWidget):
 
         label_unit = self._unit if self._calibrated else "px"
         self.lbl_text.setText(f"{val_str} {label_unit}")
+        self.lbl_text.setVisible(self._show_text)
 
         self.adjustSize()
         self._reposition()
