@@ -1,8 +1,10 @@
 """Helpers for attaching and querying structured metadata and polymorphic layer types."""
 from __future__ import annotations
 
+import inspect
 import os
 import sys
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import matplotlib.colors as mcolors
@@ -29,7 +31,15 @@ def get_layer_base_name(layer: Any) -> str:
                 return str(meta[k]).strip()
 
     name = getattr(layer, "name", "")
-    return name.split(" [")[0].strip() if " [" in name else name.strip()
+    if " [" in name:
+        return name.split(" [")[0].strip()
+    if isinstance(meta, dict) and meta.get("sample_name"):
+        sfx = f" - {str(meta['sample_name']).strip()}"
+        if sfx != " - " and name.endswith(sfx):
+            stripped = name[: -len(sfx)].strip()
+            if stripped:
+                return stripped
+    return name.strip()
 
 
 def get_layer_sample_name(layer: Any) -> Optional[str]:
@@ -162,17 +172,61 @@ def layer_prop_differs(layer: Any, prop_name: str, target_val: Any) -> bool:
         return True
 
 
-def _notify_style_changed(layer: Any, prop_name: str) -> None:
+_UNSET = object()
+
+
+def _callback_arity_info(cb: Callable[..., Any]) -> Tuple[bool, bool]:
+    """Return ``(accepts_third_arg, requires_third_arg)`` for *cb*."""
+    try:
+        sig = inspect.signature(cb)
+    except (TypeError, ValueError):
+        return False, False
+    pos_params: List[inspect.Parameter] = []
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True, False
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            pos_params.append(param)
+    if len(pos_params) >= 3:
+        requires_third = pos_params[2].default is inspect.Parameter.empty
+        return True, requires_third
+    return False, False
+
+
+def _invoke_style_callback(
+    cb: Callable[..., Any],
+    layer: Any,
+    prop_name: str,
+    value: Any = _UNSET,
+) -> None:
+    """Invoke *cb* with ``(layer, prop_name[, value])`` matching 2-arg and 3-arg callables."""
+    accepts_third, requires_third = _callback_arity_info(cb)
+    if value is not _UNSET and accepts_third:
+        cb(layer, prop_name, value)
+    elif value is _UNSET and requires_third:
+        cb(layer, prop_name, getattr(layer, prop_name, None))
+    else:
+        cb(layer, prop_name)
+
+
+def _notify_style_changed(
+    layer: Any,
+    prop_name: str,
+    value: Any = _UNSET,
+) -> None:
     """Invoke all bound style-change callbacks on *layer*."""
     callbacks = getattr(layer, "_iris_prop_sync_callbacks", None)
     if isinstance(callbacks, list) and callbacks:
         for cb in tuple(callbacks):
             if callable(cb):
-                cb(layer, prop_name)
+                _invoke_style_callback(cb, layer, prop_name, value)
         return
     cb = getattr(layer, "_iris_prop_sync_callback", None)
     if callable(cb):
-        cb(layer, prop_name)
+        _invoke_style_callback(cb, layer, prop_name, value)
 
 
 def _is_multicategory_face_color_layer(layer: Any) -> bool:
@@ -291,6 +345,9 @@ def _bind_points_property_sync(layer: Any, events: Any) -> None:
         layer._iris_prop_syncing = True
         try:
             layer.size = float(np.mean(cur_sz))
+            refresh_fn = getattr(layer, "refresh", None)
+            if callable(refresh_fn):
+                refresh_fn()
             _notify_style_changed(layer, "size")
         finally:
             layer._iris_prop_syncing = False
@@ -355,11 +412,25 @@ def _bind_points_property_sync(layer: Any, events: Any) -> None:
         finally:
             layer._iris_prop_syncing = False
 
+    def _make_layer_prop_handler(prop_name: str) -> Callable[[Any], None]:
+        def _handler(_event: Any = None) -> None:
+            if getattr(layer, "_iris_prop_syncing", False):
+                return
+            layer._iris_prop_syncing = True
+            try:
+                _notify_style_changed(layer, prop_name)
+            finally:
+                layer._iris_prop_syncing = False
+
+        return _handler
+
     for ev_name, handler in (
         ("current_size", _on_current_size),
         ("current_face_color", _on_current_face_color),
         ("current_border_color", _on_current_border_color),
         ("current_symbol", _on_current_symbol),
+        ("opacity", _make_layer_prop_handler("opacity")),
+        ("blending", _make_layer_prop_handler("blending")),
     ):
         ev = getattr(events, ev_name, None)
         if ev is not None and hasattr(ev, "connect"):
@@ -450,10 +521,24 @@ def _bind_shapes_property_sync(layer: Any, events: Any) -> None:
         finally:
             layer._iris_prop_syncing = False
 
+    def _make_layer_prop_handler(prop_name: str) -> Callable[[Any], None]:
+        def _handler(_event: Any = None) -> None:
+            if getattr(layer, "_iris_prop_syncing", False):
+                return
+            layer._iris_prop_syncing = True
+            try:
+                _notify_style_changed(layer, prop_name)
+            finally:
+                layer._iris_prop_syncing = False
+
+        return _handler
+
     for ev_name, handler in (
         ("edge_width", _on_edge_width),
         ("current_edge_color", _on_current_edge_color),
         ("current_face_color", _on_current_face_color),
+        ("opacity", _make_layer_prop_handler("opacity")),
+        ("blending", _make_layer_prop_handler("blending")),
     ):
         ev = getattr(events, ev_name, None)
         if ev is not None and hasattr(ev, "connect"):
@@ -517,14 +602,73 @@ def _bind_image_property_sync(layer: Any, events: Any) -> None:
             ev.connect(_make_handler(ev_name))
 
 
+def _sync_layer_name_metadata_and_index(layer: Any) -> None:
+    """Update ``layer.metadata`` name keys and re-index attached ``ViewerLayerIndex`` instances."""
+    raw_name = str(getattr(layer, "name", "") or "").strip()
+    meta = getattr(layer, "metadata", None)
+    if isinstance(meta, dict) and raw_name:
+        sample_name = str(meta.get("sample_name") or "").strip()
+        clean_base = raw_name
+        if sample_name:
+            dash_sfx = f" - {sample_name}"
+            bracket_sfx = f" [{sample_name}]"
+            if raw_name.endswith(dash_sfx):
+                stripped = raw_name[: -len(dash_sfx)].strip()
+                if stripped:
+                    clean_base = stripped
+            elif raw_name.endswith(bracket_sfx):
+                stripped = raw_name[: -len(bracket_sfx)].strip()
+                if stripped:
+                    clean_base = stripped
+        ltype = str(meta.get("layer_type") or "")
+        if (
+            "marker" in meta
+            or ltype == "channel"
+            or meta.get("layer_kind") == "channel"
+        ):
+            meta["marker"] = clean_base
+        if "segmentation_name" in meta or ltype == "segmentation":
+            meta["segmentation_name"] = clean_base
+        meta["base_name"] = clean_base
+
+    idx_refs = getattr(layer, "_iris_layer_indices", None)
+    if isinstance(idx_refs, list):
+        alive_refs = []
+        for ref in list(idx_refs):
+            idx_obj = ref() if callable(ref) else None
+            if idx_obj is not None:
+                alive_refs.append(ref)
+                idx_obj.refresh_layer(layer)
+        idx_refs[:] = alive_refs
+
+
+def _bind_name_property_sync(layer: Any, events: Any) -> None:
+    """Connect ``layer.events.name`` to metadata update, index refresh, and style callback."""
+    name_ev = getattr(events, "name", None)
+    if name_ev is None or not hasattr(name_ev, "connect"):
+        return
+
+    def _on_name(_event: Any = None) -> None:
+        if getattr(layer, "_iris_prop_syncing", False):
+            return
+        layer._iris_prop_syncing = True
+        try:
+            _sync_layer_name_metadata_and_index(layer)
+            _notify_style_changed(layer, "name", getattr(layer, "name", ""))
+        finally:
+            layer._iris_prop_syncing = False
+
+    name_ev.connect(_on_name)
+
+
 def bind_napari_layer_property_sync(
-    layer: Any, *, on_style_changed: Optional[Callable[[Any, str], None]] = None
+    layer: Any, *, on_style_changed: Optional[Callable[..., Any]] = None
 ) -> None:
     """Idempotently bind native Napari layer property events for two-way sync.
 
     - Guards against recursive updates via ``layer._iris_prop_syncing``
     - Skips interactive ``artifact_annotations`` Shapes layers
-    - Invokes ``on_style_changed(layer, prop_name)`` after applying global layer updates
+    - Invokes ``on_style_changed(layer, prop_name[, value])`` after applying global layer updates
     """
     if layer is None:
         return
@@ -541,24 +685,33 @@ def bind_napari_layer_property_sync(
     events = getattr(layer, "events", None)
     if events is None:
         return
+    if get_layer_type(layer) == "artifact_annotations":
+        return
 
+    bound_any = False
     if hasattr(layer, "current_size") and hasattr(layer, "face_color"):
         _bind_points_property_sync(layer, events)
-        layer._iris_prop_sync_bound = True
+        bound_any = True
     elif hasattr(layer, "shape_type") and hasattr(layer, "current_edge_width"):
-        if get_layer_type(layer) == "artifact_annotations":
-            return
         _bind_shapes_property_sync(layer, events)
-        layer._iris_prop_sync_bound = True
+        bound_any = True
     elif hasattr(layer, "contour") and (
         hasattr(layer, "selected_label")
         or type(layer).__name__ == "Labels"
         or get_layer_type(layer) == "segmentation"
     ):
         _bind_labels_property_sync(layer, events)
-        layer._iris_prop_sync_bound = True
+        bound_any = True
     elif hasattr(layer, "contrast_limits") and hasattr(layer, "colormap"):
         _bind_image_property_sync(layer, events)
+        bound_any = True
+
+    name_ev = getattr(events, "name", None)
+    if name_ev is not None and hasattr(name_ev, "connect"):
+        _bind_name_property_sync(layer, events)
+        bound_any = True
+
+    if bound_any:
         layer._iris_prop_sync_bound = True
 
 
@@ -753,6 +906,154 @@ def update_phenotype_labels_colormap(
         layer._iris_prop_syncing = was_syncing
 
 
+def resolve_points_blending() -> str:
+    """Return ``translucent_no_depth`` when supported by Napari, else ``translucent``."""
+    try:
+        from napari.layers.base._base_constants import Blending
+
+        vals = {getattr(m, "value", str(m)).lower() for m in Blending}
+        if "translucent_no_depth" in vals:
+            return "translucent_no_depth"
+    except Exception:
+        pass
+    try:
+        from napari.layers import Points  # noqa: F401
+
+        return "translucent_no_depth"
+    except Exception:
+        return "translucent"
+
+
+def compute_calibrated_soma_size_px(
+    mpp: float = 1.0,
+    *,
+    calibrated: bool = False,
+) -> float:
+    """Compute continuous calibrated soma diameter in pixels: ``max(1.5, 8.0 / mpp)``."""
+    try:
+        eff = float(mpp)
+    except (TypeError, ValueError):
+        eff = 1.0
+    if not calibrated or not np.isfinite(eff) or eff <= 0.0:
+        eff = 1.0
+    return float(max(1.5, 8.0 / eff))
+
+
+def is_consolidated_centroid_layer(layer: Any) -> bool:
+    """Return True when *layer* is a consolidated per-point RGBA Centroids layer."""
+    if layer is None:
+        return False
+    meta = getattr(layer, "metadata", None)
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("layer_type") == "phenotype" and meta.get("representation") == "centroid":
+        return False
+    return bool(
+        isinstance(meta.get("_iris_phenotype_legend"), (dict, list, tuple))
+        or (
+            (get_layer_type(layer) == "centroids" or meta.get("layer_type") == "centroids")
+            and "cell_phenotypes" in meta
+        )
+    )
+
+
+def refresh_consolidated_centroid_layer(
+    layer: Any,
+    *,
+    sync_visibility: bool = True,
+    size_px: Optional[float] = None,
+) -> None:
+    """Rebuild per-point RGBA colors, update continuous float size, and trigger VBO refresh."""
+    if layer is None:
+        return
+    meta = getattr(layer, "metadata", None)
+    was_sync = getattr(layer, "_iris_prop_syncing", False)
+    layer._iris_prop_syncing = True
+    try:
+        if isinstance(meta, dict) and meta.get("cell_phenotypes") is not None:
+            raw_phenos = meta.get("cell_phenotypes")
+            n_phenos = len(raw_phenos) if raw_phenos is not None else 0
+            vis_map = meta.get("phenotype_visible") or {}
+            legend_map = meta.get("_iris_phenotype_legend")
+            hex_lookup: Dict[str, str] = {}
+            if isinstance(legend_map, dict):
+                hex_lookup = {str(k): str(v) for k, v in legend_map.items()}
+            elif isinstance(legend_map, (list, tuple)):
+                for item in legend_map:
+                    if isinstance(item, dict):
+                        k = item.get("label") or item.get("name")
+                        v = item.get("color") or item.get("hex")
+                        if k and v:
+                            hex_lookup[str(k)] = str(v)
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        hex_lookup[str(item[0])] = str(item[1])
+            try:
+                alpha_on = float(meta.get("phenotype_alpha", 0.7))
+            except (TypeError, ValueError):
+                alpha_on = 0.7
+
+            if n_phenos > 0:
+                cached = meta.get("_iris_pheno_lut_cache")
+                cached_key = getattr(layer, "_iris_pheno_lut_key", None)
+                if (
+                    isinstance(cached, tuple)
+                    and len(cached) == 2
+                    and isinstance(cached_key, tuple)
+                    and len(cached_key) == 2
+                    and cached_key[0] is raw_phenos
+                    and cached_key[1] == n_phenos
+                    and len(cached[1]) == n_phenos
+                ):
+                    unique_cts, inv_codes = cached
+                else:
+                    if isinstance(raw_phenos, np.ndarray) and raw_phenos.dtype.kind in ("U", "S"):
+                        pheno_arr = np.asarray(raw_phenos, dtype=str)
+                    elif any(x is None for x in raw_phenos):
+                        pheno_arr = np.asarray(
+                            ["" if x is None else str(x) for x in raw_phenos],
+                            dtype=str,
+                        )
+                    else:
+                        pheno_arr = np.asarray(raw_phenos, dtype=str)
+                    unique_cts, inv_codes = np.unique(pheno_arr, return_inverse=True)
+                    meta["_iris_pheno_lut_cache"] = (unique_cts, inv_codes)
+                    try:
+                        layer._iris_pheno_lut_key = (raw_phenos, n_phenos)
+                    except Exception:
+                        pass
+
+                lut_rgba = np.empty((len(unique_cts), 4), dtype=np.float32)
+                for u_idx, ct_val in enumerate(unique_cts):
+                    ct_str = str(ct_val)
+                    is_on = bool(vis_map.get(ct_str, True)) if ct_str else True
+                    lut_rgba[u_idx] = hex_to_rgba_tuple(
+                        hex_lookup.get(ct_str, "#CCCCCC"),
+                        alpha=alpha_on if is_on else 0.0,
+                    )
+                rgba_rows = lut_rgba[inv_codes]
+                if hasattr(layer, "face_color"):
+                    layer.face_color = rgba_rows
+            if sync_visibility and hasattr(layer, "visible") and vis_map:
+                layer.visible = any(bool(v) for v in vis_map.values())
+
+        if size_px is not None:
+            f_sz = float(max(1.0, min(200.0, float(size_px))))
+            if hasattr(layer, "current_size"):
+                layer.current_size = f_sz
+            data = getattr(layer, "data", None)
+            if (data is None or len(data) > 0) and hasattr(layer, "size"):
+                layer.size = f_sz
+
+        refresh_fn = getattr(layer, "refresh", None)
+        if callable(refresh_fn):
+            try:
+                refresh_fn()
+            except Exception:
+                pass
+    finally:
+        layer._iris_prop_syncing = was_sync
+
+
 class ViewerLayerIndex:
     """Incremental O(1) index of viewer layers keyed by base name and sample name."""
 
@@ -808,13 +1109,23 @@ class ViewerLayerIndex:
             return
         lid = id(layer)
         if lid in self._layer_keys:
-            self.remove_layer(layer)
+            self.refresh_layer(layer)
+            return
         bname = get_layer_base_name(layer)
         sname = get_layer_sample_name(layer)
         self._layers_by_base_name.setdefault(bname, []).append(layer)
         if sname:
             self._layers_by_sample.setdefault(sname, []).append(layer)
         self._layer_keys[lid] = (layer, bname, sname)
+        try:
+            idx_refs = getattr(layer, "_iris_layer_indices", None)
+            if not isinstance(idx_refs, list):
+                idx_refs = []
+                layer._iris_layer_indices = idx_refs
+            if all(ref() is not self for ref in idx_refs if callable(ref)):
+                idx_refs.append(weakref.ref(self))
+        except Exception:
+            pass
         if lid not in self._bound_layer_ids:
             events = getattr(layer, "events", None)
             name_ev = getattr(events, "name", None)
@@ -830,7 +1141,22 @@ class ViewerLayerIndex:
         if layer is None:
             return
         lid = id(layer)
-        self._bound_layer_ids.discard(lid)
+        if lid in self._bound_layer_ids:
+            self._bound_layer_ids.discard(lid)
+            events = getattr(layer, "events", None)
+            name_ev = getattr(events, "name", None)
+            if name_ev is not None and hasattr(name_ev, "disconnect"):
+                try:
+                    name_ev.disconnect(self._on_layer_renamed)
+                except Exception:
+                    pass
+        idx_refs = getattr(layer, "_iris_layer_indices", None)
+        if isinstance(idx_refs, list):
+            idx_refs[:] = [
+                ref
+                for ref in idx_refs
+                if callable(ref) and ref() is not None and ref() is not self
+            ]
         entry = self._layer_keys.pop(lid, None)
         if entry is None:
             return
@@ -854,11 +1180,40 @@ class ViewerLayerIndex:
                     self._layers_by_sample.pop(sname, None)
 
     def refresh_layer(self, layer: Any) -> None:
-        """Re-index *layer* after its name or metadata changed."""
+        """Re-index *layer* in O(1) after its name or metadata changed."""
         if layer is None:
             return
-        self.remove_layer(layer)
-        self.add_layer(layer)
+        lid = id(layer)
+        entry = self._layer_keys.get(lid)
+        if entry is None:
+            self.add_layer(layer)
+            return
+        _, old_bname, old_sname = entry
+        new_bname = get_layer_base_name(layer)
+        new_sname = get_layer_sample_name(layer)
+        if old_bname == new_bname and old_sname == new_sname:
+            return
+        old_bucket = self._layers_by_base_name.get(old_bname)
+        if old_bucket is not None:
+            try:
+                old_bucket.remove(layer)
+            except ValueError:
+                pass
+            if not old_bucket:
+                self._layers_by_base_name.pop(old_bname, None)
+        if old_sname:
+            old_sbucket = self._layers_by_sample.get(old_sname)
+            if old_sbucket is not None:
+                try:
+                    old_sbucket.remove(layer)
+                except ValueError:
+                    pass
+                if not old_sbucket:
+                    self._layers_by_sample.pop(old_sname, None)
+        self._layers_by_base_name.setdefault(new_bname, []).append(layer)
+        if new_sname:
+            self._layers_by_sample.setdefault(new_sname, []).append(layer)
+        self._layer_keys[lid] = (layer, new_bname, new_sname)
 
     def get_by_base_name(self, base_name: str) -> List[Any]:
         """Return layers matching *base_name* in O(1)."""
@@ -886,4 +1241,25 @@ def get_viewer_layer_index(viewer: Any) -> Optional[ViewerLayerIndex]:
     except Exception:
         pass
     return idx
+
+
+__all__ = [
+    "ViewerLayerIndex",
+    "bind_napari_layer_property_sync",
+    "build_phenotype_direct_colormap",
+    "compute_calibrated_soma_size_px",
+    "get_direct_label_colormap_cls",
+    "get_layer_base_name",
+    "get_layer_metadata",
+    "get_layer_sample_name",
+    "get_layer_type",
+    "get_viewer_layer_index",
+    "hex_to_rgba_tuple",
+    "is_consolidated_centroid_layer",
+    "is_phenotype_labels_layer",
+    "layer_prop_differs",
+    "refresh_consolidated_centroid_layer",
+    "resolve_points_blending",
+    "update_phenotype_labels_colormap",
+]
 

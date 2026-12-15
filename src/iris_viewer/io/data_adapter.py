@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -20,13 +20,17 @@ from iris_common.anndata_io import (
     sync_dataframe_to_anndata,
 )
 from iris_common.schema import (
+    _QUPATH_COMPARTMENT_RE,
     CANONICAL_CELLTYPE_PALETTE,
+    INTENSITY_STAT_PRIORITY,
     X_COORD_ALIASES,
     X_COORD_UM_ALIASES,
     Y_COORD_ALIASES,
     Y_COORD_UM_ALIASES,
+    _resolve_canonical_cell_ids,
     detect_coordinate_columns_and_unit,
     find_sample_column,
+    normalize_tma_core_id,
 )
 
 # Known column aliases (ordered tuples for deterministic detection + set views)
@@ -126,25 +130,30 @@ _SAMPLE_PRIORITY: Tuple[str, ...] = (
     "sample_name",
     "core",
     "tma_core",
+    "tma core",
     "library_id",
     "filename",
     "file",
     "slide",
 )
 
-_COORD_X_ALIASES = set(_COORD_X_PRIORITY)
-_COORD_Y_ALIASES = set(_COORD_Y_PRIORITY)
+_COORD_X_ALIASES = set(_COORD_X_PRIORITY) | {"voron_x_px", "pos_x_px"}
+_COORD_Y_ALIASES = set(_COORD_Y_PRIORITY) | {"voron_y_px", "pos_y_px"}
 _CELLTYPE_ALIASES = set(_CELLTYPE_PRIORITY)
-_ID_ALIASES = set(_ID_PRIORITY)
+_ID_ALIASES = set(_ID_PRIORITY) | {"cell_uid"}
 _SAMPLE_ALIASES = {
     "image",
     "sample",
     "core",
+    "core_id",
+    "block_id",
     "filename",
     "file",
+    "raw_file",
     "sample_id",
     "sample_name",
     "tma_core",
+    "tma core",
     "slide",
     "library_id",
 }
@@ -195,21 +204,75 @@ def _clean_sample_series(series: pd.Series) -> pd.Series:
 
 # Morphology columns to pass through as-is
 _MORPH_COLS = {
-    "area", "perimeter", "eccentricity", "solidity",
+    "area", "area_px2", "area_um2", "perimeter", "eccentricity", "solidity",
     "major_axis_length", "minor_axis_length", "orientation",
     "extent", "equivalent_diameter_area", "elongation",
-    "circularity", "compactness",
+    "circularity", "compactness", "roundness", "cellsize", "cell_size",
     "dilated_area", "annular_area", "sphericity",
     "nuclear_area", "cyto_area", "nc_area_ratio",
 }
 
+_ALWAYS_EXCLUDED_TECH_LOWER = frozenset(
+    {
+        "hoechst",
+        "hoechst33342",
+        "hoechst 33342",
+        "hoechst_33342",
+        "autofluorescence",
+        "af",
+        "dna",
+        "dna1",
+        "dna2",
+        "dna_amount",
+        "integrated_dna",
+    }
+)
+
+_COUNTERSTAIN_CHANNEL_LOWER = frozenset(
+    {
+        "dapi",
+        "tritc",
+        "cy5",
+    }
+) | _ALWAYS_EXCLUDED_TECH_LOWER
+
+_STAT_SUFFIX_STRIP_RE = re.compile(
+    r"^(?P<base>.+?)_(?:" + "|".join(INTENSITY_STAT_PRIORITY) + r")$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_channel_base_lower(col_name: str) -> str:
+    """Extract normalized lowercase channel base name across raw, stat-suffixed, and QuPath headers."""
+    raw = str(col_name).strip()
+    m_qp = _QUPATH_COMPARTMENT_RE.match(raw)
+    if m_qp is not None:
+        return m_qp.group("marker").strip().lower()
+    m_st = _STAT_SUFFIX_STRIP_RE.match(raw)
+    if m_st is not None:
+        return m_st.group("base").strip().lower()
+    return raw.lower()
+
+
+def _is_technical_channel_col(col_name: str, *, include_counterstains: bool = True) -> bool:
+    """Return True when *col_name* is a technical counterstain, DNA, or autofluorescence channel."""
+    base = _normalize_channel_base_lower(col_name)
+    target = _COUNTERSTAIN_CHANNEL_LOWER if include_counterstains else _ALWAYS_EXCLUDED_TECH_LOWER
+    return base in target or str(col_name).strip().lower() in target
+
+
 # Columns to always exclude from marker detection
 _NON_MARKER_COLS = (
     _COORD_X_ALIASES | _COORD_Y_ALIASES | _CELLTYPE_ALIASES |
-    _ID_ALIASES | _SAMPLE_ALIASES | _MORPH_COLS |
+    _ID_ALIASES | _SAMPLE_ALIASES | _MORPH_COLS | _ALWAYS_EXCLUDED_TECH_LOWER |
     {
         "unnamed: 0", "index", "file", "row", "col", "notes", "batch",
-        "dna_amount", "integrated_dna", "global_id",
+        "global_id", "source_row_idx", "_source_row_idx", "_orig_object_number",
+        "pixel_size_um", "microns_per_pixel", "scale_factor",
+        "study_id", "patient_id", "donor_id", "subject_id", "replicate_id",
+        "replicate", "donor", "tissue", "path_case_no", "is_control_core",
+        "has_tiff_and_boundary", "histology_type",
+        "qc_artifact_mask", "qc_artifact_reason", "aleatoric_entropy", "epistemic_jsd",
         "hitlensemble", "hitlensemble_openworld", "hitlensemble_prioronly",
         "maps", "stellar", "astir", "nimbus", "manual_gate",
         "cellular_neighborhood", "cellular_neighborhood_id",
@@ -219,6 +282,7 @@ _NON_MARKER_COLS = (
         "annotated_region", "qc_class", "qc_flag",
     }
 )
+_NON_MARKER_LOWER = _NON_MARKER_COLS
 
 _NON_MARKER_TOKENS = (
     "_confidence", "_prob", "_probability", "_nimbus_positivity",
@@ -226,6 +290,118 @@ _NON_MARKER_TOKENS = (
     "triage", "eval_split", "openworld", "prioronly",
     "_nuc_", "_cyto_", "_mem_", "_nc_ratio", "spatiallda_",
 )
+
+_DNA_BARCODE_RE = re.compile(r"^[ACGTNacgtn]{10,}(?:-\d+)?$")
+_UUID_OR_HEX_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,})$"
+)
+_CELL_BARCODE_RE = re.compile(r"^(?:cell|spot|bead|obs|bc)[_-]?\d{3,}$", re.IGNORECASE)
+_BARCODE_COL_NAMES = frozenset(
+    {
+        "barcode",
+        "cell_barcode",
+        "cell_id",
+        "spot_id",
+        "bead_id",
+        "obs_name",
+        "obs_id",
+        "uuid",
+        "unnamed: 0",
+        "index",
+    }
+)
+
+
+def _looks_like_sample_fallback_col(col_name: Any, series: pd.Series) -> bool:
+    """Return True if column 0 has low cardinality and non-barcode values safe for ``COL_SAMPLE``."""
+    col_lower = str(col_name).strip().lower()
+    if (
+        not col_lower
+        or col_lower in _BARCODE_COL_NAMES
+        or col_lower.startswith("unnamed:")
+        or "barcode" in col_lower
+        or "uuid" in col_lower
+        or col_lower in (_COORD_X_ALIASES | _COORD_Y_ALIASES | _ID_ALIASES | _CELLTYPE_ALIASES | _MORPH_COLS)
+    ):
+        return False
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return False
+    n_rows = len(series)
+    if n_rows <= 0:
+        return False
+    non_null = series.dropna()
+    if len(non_null) == 0:
+        return False
+    n_unique = int(non_null.nunique(dropna=True))
+    if not (n_unique < 0.5 * n_rows):
+        return False
+
+    sample_strs = [str(v).strip() for v in non_null.iloc[:200] if str(v).strip()]
+    if not sample_strs:
+        return False
+    barcode_hits = sum(
+        1
+        for s in sample_strs
+        if _DNA_BARCODE_RE.match(s) or _UUID_OR_HEX_RE.match(s) or _CELL_BARCODE_RE.match(s)
+    )
+    return (barcode_hits / len(sample_strs)) < 0.25
+
+
+_BLOCK_PREFIX_RE = re.compile(r"^([A-Z])(?=[A-Z][a-z]|[0-9_-]|$)")
+_BLOCK_WORD_RE = re.compile(r"^block[_\s-]+([A-Za-z0-9]+)", re.IGNORECASE)
+
+
+def _infer_block_id_from_path(path: Path, idx: int) -> str:
+    """Infer TMA block identifier from *path* stem or fallback to ``Block_<idx+1>``."""
+    stem = path.stem.strip()
+    if stem.lower().endswith(".ome"):
+        stem = stem[:-4].strip()
+    m_word = _BLOCK_WORD_RE.match(stem)
+    if m_word is not None:
+        return m_word.group(1)
+    m_lead = _BLOCK_PREFIX_RE.match(stem)
+    if m_lead is not None:
+        return m_lead.group(1)
+    return stem or f"Block_{idx + 1}"
+
+
+def _lookup_block_pixel_size(block_id: str, block_pixel_size_um: Mapping[str, float]) -> float:
+    """Resolve positive finite ``µm/px`` scale factor for *block_id*."""
+    if block_id in block_pixel_size_um:
+        raw = block_pixel_size_um[block_id]
+    else:
+        low_map = {str(k).strip().lower(): v for k, v in block_pixel_size_um.items()}
+        b_low = block_id.strip().lower()
+        if b_low in low_map:
+            raw = low_map[b_low]
+        elif len(b_low) >= 1 and b_low[0] in low_map:
+            raw = low_map[b_low[0]]
+        else:
+            raise KeyError(
+                f"Missing pixel size (um/px) for block_id {block_id!r} in block_pixel_size_um."
+            )
+    mpp = float(raw)
+    if not np.isfinite(mpp) or mpp <= 0.0:
+        raise ValueError(
+            f"block_pixel_size_um[{block_id!r}] must be positive and finite, got {raw!r}."
+        )
+    return mpp
+
+
+def _read_tabular_file(path: Path, sheet_name: Union[int, str] = 0) -> pd.DataFrame:
+    """Load a single tabular cohort file into a DataFrame."""
+    suffix = path.suffix.lower()
+    if suffix == ".h5ad":
+        return anndata_to_dataframe(read_spatial_anndata(path), include_markers=True)
+    if suffix in (".xlsx", ".xls", ".xlsm"):
+        return pd.read_excel(path, sheet_name=sheet_name)
+    if suffix == ".csv":
+        return pd.read_csv(path)
+    if suffix in (".tsv", ".txt"):
+        return pd.read_csv(path, sep="\t")
+    if suffix == ".parquet":
+        return pd.read_parquet(path)
+    raise ValueError(f"Unsupported file format: {path.suffix}")
 
 
 class IrisDataAdapter:
@@ -247,7 +423,12 @@ class IrisDataAdapter:
         max_dense_markers: Optional[int] = 256,
         coordinate_units: str = "auto",
         microns_per_pixel: Optional[float] = None,
+        exclude_counterstains: bool = False,
+        exclude_technical: Optional[bool] = None,
     ) -> None:
+        self.exclude_counterstains: bool = bool(
+            exclude_counterstains if exclude_technical is None else exclude_technical
+        )
         self.coordinate_units_requested: str = _normalize_adapter_coord_unit(
             coordinate_units
         )
@@ -278,7 +459,7 @@ class IrisDataAdapter:
             _, _, raw_adata_unit = detect_coordinate_columns_and_unit(adata.obs)
 
         self._adata: Optional[Any] = adata
-        self._raw = df.copy()
+        self._raw = df.copy(deep=False)
         self._intensity_stat = intensity_stat
 
         # Normalise column names for detection (lowercase, strip, normalize mu)
@@ -294,31 +475,31 @@ class IrisDataAdapter:
         self.celltype_col_original = self._detect_col(
             celltype_col, _CELLTYPE_PRIORITY, required=False
         )
-        already_converted = bool(
-            getattr(self._raw, "attrs", {}).get("coordinates_converted_from_um", False)
-        )
-        x_aliases = (
-            _COORD_X_UM_FIRST_PRIORITY
-            if self.coordinate_units_requested == "um" and not already_converted
-            else _COORD_X_PRIORITY
-        )
-        y_aliases = (
-            _COORD_Y_UM_FIRST_PRIORITY
-            if self.coordinate_units_requested == "um" and not already_converted
-            else _COORD_Y_PRIORITY
-        )
-        self._x_col = self._detect_col(None, x_aliases, required=True)
-        self._y_col = self._detect_col(None, y_aliases, required=True)
+        raw_attrs = getattr(self._raw, "attrs", {}) or {}
+        already_converted = bool(raw_attrs.get("coordinates_converted_from_um", False))
+        raw_coord_unit = ""
+        if raw_attrs.get("coordinate_units") is not None:
+            try:
+                raw_coord_unit = _normalize_adapter_coord_unit(
+                    str(raw_attrs.get("coordinate_units"))
+                )
+            except ValueError:
+                raw_coord_unit = ""
+        prefer_um_cols = (
+            self.coordinate_units_requested == "um" or raw_coord_unit == "um"
+        ) and not already_converted
+        x_aliases = _COORD_X_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_X_PRIORITY
+        y_aliases = _COORD_Y_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_Y_PRIORITY
+        self._x_col = self._detect_col(None, x_aliases, required=True, prefer_numeric=True)
+        self._y_col = self._detect_col(None, y_aliases, required=True, prefer_numeric=True)
         self._id_col = self._detect_col(None, _ID_PRIORITY, required=False)
 
         x_is_um = _is_um_coordinate_column(self._x_col, _X_UM_SET)
         y_is_um = _is_um_coordinate_column(self._y_col, _Y_UM_SET)
-        raw_attr_unit = str(
-            getattr(self._raw, "attrs", {}).get("detected_coordinate_unit") or ""
-        ).lower()
+        raw_attr_unit = str(raw_attrs.get("detected_coordinate_unit") or "").lower()
         if already_converted:
             self.detected_coordinate_unit: str = "um"
-        elif x_is_um or y_is_um:
+        elif raw_coord_unit == "um" or x_is_um or y_is_um:
             self.detected_coordinate_unit = "um"
         elif raw_adata_unit == "um":
             self.detected_coordinate_unit = "um"
@@ -345,7 +526,15 @@ class IrisDataAdapter:
                     if matched is not None and matched in col_set and matched not in mat_markers:
                         mat_markers.append(matched)
             else:
-                mat_markers = [str(v) for v in self._adata.var_names if str(v) in col_set]
+                mat_markers = [
+                    str(v)
+                    for v in self._adata.var_names
+                    if str(v) in col_set
+                    and not (
+                        self.exclude_counterstains
+                        and _is_technical_channel_col(str(v), include_counterstains=True)
+                    )
+                ]
             self.markers = (
                 mat_markers
                 if (mat_markers or int(getattr(self._adata, "n_vars", 0)) == 0)
@@ -353,23 +542,46 @@ class IrisDataAdapter:
             )
         else:
             self.markers = self._detect_markers()
+        self.biological_markers: List[str] = [
+            m for m in self.markers if not _is_technical_channel_col(str(m), include_counterstains=True)
+        ]
         self.morph_cols: List[str] = self._detect_morph_cols()
 
         self.normalised: pd.DataFrame = self._build_normalised()
 
+    @property
+    def raw(self) -> pd.DataFrame:
+        """Return the un-mutated raw input DataFrame."""
+        return self._raw
+
     # Detection helpers
 
     def _detect_col(
-        self, override: Optional[str], aliases: Sequence[str] | set, required: bool
+        self,
+        override: Optional[str],
+        aliases: Sequence[str] | set,
+        required: bool,
+        *,
+        prefer_numeric: bool = False,
     ) -> Optional[str]:
         """Return the highest-priority column matching *aliases*."""
         if override is not None:
             return override
         ordered = aliases if isinstance(aliases, (list, tuple)) else sorted(aliases)
+        fallback_col: Optional[str] = None
         for alias in ordered:
             norm_alias = str(alias).strip().lower().replace("\u03bc", "\u00b5")
             if norm_alias in self._col_lower:
-                return self._col_lower[norm_alias]
+                col_name = self._col_lower[norm_alias]
+                if not prefer_numeric:
+                    return col_name
+                ser = self._raw[col_name]
+                if pd.api.types.is_numeric_dtype(ser) and not pd.api.types.is_bool_dtype(ser):
+                    return col_name
+                if fallback_col is None:
+                    fallback_col = col_name
+        if fallback_col is not None:
+            return fallback_col
         if required:
             raise ValueError(
                 f"Could not auto-detect a column from aliases {aliases}. "
@@ -398,6 +610,10 @@ class IrisDataAdapter:
                 continue
             if cl.startswith("unnamed"):
                 continue
+            if _is_technical_channel_col(
+                str(col), include_counterstains=self.exclude_counterstains
+            ):
+                continue
             if any(tok in cl for tok in _NON_MARKER_TOKENS):
                 continue
             if _is_non_marker_column is not None and _is_non_marker_column(str(col)):
@@ -420,49 +636,52 @@ class IrisDataAdapter:
 
     def _build_normalised(self) -> pd.DataFrame:
         """Construct the IRIS internal DataFrame while preserving all original columns."""
-        out = self._raw.copy()
+        out = self._raw.copy(deep=False)
+        out.attrs = dict(getattr(self._raw, "attrs", {}) or {})
 
         # Sample identifier
         if self.sample_col_original:
             out["Image"] = _clean_sample_series(self._raw[self.sample_col_original])
         elif "Image" not in out.columns and len(self._raw.columns) > 0:
             first_col = self._raw.columns[0]
-            first_lower = str(first_col).lower().strip()
-            if (
-                self._adata is None
-                and not pd.api.types.is_numeric_dtype(self._raw[first_col])
-                and first_lower
-                not in (_COORD_X_ALIASES | _COORD_Y_ALIASES | _ID_ALIASES | _CELLTYPE_ALIASES | _MORPH_COLS)
+            if self._adata is None and _looks_like_sample_fallback_col(
+                first_col, self._raw[first_col]
             ):
                 out["Image"] = _clean_sample_series(self._raw[first_col])
             else:
                 out["Image"] = "Sample_1"
 
-        # Cell ID (synthesize 1-indexed per-sample ObjectNumber if missing, NaN, or non-finite)
+        if "Image" in out.columns and "core_id" not in out.columns:
+            out["core_id"] = normalize_tma_core_id(out["Image"])
+
+        # Cell ID (preserve valid 0-based IDs; synthesize collision-free IDs when missing or non-finite)
+        sample_ser = out["Image"] if "Image" in out.columns else None
         if self._id_col:
-            raw_ids = pd.to_numeric(self._raw[self._id_col], errors="coerce").astype(
-                float
+            raw_ids = pd.to_numeric(self._raw[self._id_col], errors="coerce").round()
+            out["ObjectNumber"] = _resolve_canonical_cell_ids(
+                raw_ids, sample_ser, len(out)
             )
-            invalid_mask = ~np.isfinite(raw_ids.to_numpy(dtype=float))
-            if invalid_mask.any():
-                raw_ids = raw_ids.where(~invalid_mask, np.nan)
-                if "Image" in out.columns:
-                    synth = out.groupby("Image", sort=False).cumcount() + 1
-                else:
-                    synth = pd.Series(np.arange(1, len(out) + 1), index=out.index)
-                raw_ids = raw_ids.fillna(synth)
-            out["ObjectNumber"] = np.round(raw_ids.to_numpy(dtype=float)).astype(int)
         else:
-            if "Image" in out.columns:
-                out["ObjectNumber"] = (
-                    out.groupby("Image", sort=False).cumcount() + 1
-                ).astype(int)
-            else:
-                out["ObjectNumber"] = np.arange(1, len(out) + 1, dtype=int)
+            out["ObjectNumber"] = _resolve_canonical_cell_ids(
+                None, sample_ser, len(out)
+            )
 
         # Coordinates (normalized into canonical 0-based image pixels when possible)
-        pos_x = pd.to_numeric(self._raw[self._x_col], errors="coerce").astype(float)
-        pos_y = pd.to_numeric(self._raw[self._y_col], errors="coerce").astype(float)
+        pos_x = pd.to_numeric(self._raw[self._x_col], errors="coerce").to_numpy(
+            dtype=np.float64, copy=False
+        )
+        pos_y = pd.to_numeric(self._raw[self._y_col], errors="coerce").to_numpy(
+            dtype=np.float64, copy=False
+        )
+        if len(out) > 0:
+            if np.isinf(pos_x).any() or np.isinf(pos_y).any():
+                raise ValueError(
+                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain infinite values."
+                )
+            if not np.any(np.isfinite(pos_x) & np.isfinite(pos_y)):
+                raise ValueError(
+                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain no finite values."
+                )
         if (
             not self.coordinates_converted_from_um
             and self.effective_coordinate_unit == "um"
@@ -500,32 +719,66 @@ class IrisDataAdapter:
         """Return a dict mapping sample name to normalised DataFrame slice."""
         if "Image" not in self.normalised.columns:
             return {"all": self.normalised}
-        return {
-            name: grp.reset_index(drop=True)
-            for name, grp in self.normalised.groupby("Image")
-        }
+        base_attrs = dict(getattr(self.normalised, "attrs", {}) or {})
+        out_map: Dict[str, pd.DataFrame] = {}
+        for name, grp in self.normalised.groupby("Image"):
+            sub = grp.reset_index(drop=True)
+            sub.attrs = dict(base_attrs)
+            out_map[name] = sub
+        return out_map
+
+    def core_ids(self) -> pd.Series:
+        """Return normalized TMA core identifiers (stripping ``_ALL_NM``/image suffixes) for clinical joins."""
+        if "core_id" in self.normalised.columns:
+            return self.normalised["core_id"].copy(deep=False)
+        if "Image" in self.normalised.columns:
+            return normalize_tma_core_id(self.normalised["Image"])
+        return pd.Series(dtype=object)
+
+    def _build_cell_index(self) -> pd.Index:
+        """Return unique ``ObjectNumber`` index or ``(Image, ObjectNumber)`` MultiIndex for multi-sample cohorts."""
+        ids = self.normalised["ObjectNumber"].to_numpy()
+        if "Image" in self.normalised.columns:
+            imgs = self.normalised["Image"]
+            if imgs.nunique(dropna=False) > 1 or self.normalised["ObjectNumber"].duplicated().any():
+                return pd.MultiIndex.from_arrays(
+                    [imgs.to_numpy(), ids],
+                    names=["Image", "ObjectNumber"],
+                )
+        return pd.Index(ids, name="ObjectNumber")
 
     def intensity_matrix(self, stat: Optional[str] = None) -> pd.DataFrame:
-        """Extract a ``cells x markers`` intensity matrix indexed by ``ObjectNumber``."""
+        """Extract a ``cells x markers`` float32 intensity matrix indexed by cell identity."""
         s = stat or self._intensity_stat
         suffix = f"_{s}"
-        cols = [c for c in self.normalised.columns if str(c).endswith(suffix)]
+        cols = [
+            c
+            for c in self.normalised.columns
+            if str(c).endswith(suffix)
+            and not _is_technical_channel_col(
+                str(c), include_counterstains=self.exclude_counterstains
+            )
+            and not any(tok in str(c).lower() for tok in ("_nuc_", "_cyto_", "_mem_"))
+        ]
 
         if cols:
             marker_names = [str(c)[:-len(suffix)] for c in cols]
-            mat = self.normalised[cols].copy()
+            mat = self.normalised[cols].copy(deep=False)
             mat.columns = marker_names
         else:
             cols = [m for m in self.markers if m in self.normalised.columns]
-            mat = self.normalised[cols].copy()
+            mat = self.normalised[cols].copy(deep=False)
 
-        mat.index = self.normalised["ObjectNumber"].values
+        mat = mat.astype(np.float32, copy=False)
+        mat.index = self._build_cell_index()
         return mat
 
     def cell_type_labels(self) -> Optional[pd.Series]:
-        """Return the ``cell_type`` series indexed by ``ObjectNumber``, or None."""
+        """Return the ``cell_type`` series indexed by cell identity, or None."""
         if "cell_type" in self.normalised.columns:
-            return self.normalised.set_index("ObjectNumber")["cell_type"]
+            ser = self.normalised["cell_type"].copy(deep=False)
+            ser.index = self._build_cell_index()
+            return ser
         return None
 
     # AnnData bridge
@@ -550,15 +803,20 @@ class IrisDataAdapter:
                 return sync_dataframe_to_anndata(sub_adata, sub_df)
             return sync_dataframe_to_anndata(self._adata.copy(), self.normalised)
 
+        base_attrs = dict(getattr(self.normalised, "attrs", {}) or {})
         df = self.normalised
         if sample_name:
             df = df[df["Image"] == sample_name].reset_index(drop=True)
+            df.attrs = dict(base_attrs)
 
         suffix = f"_{self._intensity_stat}"
         marker_cols = [
             c
             for c in df.columns
             if str(c).endswith(suffix)
+            and not _is_technical_channel_col(
+                str(c), include_counterstains=self.exclude_counterstains
+            )
             and not any(tok in str(c).lower() for tok in ("_nuc_", "_cyto_", "_mem_"))
         ]
         if marker_cols:
@@ -567,7 +825,18 @@ class IrisDataAdapter:
             marker_cols = [m for m in self.markers if m in df.columns]
             marker_names = [str(m) for m in marker_cols]
 
-        return dataframe_to_anndata(df, markers=marker_names, modality="protein")
+        extra_iris: Dict[str, Any] = {}
+        for k in (
+            "coordinate_units",
+            "scale_calibrated",
+            "scale_factor",
+            "coordinates_converted_from_um",
+            "block_pixel_size_um",
+        ):
+            if k in base_attrs:
+                extra_iris[k] = base_attrs[k]
+        uns_arg = {"iris": extra_iris} if extra_iris else None
+        return dataframe_to_anndata(df, markers=marker_names, modality="protein", uns=uns_arg)
 
     # Factory classmethods
 
@@ -584,6 +853,8 @@ class IrisDataAdapter:
         intensity_stat: str = "mean",
         coordinate_units: str = "auto",
         microns_per_pixel: Optional[float] = None,
+        exclude_counterstains: bool = False,
+        exclude_technical: Optional[bool] = None,
     ) -> "IrisDataAdapter":
         """Initialize an ``IrisDataAdapter`` from an ``AnnData`` without full sparse densification."""
         if not is_anndata(adata):
@@ -609,6 +880,8 @@ class IrisDataAdapter:
             max_dense_markers=effective_max,
             coordinate_units=norm_unit,
             microns_per_pixel=microns_per_pixel,
+            exclude_counterstains=exclude_counterstains,
+            exclude_technical=exclude_technical,
         )
 
     @classmethod
@@ -620,21 +893,156 @@ class IrisDataAdapter:
     ) -> "IrisDataAdapter":
         """Load an XLSX/CSV/TSV/Parquet/AnnData (.h5ad) file into ``IrisDataAdapter``."""
         path = Path(path)
-        suffix = path.suffix.lower()
-        if suffix == ".h5ad":
+        if path.suffix.lower() == ".h5ad":
             adata = read_spatial_anndata(path)
             return cls.from_anndata(adata, **kwargs)
-        if suffix in (".xlsx", ".xls", ".xlsm"):
-            df = pd.read_excel(path, sheet_name=sheet_name)
-        elif suffix == ".csv":
-            df = pd.read_csv(path)
-        elif suffix in (".tsv", ".txt"):
-            df = pd.read_csv(path, sep="\t")
-        elif suffix == ".parquet":
-            df = pd.read_parquet(path)
-        else:
-            raise ValueError(f"Unsupported file format: {path.suffix}")
+        df = _read_tabular_file(path, sheet_name=sheet_name)
         return cls(df, **kwargs)
+
+    @classmethod
+    def from_files(
+        cls,
+        paths: Union[Sequence[Union[str, Path]], Mapping[str, Union[str, Path]]],
+        *,
+        block_ids: Optional[Sequence[str]] = None,
+        block_pixel_size_um: Optional[Mapping[str, float]] = None,
+        sheet_name: Union[int, str] = 0,
+        **kwargs: Any,
+    ) -> "IrisDataAdapter":
+        """Load and unify multiple cohort tables with block tagging and optional per-block ``µm`` calibration."""
+        if isinstance(paths, (str, Path)):
+            raw_paths: List[Path] = [Path(paths)]
+            explicit_bids: Optional[List[str]] = (
+                [str(b).strip() for b in block_ids] if block_ids is not None else None
+            )
+        elif isinstance(paths, Mapping):
+            raw_paths = [Path(p) for p in paths.values()]
+            if block_ids is not None:
+                explicit_bids = [str(b).strip() for b in block_ids]
+            else:
+                explicit_bids = [str(k).strip() for k in paths.keys()]
+        else:
+            raw_paths = [Path(p) for p in paths]
+            explicit_bids = (
+                [str(b).strip() for b in block_ids] if block_ids is not None else None
+            )
+
+        if not raw_paths:
+            raise ValueError("paths must contain at least one cohort file path.")
+        if explicit_bids is not None:
+            if len(explicit_bids) != len(raw_paths):
+                raise ValueError(
+                    f"block_ids length ({len(explicit_bids)}) must match paths length ({len(raw_paths)})."
+                )
+            resolved_bids = explicit_bids
+        else:
+            inferred = [_infer_block_id_from_path(p, i) for i, p in enumerate(raw_paths)]
+            if len(set(inferred)) < len(inferred):
+                counts: Dict[str, int] = {}
+                resolved_bids = []
+                for bid in inferred:
+                    cnt = counts.get(bid, 0) + 1
+                    counts[bid] = cnt
+                    resolved_bids.append(bid if cnt == 1 else f"{bid}_{cnt}")
+            else:
+                resolved_bids = inferred
+
+        sample_col_override = kwargs.get("sample_col")
+        frames: List[pd.DataFrame] = []
+        for bid, file_path in zip(resolved_bids, raw_paths):
+            part = _read_tabular_file(file_path, sheet_name=sheet_name).copy()
+            n_part = len(part)
+            part["block_id"] = bid
+            part["source_row_idx"] = np.arange(n_part, dtype=np.int64)
+
+            s_col = (
+                sample_col_override
+                if (sample_col_override and sample_col_override in part.columns)
+                else find_sample_column(part)
+            )
+            if s_col is not None:
+                if "core_id" not in part.columns:
+                    part["core_id"] = normalize_tma_core_id(part[s_col])
+            elif "Image" not in part.columns:
+                part["Image"] = bid
+                if "core_id" not in part.columns:
+                    part["core_id"] = normalize_tma_core_id(part["Image"])
+
+            if block_pixel_size_um is not None:
+                mpp = _lookup_block_pixel_size(bid, block_pixel_size_um)
+                x_col, y_col, det_u = detect_coordinate_columns_and_unit(part)
+                if x_col is None or y_col is None:
+                    lower_cols = {
+                        str(c).strip().lower().replace("\u03bc", "\u00b5"): str(c)
+                        for c in part.columns
+                    }
+                    if x_col is None:
+                        x_col = next(
+                            (lower_cols[a] for a in _COORD_X_PRIORITY if a in lower_cols),
+                            None,
+                        )
+                    if y_col is None:
+                        y_col = next(
+                            (lower_cols[a] for a in _COORD_Y_PRIORITY if a in lower_cols),
+                            None,
+                        )
+                if x_col is None or y_col is None:
+                    raise ValueError(
+                        f"Could not auto-detect X/Y coordinate columns in {file_path}."
+                    )
+
+                x_vals = pd.to_numeric(part[x_col], errors="coerce").to_numpy(dtype=np.float64)
+                y_vals = pd.to_numeric(part[y_col], errors="coerce").to_numpy(dtype=np.float64)
+                is_already_um = det_u == "um" or _is_um_coordinate_column(x_col, _X_UM_SET)
+                if is_already_um:
+                    x_um, y_um = x_vals, y_vals
+                    x_px, y_px = x_vals / mpp, y_vals / mpp
+                else:
+                    x_px, y_px = x_vals, y_vals
+                    x_um, y_um = x_vals * mpp, y_vals * mpp
+
+                part["voron_x_px"] = x_px
+                part["voron_y_px"] = y_px
+                part["pixel_size_um"] = float(mpp)
+                part["Centroid X \u00b5m"] = x_um
+                part["Centroid Y \u00b5m"] = y_um
+                part["Pos_X"] = x_um
+                part["Pos_Y"] = y_um
+                if x_col not in ("voron_x_px", "Centroid X \u00b5m", "Pos_X"):
+                    part[x_col] = x_um
+                if y_col not in ("voron_y_px", "Centroid Y \u00b5m", "Pos_Y"):
+                    part[y_col] = y_um
+
+                area_col = next(
+                    (c for c in part.columns if str(c).strip().lower() == "area"),
+                    None,
+                )
+                if area_col is not None:
+                    area_vals = pd.to_numeric(part[area_col], errors="coerce").to_numpy(
+                        dtype=np.float64
+                    )
+                    if is_already_um:
+                        area_um2 = area_vals
+                        area_px2 = area_vals / (mpp * mpp)
+                    else:
+                        area_px2 = area_vals
+                        area_um2 = area_vals * (mpp * mpp)
+                    part["area_px2"] = area_px2
+                    part["area_um2"] = area_um2
+                    part[area_col] = area_um2
+
+            frames.append(part)
+
+        combined_df = pd.concat(frames, ignore_index=True)
+        if block_pixel_size_um is not None:
+            combined_df.attrs["coordinate_units"] = "um"
+            combined_df.attrs["detected_coordinate_unit"] = "um"
+            combined_df.attrs["scale_calibrated"] = True
+            combined_df.attrs["scale_factor"] = 1.0
+            combined_df.attrs["block_pixel_size_um"] = {
+                str(k): float(v) for k, v in block_pixel_size_um.items()
+            }
+        return cls(combined_df, **kwargs)
 
 
 # IrisPhenotypeMapper
@@ -654,11 +1062,12 @@ class IrisPhenotypeMapper:
         if mask.ndim > 2:
             mask = mask[0] if mask.shape[0] < mask.shape[-1] else mask[..., 0]
         self.mask = mask
-        self.df = df.copy()
+        self.df = df.copy(deep=False)
         self.target_col = target_col if target_col in df.columns else self._fallback_col(df)
         self._max_id_bound: Optional[int] = (
             int(max_id_bound) if max_id_bound is not None else None
         )
+        self._id_offset: int = 0
 
     def _get_max_id_bound(self) -> int:
         """Return and cache the maximum integer label ID present in the mask."""
@@ -722,23 +1131,27 @@ class IrisPhenotypeMapper:
         return df.columns[0] if len(df.columns) > 0 else "cell_type"
 
     def resolve_ids(self) -> pd.DataFrame:
-        """Resolve ``ObjectNumber`` in O(N_cells) via bound validation and 3x3 miss lookup."""
-        df = self.df.copy()
+        """Resolve ``ObjectNumber`` in O(N_cells) via bound validation, 0-based handling, and 3x3 miss lookup."""
+        df = self.df.copy(deep=False)
         h, w = self.mask.shape[-2], self.mask.shape[-1]
 
-        if "ObjectNumber" in df.columns:
-            existing_ids = (
-                pd.to_numeric(df["ObjectNumber"], errors="coerce")
-                .replace([np.inf, -np.inf], np.nan)
-                .fillna(0)
-                .astype(np.int64)
+        has_id_col = "ObjectNumber" in df.columns
+        if has_id_col:
+            raw_id_num = pd.to_numeric(df["ObjectNumber"], errors="coerce").replace(
+                [np.inf, -np.inf], np.nan
             )
+            id_notna_mask = raw_id_num.notna().to_numpy()
+            existing_arr = np.where(
+                id_notna_mask,
+                np.round(raw_id_num.fillna(-1).to_numpy(dtype=np.float64)),
+                -1,
+            ).astype(np.int64)
         else:
-            existing_ids = pd.Series(0, index=df.index, dtype=np.int64)
+            id_notna_mask = np.zeros(len(df), dtype=bool)
+            existing_arr = np.full(len(df), -1, dtype=np.int64)
 
-        pos_mask = existing_ids > 0
-        has_valid_obj = bool(pos_mask.any())
-        existing_arr = existing_ids.to_numpy()
+        valid_nonneg_mask = id_notna_mask & (existing_arr >= 0)
+        has_valid_obj = bool(valid_nonneg_mask.any())
         lookup_ids: Optional[np.ndarray] = None
 
         if {"Pos_X", "Pos_Y"}.issubset(df.columns) and h > 0 and w > 0:
@@ -767,30 +1180,79 @@ class IrisPhenotypeMapper:
                     )
                     lookup_ids[v_idx[zero_idx]] = fallback_vals
 
+        self._id_offset = 0
         trust_existing = False
         if has_valid_obj and self.mask.size > 0:
-            pos_vals = existing_arr[pos_mask.to_numpy()]
+            valid_vals = existing_arr[valid_nonneg_mask]
             max_id_bound = self._get_max_id_bound()
             if max_id_bound > 0:
-                bound_ok = (pos_vals > 0) & (pos_vals <= max_id_bound)
-                trust_existing = float(bound_ok.mean()) >= 0.5
-                if trust_existing and lookup_ids is not None:
-                    paired = (existing_arr > 0) & (lookup_ids > 0)
-                    if paired.any():
-                        spatial_agree = float(
-                            (existing_arr[paired] == lookup_ids[paired]).mean()
+                has_zero = bool((valid_vals == 0).any())
+                if has_zero and int(np.max(valid_vals)) + 1 <= max_id_bound:
+                    direct_paired = (
+                        (existing_arr > 0) & (lookup_ids > 0)
+                        if lookup_ids is not None
+                        else None
+                    )
+                    offset_paired = (
+                        valid_nonneg_mask & (lookup_ids > 0)
+                        if lookup_ids is not None
+                        else None
+                    )
+                    direct_agree = (
+                        float((existing_arr[direct_paired] == lookup_ids[direct_paired]).mean())
+                        if (direct_paired is not None and direct_paired.any())
+                        else -1.0
+                    )
+                    offset_agree = (
+                        float(
+                            ((existing_arr[offset_paired] + 1) == lookup_ids[offset_paired]).mean()
                         )
-                        if spatial_agree < 0.5:
-                            trust_existing = False
+                        if (offset_paired is not None and offset_paired.any())
+                        else -1.0
+                    )
+                    if offset_agree >= 0.5 and offset_agree > direct_agree:
+                        self._id_offset = 1
+                        trust_existing = True
+                    elif lookup_ids is None and int(np.min(valid_vals)) == 0:
+                        self._id_offset = 1
+                        trust_existing = True
+
+                if self._id_offset == 0:
+                    pos_vals = valid_vals[valid_vals > 0]
+                    if pos_vals.size > 0:
+                        bound_ok = (pos_vals > 0) & (pos_vals <= max_id_bound)
+                        trust_existing = float(bound_ok.mean()) >= 0.5
+                        if trust_existing and lookup_ids is not None:
+                            paired = (existing_arr > 0) & (lookup_ids > 0)
+                            if paired.any():
+                                spatial_agree = float(
+                                    (existing_arr[paired] == lookup_ids[paired]).mean()
+                                )
+                                if spatial_agree < 0.5:
+                                    trust_existing = False
+        elif has_valid_obj:
+            trust_existing = True
 
         if lookup_ids is not None:
             if has_valid_obj and trust_existing:
-                df["ObjectNumber"] = np.where(existing_arr > 0, existing_arr, lookup_ids)
+                if self._id_offset > 0:
+                    fallback_ids = np.where(
+                        lookup_ids > 0, lookup_ids - self._id_offset, 0
+                    )
+                else:
+                    fallback_ids = lookup_ids
+                df["ObjectNumber"] = np.where(
+                    valid_nonneg_mask, existing_arr, fallback_ids
+                )
             elif has_valid_obj:
-                df["ObjectNumber"] = np.where(lookup_ids > 0, lookup_ids, existing_arr)
+                df["ObjectNumber"] = np.where(
+                    lookup_ids > 0,
+                    lookup_ids,
+                    np.where(valid_nonneg_mask, existing_arr, 0),
+                )
             else:
                 df["ObjectNumber"] = lookup_ids
-        elif "ObjectNumber" not in df.columns:
+        elif not has_id_col:
             df["ObjectNumber"] = np.arange(1, len(df) + 1)
 
         self.df = df
@@ -813,9 +1275,24 @@ class IrisPhenotypeMapper:
             for i, ct in enumerate(unique_types)
         }
 
-        # Filter strictly for cells with positive ObjectNumber (oid > 0)
-        # Background is ALWAYS 0 in segmentation masks and must NEVER be mapped as a cell!
-        valid_df = self.df[pd.to_numeric(self.df["ObjectNumber"], errors="coerce").fillna(0) > 0]
+        # Distinguish missing NaNs from explicit 0-based IDs using pd.notna();
+        # apply self._id_offset when 0-based IDs align to a 1-based segmentation mask.
+        obj_num = pd.to_numeric(self.df["ObjectNumber"], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+        valid_mask = obj_num.notna() & (obj_num >= 0)
+        valid_df = self.df.loc[valid_mask].copy(deep=False)
+        if len(valid_df) > 0:
+            mapped_ids = (
+                np.round(obj_num.loc[valid_df.index].to_numpy(dtype=np.float64)).astype(
+                    np.int64
+                )
+                + int(self._id_offset)
+            )
+            valid_df["_resolved_mask_id"] = mapped_ids
+            valid_df = valid_df[valid_df["_resolved_mask_id"] > 0]
+        else:
+            valid_df["_resolved_mask_id"] = pd.Series(dtype=np.int64)
 
         result: Dict[str, Tuple[np.ndarray, str]] = {}
         h, w = self.mask.shape[-2], self.mask.shape[-1]
@@ -828,7 +1305,7 @@ class IrisPhenotypeMapper:
                 t_ids = (
                     valid_df.loc[
                         valid_df[self.target_col].astype(str) == cell_type,
-                        "ObjectNumber",
+                        "_resolved_mask_id",
                     ]
                     .astype(np.int64)
                     .values
@@ -845,7 +1322,7 @@ class IrisPhenotypeMapper:
             # Fallback path for empty masks or sparse large IDs
             for cell_type in unique_types:
                 type_rows = valid_df[valid_df[self.target_col].astype(str) == cell_type]
-                target_ids = type_rows["ObjectNumber"].astype(np.int64).unique()
+                target_ids = type_rows["_resolved_mask_id"].astype(np.int64).unique()
                 target_ids = target_ids[target_ids > 0]
                 if len(target_ids) == 0:
                     binary = np.zeros((h, w), dtype=np.uint8)

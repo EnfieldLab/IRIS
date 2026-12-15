@@ -194,15 +194,11 @@ class PhenotypingEnsemble:
 
     def _borda_count(self, predictions: Predictions) -> EnsembleResult:
         """
-        Rank-based Borda count aggregation.
+        Rank-based Borda count aggregation normalized into [0, 1].
 
-        Each method ranks cell types by descending probability.  A cell type
-        receives ``(N_types - rank)`` Borda points per method.  The type with
-        the highest total Borda points wins.
-
-        Robust to probability miscalibration — useful when mixing ASTIR
-        (which produces calibrated Bayesian posteriors) with MAPS
-        (which produces stub 0/1 probabilities).
+        Each method ranks cell types by descending probability. A cell type
+        receives ``(N_types - 1 - rank)`` Borda points per method (or ``1.0``
+        when ``N_types == 1``), normalized by ``total_weight * max(N_types - 1, 1)``.
         """
         all_cell_ids = self._all_cell_ids(predictions)
         method_names = list(predictions.keys())
@@ -220,32 +216,36 @@ class PhenotypingEnsemble:
                 continue
 
             n_types = len(all_types)
+            max_points_per_method = max(n_types - 1, 1)
             borda_scores: Dict[str, float] = {t: 0.0 for t in all_types}
             method_calls: Dict[str, str] = {}
+            total_weight = 0.0
 
             for m_name in method_names:
                 cell_probs = predictions[m_name].get(cell_id, {})
                 if not cell_probs:
                     continue
-                w = self.method_weights.get(m_name, 1.0)
+                w = float(self.method_weights.get(m_name, 1.0))
                 ranked = sorted(cell_probs, key=cell_probs.get, reverse=True)
                 for rank, ct in enumerate(ranked):
-                    borda_scores[ct] = borda_scores.get(ct, 0.0) + w * (n_types - rank)
+                    pts = float(max(n_types - 1 - rank, 0)) if n_types > 1 else 1.0
+                    borda_scores[ct] = borda_scores.get(ct, 0.0) + w * pts
                 method_calls[m_name] = ranked[0]
+                total_weight += w
 
-            if not method_calls:
+            if not method_calls or total_weight <= 0.0:
                 final_types[cell_id] = self.UNRESOLVED_LABEL
                 confidences[cell_id] = 0.0
                 per_method[cell_id] = {}
                 continue
 
-            winner = max(borda_scores, key=borda_scores.get)
-            total_borda = sum(borda_scores.values()) or 1.0
-            conf_borda = borda_scores[winner] / total_borda
-
-            # Map borda dominance and agreement to confidence
-            agreeing = sum(1 for mc in method_calls.values() if mc == winner)
-            conf = (agreeing / len(method_calls) + conf_borda) / 2.0
+            denom = total_weight * float(max_points_per_method)
+            norm_scores = {
+                ct: float(min(1.0, max(0.0, score / denom)))
+                for ct, score in borda_scores.items()
+            }
+            winner = max(norm_scores, key=norm_scores.get)
+            conf = norm_scores[winner]
 
             final_types[cell_id] = winner
             confidences[cell_id] = float(conf)

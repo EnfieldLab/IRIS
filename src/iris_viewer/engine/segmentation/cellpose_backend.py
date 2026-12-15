@@ -6,12 +6,9 @@
 from __future__ import annotations
 
 import gc
-import http.client
 import inspect
 import os
-import sys
 import time
-import urllib.error
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -25,6 +22,8 @@ from .base import (
     _should_fallback_paravirtual_mps,
     configure_segmentation_env,
     has_modules,
+    is_transient_network_error,
+    lookup_channel_norm_limits,
     resolve_segmentation_device,
 )
 
@@ -62,47 +61,6 @@ def _is_real_cellpose_module(models_mod: Any) -> bool:
     return getattr(models_mod, "__file__", None) is not None and (
         getattr(cls, "__module__", "") or ""
     ).startswith("cellpose")
-
-
-def _is_transient_network_error(exc: BaseException) -> bool:
-    """Return True when *exc* represents a transient download or network failure."""
-    if isinstance(
-        exc,
-        (
-            FileNotFoundError,
-            PermissionError,
-            ImportError,
-            ModuleNotFoundError,
-            ValueError,
-            TypeError,
-        ),
-    ):
-        return False
-    msg = str(exc).lower()
-    if any(
-        tok in msg
-        for tok in (
-            "1314",
-            "privilege",
-            "symlink",
-            "dinov3",
-            "mps",
-            "cuda",
-            "metal",
-            "device",
-        )
-    ):
-        return False
-    if isinstance(
-        exc,
-        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
-    ):
-        return True
-    requests_mod = sys.modules.get("requests")
-    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
-    if isinstance(req_exc, type) and isinstance(exc, req_exc):
-        return True
-    return isinstance(exc, (OSError, RuntimeError))
 
 
 def _is_cpdino_model(name: str) -> bool:
@@ -341,7 +299,7 @@ class CellposeBackend(SegmentationBackend):
             try:
                 return _instantiate_model()
             except Exception as exc:
-                if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+                if attempt >= len(_RETRY_BACKOFFS) or not is_transient_network_error(exc):
                     raise
                 delay = _RETRY_BACKOFFS[attempt]
                 log_warn(
@@ -461,18 +419,31 @@ class CellposeBackend(SegmentationBackend):
             self._cached_cyto_type = model_type
             self._cached_device = actual_device
 
+        norm_limits_raw = kwargs.get("norm_limits")
         eff_pmin = norm_pmin if pre_normalize_clip else None
         eff_pmax = norm_pmax if pre_normalize_clip else None
         mem_raw = np.asarray(image[mem_idx]) if (has_membrane and mem_idx is not None) else None
         nuc_raw = np.asarray(image[nuc_idx] if image.ndim == 3 else image)
+        nuc_lim = lookup_channel_norm_limits(
+            norm_limits_raw, nuc_idx, nuc_idx=nuc_idx, mem_idx=mem_idx, fallback_slot=0
+        )
+        mem_lim = (
+            lookup_channel_norm_limits(
+                norm_limits_raw, mem_idx, nuc_idx=nuc_idx, mem_idx=mem_idx, fallback_slot=1
+            )
+            if mem_idx is not None
+            else None
+        )
         nuc_proc = self._preprocess_channel(
             nuc_raw,
             gaussian_sigma=gaussian_sigma,
             norm_pmin=eff_pmin,
             norm_pmax=eff_pmax,
-            clip=True,
+            norm_limits=nuc_lim,
+            clip=bool(pre_normalize_clip),
         )
 
+        eff_cp_norm = False if (nuc_lim is not None or pre_normalize_clip) else cellpose_normalize
         base_eval_kw: Dict[str, Any] = {
             "diameter": diameter,
             "flow_threshold": flow_threshold,
@@ -486,7 +457,7 @@ class CellposeBackend(SegmentationBackend):
             "max_size_fraction": max_size_fraction,
             "bsize": bsize,
             "stitch_threshold": stitch_threshold,
-            "normalize": cellpose_normalize,
+            "normalize": eff_cp_norm,
         }
         base_eval_kw.update(extra_kw)
 
@@ -582,10 +553,16 @@ class CellposeBackend(SegmentationBackend):
                     gaussian_sigma=gaussian_sigma,
                     norm_pmin=eff_pmin,
                     norm_pmax=eff_pmax,
-                    clip=True,
+                    norm_limits=mem_lim,
+                    clip=bool(pre_normalize_clip),
                 )
                 wc_img = np.stack([mem_proc, nuc_proc], axis=0 if is_v4 else -1)
                 wc_eval_kw = dict(base_eval_kw)
+                wc_eval_kw["normalize"] = (
+                    False
+                    if ((nuc_lim is not None and mem_lim is not None) or pre_normalize_clip)
+                    else cellpose_normalize
+                )
                 if is_v4:
                     wc_eval_kw["channel_axis"] = 0
                 else:

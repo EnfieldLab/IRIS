@@ -57,7 +57,8 @@ AVAILABLE_BACKENDS = [
     InstanSegBackend,
 ]
 
-_VALID_SETUP_MODELS = ("cellpose", "instanseg", "stardist")
+_DEFAULT_SETUP_MODELS = ("cellpose", "instanseg", "stardist")
+_VALID_SETUP_MODELS = ("cellpose", "instanseg", "stardist", "cellsam")
 
 
 __all__ = [
@@ -280,7 +281,7 @@ def diagnose_segmentation_backends(
             "default_model": "2D_versatile_fluo",
             "weights_cached": sd_weights is not None,
             "weights_path": sd_weights,
-            "install_hint": 'pip install "stardist>=0.9.1" "csbdeep>=0.8.1" "keras>=3.0" tensorflow',
+            "install_hint": 'pip install "stardist>=0.9.2" "csbdeep>=0.8.2" "keras>=3.0" tensorflow',
             "notes": sd_notes,
         },
     }
@@ -381,6 +382,7 @@ def _default_weights_dir(backend_key: str) -> str | None:
         "cellpose": ("CELLPOSE_LOCAL_MODELS_PATH",),
         "instanseg": ("INSTANSEG_BIOIMAGEIO_MODEL_DIR", "INSTANSEG_BIOIMAGEIO_PATH"),
         "stardist": ("KERAS_HOME",),
+        "cellsam": ("TORCH_HOME", "HF_HOME"),
     }
     for env_key in env_map.get(backend_key, ()):
         val = os.environ.get(env_key, "").strip()
@@ -434,6 +436,7 @@ def _main() -> int:
 
         from iris_viewer.engine.segmentation import (
             CellposeBackend,
+            CellSAMBackend,
             InstanSegBackend,
             StardistBackend,
             _cleanup_inference_memory,
@@ -449,7 +452,9 @@ def _main() -> int:
         )
 
         configure_segmentation_env()
-        diag_before = diagnose_segmentation_backends(include_cellsam=False)[backend_key]
+        diag_before = diagnose_segmentation_backends(
+            include_cellsam=(backend_key == "cellsam")
+        )[backend_key]
         result["version"] = diag_before.get("version")
         result["available"] = bool(diag_before.get("available"))
         result["weights_cached"] = bool(diag_before.get("weights_cached"))
@@ -564,6 +569,11 @@ def _main() -> int:
                         StarDist2D, "2D_versatile_fluo"
                     )
                     del sd_model
+                elif backend_key == "cellsam":
+                    import cellSAM
+
+                    cs_model = cellSAM.get_model()
+                    del cs_model
                 result["downloaded"] = True
             except Exception as exc:
                 result["status"] = "error"
@@ -609,6 +619,16 @@ def _main() -> int:
                     device_used = str(
                         getattr(backend, "_cached_device", None) or eff_device
                     )
+                elif backend_key == "cellsam":
+                    backend = CellSAMBackend()
+                    res = backend.segment(
+                        synth_img,
+                        nuclear_channel=0,
+                        membrane_channel=1,
+                        diameter=None,
+                        device=eff_device,
+                    )
+                    device_used = "cpu" if eff_device == "mps" else eff_device
                 else:
                     backend = StardistBackend()
                     try:
@@ -668,7 +688,9 @@ def _main() -> int:
                 del backend
                 _cleanup_inference_memory()
 
-        refreshed = diagnose_segmentation_backends(include_cellsam=False)[backend_key]
+        refreshed = diagnose_segmentation_backends(
+            include_cellsam=(backend_key == "cellsam")
+        )[backend_key]
         result["weights_cached"] = bool(refreshed.get("weights_cached"))
         result["weights_path"] = refreshed.get("weights_path")
         if refreshed.get("weights_path"):
@@ -754,7 +776,7 @@ def _apply_setup_error(
 
 def _refresh_setup_entry_weights(key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     """Refresh cached-weights metadata on *entry* from current diagnostics."""
-    refreshed = diagnose_segmentation_backends(include_cellsam=False)[key]
+    refreshed = diagnose_segmentation_backends(include_cellsam=(key == "cellsam"))[key]
     entry["weights_cached"] = bool(refreshed["weights_cached"])
     entry["weights_path"] = refreshed["weights_path"]
     return refreshed
@@ -905,7 +927,7 @@ def setup_segmentation_models(
 ) -> Dict[str, Dict[str, Any]]:
     """Inspect, optionally pre-cache default weights, and optionally verify inference."""
     if models is None:
-        selected = list(_VALID_SETUP_MODELS)
+        selected = list(_DEFAULT_SETUP_MODELS)
     else:
         raw_items = (
             [part.strip() for part in models.split(",")]
@@ -924,7 +946,7 @@ def setup_segmentation_models(
                 selected.append(key)
 
     configure_segmentation_env()
-    baseline = diagnose_segmentation_backends(include_cellsam=False)
+    baseline = diagnose_segmentation_backends(include_cellsam=("cellsam" in selected))
 
     if not download_weights and not verify_inference:
         return {key: dict(baseline[key]) for key in selected}

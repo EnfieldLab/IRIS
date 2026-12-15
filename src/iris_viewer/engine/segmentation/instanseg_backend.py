@@ -1,12 +1,10 @@
 """InstanSeg segmentation backend."""
 from __future__ import annotations
 
-import http.client
 import os
 import sys
 import threading
 import time
-import urllib.error
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -20,6 +18,8 @@ from .base import (
     _should_fallback_paravirtual_mps,
     configure_segmentation_env,
     has_modules,
+    is_transient_network_error,
+    lookup_channel_norm_limits,
     resolve_segmentation_device,
 )
 
@@ -43,47 +43,6 @@ def _is_mock_object(obj: Any) -> bool:
         getattr(obj, "_mock_name", None) is not None
         or type(obj).__module__.startswith("unittest.mock")
     )
-
-
-def _is_transient_network_error(exc: BaseException) -> bool:
-    """Return True when *exc* represents a transient download or network failure."""
-    if isinstance(
-        exc,
-        (
-            FileNotFoundError,
-            PermissionError,
-            ImportError,
-            ModuleNotFoundError,
-            ValueError,
-            TypeError,
-        ),
-    ):
-        return False
-    msg = str(exc).lower()
-    if any(
-        tok in msg
-        for tok in (
-            "1314",
-            "privilege",
-            "symlink",
-            "not found in the release data",
-            "mps",
-            "cuda",
-            "metal",
-            "device",
-        )
-    ):
-        return False
-    if isinstance(
-        exc,
-        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
-    ):
-        return True
-    requests_mod = sys.modules.get("requests")
-    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
-    if isinstance(req_exc, type) and isinstance(exc, req_exc):
-        return True
-    return isinstance(exc, (OSError, RuntimeError))
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -234,7 +193,7 @@ def _load_instanseg_model(
         try:
             return instanseg_cls(resolved_model, device=device, verbosity=0)
         except Exception as exc:
-            if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+            if attempt >= len(_RETRY_BACKOFFS) or not is_transient_network_error(exc):
                 raise
             delay = _RETRY_BACKOFFS[attempt]
             log_warn(
@@ -399,40 +358,80 @@ class InstanSegBackend(SegmentationBackend):
             self._cached_model_name = resolved_model
             self._cached_device = device
 
+        norm_limits_raw = kwargs.get("norm_limits")
+        nuc_ch_int = int(nuclear_channel) if image.ndim == 3 else 0
+        mem_ch_int = int(membrane_channel) if (has_membrane and membrane_channel is not None) else None
         mem_raw = np.asarray(image[membrane_channel]) if has_membrane else None
 
         if image.ndim == 3 and image.shape[0] > 1:
             if has_membrane:
+                assert membrane_channel is not None
                 raw_channels = [
-                    np.asarray(image[nuclear_channel]),
-                    np.asarray(image[membrane_channel]),
+                    (int(nuclear_channel), 0, np.asarray(image[nuclear_channel])),
+                    (int(membrane_channel), 1, np.asarray(image[membrane_channel])),
                 ]
             else:
-                raw_channels = [np.asarray(image[nuclear_channel])]
+                raw_channels = [(int(nuclear_channel), 0, np.asarray(image[nuclear_channel]))]
         else:
-            raw_channels = [np.asarray(image[0] if image.ndim == 3 else image)]
+            raw_channels = [(nuc_ch_int, 0, np.asarray(image[0] if image.ndim == 3 else image))]
 
-        eff_pmin = norm_pmin if pre_normalize_clip else None
-        eff_pmax = norm_pmax if pre_normalize_clip else None
-        normalized_img = np.stack(
-            [
-                self._preprocess_channel(
-                    ch,
-                    gaussian_sigma=gaussian_sigma,
-                    norm_pmin=eff_pmin,
-                    norm_pmax=eff_pmax,
-                    clip=True,
+        norm_planes: list[np.ndarray] = []
+        for ch_key, slot_idx, ch_arr in raw_channels:
+            ch_lim = lookup_channel_norm_limits(
+                norm_limits_raw,
+                ch_key,
+                nuc_idx=nuc_ch_int,
+                mem_idx=mem_ch_int,
+                fallback_slot=slot_idx,
+            )
+            if pre_normalize_clip:
+                norm_planes.append(
+                    self._preprocess_channel(
+                        ch_arr,
+                        gaussian_sigma=gaussian_sigma,
+                        norm_pmin=norm_pmin,
+                        norm_pmax=norm_pmax,
+                        norm_limits=ch_lim,
+                        clip=True,
+                    )
                 )
-                for ch in raw_channels
-            ],
-            axis=0,
-        ).astype(np.float32)
+            else:
+                smoothed = self._preprocess_channel(
+                    ch_arr,
+                    gaussian_sigma=gaussian_sigma,
+                    norm_pmin=None,
+                    norm_pmax=None,
+                )
+                if normalise:
+                    if ch_lim is not None:
+                        p_low, p_high = ch_lim
+                        if float(p_high) <= float(p_low):
+                            norm_planes.append(np.zeros_like(smoothed, dtype=np.float32))
+                        else:
+                            denom = np.float32(max(1e-3, float(p_high) - float(p_low)))
+                            norm_planes.append(
+                                ((smoothed - np.float32(p_low)) / denom).astype(
+                                    np.float32, copy=False
+                                )
+                            )
+                    else:
+                        p_low_v, p_high_v = np.percentile(smoothed, [0.1, 99.9])
+                        denom = np.float32(max(1e-3, float(p_high_v) - float(p_low_v)))
+                        norm_planes.append(
+                            ((smoothed - np.float32(p_low_v)) / denom).astype(
+                                np.float32, copy=False
+                            )
+                        )
+                else:
+                    norm_planes.append(smoothed)
+
+        normalized_img = np.ascontiguousarray(np.stack(norm_planes, axis=0), dtype=np.float32)
 
         input_tensor = torch.from_numpy(normalized_img).unsqueeze(0)
 
         eval_kw: Dict[str, Any] = {
             "pixel_size": pixel_size,
-            "normalise": normalise,
+            "normalise": False,
             "tile_size": tile_size,
             "batch_size": batch_size,
             "rescale_output": rescale_output,
@@ -460,73 +459,30 @@ class InstanSegBackend(SegmentationBackend):
                 f"InstanSeg '{resolved_model}' (target={target}) running "
                 f"(shape={normalized_img.shape}, device={device})...",
             )
-            with _QUANTILE_LOCK:
-                original_quantile = getattr(torch, "quantile", None)
-                if original_quantile is not None:
-
-                    def safe_quantile(
-                        input,
-                        q,
-                        dim=None,
-                        keepdim=False,
-                        *,
-                        interpolation="linear",
-                        out=None,
-                    ):
-                        if input.dtype == torch.float32 and input.numel() > 16000000:
-                            cpu_tensor = input.cpu().to(torch.float64)
-                            q_cast = (
-                                q.to(device=cpu_tensor.device, dtype=torch.float64)
-                                if isinstance(q, torch.Tensor)
-                                else float(q)
-                            )
-                            res = original_quantile(
-                                cpu_tensor,
-                                q_cast,
-                                dim=dim,
-                                keepdim=keepdim,
-                                interpolation=interpolation,
-                                out=out,
-                            )
-                            return res.to(torch.float32).to(input.device)
-                        return original_quantile(
-                            input,
-                            q,
-                            dim=dim,
-                            keepdim=keepdim,
-                            interpolation=interpolation,
-                            out=out,
-                        )
-
-                    torch.quantile = safe_quantile
-                try:
-                    try:
-                        eval_result = self._cached_model.eval_medium_image(
-                            input_tensor, **eval_kw
-                        )
-                    except _NON_DEVICE_ERRORS:
-                        raise
-                    except Exception as exc:
-                        if device == "mps" and "not found in the release data" not in str(exc):
-                            log_warn(
-                                "IRIS-Viewer",
-                                "Segmentation",
-                                f"InstanSeg MPS eval failed ({exc}), retrying on CPU...",
-                            )
-                            device = "cpu"
-                            self._cached_model = _load_instanseg_model(
-                                InstanSeg, torch, resolved_model, "cpu"
-                            )
-                            self._cached_device = "cpu"
-                            eval_result = self._cached_model.eval_medium_image(
-                                input_tensor, **eval_kw
-                            )
-                        else:
-                            raise
-                    labeled_output = eval_result[0]
-                finally:
-                    if original_quantile is not None:
-                        torch.quantile = original_quantile
+            try:
+                eval_result = self._cached_model.eval_medium_image(
+                    input_tensor, **eval_kw
+                )
+            except _NON_DEVICE_ERRORS:
+                raise
+            except Exception as exc:
+                if device == "mps" and "not found in the release data" not in str(exc):
+                    log_warn(
+                        "IRIS-Viewer",
+                        "Segmentation",
+                        f"InstanSeg MPS eval failed ({exc}), retrying on CPU...",
+                    )
+                    device = "cpu"
+                    self._cached_model = _load_instanseg_model(
+                        InstanSeg, torch, resolved_model, "cpu"
+                    )
+                    self._cached_device = "cpu"
+                    eval_result = self._cached_model.eval_medium_image(
+                        input_tensor, **eval_kw
+                    )
+                else:
+                    raise
+            labeled_output = eval_result[0]
         finally:
             if device == "mps" and hasattr(torch, "mps"):
                 mps_backends = getattr(getattr(torch, "backends", None), "mps", None)

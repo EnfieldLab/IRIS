@@ -38,21 +38,36 @@ def export_segmentation_mask(
     elif suffix == ".npz":
         np.savez_compressed(str(filepath), mask=output)
     elif suffix == ".png":
-        try:
-            from PIL import Image
+        if output.ndim != 2:
+            raise ValueError(
+                f"PNG mask export requires a 2D single-channel mask, got shape {output.shape}."
+            )
+        max_id = int(np.max(output)) if output.size > 0 else 0
+        if max_id > 65535:
+            raise ValueError(
+                f"PNG mask export supports label IDs up to 65535 (uint16); got max ID {max_id}. "
+                "Use .tiff, .ome.tif, .npy, or .npz for 32-bit labels."
+            )
+        from PIL import Image
 
-            img_arr = output[0] if output.ndim == 3 else output
-            if img_arr.max() > 255:
-                img = Image.fromarray(img_arr.astype(np.uint16))
-            else:
-                img = Image.fromarray(img_arr.astype(np.uint8))
-            img.save(str(filepath))
-        except Exception:
-            tifffile.imwrite(str(filepath), output)
+        if max_id > 255:
+            img = Image.fromarray(output.astype(np.uint16))
+        else:
+            img = Image.fromarray(output.astype(np.uint8))
+        img.save(str(filepath))
     elif ".ome.tif" in lower_name:
         tifffile.imwrite(str(filepath), output, ome=True, compression="zlib")
     else:
         tifffile.imwrite(str(filepath), output, compression="zlib")
+
+
+def export_mask_tiff(
+    filepath: Path,
+    mask: np.ndarray,
+    cytoplasm_mask: Optional[np.ndarray] = None,
+) -> None:
+    """Export a segmentation mask (2D or 2-channel nuclear+cytoplasm) to TIFF, PNG, NPY, or NPZ."""
+    export_segmentation_mask(filepath, mask, cytoplasm_mask=cytoplasm_mask)
 
 
 def export_anndata(
@@ -107,26 +122,22 @@ def export_features_csv(
         try:
             out.to_excel(str(filepath), index=False)
         except Exception as e:
-            fallback = filepath.with_suffix(".csv")
-            out.to_csv(str(fallback), index=False)
             raise RuntimeError(
-                f"Could not write Excel file ({e}). Saved as CSV: {fallback}"
+                f"Could not write Excel file '{filepath}': {e}"
             ) from e
     elif suffix == ".parquet":
         try:
             out.to_parquet(str(filepath), index=False)
         except Exception as e:
-            fallback = filepath.with_suffix(".csv")
-            out.to_csv(str(fallback), index=False)
             raise RuntimeError(
-                f"Could not write Parquet file ({e}). Saved as CSV: {fallback}"
+                f"Could not write Parquet file '{filepath}': {e}"
             ) from e
     elif suffix in (".tsv", ".txt"):
-        out.to_csv(str(filepath), sep="\t", index=False)
+        out.to_csv(str(filepath), sep="\t", index=False, encoding="utf-8")
     elif suffix == ".json":
         out.to_json(str(filepath), orient="records", indent=2)
     else:
-        out.to_csv(str(filepath), index=False)
+        out.to_csv(str(filepath), index=False, encoding="utf-8")
 
 
 def _export_scalar_map(filepath: Path, scalar_map: np.ndarray, npz_key: str) -> None:
@@ -186,7 +197,7 @@ def export_batch_summary(filepath: Path, batch_results: dict) -> None:
         )
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(str(filepath), index=False)
+    pd.DataFrame(rows).to_csv(str(filepath), index=False, encoding="utf-8")
 
 
 def export_phenotyping_results(
@@ -220,7 +231,7 @@ def export_neighborhood_composition_matrix(
     ]
     df_export = pd.DataFrame(centers, index=row_names, columns=type_labels)
     df_export.index.name = "Neighborhood_Label"
-    df_export.to_csv(str(filepath))
+    df_export.to_csv(str(filepath), encoding="utf-8")
 
     if cell_data is not None and not cell_data.empty:
         cell_filepath = filepath.with_name(filepath.stem + "_cell_assignments" + filepath.suffix)
@@ -258,4 +269,4 @@ def export_neighborhood_composition_matrix(
                 return str(x)
 
             export_df["Neighborhood_Name"] = export_df["Cellular_Neighborhood"].map(_map_name)
-        export_df.to_csv(str(cell_filepath), index=False)
+        export_df.to_csv(str(cell_filepath), index=False, encoding="utf-8")

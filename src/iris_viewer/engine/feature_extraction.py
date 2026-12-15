@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import distance_transform_edt
 from skimage.measure import regionprops_table
 from skimage.segmentation import find_boundaries
 
@@ -224,15 +225,93 @@ def _compute_csr_stats_for_plane(
     stats_needed: Sequence[str],
     *,
     need_mean: bool = False,
+    need_sum: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Compute intensity statistics for one 2D channel plane using CSR reduceat/lexsort."""
     vals = ch_flat[csr.sorted_flat_idx].astype(np.float64, copy=False)
     stats_set = set(stats_needed)
-    want_sum = "sum" in stats_set
+    want_sum = need_sum or ("sum" in stats_set)
     want_mean = need_mean or ("mean" in stats_set)
     want_std = "std" in stats_set
+    want_median = "median" in stats_set
+    n_segs = csr.unique_ids.size
 
     out: Dict[str, np.ndarray] = {}
+    if not np.all(np.isfinite(vals)):
+        finite_mask = np.isfinite(vals)
+        if not np.any(finite_mask):
+            nan_arr = np.full(n_segs, np.nan, dtype=np.float64)
+            if want_sum:
+                out["sum"] = nan_arr.copy()
+            if want_mean:
+                out["mean"] = nan_arr.copy()
+            if "min" in stats_set:
+                out["min"] = nan_arr.copy()
+            if "max" in stats_set:
+                out["max"] = nan_arr.copy()
+            if want_std:
+                out["std"] = nan_arr.copy()
+            if want_median:
+                out["median"] = nan_arr.copy()
+            return out
+
+        seg_codes = (
+            csr.seg_codes
+            if csr.seg_codes is not None
+            else np.repeat(np.arange(n_segs, dtype=np.int64), csr.counts)
+        )
+        f_vals = vals[finite_mask]
+        f_codes = seg_codes[finite_mask]
+        is_f_start = np.empty(f_codes.size, dtype=bool)
+        is_f_start[0] = True
+        is_f_start[1:] = f_codes[1:] != f_codes[:-1]
+        f_starts = np.flatnonzero(is_f_start).astype(np.int64, copy=False)
+        active_segs = f_codes[f_starts]
+        f_counts = np.empty(f_starts.size, dtype=np.int64)
+        f_counts[:-1] = f_starts[1:] - f_starts[:-1]
+        f_counts[-1] = f_codes.size - f_starts[-1]
+        f_counts_f = f_counts.astype(np.float64)
+
+        sums_f: Optional[np.ndarray] = None
+        means_f: Optional[np.ndarray] = None
+        if want_sum or want_mean or want_std:
+            sums_f = np.add.reduceat(f_vals, f_starts)
+            if want_sum:
+                arr = np.full(n_segs, np.nan, dtype=np.float64)
+                arr[active_segs] = sums_f
+                out["sum"] = arr
+            if want_mean or want_std:
+                means_f = sums_f / f_counts_f
+            if want_mean:
+                assert means_f is not None
+                arr = np.full(n_segs, np.nan, dtype=np.float64)
+                arr[active_segs] = means_f
+                out["mean"] = arr
+        if "min" in stats_set:
+            arr = np.full(n_segs, np.nan, dtype=np.float64)
+            arr[active_segs] = np.minimum.reduceat(f_vals, f_starts)
+            out["min"] = arr
+        if "max" in stats_set:
+            arr = np.full(n_segs, np.nan, dtype=np.float64)
+            arr[active_segs] = np.maximum.reduceat(f_vals, f_starts)
+            out["max"] = arr
+        if want_std:
+            assert means_f is not None
+            centered = f_vals - np.repeat(means_f, f_counts)
+            var_f = np.add.reduceat(centered * centered, f_starts) / f_counts_f
+            arr = np.full(n_segs, np.nan, dtype=np.float64)
+            arr[active_segs] = np.sqrt(np.maximum(0.0, var_f))
+            out["std"] = arr
+        if want_median:
+            med_order = np.lexsort((f_vals, f_codes))
+            sorted_f = f_vals[med_order]
+            mid_lo = f_starts + ((f_counts - 1) >> 1)
+            mid_hi = f_starts + (f_counts >> 1)
+            arr = np.full(n_segs, np.nan, dtype=np.float64)
+            arr[active_segs] = 0.5 * (sorted_f[mid_lo] + sorted_f[mid_hi])
+            out["median"] = arr
+        return out
+
     means: Optional[np.ndarray] = None
     if want_sum or want_mean or want_std:
         sums = np.add.reduceat(vals, csr.seg_starts)
@@ -253,10 +332,9 @@ def _compute_csr_stats_for_plane(
         centered = vals - np.repeat(means, csr.counts)
         var_v = np.add.reduceat(centered * centered, csr.seg_starts) / csr.counts_f64
         out["std"] = np.sqrt(np.maximum(0.0, var_v))
-    if "median" in stats_set:
+    if want_median:
         assert csr.seg_codes is not None
-        if csr.pos_in_seg is not None and not np.isnan(vals).any():
-            n_segs = csr.unique_ids.size
+        if csr.pos_in_seg is not None:
             grid = np.full((n_segs, csr.max_count), np.inf, dtype=np.float64)
             grid[csr.seg_codes, csr.pos_in_seg] = vals
             sgrid = np.sort(grid, axis=1, kind="quicksort")
@@ -338,8 +416,21 @@ def _compute_csr_morphology(
     ski_props = [k for k in native_morph_keys if k in _SKIMAGE_ONLY_MORPH_PROPS]
     if ski_props:
         try:
-            ski_table = regionprops_table(base_mask, properties=["label"] + ski_props)
-            ski_ids = np.asarray(ski_table["label"], dtype=np.int64)
+            max_id = int(base_csr.unique_ids[-1])
+            n_ids = int(base_csr.unique_ids.size)
+            if max_id > max(4096, n_ids * 4):
+                compact_mask = np.zeros(base_mask.shape, dtype=np.int32)
+                compact_mask.ravel()[base_csr.sorted_flat_idx] = np.repeat(
+                    np.arange(1, n_ids + 1, dtype=np.int32),
+                    base_csr.counts,
+                )
+                ski_table = regionprops_table(compact_mask, properties=["label"] + ski_props)
+                ski_compact_ids = np.asarray(ski_table["label"], dtype=np.int64)
+                ski_ids = base_csr.unique_ids[ski_compact_ids - 1]
+                del compact_mask
+            else:
+                ski_table = regionprops_table(base_mask, properties=["label"] + ski_props)
+                ski_ids = np.asarray(ski_table["label"], dtype=np.int64)
             target_rows, valid_mask, is_exact = _map_ids_to_object_rows(
                 base_csr.unique_ids, ski_ids
             )
@@ -482,6 +573,126 @@ def _assign_annotated_regions(
     df["Annotated_Region"] = region_names
 
 
+def _reconcile_feature_masks(
+    nuc_mask: np.ndarray,
+    cyto_mask: np.ndarray,
+    *,
+    min_unmatched_nuc_px: int = 9,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reconcile independent nuclear and cytoplasm label IDs by spatial contingency overlap."""
+    if nuc_mask.shape != cyto_mask.shape:
+        raise ValueError(
+            f"Mask shape mismatch: nuclear {nuc_mask.shape} vs cytoplasm {cyto_mask.shape}."
+        )
+
+    nuc_pos = nuc_mask > 0
+    cyto_pos = cyto_mask > 0
+    overlap_mask = nuc_pos & cyto_pos
+    has_overlap = bool(np.any(overlap_mask))
+
+    if has_overlap and np.array_equal(nuc_mask[overlap_mask], cyto_mask[overlap_mask]):
+        return nuc_mask, cyto_mask
+
+    uniq_all_n, all_n_counts = np.unique(nuc_mask[nuc_pos], return_counts=True)
+    uniq_all_c = np.unique(cyto_mask[cyto_pos])
+
+    if not has_overlap and bool(np.any(np.isin(uniq_all_c, uniq_all_n))):
+        # Exclusive ring encoding where cytoplasm_mask[nuclear_mask > 0] == 0 and IDs already match
+        return nuc_mask, cyto_mask
+
+    cyto_id_set = set(int(x) for x in uniq_all_c.tolist())
+    nid_to_cid: Dict[int, int] = {}
+
+    if has_overlap:
+        ov_n = np.asarray(nuc_mask[overlap_mask], dtype=np.int64)
+        ov_c = np.asarray(cyto_mask[overlap_mask], dtype=np.int64)
+        u_ov_n, n_inv = np.unique(ov_n, return_inverse=True)
+        u_ov_c, c_inv = np.unique(ov_c, return_inverse=True)
+        n_c = int(u_ov_c.size)
+        pair_code = n_inv.astype(np.int64) * n_c + c_inv.astype(np.int64)
+        u_pairs, pair_counts = np.unique(pair_code, return_counts=True)
+        p_ni = u_pairs // n_c
+        p_ci = u_pairs % n_c
+
+        best_per_ni: Dict[int, Tuple[int, int]] = {}
+        for ni_val, ci_val, cnt_val in zip(p_ni.tolist(), p_ci.tolist(), pair_counts.tolist()):
+            cid_val = int(u_ov_c[ci_val])
+            prev = best_per_ni.get(ni_val)
+            if prev is None or cnt_val > prev[0] or (cnt_val == prev[0] and cid_val < prev[1]):
+                best_per_ni[ni_val] = (cnt_val, cid_val)
+        for ni_val, (_, cid_val) in best_per_ni.items():
+            nid_to_cid[int(u_ov_n[ni_val])] = cid_val
+
+    out_dtype = np.result_type(nuc_mask.dtype, cyto_mask.dtype, np.int64)
+    reconciled_nuc = np.zeros(nuc_mask.shape, dtype=out_dtype)
+
+    if has_overlap and nid_to_cid:
+        ov_lookup = np.asarray([nid_to_cid.get(int(nid), 0) for nid in u_ov_n.tolist()], dtype=out_dtype)
+        mapped_ov = ov_lookup[n_inv]
+        keep_ov = mapped_ov == ov_c
+        ov_out = np.where(keep_ov, mapped_ov, np.asarray(0, dtype=out_dtype))
+        reconciled_nuc[overlap_mask] = ov_out
+
+    bg_nuc_mask = nuc_pos & (~cyto_pos)
+    if np.any(bg_nuc_mask):
+        bg_vals = np.asarray(nuc_mask[bg_nuc_mask], dtype=np.int64)
+        u_bg_n, bg_inv, bg_counts = np.unique(bg_vals, return_inverse=True, return_counts=True)
+        min_px = max(1, int(min_unmatched_nuc_px))
+        next_free_id = (max(int(uniq_all_c.max()) if uniq_all_c.size else 0, int(uniq_all_n.max()) if uniq_all_n.size else 0) + 1)
+        bg_lookup = np.zeros(u_bg_n.size, dtype=out_dtype)
+        for idx_n, (nid_val, overhang_px) in enumerate(zip(u_bg_n.tolist(), bg_counts.tolist())):
+            if nid_val in nid_to_cid:
+                bg_lookup[idx_n] = nid_to_cid[nid_val]
+            elif overhang_px >= min_px:
+                if nid_val not in cyto_id_set:
+                    bg_lookup[idx_n] = nid_val
+                else:
+                    bg_lookup[idx_n] = next_free_id
+                    cyto_id_set.add(next_free_id)
+                    next_free_id += 1
+        reconciled_nuc[bg_nuc_mask] = bg_lookup[bg_inv]
+
+    return reconciled_nuc, cyto_mask
+
+
+def _build_membrane_ring_mask(
+    whole_mask: np.ndarray,
+    nuclear_mask: Optional[np.ndarray] = None,
+    *,
+    scale_factor: float = 1.0,
+    calibrated: bool = False,
+    ring_width_um: float = 1.5,
+) -> np.ndarray:
+    """Build a physically scaled inner membrane ring strictly outside nuclear pixels."""
+    if whole_mask.size == 0 or not _has_positive_labels(whole_mask):
+        return np.zeros_like(whole_mask)
+
+    if calibrated and float(scale_factor) > 0.0:
+        ring_width_px = max(1, int(round(float(ring_width_um) / float(scale_factor))))
+    else:
+        ring_width_px = 1
+
+    inner = find_boundaries(whole_mask, mode="inner")
+    if ring_width_px <= 1:
+        ring_bounds = inner
+    elif not np.any(inner):
+        return np.zeros_like(whole_mask)
+    else:
+        dist, inds = distance_transform_edt(~inner, return_indices=True)
+        ring_bounds = (
+            (whole_mask > 0)
+            & (whole_mask == whole_mask[inds[0], inds[1]])
+            & (dist <= (ring_width_px - 1))
+        )
+
+    if nuclear_mask is not None and nuclear_mask.shape == whole_mask.shape:
+        ring_bounds = ring_bounds & (whole_mask > 0) & (nuclear_mask == 0)
+    else:
+        ring_bounds = ring_bounds & (whole_mask > 0)
+
+    return np.where(ring_bounds, whole_mask, 0)
+
+
 def extract_cell_features(
     mask: np.ndarray,
     raw_image: Optional[np.ndarray],
@@ -494,15 +705,24 @@ def extract_cell_features(
     calibrated: Optional[bool] = None,
     annotated_region_mask: Optional[np.ndarray] = None,
     region_id_to_name: Optional[Dict[int, str]] = None,
+    *,
+    microns_per_pixel: Optional[float] = None,
+    measure_compartments: Optional[List[str]] = None,
+    ring_width_um: float = 1.5,
 ) -> pd.DataFrame:
     """Extract single-cell morphology and multi-channel intensity statistics.
 
-    - Promotes ``cytoplasm_mask`` to the primary mask when nuclear labels are empty
-    - Resolves requested compartments once and streams each channel in a single CSR pass
-    - Emits ``np.nan`` for missing-compartment intensities while preserving ``area == 0``
+    - Reconciles unaligned nuclear/cytoplasm IDs cleanly by spatial overlap
+    - Keeps whole-cell labels as the canonical ``ObjectNumber`` base across compartment subsets
+    - Streams each image channel once across all compartments using CSR geometry
+    - Emits ``np.nan`` for missing compartments while stabilizing N/C ratios and fractions
     """
-    raw_scale = float(scale_factor)
-    is_cal = (raw_scale != 1.0) if calibrated is None else bool(calibrated)
+    if microns_per_pixel is not None:
+        raw_scale = float(microns_per_pixel)
+        is_cal = (raw_scale > 0.0) if calibrated is None else bool(calibrated)
+    else:
+        raw_scale = float(scale_factor)
+        is_cal = (raw_scale != 1.0) if calibrated is None else bool(calibrated)
     eff_scale = raw_scale if (is_cal and raw_scale > 0.0) else 1.0
     length_unit = "µm" if is_cal else "px"
     area_unit = "µm²" if is_cal else "px²"
@@ -526,6 +746,8 @@ def extract_cell_features(
     else:
         has_cyto = has_cyto_in
 
+    eff_compartments = measure_compartments if (compartments is None and measure_compartments is not None) else compartments
+
     morph_keys = (
         list(MORPHOLOGY_FEATURES.keys())
         if selected_morphology is None
@@ -537,8 +759,8 @@ def extract_cell_features(
         else [s for s in selected_intensity if s in INTENSITY_FEATURES]
     )
 
-    if compartments is not None:
-        active_compartments = set(compartments)
+    if eff_compartments is not None:
+        active_compartments = set(eff_compartments)
         multi_compartment = len(active_compartments) > 0
     else:
         multi_compartment = cytoplasm_mask is not None
@@ -549,8 +771,15 @@ def extract_cell_features(
         )
 
     assert mask is not None
-    whole_mask = np.where(cytoplasm_mask > 0, cytoplasm_mask, mask) if has_cyto else mask
-    base_is_nuc = not (multi_compartment and has_cyto and "whole_cell" in active_compartments)
+    if has_cyto:
+        assert cytoplasm_mask is not None
+        mask, cytoplasm_mask = _reconcile_feature_masks(mask, cytoplasm_mask)
+        has_nuc = _has_positive_labels(mask)
+        whole_mask = np.where(cytoplasm_mask > 0, cytoplasm_mask, mask)
+        base_is_nuc = False
+    else:
+        whole_mask = mask
+        base_is_nuc = True
     base_mask = mask if base_is_nuc else whole_mask
 
     native_morph_set = set(morph_keys) - set(_DERIVED_MORPHOLOGY_DEPS.keys())
@@ -576,7 +805,11 @@ def extract_cell_features(
     do_mem = bool(n_channels > 0 and multi_compartment and stat_order and "membrane" in active_compartments)
     do_nc = bool(n_channels > 0 and multi_compartment and "nc_ratio" in active_compartments)
 
-    base_csr = _build_compartment_csr(base_mask, need_seg_codes=bool(do_base and need_median))
+    base_int_uses_nuc = bool(not multi_compartment and has_cyto)
+    base_csr = _build_compartment_csr(
+        base_mask,
+        need_seg_codes=bool(do_base and need_median and not base_int_uses_nuc),
+    )
     if base_csr is None:
         empty_df = pd.DataFrame()
         empty_df.attrs["length_unit"] = length_unit
@@ -585,6 +818,26 @@ def extract_cell_features(
 
     object_ids_arr = base_csr.unique_ids
     n_rows = object_ids_arr.size
+
+    if do_base and base_int_uses_nuc:
+        base_int_csr = _build_compartment_csr(mask, need_seg_codes=need_median)
+        if base_int_csr is not None:
+            bint_trows, bint_vmask, bint_exact = _map_ids_to_object_rows(
+                object_ids_arr, base_int_csr.unique_ids
+            )
+        else:
+            bint_trows, bint_vmask, bint_exact = (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=bool),
+                False,
+            )
+    else:
+        base_int_csr = base_csr
+        bint_trows, bint_vmask, bint_exact = (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=bool),
+            True,
+        )
 
     morph_vals = _compute_csr_morphology(base_mask, base_csr, native_morph_keys)
     columns_dict: Dict[str, np.ndarray] = {
@@ -708,11 +961,16 @@ def extract_cell_features(
         nuc_trows, nuc_vmask, nuc_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
         cyto_trows, cyto_vmask, cyto_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
 
-    if do_mem:
-        mem_bounds = find_boundaries(whole_mask, mode="inner")
-        mem_mask = np.where(mem_bounds, whole_mask, 0)
+    if do_mem and has_cyto:
+        mem_mask = _build_membrane_ring_mask(
+            whole_mask,
+            nuclear_mask=mask,
+            scale_factor=eff_scale,
+            calibrated=is_cal,
+            ring_width_um=ring_width_um,
+        )
         mem_csr = _build_compartment_csr(mem_mask, need_seg_codes=need_median)
-        del mem_bounds, mem_mask
+        del mem_mask
         if mem_csr is not None:
             mem_trows, mem_vmask, mem_exact = _map_ids_to_object_rows(
                 object_ids_arr, mem_csr.unique_ids
@@ -720,6 +978,7 @@ def extract_cell_features(
         else:
             mem_trows, mem_vmask, mem_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
     else:
+        mem_csr = None
         mem_trows, mem_vmask, mem_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
 
     # Single-pass channel streaming across all active compartments
@@ -746,16 +1005,29 @@ def extract_cell_features(
 
             base_stats: Optional[Dict[str, np.ndarray]] = None
             if do_base:
-                base_stats = _compute_csr_stats_for_plane(
-                    ch_flat,
-                    base_csr,
-                    stat_order,
-                    need_mean=bool(do_nc and base_is_same_as_nuc),
-                )
-                for st in stat_order:
-                    base_cols[f"{mname}_{st}"] = base_stats[st]
+                if base_int_csr is not None:
+                    base_stats = _compute_csr_stats_for_plane(
+                        ch_flat,
+                        base_int_csr,
+                        stat_order,
+                        need_mean=bool(do_nc and base_is_same_as_nuc),
+                        need_sum=bool(do_nc and base_is_same_as_nuc),
+                    )
+                    for st in stat_order:
+                        base_cols[f"{mname}_{st}"] = _align_comp_values(
+                            base_stats[st],
+                            n_rows,
+                            bint_trows,
+                            bint_vmask,
+                            bint_exact,
+                            fill_value=np.nan,
+                        )
+                else:
+                    for st in stat_order:
+                        base_cols[f"{mname}_{st}"] = nan_template.copy()
 
             nuc_mean_aligned: Optional[np.ndarray] = None
+            nuc_sum_aligned: Optional[np.ndarray] = None
             if do_nuc or do_nc:
                 if base_stats is not None and base_is_same_as_nuc:
                     nuc_stats = base_stats
@@ -765,6 +1037,7 @@ def extract_cell_features(
                         nuc_csr,
                         stat_order if do_nuc else (),
                         need_mean=do_nc,
+                        need_sum=do_nc,
                     )
                 else:
                     nuc_stats = None
@@ -791,8 +1064,22 @@ def extract_cell_features(
                             nuc_exact,
                             fill_value=np.nan,
                         )
+                    if do_nuc and f"{mname}_nuc_sum" in nuc_cols:
+                        nuc_sum_aligned = nuc_cols[f"{mname}_nuc_sum"]
+                    elif nuc_stats is not None and "sum" in nuc_stats:
+                        nuc_sum_aligned = _align_comp_values(
+                            nuc_stats["sum"],
+                            n_rows,
+                            nuc_trows,
+                            nuc_vmask,
+                            nuc_exact,
+                            fill_value=np.nan,
+                        )
+                    else:
+                        nuc_sum_aligned = nuc_mean_aligned * (nuc_area_arr / area_scale)
 
             cyto_mean_aligned: Optional[np.ndarray] = None
+            cyto_sum_aligned: Optional[np.ndarray] = None
             if do_cyto or do_nc:
                 if cyto_csr is not None:
                     cyto_stats = _compute_csr_stats_for_plane(
@@ -800,6 +1087,7 @@ def extract_cell_features(
                         cyto_csr,
                         stat_order if do_cyto else (),
                         need_mean=do_nc,
+                        need_sum=do_nc,
                     )
                 else:
                     cyto_stats = None
@@ -826,6 +1114,19 @@ def extract_cell_features(
                             cyto_exact,
                             fill_value=np.nan,
                         )
+                    if do_cyto and f"{mname}_cyto_sum" in cyto_cols:
+                        cyto_sum_aligned = cyto_cols[f"{mname}_cyto_sum"]
+                    elif cyto_stats is not None and "sum" in cyto_stats:
+                        cyto_sum_aligned = _align_comp_values(
+                            cyto_stats["sum"],
+                            n_rows,
+                            cyto_trows,
+                            cyto_vmask,
+                            cyto_exact,
+                            fill_value=np.nan,
+                        )
+                    else:
+                        cyto_sum_aligned = cyto_mean_aligned * (cyto_area_arr / area_scale)
 
             if do_mem:
                 if mem_csr is not None:
@@ -845,14 +1146,30 @@ def extract_cell_features(
 
             if do_nc:
                 assert nuc_mean_aligned is not None and cyto_mean_aligned is not None
-                valid_nc = (
-                    np.isfinite(nuc_mean_aligned)
-                    & np.isfinite(cyto_mean_aligned)
-                    & (cyto_mean_aligned > 1e-12)
-                )
+                n_arr = nuc_mean_aligned
+                c_arr = cyto_mean_aligned
+                valid_nc = np.isfinite(n_arr) & np.isfinite(c_arr)
                 nc_arr = np.full(n_rows, np.nan, dtype=np.float64)
-                nc_arr[valid_nc] = nuc_mean_aligned[valid_nc] / cyto_mean_aligned[valid_nc]
+                if np.any(valid_nc):
+                    denom_nc = np.maximum(
+                        c_arr[valid_nc],
+                        1e-3 * np.maximum(n_arr[valid_nc], 1e-6),
+                    )
+                    nc_arr[valid_nc] = n_arr[valid_nc] / denom_nc
                 nc_cols[f"{mname}_nc_ratio"] = nc_arr
+
+                assert nuc_sum_aligned is not None and cyto_sum_aligned is not None
+                nf_arr = np.full(n_rows, np.nan, dtype=np.float64)
+                valid_nf = np.isfinite(nuc_sum_aligned) & np.isfinite(cyto_sum_aligned)
+                if np.any(valid_nf):
+                    nuc_pos = np.maximum(nuc_sum_aligned[valid_nf], 0.0)
+                    cyto_pos = np.maximum(cyto_sum_aligned[valid_nf], 0.0)
+                    tot_pos = nuc_pos + cyto_pos
+                    pos_tot = tot_pos > 0.0
+                    if np.any(pos_tot):
+                        nf_idx = np.flatnonzero(valid_nf)[pos_tot]
+                        nf_arr[nf_idx] = np.clip(nuc_pos[pos_tot] / tot_pos[pos_tot], 0.0, 1.0)
+                nc_cols[f"{mname}_nuclear_fraction"] = nf_arr
 
             del plane, ch_data, ch_flat
 
@@ -870,3 +1187,6 @@ def extract_cell_features(
     df.attrs["length_unit"] = length_unit
     df.attrs["area_unit"] = area_unit
     return df
+
+
+extract_features = extract_cell_features

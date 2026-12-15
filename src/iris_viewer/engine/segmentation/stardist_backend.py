@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import atexit
+import collections
 import gc
-import http.client
 import importlib.util
 import inspect
 import io
@@ -14,9 +14,9 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
@@ -24,7 +24,14 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend, configure_segmentation_env, has_modules
+from .base import (
+    SegmentationBackend,
+    configure_segmentation_env,
+    has_modules,
+    is_transient_network_error,
+    lookup_channel_norm_limits,
+    resolve_segmentation_device,
+)
 
 
 def _has_lib_stardist_cext(pkg_dir: Path) -> bool:
@@ -108,38 +115,6 @@ def _is_mock_object(obj: Any) -> bool:
         getattr(obj, "_mock_name", None) is not None
         or type(obj).__module__.startswith("unittest.mock")
     )
-
-
-def _is_transient_network_error(exc: BaseException) -> bool:
-    """Return True when *exc* represents a transient download or network failure."""
-    if isinstance(
-        exc,
-        (
-            FileNotFoundError,
-            PermissionError,
-            ImportError,
-            ModuleNotFoundError,
-            ValueError,
-            TypeError,
-        ),
-    ):
-        return False
-    msg = str(exc).lower()
-    if any(
-        tok in msg
-        for tok in ("1314", "privilege", "symlink", "mps", "cuda", "metal", "device")
-    ):
-        return False
-    if isinstance(
-        exc,
-        (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException),
-    ):
-        return True
-    requests_mod = sys.modules.get("requests")
-    req_exc = getattr(getattr(requests_mod, "exceptions", None), "RequestException", None)
-    if isinstance(req_exc, type) and isinstance(exc, req_exc):
-        return True
-    return isinstance(exc, (OSError, RuntimeError))
 
 
 def _get_keras_home_dir() -> Path:
@@ -378,7 +353,7 @@ def _load_stardist_pretrained_safe(stardist_cls: Any, model_name_raw: str) -> An
                     )
                 return model
             except Exception as exc:
-                if attempt >= len(_RETRY_BACKOFFS) or not _is_transient_network_error(exc):
+                if attempt >= len(_RETRY_BACKOFFS) or not is_transient_network_error(exc):
                     raise
                 delay = _RETRY_BACKOFFS[attempt]
                 log_warn(
@@ -422,6 +397,9 @@ _WORKER_LOCK = threading.Lock()
 _WORKER_PROC: Optional[subprocess.Popen[bytes]] = None
 _WORKER_ENV_SIG: Optional[Tuple[Tuple[str, Optional[str]], ...]] = None
 _ATEXIT_REGISTERED = False
+_MEMMAP_ARRAY_BYTES_THRESHOLD = 1024 * 1024
+_WORKER_RPC_TIMEOUT_S = 600.0
+_WORKER_STDERR_RING: collections.deque[str] = collections.deque(maxlen=200)
 
 
 def _is_stardist_mocked() -> bool:
@@ -469,15 +447,25 @@ def _write_worker_frame(
     stream: BinaryIO,
     header: Dict[str, Any],
     arr: Optional[np.ndarray] = None,
+    *,
+    xfer_dir: Optional[Path] = None,
+    memmap_threshold: int = _MEMMAP_ARRAY_BYTES_THRESHOLD,
 ) -> None:
-    """Write a length-prefixed JSON header and optional ``.npy`` array frame."""
-    header_bytes = json.dumps(header).encode("utf-8")
+    """Write a length-prefixed JSON header and inline or memmap ``.npy`` array frame."""
+    frame_header = dict(header)
+    arr_bytes = b""
     if arr is not None:
-        buf = io.BytesIO()
-        np.save(buf, np.ascontiguousarray(arr), allow_pickle=False)
-        arr_bytes = buf.getvalue()
-    else:
-        arr_bytes = b""
+        arr_c = np.ascontiguousarray(arr)
+        if xfer_dir is not None and arr_c.nbytes >= int(memmap_threshold):
+            fd, raw_path = tempfile.mkstemp(prefix="sd_arr_", suffix=".npy", dir=str(xfer_dir))
+            os.close(fd)
+            np.save(raw_path, arr_c, allow_pickle=False)
+            frame_header["_npy_path"] = raw_path
+        else:
+            buf = io.BytesIO()
+            np.save(buf, arr_c, allow_pickle=False)
+            arr_bytes = buf.getvalue()
+    header_bytes = json.dumps(frame_header).encode("utf-8")
     prefix = struct.pack(">QQ", len(header_bytes), len(arr_bytes))
     stream.write(prefix)
     stream.write(header_bytes)
@@ -487,12 +475,25 @@ def _write_worker_frame(
 
 
 def _read_worker_frame(stream: BinaryIO) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
-    """Read a length-prefixed JSON header and optional ``.npy`` array frame."""
+    """Read a length-prefixed JSON header and inline or memmap ``.npy`` array frame."""
     len_buf = _read_exact(stream, 16)
     header_len, arr_len = struct.unpack(">QQ", len_buf)
     header_bytes = _read_exact(stream, header_len)
     header = json.loads(header_bytes.decode("utf-8"))
-    if arr_len > 0:
+    npy_path = header.pop("_npy_path", None)
+    if npy_path:
+        mm = np.load(str(npy_path), mmap_mode="r", allow_pickle=False)
+        try:
+            arr: Optional[np.ndarray] = np.array(mm, copy=True)
+        finally:
+            mmap_obj = getattr(mm, "_mmap", None)
+            del mm
+            if mmap_obj is not None:
+                try:
+                    mmap_obj.close()
+                except Exception:
+                    pass
+    elif arr_len > 0:
         arr_bytes = _read_exact(stream, arr_len)
         arr = np.load(io.BytesIO(arr_bytes), allow_pickle=False)
     else:
@@ -652,10 +653,13 @@ def _serve() -> int:
             )
             labels, _ = cached_model.predict_instances(nuc_img, **predict_kw)
             used_dev = _detect_tf_device(str(req_header.get("device") or "auto"))
+            reply_dir_raw = req_header.get("_reply_dir")
+            reply_dir = Path(str(reply_dir_raw)) if reply_dir_raw else None
             _write_worker_frame(
                 _proto_out,
                 {"status": "ok", "device": used_dev},
                 np.asarray(labels),
+                xfer_dir=reply_dir,
             )
         except Exception as exc:
             _write_worker_frame(
@@ -675,14 +679,41 @@ if __name__ == "__main__":
 """
 
 
-def _get_worker_env_sig() -> Tuple[Tuple[str, Optional[str]], ...]:
+def _resolve_stardist_eff_device(device: Optional[str]) -> str:
+    """Normalize requested StarDist compute device cleanly via ``resolve_segmentation_device``."""
+    raw = str(device or "auto").strip().lower()
+    if raw in ("cpu", "mps"):
+        return raw
+    if raw in ("cuda", "gpu") or raw.startswith("cuda:"):
+        return "cuda"
+    resolved = str(resolve_segmentation_device(device)).strip().lower()
+    if resolved.startswith("cuda"):
+        return "cuda"
+    if resolved == "mps":
+        return "mps"
+    return "cpu"
+
+
+def _get_worker_env_sig(eff_device: Optional[str] = None) -> Tuple[Tuple[str, Optional[str]], ...]:
     """Capture current StarDist-relevant environment variables for respawn detection."""
-    return tuple((key, os.environ.get(key)) for key in _WORKER_ENV_KEYS)
+    norm_dev = _resolve_stardist_eff_device(eff_device) if eff_device is not None else "auto"
+    force_no_cuda = "-1" if norm_dev in ("cpu", "mps") else None
+    pairs = []
+    for key in _WORKER_ENV_KEYS:
+        if key == "CUDA_VISIBLE_DEVICES" and force_no_cuda is not None:
+            pairs.append((key, force_no_cuda))
+        else:
+            pairs.append((key, os.environ.get(key)))
+    pairs.append(("_EFF_DEVICE", norm_dev))
+    return tuple(pairs)
 
 
-def _build_stardist_worker_env() -> Dict[str, str]:
+def _build_stardist_worker_env(eff_device: str = "auto") -> Dict[str, str]:
     """Build clean environment variables for the isolated StarDist worker subprocess."""
     child_env = os.environ.copy()
+    norm_dev = str(eff_device or "auto").strip().lower()
+    if norm_dev in ("cpu", "mps"):
+        child_env["CUDA_VISIBLE_DEVICES"] = "-1"
     child_env.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
     child_env.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     child_env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -698,6 +729,32 @@ def _build_stardist_worker_env() -> Dict[str, str]:
     return child_env
 
 
+def _drain_worker_stderr(stream: Optional[BinaryIO]) -> None:
+    """Background daemon loop draining worker stderr into a bounded ring buffer."""
+    if stream is None:
+        return
+    try:
+        for raw_line in iter(stream.readline, b""):
+            text = raw_line.decode("utf-8", errors="replace").rstrip()
+            if text:
+                _WORKER_STDERR_RING.append(text)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _format_stderr_tail() -> str:
+    """Return a concise suffix string from recent worker stderr lines, if any."""
+    if not _WORKER_STDERR_RING:
+        return ""
+    tail = "\n".join(list(_WORKER_STDERR_RING)[-20:])
+    return f" Recent stderr:\n{tail}"
+
+
 def _terminate_worker_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
     """Terminate a persistent StarDist worker subprocess cleanly across platforms."""
     if proc is None:
@@ -711,6 +768,11 @@ def _terminate_worker_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
             except Exception:
                 pass
         if proc.poll() is None:
@@ -761,16 +823,19 @@ def _ensure_atexit_registered() -> None:
 
 def _spawn_stardist_worker_locked(
     env_sig: Tuple[Tuple[str, Optional[str]], ...],
+    *,
+    eff_device: str = "auto",
 ) -> subprocess.Popen[bytes]:
     """Spawn a new persistent StarDist worker subprocess while holding ``_WORKER_LOCK``."""
     global _WORKER_PROC, _WORKER_ENV_SIG
     _ensure_atexit_registered()
+    _WORKER_STDERR_RING.clear()
     src_root = str(Path(__file__).resolve().parents[3])
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
-        "stderr": subprocess.DEVNULL,
-        "env": _build_stardist_worker_env(),
+        "stderr": subprocess.PIPE,
+        "env": _build_stardist_worker_env(eff_device),
     }
     if sys.platform == "win32":
         create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -780,6 +845,13 @@ def _spawn_stardist_worker_locked(
         [sys.executable, "-c", _STARDIST_WORKER_SCRIPT, src_root],
         **popen_kwargs,
     )
+    drain_thread = threading.Thread(
+        target=_drain_worker_stderr,
+        args=(proc.stderr,),
+        name="stardist-worker-stderr",
+        daemon=True,
+    )
+    drain_thread.start()
     _WORKER_PROC = proc
     _WORKER_ENV_SIG = env_sig
     return proc
@@ -815,53 +887,92 @@ def _run_stardist_worker_inference(
     """Execute ``StarDist2D`` prediction inside the persistent worker subprocess."""
     global _WORKER_PROC, _WORKER_ENV_SIG
     configure_segmentation_env()
-    env_sig = _get_worker_env_sig()
+    eff_device = _resolve_stardist_eff_device(device)
+    env_sig = _get_worker_env_sig(eff_device)
 
     serializable_kw = dict(predict_kw)
     if "n_tiles" in serializable_kw and serializable_kw["n_tiles"] is not None:
         serializable_kw["n_tiles"] = [int(v) for v in serializable_kw["n_tiles"]]
 
-    req_header: Dict[str, Any] = {
-        "cmd": "predict",
-        "model_type": model_type,
-        "weights_path": weights_path,
-        "allow_download": bool(allow_download),
-        "predict_kw": serializable_kw,
-        "device": device,
-    }
+    with tempfile.TemporaryDirectory(prefix="iris_sd_xfer_") as xfer_tmp_dir:
+        xfer_dir_path = Path(xfer_tmp_dir)
+        req_header: Dict[str, Any] = {
+            "cmd": "predict",
+            "model_type": model_type,
+            "weights_path": weights_path,
+            "allow_download": bool(allow_download),
+            "predict_kw": serializable_kw,
+            "device": device,
+            "_reply_dir": str(xfer_dir_path),
+        }
 
-    with _WORKER_LOCK:
-        fresh_spawn = False
-        if (
-            _WORKER_PROC is None
-            or _WORKER_PROC.poll() is not None
-            or _WORKER_ENV_SIG != env_sig
-        ):
-            old_proc = _WORKER_PROC
-            _WORKER_PROC = None
-            _WORKER_ENV_SIG = None
-            _terminate_worker_proc(old_proc)
-            _spawn_stardist_worker_locked(env_sig)
-            fresh_spawn = True
-
-        for attempt in range(2):
-            proc = _WORKER_PROC
-            assert proc is not None and proc.stdin is not None and proc.stdout is not None
-            try:
-                _write_worker_frame(proc.stdin, req_header, nuc_img)
-                resp_header, labels = _read_worker_frame(proc.stdout)
-                break
-            except (BrokenPipeError, EOFError, OSError) as exc:
-                rc = proc.poll()
+        with _WORKER_LOCK:
+            fresh_spawn = False
+            if (
+                _WORKER_PROC is None
+                or _WORKER_PROC.poll() is not None
+                or _WORKER_ENV_SIG != env_sig
+            ):
+                old_proc = _WORKER_PROC
                 _WORKER_PROC = None
                 _WORKER_ENV_SIG = None
-                _terminate_worker_proc(proc)
-                if fresh_spawn or attempt == 1:
-                    raise RuntimeError(
-                        f"StarDist worker exited unexpectedly (returncode={rc})."
-                    ) from exc
-                _spawn_stardist_worker_locked(env_sig)
+                _terminate_worker_proc(old_proc)
+                _spawn_stardist_worker_locked(env_sig, eff_device=eff_device)
                 fresh_spawn = True
+
+            for attempt in range(2):
+                proc = _WORKER_PROC
+                assert proc is not None and proc.stdin is not None and proc.stdout is not None
+                io_state: Dict[str, Any] = {}
+
+                def _rpc_roundtrip() -> None:
+                    try:
+                        _write_worker_frame(
+                            proc.stdin, req_header, nuc_img, xfer_dir=xfer_dir_path
+                        )
+                        resp_h, lbls = _read_worker_frame(proc.stdout)
+                        io_state["resp"] = resp_h
+                        io_state["labels"] = lbls
+                    except BaseException as exc:
+                        io_state["exc"] = exc
+
+                rpc_thread = threading.Thread(
+                    target=_rpc_roundtrip,
+                    name="stardist-worker-rpc",
+                    daemon=True,
+                )
+                rpc_thread.start()
+                rpc_thread.join(timeout=float(_WORKER_RPC_TIMEOUT_S))
+
+                if rpc_thread.is_alive():
+                    _WORKER_PROC = None
+                    _WORKER_ENV_SIG = None
+                    _terminate_worker_proc(proc)
+                    rpc_thread.join(timeout=2.0)
+                    raise TimeoutError(
+                        f"StarDist worker timed out after {int(_WORKER_RPC_TIMEOUT_S)}s."
+                        f"{_format_stderr_tail()}"
+                    )
+
+                rpc_exc = io_state.get("exc")
+                if rpc_exc is None:
+                    resp_header = io_state["resp"]
+                    labels = io_state["labels"]
+                    break
+                if isinstance(rpc_exc, (BrokenPipeError, EOFError, OSError)):
+                    rc = proc.poll()
+                    _WORKER_PROC = None
+                    _WORKER_ENV_SIG = None
+                    _terminate_worker_proc(proc)
+                    if fresh_spawn or attempt == 1:
+                        raise RuntimeError(
+                            f"StarDist worker exited unexpectedly (returncode={rc})."
+                            f"{_format_stderr_tail()}"
+                        ) from rpc_exc
+                    _spawn_stardist_worker_locked(env_sig, eff_device=eff_device)
+                    fresh_spawn = True
+                    continue
+                raise rpc_exc
 
     if resp_header.get("status") != "ok":
         _raise_worker_error(resp_header)
@@ -1030,6 +1141,14 @@ class StardistBackend(SegmentationBackend):
             else None
         )
 
+        nuc_ch_key = int(nuclear_channel) if image.ndim == 3 else 0
+        nuc_norm_limits = lookup_channel_norm_limits(
+            kwargs.get("norm_limits"),
+            nuc_ch_key,
+            nuc_idx=nuc_ch_key,
+            fallback_slot=0,
+        )
+
         nuc_img = np.ascontiguousarray(
             self._preprocess_channel(
                 nuc_raw,
@@ -1037,6 +1156,7 @@ class StardistBackend(SegmentationBackend):
                 norm_pmin=pmin if do_normalize else None,
                 norm_pmax=pmax if do_normalize else None,
                 clip=pre_normalize_clip,
+                norm_limits=nuc_norm_limits if do_normalize else None,
             ),
             dtype=np.float32,
         )

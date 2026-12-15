@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -116,6 +118,127 @@ def sanitize_pipeline_filename(pipeline_name: str) -> str:
 def get_default_mask_root(image_dir: Path) -> Path:
     """Return the default ``iris_masks`` directory beneath *image_dir*."""
     return Path(image_dir) / DEFAULT_MASK_SUBDIR
+
+
+def _resolve_iris_data_root() -> Path:
+    """Return base IRIS cache directory from ``IRIS_DATA_DIR`` or platform default."""
+    env_dir = os.environ.get("IRIS_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "iris"
+    return Path.home() / ".cache" / "iris"
+
+
+def _workspace_dir_for_source(source_dir: Path) -> Path:
+    """Compute deterministic ``<cache>/workspaces/<slug>_<sha1[:10]>/`` path for *source_dir*."""
+    src = Path(source_dir).expanduser()
+    try:
+        resolved_str = str(src.resolve())
+    except OSError:
+        resolved_str = os.path.abspath(str(src))
+    digest = hashlib.sha1(resolved_str.encode("utf-8")).hexdigest()[:10]
+    raw_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name or "workspace").strip("._-")
+    slug = (raw_slug or "workspace")[:48]
+    return _resolve_iris_data_root() / "workspaces" / f"{slug}_{digest}"
+
+
+def _is_inside_workspaces_cache(path: Path) -> bool:
+    """Return True if *path* already lies beneath the IRIS workspaces cache directory."""
+    ws_root = _resolve_iris_data_root() / "workspaces"
+    try:
+        p_res = Path(path).expanduser().resolve()
+        ws_res = ws_root.resolve()
+        return p_res == ws_res or ws_res in p_res.parents
+    except OSError:
+        return False
+
+
+def _is_directory_writable(directory: Path) -> bool:
+    """Detect whether *directory* is writable via ``IRIS_READONLY_RAW``, ``os.access``, and write probe."""
+    target = Path(directory).expanduser()
+    if (
+        os.environ.get("IRIS_READONLY_RAW", "").strip().lower() in {"1", "true", "yes", "on"}
+        and not _is_inside_workspaces_cache(target)
+    ):
+        return False
+
+    probe_dir = target
+    while not probe_dir.exists():
+        parent = probe_dir.parent
+        if parent == probe_dir:
+            return False
+        probe_dir = parent
+
+    if not probe_dir.is_dir() or not os.access(str(probe_dir), os.W_OK):
+        return False
+
+    probe_file = probe_dir / f".iris_write_probe_{os.getpid()}_{threading.get_ident()}.tmp"
+    try:
+        fd = os.open(str(probe_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        probe_file.unlink(missing_ok=True)
+        return True
+    except OSError:
+        try:
+            probe_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def resolve_writable_workspace_dir(
+    source_dir: Union[Path, str],
+    *,
+    create: bool = True,
+) -> Path:
+    """Return *source_dir* when writable, else route sidecars to ``IRIS_DATA_DIR/workspaces/<slug>_<sha1[:10]>/``."""
+    src = Path(source_dir).expanduser()
+    if _is_directory_writable(src):
+        return src
+    ws_dir = _workspace_dir_for_source(src)
+    if create:
+        ws_dir.mkdir(parents=True, exist_ok=True)
+    return ws_dir
+
+
+def resolve_writable_mask_root(image_dir: Union[Path, str], *, create: bool = True) -> Path:
+    """Return writable ``iris_masks`` directory for *image_dir* (routed if *image_dir* is read-only)."""
+    ws_dir = resolve_writable_workspace_dir(image_dir, create=create)
+    return ws_dir / DEFAULT_MASK_SUBDIR
+
+
+def resolve_sidecar_write_path(source_dir: Union[Path, str], sidecar_name: str) -> Path:
+    """Resolve a writable path for sidecar *sidecar_name*, routing away from read-only *source_dir*."""
+    ws_dir = resolve_writable_workspace_dir(source_dir, create=True)
+    return ws_dir / sidecar_name
+
+
+def resolve_sidecar_read_path(
+    source_dir: Union[Path, str],
+    sidecar_name: str,
+) -> Optional[Path]:
+    """Read *sidecar_name* from *source_dir* first, falling back to the workspace cache dir."""
+    src = Path(source_dir).expanduser()
+    direct = src / sidecar_name
+    if direct.exists():
+        return direct
+    ws_dir = _workspace_dir_for_source(src)
+    cached = ws_dir / sidecar_name
+    if cached.exists():
+        return cached
+    return None
+
+
+def _resolve_writable_mask_target(mask_root: Path) -> Path:
+    """Resolve *mask_root* to a writable directory, routing read-only raw paths into workspaces."""
+    root = Path(mask_root).expanduser()
+    if _is_directory_writable(root):
+        return root
+    if root.name in (DEFAULT_MASK_SUBDIR, ".iris_masks"):
+        ws_dir = resolve_writable_workspace_dir(root.parent, create=True)
+        return ws_dir / root.name
+    return resolve_writable_workspace_dir(root, create=True)
 
 
 def _count_unique_labels(mask: Optional[np.ndarray]) -> int:
@@ -257,14 +380,39 @@ def _resolve_candidate_roots(
     image_dir: Optional[Path],
     mask_root: Optional[Path],
 ) -> List[Path]:
-    """Build ordered candidate directories for per-sample saved masks and annotations."""
+    """Build ordered candidate directories (source_dir first, then workspace fallback)."""
     img_dir = Path(image_dir) if image_dir is not None else None
     roots: List[Path] = []
+    seen: set[Path] = set()
+
+    def _add(cand: Path) -> None:
+        try:
+            key = cand.resolve()
+        except OSError:
+            key = cand
+        if key not in seen:
+            seen.add(key)
+            roots.append(cand)
+
     if mask_root is not None:
-        roots.append(Path(mask_root))
+        mr = Path(mask_root)
+        _add(mr)
+        if mr.name in (DEFAULT_MASK_SUBDIR, ".iris_masks"):
+            ws_dir = _workspace_dir_for_source(mr.parent)
+            if ws_dir.is_dir():
+                _add(ws_dir / mr.name)
+        elif img_dir is not None and not _is_external_mask_root(img_dir, mr):
+            ws_dir = _workspace_dir_for_source(img_dir)
+            if ws_dir.is_dir():
+                _add(ws_dir / DEFAULT_MASK_SUBDIR)
+                _add(ws_dir)
     elif img_dir is not None:
-        roots.append(get_default_mask_root(img_dir))
-        roots.append(img_dir)
+        _add(get_default_mask_root(img_dir))
+        _add(img_dir)
+        ws_dir = _workspace_dir_for_source(img_dir)
+        if ws_dir.is_dir():
+            _add(ws_dir / DEFAULT_MASK_SUBDIR)
+            _add(ws_dir)
     return roots
 
 
@@ -363,7 +511,8 @@ def save_pipeline_mask_for_sample(
     if nuclear_mask is None and cytoplasm_mask is None:
         return None
 
-    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
+    eff_root = _resolve_writable_mask_target(Path(mask_root))
+    sample_dir = _resolve_safe_sample_dir(eff_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
 
     filename = f"{sanitize_pipeline_filename(pipeline_name)}_mask.tiff"
@@ -434,13 +583,14 @@ def save_companion_sample_mask(
         secondary = None
 
     assert primary is not None
-    out_dir = Path(output_dir)
+    out_dir = resolve_writable_workspace_dir(Path(output_dir), create=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = _resolve_safe_sample_dir(out_dir, f"{safe_sample}_mask.tiff")
     export_segmentation_mask(out_path, primary, secondary)
 
     if mask_root is not None:
-        sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
+        eff_mask_root = _resolve_writable_mask_target(Path(mask_root))
+        sample_dir = _resolve_safe_sample_dir(eff_mask_root, safe_sample)
         sample_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = sample_dir / "manifest.json"
         size_bytes = out_path.stat().st_size if out_path.is_file() else 0
@@ -566,8 +716,29 @@ def discover_saved_masks_in_directory(
     is_external = _is_external_mask_root(img_dir, root)
     manifest_info_by_sample: Dict[str, Tuple[Dict[str, Any], List[Path]]] = {}
 
-    if root is not None and root.is_dir():
-        for subdir in sorted(root.iterdir()):
+    scan_roots: List[Path] = []
+    seen_roots: set[Path] = set()
+    if root is not None:
+        try:
+            seen_roots.add(root.resolve())
+        except OSError:
+            pass
+        scan_roots.append(root)
+    if img_dir is not None and (mask_root is None or not is_external):
+        ws_dir = _workspace_dir_for_source(img_dir)
+        ws_mask_root = ws_dir / (root.name if root is not None else DEFAULT_MASK_SUBDIR)
+        try:
+            ws_key = ws_mask_root.resolve()
+        except OSError:
+            ws_key = ws_mask_root
+        if ws_key not in seen_roots and ws_mask_root.is_dir():
+            seen_roots.add(ws_key)
+            scan_roots.append(ws_mask_root)
+
+    for scan_root in scan_roots:
+        if not scan_root.is_dir():
+            continue
+        for subdir in sorted(scan_root.iterdir()):
             scanned = _scan_sample_subdir(
                 subdir,
                 external_mode=is_external,
@@ -575,8 +746,9 @@ def discover_saved_masks_in_directory(
             )
             if scanned is not None:
                 sn, entries, man, idx_paths = scanned
-                discovered.setdefault(sn, {}).update(entries)
-                if idx_paths:
+                for p_name, p_path in entries.items():
+                    discovered.setdefault(sn, {}).setdefault(p_name, p_path)
+                if idx_paths and sn not in manifest_info_by_sample:
                     manifest_info_by_sample[sn] = (man, idx_paths)
 
     if is_external and root is not None and root.is_dir():
@@ -674,6 +846,15 @@ def discover_saved_masks_in_directory(
     return discovered
 
 
+def _are_masks_unpaired(nuc: np.ndarray, cyto: np.ndarray) -> bool:
+    """Return True when overlapping *nuc* and *cyto* masks have unaligned instance IDs."""
+    ov = (nuc > 0) & (cyto > 0)
+    if not np.any(ov):
+        return False
+    id_agree = float(np.mean(nuc[ov] == cyto[ov]))
+    return id_agree < 0.8
+
+
 def load_saved_pipeline_mask(
     mask_path: Path,
     has_nuclear: bool = True,
@@ -685,9 +866,20 @@ def load_saved_pipeline_mask(
         return {"nuclear": None, "cytoplasm": None}
 
     if arr.ndim == 3:
+        nuc: Optional[np.ndarray] = arr[0]
+        cyto: Optional[np.ndarray] = arr[1] if arr.shape[0] > 1 else None
+        if nuc is not None and cyto is not None and _are_masks_unpaired(nuc, cyto):
+            try:
+                from iris_viewer.engine.segmentation.base import (
+                    reconcile_nuclear_and_cytoplasm_masks,
+                )
+
+                nuc, cyto = reconcile_nuclear_and_cytoplasm_masks(nuc, cyto)
+            except ImportError:
+                pass
         return {
-            "nuclear": arr[0],
-            "cytoplasm": arr[1] if arr.shape[0] > 1 else None,
+            "nuclear": nuc,
+            "cytoplasm": cyto,
         }
 
     if not has_nuclear and has_cytoplasm:
@@ -935,7 +1127,8 @@ def save_exclusion_mask_for_sample(
             f"class_map shape {cls_u8.shape} does not match exclusion_mask shape {excl_u8.shape}."
         )
 
-    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
+    eff_root = _resolve_writable_mask_target(Path(mask_root))
+    sample_dir = _resolve_safe_sample_dir(eff_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / EXCLUSION_MASK_FILENAME
 
@@ -997,7 +1190,8 @@ def save_annotated_regions_mask_for_sample(
     if ann_u8.ndim != 2:
         raise ValueError(f"Expected 2D annotated_mask, got shape {ann_u8.shape}.")
 
-    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
+    eff_root = _resolve_writable_mask_target(Path(mask_root))
+    sample_dir = _resolve_safe_sample_dir(eff_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / ANNOTATED_REGIONS_MASK_FILENAME
     tifffile.imwrite(str(out_path), ann_u8, compression="zlib")
@@ -1057,7 +1251,8 @@ def save_region_annotations_for_sample(
     normalized, specs = _normalize_annotation_list(safe_sample, annotations or [], specs)
     serialized_classes = [s.to_dict() for s in specs]
 
-    sample_dir = _resolve_safe_sample_dir(mask_root, safe_sample)
+    eff_root = _resolve_writable_mask_target(Path(mask_root))
+    sample_dir = _resolve_safe_sample_dir(eff_root, safe_sample)
     sample_dir.mkdir(parents=True, exist_ok=True)
     out_path = sample_dir / REGION_ANNOTATIONS_FILENAME
 
@@ -1393,9 +1588,9 @@ def write_batch_segmentation_summary(
     rows: List[Dict[str, Any]],
 ) -> Path:
     """Write ``batch_segmentation_summary.csv`` inside *mask_root* and return its path."""
-    root = Path(mask_root)
+    root = _resolve_writable_mask_target(Path(mask_root))
     root.mkdir(parents=True, exist_ok=True)
     out_path = root / "batch_segmentation_summary.csv"
     df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=_DEFAULT_SUMMARY_COLUMNS)
-    df.to_csv(str(out_path), index=False)
+    df.to_csv(str(out_path), index=False, encoding="utf-8")
     return out_path

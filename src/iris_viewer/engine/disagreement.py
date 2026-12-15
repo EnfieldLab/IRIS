@@ -95,6 +95,7 @@ class _OverlapEdge:
     frac_b: float
     dice: float
     overlap_coeff: float
+    min_comp_iou: Optional[float] = None
 
 
 def _extract_masks_for_mode(
@@ -280,18 +281,20 @@ def _compute_sparse_overlaps(
     return a_to_b, b_to_a, edges
 
 
-def _matched_instance_iou(
+def _matched_instance_metrics(
     info_a: _MethodMaskInfo,
     info_b: _MethodMaskInfo,
     edges: List[_OverlapEdge],
-) -> float:
-    """Compute symmetric 1-to-1 matched-instance IoU via optimal component assignment."""
+    *,
+    f1_iou_threshold: float = 0.50,
+) -> Tuple[float, float]:
+    """Compute symmetric 1-to-1 matched-instance Jaccard IoU and instance F1."""
     n_a = int(info_a.cell_ids.size)
     n_b = int(info_b.cell_ids.size)
     if n_a == 0 and n_b == 0:
-        return 1.0
+        return 1.0, 1.0
     if n_a == 0 or n_b == 0 or not edges:
-        return 0.0
+        return 0.0, 0.0
 
     adj_a: Dict[int, List[_OverlapEdge]] = {}
     adj_b: Dict[int, List[_OverlapEdge]] = {}
@@ -302,6 +305,8 @@ def _matched_instance_iou(
     visited_a: set[int] = set()
     visited_b: set[int] = set()
     iou_sum = 0.0
+    n_matched = 0
+    tp_f1 = 0
 
     for seed_a in adj_a:
         if seed_a in visited_a:
@@ -325,7 +330,12 @@ def _matched_instance_iou(
                             queue_a.append(back_edge.a_id)
 
         if len(comp_a) == 1 or len(comp_b) == 1:
-            iou_sum += max(e.iou for e in comp_edges)
+            best_iou = max(e.iou for e in comp_edges)
+            if best_iou > 0.0:
+                iou_sum += best_iou
+                n_matched += 1
+                if best_iou >= f1_iou_threshold:
+                    tp_f1 += 1
         else:
             a_idx = {aid: i for i, aid in enumerate(comp_a)}
             b_idx = {bid: j for j, bid in enumerate(comp_b)}
@@ -336,9 +346,54 @@ def _matched_instance_iou(
                 if edge.iou > score_mat[r, c]:
                     score_mat[r, c] = edge.iou
             row_ind, col_ind = linear_sum_assignment(score_mat, maximize=True)
-            iou_sum += float(score_mat[row_ind, col_ind].sum())
+            matched_scores = score_mat[row_ind, col_ind]
+            pos_scores = matched_scores[matched_scores > 0.0]
+            if pos_scores.size > 0:
+                iou_sum += float(pos_scores.sum())
+                n_matched += int(pos_scores.size)
+                tp_f1 += int(np.count_nonzero(pos_scores >= f1_iou_threshold))
 
-    return float(iou_sum / max(n_a, n_b))
+    union_denom = max(1, n_a + n_b - n_matched)
+    inst_iou = float(iou_sum / float(union_denom))
+    inst_f1 = float((2.0 * tp_f1) / float(n_a + n_b))
+    return inst_iou, inst_f1
+
+
+def _matched_instance_iou(
+    info_a: _MethodMaskInfo,
+    info_b: _MethodMaskInfo,
+    edges: List[_OverlapEdge],
+) -> float:
+    """Compute symmetric 1-to-1 matched-instance IoU via Jaccard instance union."""
+    inst_iou, _ = _matched_instance_metrics(info_a, info_b, edges)
+    return inst_iou
+
+
+def _swap_overlap_direction(
+    b_to_a: Dict[int, List[_OverlapEdge]],
+    a_to_b: Dict[int, List[_OverlapEdge]],
+    edges: List[_OverlapEdge],
+) -> Tuple[Dict[int, List[_OverlapEdge]], Dict[int, List[_OverlapEdge]], List[_OverlapEdge]]:
+    """Orient overlap edges from method B -> method A so ``a_id/frac_a`` always match the first key."""
+    swapped_edges: List[_OverlapEdge] = []
+    out_b_to_a: Dict[int, List[_OverlapEdge]] = {}
+    out_a_to_b: Dict[int, List[_OverlapEdge]] = {}
+    for edge in edges:
+        rev = _OverlapEdge(
+            a_id=edge.b_id,
+            b_id=edge.a_id,
+            inter=edge.inter,
+            iou=edge.iou,
+            frac_a=edge.frac_b,
+            frac_b=edge.frac_a,
+            dice=edge.dice,
+            overlap_coeff=edge.overlap_coeff,
+            min_comp_iou=edge.min_comp_iou,
+        )
+        swapped_edges.append(rev)
+        out_b_to_a.setdefault(rev.a_id, []).append(rev)
+        out_a_to_b.setdefault(rev.b_id, []).append(rev)
+    return out_b_to_a, out_a_to_b, swapped_edges
 
 
 def _union_bboxes(bboxes: List[Tuple[int, int, int, int]]) -> Tuple[int, int, int, int]:
@@ -406,22 +461,51 @@ def compute_model_disagreement(
 
     infos: Dict[str, _MethodMaskInfo] = {m: _extract_method_info(masks[m]) for m in methods}
 
-    if reference_method is not None:
-        if reference_method in masks:
-            ref_method = reference_method
-        elif reference_method in segmentation_results:
-            ref_method = max(methods, key=lambda m: int(infos[m].cell_ids.size))
-        else:
-            raise ValueError(f"Reference method '{reference_method}' not found in results.")
-    else:
-        ref_method = max(methods, key=lambda m: int(infos[m].cell_ids.size))
+    nuc_masks: Dict[str, np.ndarray] = {}
+    cyto_masks: Dict[str, np.ndarray] = {}
+    nuc_infos: Dict[str, _MethodMaskInfo] = {}
+    cyto_infos: Dict[str, _MethodMaskInfo] = {}
+    if compare_mode == "Both":
+        for m in methods:
+            entry = filtered_results.get(m, {})
+            if not isinstance(entry, dict):
+                continue
+            n_raw = entry.get("nuclear")
+            c_raw = entry.get("cytoplasm")
+            n_arr: Optional[np.ndarray] = None
+            c_arr: Optional[np.ndarray] = None
+            if n_raw is not None and np.asarray(n_raw).shape == (h, w):
+                n_tmp = np.asarray(n_raw)
+                if np.any(n_tmp < 0):
+                    n_tmp = np.maximum(n_tmp, 0)
+                n_arr = n_tmp.astype(np.int64, copy=False)
+            if c_raw is not None and np.asarray(c_raw).shape == (h, w):
+                c_tmp = np.asarray(c_raw)
+                if np.any(c_tmp < 0):
+                    c_tmp = np.maximum(c_tmp, 0)
+                c_arr = c_tmp.astype(np.int64, copy=False)
+            if n_arr is not None and c_arr is not None:
+                ov = (n_arr > 0) & (c_arr > 0)
+                if np.any(ov) and not np.array_equal(n_arr[ov], c_arr[ov]):
+                    from iris_viewer.engine.segmentation.base import (
+                        reconcile_nuclear_and_cytoplasm_masks,
+                    )
 
-    ref_info = infos[ref_method]
-    peers = [m for m in methods if m != ref_method]
+                    rn, rc = reconcile_nuclear_and_cytoplasm_masks(n_arr, c_arr)
+                    n_arr = rn.astype(np.int64, copy=False)
+                    if rc is not None:
+                        c_arr = rc.astype(np.int64, copy=False)
+            if n_arr is not None:
+                nuc_masks[m] = n_arr
+                nuc_infos[m] = _extract_method_info(n_arr)
+            if c_arr is not None:
+                cyto_masks[m] = c_arr
+                cyto_infos[m] = _extract_method_info(c_arr)
 
-    # Pairwise pixel foreground Dice and matched-instance IoU
+    # Pairwise pixel foreground Dice, matched-instance IoU, and instance F1
     dice_mat = np.eye(n_methods, dtype=np.float64)
     iou_mat = np.eye(n_methods, dtype=np.float64)
+    f1_mat = np.eye(n_methods, dtype=np.float64)
 
     pair_overlaps: Dict[
         Tuple[str, str],
@@ -435,19 +519,155 @@ def compute_model_disagreement(
         m_i = methods[i]
         for j in range(i + 1, n_methods):
             m_j = methods[j]
-            inter_fg = int(np.count_nonzero(fg_masks[m_i] & fg_masks[m_j]))
-            denom_fg = fg_counts[m_i] + fg_counts[m_j]
-            dice = (2.0 * inter_fg / denom_fg) if denom_fg > 0 else 1.0
-            dice_mat[i, j] = dice
-            dice_mat[j, i] = dice
+            both_have_dual = (
+                compare_mode == "Both"
+                and m_i in nuc_infos
+                and m_i in cyto_infos
+                and m_j in nuc_infos
+                and m_j in cyto_infos
+            )
+            if both_have_dual:
+                fn_i = nuc_masks[m_i] > 0
+                fn_j = nuc_masks[m_j] > 0
+                fc_i = cyto_masks[m_i] > 0
+                fc_j = cyto_masks[m_j] > 0
+                dn = int(np.count_nonzero(fn_i)) + int(np.count_nonzero(fn_j))
+                dc = int(np.count_nonzero(fc_i)) + int(np.count_nonzero(fc_j))
+                dice_n = (2.0 * int(np.count_nonzero(fn_i & fn_j)) / dn) if dn > 0 else 1.0
+                dice_c = (2.0 * int(np.count_nonzero(fc_i & fc_j)) / dc) if dc > 0 else 1.0
+                dice = 0.5 * (dice_n + dice_c)
+                dice_mat[i, j] = dice
+                dice_mat[j, i] = dice
 
-            a_to_b, b_to_a, edges = _compute_sparse_overlaps(infos[m_i], infos[m_j])
+                _, _, edges_n = _compute_sparse_overlaps(nuc_infos[m_i], nuc_infos[m_j])
+                _, _, edges_c = _compute_sparse_overlaps(cyto_infos[m_i], cyto_infos[m_j])
+                inst_iou_n, inst_f1_n = _matched_instance_metrics(
+                    nuc_infos[m_i], nuc_infos[m_j], edges_n
+                )
+                inst_iou_c, inst_f1_c = _matched_instance_metrics(
+                    cyto_infos[m_i], cyto_infos[m_j], edges_c
+                )
+                inst_iou = 0.5 * (inst_iou_n + inst_iou_c)
+                inst_f1 = 0.5 * (inst_f1_n + inst_f1_c)
+
+                n_map = {(e.a_id, e.b_id): e for e in edges_n}
+                c_map = {(e.a_id, e.b_id): e for e in edges_c}
+                a_to_b: Dict[int, List[_OverlapEdge]] = {}
+                b_to_a: Dict[int, List[_OverlapEdge]] = {}
+                edges: List[_OverlapEdge] = []
+                cyto_map_i = cyto_infos[m_i].area_map
+                cyto_map_j = cyto_infos[m_j].area_map
+                for aid, bid in sorted(set(n_map.keys()) | set(c_map.keys())):
+                    en = n_map.get((aid, bid))
+                    ec = c_map.get((aid, bid))
+                    if aid in cyto_map_i or bid in cyto_map_j:
+                        n_iou = en.iou if en is not None else 0.0
+                        c_iou = ec.iou if ec is not None else 0.0
+                        avg_iou = 0.5 * (n_iou + c_iou)
+                        min_c_iou = min(n_iou, c_iou)
+                        avg_dice = 0.5 * (
+                            (en.dice if en is not None else 0.0)
+                            + (ec.dice if ec is not None else 0.0)
+                        )
+                        avg_ov = 0.5 * (
+                            (en.overlap_coeff if en is not None else 0.0)
+                            + (ec.overlap_coeff if ec is not None else 0.0)
+                        )
+                        fa = max(
+                            en.frac_a if en is not None else 0.0,
+                            ec.frac_a if ec is not None else 0.0,
+                        )
+                        fb = max(
+                            en.frac_b if en is not None else 0.0,
+                            ec.frac_b if ec is not None else 0.0,
+                        )
+                        inter_tot = (en.inter if en is not None else 0) + (
+                            ec.inter if ec is not None else 0
+                        )
+                    else:
+                        assert en is not None
+                        avg_iou = en.iou
+                        min_c_iou = en.iou
+                        avg_dice = en.dice
+                        avg_ov = en.overlap_coeff
+                        fa = en.frac_a
+                        fb = en.frac_b
+                        inter_tot = en.inter
+                    comb_edge = _OverlapEdge(
+                        a_id=aid,
+                        b_id=bid,
+                        inter=inter_tot,
+                        iou=avg_iou,
+                        frac_a=fa,
+                        frac_b=fb,
+                        dice=avg_dice,
+                        overlap_coeff=avg_ov,
+                        min_comp_iou=min_c_iou,
+                    )
+                    edges.append(comb_edge)
+                    a_to_b.setdefault(aid, []).append(comb_edge)
+                    b_to_a.setdefault(bid, []).append(comb_edge)
+            elif (
+                compare_mode == "Both"
+                and m_i in nuc_infos
+                and m_j in nuc_infos
+            ):
+                fn_i = nuc_masks[m_i] > 0
+                fn_j = nuc_masks[m_j] > 0
+                dn = int(np.count_nonzero(fn_i)) + int(np.count_nonzero(fn_j))
+                dice = (2.0 * int(np.count_nonzero(fn_i & fn_j)) / dn) if dn > 0 else 1.0
+                dice_mat[i, j] = dice
+                dice_mat[j, i] = dice
+                a_to_b, b_to_a, edges = _compute_sparse_overlaps(nuc_infos[m_i], nuc_infos[m_j])
+                inst_iou, inst_f1 = _matched_instance_metrics(
+                    nuc_infos[m_i], nuc_infos[m_j], edges
+                )
+            else:
+                inter_fg = int(np.count_nonzero(fg_masks[m_i] & fg_masks[m_j]))
+                denom_fg = fg_counts[m_i] + fg_counts[m_j]
+                dice = (2.0 * inter_fg / denom_fg) if denom_fg > 0 else 1.0
+                dice_mat[i, j] = dice
+                dice_mat[j, i] = dice
+                a_to_b, b_to_a, edges = _compute_sparse_overlaps(infos[m_i], infos[m_j])
+                inst_iou, inst_f1 = _matched_instance_metrics(infos[m_i], infos[m_j], edges)
+
             pair_overlaps[(m_i, m_j)] = (a_to_b, b_to_a, edges)
-            pair_overlaps[(m_j, m_i)] = (b_to_a, a_to_b, edges)
-
-            inst_iou = _matched_instance_iou(infos[m_i], infos[m_j], edges)
+            pair_overlaps[(m_j, m_i)] = _swap_overlap_direction(b_to_a, a_to_b, edges)
             iou_mat[i, j] = inst_iou
             iou_mat[j, i] = inst_iou
+            f1_mat[i, j] = inst_f1
+            f1_mat[j, i] = inst_f1
+
+    def _pick_best_f1_reference() -> str:
+        if n_methods == 1:
+            return methods[0]
+        best_idx = 0
+        best_key = (-1.0, -1.0, -1)
+        for idx_m, m_name in enumerate(methods):
+            peer_f1 = [f1_mat[idx_m, k] for k in range(n_methods) if k != idx_m]
+            peer_iou = [iou_mat[idx_m, k] for k in range(n_methods) if k != idx_m]
+            score_key = (
+                float(np.mean(peer_f1)) if peer_f1 else 1.0,
+                float(np.mean(peer_iou)) if peer_iou else 1.0,
+                int(infos[m_name].cell_ids.size),
+            )
+            if score_key > best_key:
+                best_key = score_key
+                best_idx = idx_m
+        return methods[best_idx]
+
+    if reference_method is not None:
+        if reference_method in masks:
+            ref_method = reference_method
+        elif reference_method in segmentation_results:
+            ref_method = _pick_best_f1_reference()
+        else:
+            raise ValueError(f"Reference method '{reference_method}' not found in results.")
+    else:
+        ref_method = _pick_best_f1_reference()
+
+    ref_info = infos[ref_method]
+    peers = [m for m in methods if m != ref_method]
 
     pairwise_dice = pd.DataFrame(dice_mat, index=methods, columns=methods)
     pairwise_iou = pd.DataFrame(iou_mat, index=methods, columns=methods)
@@ -506,11 +726,13 @@ def compute_model_disagreement(
 
     # Compute per-reference-cell best peer IoUs, Dice, and Overlap Coefficients
     per_cell_iou: Dict[int, float] = {}
+    per_cell_min_comp_iou: Dict[int, float] = {}
     per_cell_max_iou: Dict[int, float] = {}
     per_cell_dice: Dict[int, float] = {}
     per_cell_overlap: Dict[int, float] = {}
     for rid in ref_cell_ids:
         peer_best_ious: List[float] = []
+        peer_best_min_comp: List[float] = []
         peer_best_dices: List[float] = []
         peer_best_ovs: List[float] = []
         for p in peers:
@@ -519,13 +741,20 @@ def compute_model_disagreement(
             if r_edges:
                 best_edge = max(r_edges, key=lambda e: e.iou)
                 peer_best_ious.append(best_edge.iou)
+                peer_best_min_comp.append(
+                    best_edge.iou
+                    if best_edge.min_comp_iou is None
+                    else best_edge.min_comp_iou
+                )
                 peer_best_dices.append(best_edge.dice)
                 peer_best_ovs.append(best_edge.overlap_coeff)
             else:
                 peer_best_ious.append(0.0)
+                peer_best_min_comp.append(0.0)
                 peer_best_dices.append(0.0)
                 peer_best_ovs.append(0.0)
         per_cell_iou[rid] = float(np.mean(peer_best_ious))
+        per_cell_min_comp_iou[rid] = float(np.mean(peer_best_min_comp))
         per_cell_max_iou[rid] = float(max(peer_best_ious, default=0.0))
         per_cell_dice[rid] = float(np.mean(peer_best_dices))
         per_cell_overlap[rid] = float(np.mean(peer_best_ovs))
@@ -676,12 +905,21 @@ def compute_model_disagreement(
                     overlap_coeff=per_cell_overlap[rid],
                 )
             )
-        elif mean_best < float(iou_threshold):
+        elif (
+            mean_best < float(iou_threshold)
+            or per_cell_min_comp_iou[rid] < float(iou_threshold)
+        ):
             m_ids = _gather_method_ids([rid])
             for p in peers:
                 covered_peer_cells[p].update(m_ids.get(p, ()))
+                r_edges = pair_overlaps[(ref_method, p)][0].get(rid, [])
+                if r_edges:
+                    best_edge = max(r_edges, key=lambda e: e.iou)
+                    if best_edge.iou >= 0.10:
+                        covered_peer_cells[p].add(best_edge.b_id)
             bbox, centroid = _region_bbox_and_centroid(m_ids)
-            severity = float(np.clip(1.0 - mean_best, 0.0, 1.0))
+            eff_shift_iou = min(mean_best, per_cell_min_comp_iou[rid])
+            severity = float(np.clip(1.0 - eff_shift_iou, 0.0, 1.0))
             items.append(
                 DisagreementItem(
                     region_id=0,
@@ -699,7 +937,12 @@ def compute_model_disagreement(
             agreed_cells += 1
             for p in peers:
                 r_to_p = pair_overlaps[(ref_method, p)][0]
-                for edge in r_to_p.get(rid, []):
+                r_edges = r_to_p.get(rid, [])
+                if r_edges:
+                    best_edge = max(r_edges, key=lambda e: e.iou)
+                    if best_edge.iou >= 0.10:
+                        covered_peer_cells[p].add(best_edge.b_id)
+                for edge in r_edges:
                     if edge.iou >= 0.10:
                         covered_peer_cells[p].add(edge.b_id)
 
@@ -769,48 +1012,95 @@ def compute_model_disagreement(
 
     category_counts["Agreed"] = agreed_cells
 
-    # Per-pixel disagreement heatmap: binary foreground vote entropy + split/merge boost
-    votes = np.zeros((h, w), dtype=np.float32)
-    for m in methods:
-        votes += fg_masks[m].astype(np.float32)
-    prob = votes / float(n_methods)
+    # Per-pixel disagreement heatmap: binary foreground vote entropy + split/merge/shift boost
+    def _binary_vote_entropy(masks_by_m: Dict[str, np.ndarray], m_list: List[str]) -> np.ndarray:
+        v = np.zeros((h, w), dtype=np.float32)
+        for m_k in m_list:
+            v += (masks_by_m[m_k] > 0).astype(np.float32)
+        pr = v / float(len(m_list))
+        ent = np.zeros((h, w), dtype=np.float32)
+        part = (pr > 0.0) & (pr < 1.0)
+        if np.any(part):
+            pv = pr[part]
+            ent[part] = -(pv * np.log2(pv) + (1.0 - pv) * np.log2(1.0 - pv))
+        return ent
 
-    heatmap = np.zeros((h, w), dtype=np.float32)
-    partial = (prob > 0.0) & (prob < 1.0)
-    if np.any(partial):
-        p_val = prob[partial]
-        heatmap[partial] = -(p_val * np.log2(p_val) + (1.0 - p_val) * np.log2(1.0 - p_val))
+    if (
+        compare_mode == "Both"
+        and len(nuc_masks) == n_methods
+        and len(cyto_masks) == n_methods
+    ):
+        heatmap = 0.5 * (
+            _binary_vote_entropy(nuc_masks, methods)
+            + _binary_vote_entropy(cyto_masks, methods)
+        )
+    else:
+        heatmap = _binary_vote_entropy(masks, methods)
 
     for item in items:
-        if item.category not in ("Split", "Merge"):
-            continue
-        r0, c0, r1, c1 = item.bbox
-        pr0, pc0 = max(0, r0 - 1), max(0, c0 - 1)
-        pr1, pc1 = min(h, r1 + 1), min(w, c1 + 1)
-        interior = np.zeros((pr1 - pr0, pc1 - pc0), dtype=bool)
-        seam = np.zeros((pr1 - pr0, pc1 - pc0), dtype=bool)
-        for m_name, cids in item.method_cell_ids.items():
-            sub_mask = masks[m_name][pr0:pr1, pc0:pc1]
-            sel = np.isin(sub_mask, cids)
-            interior |= sel
-            if len(cids) >= 2:
-                sub_sel = np.where(sel, sub_mask, 0)
-                seam |= find_boundaries(sub_sel, mode="inner")
+        if item.category in ("Split", "Merge"):
+            r0, c0, r1, c1 = item.bbox
+            pr0, pc0 = max(0, r0 - 1), max(0, c0 - 1)
+            pr1, pc1 = min(h, r1 + 1), min(w, c1 + 1)
+            if pr1 <= pr0 or pc1 <= pc0:
+                continue
+            interior = np.zeros((pr1 - pr0, pc1 - pc0), dtype=bool)
+            seam = np.zeros((pr1 - pr0, pc1 - pc0), dtype=bool)
+            for m_name, cids in item.method_cell_ids.items():
+                sub_mask = masks[m_name][pr0:pr1, pc0:pc1]
+                sel = np.isin(sub_mask, cids)
+                interior |= sel
+                if len(cids) >= 2:
+                    sub_sel = np.where(sel, sub_mask, 0)
+                    seam |= find_boundaries(sub_sel, mode="inner")
 
-        boost_val = float(max(0.75, item.severity))
-        patch = heatmap[pr0:pr1, pc0:pc1]
-        patch[interior] = np.maximum(patch[interior], boost_val)
-        patch[seam] = 1.0
+            boost_val = float(max(0.75, item.severity))
+            patch = heatmap[pr0:pr1, pc0:pc1]
+            patch[interior] = np.maximum(patch[interior], boost_val)
+            patch[seam] = 1.0
+        elif item.category == "Boundary Shift":
+            r0, c0, r1, c1 = item.bbox
+            pr0, pc0 = max(0, r0 - 1), max(0, c0 - 1)
+            pr1, pc1 = min(h, r1 + 1), min(w, c1 + 1)
+            if pr1 <= pr0 or pc1 <= pc0:
+                continue
+            bound_votes = np.zeros((pr1 - pr0, pc1 - pc0), dtype=np.int32)
+            n_active_m = 0
+            for m_name, cids in item.method_cell_ids.items():
+                if m_name not in masks or not cids:
+                    continue
+                n_active_m += 1
+                sub_mask = masks[m_name][pr0:pr1, pc0:pc1]
+                sel = (sub_mask == cids[0]) if len(cids) == 1 else np.isin(sub_mask, cids)
+                if np.any(sel):
+                    sub_sel = np.where(sel, sub_mask, 0)
+                    bound_votes += find_boundaries(sub_sel, mode="inner").astype(np.int32)
+            disputed_bounds = (bound_votes > 0) & (bound_votes < max(2, n_active_m))
+            if compare_mode == "Both" and len(nuc_masks) >= 2:
+                nuc_b_votes = np.zeros((pr1 - pr0, pc1 - pc0), dtype=np.int32)
+                n_nuc_m = 0
+                for m_name, cids in item.method_cell_ids.items():
+                    if m_name not in nuc_masks or not cids:
+                        continue
+                    n_nuc_m += 1
+                    sub_n = nuc_masks[m_name][pr0:pr1, pc0:pc1]
+                    sel_n = (sub_n == cids[0]) if len(cids) == 1 else np.isin(sub_n, cids)
+                    if np.any(sel_n):
+                        sub_n_sel = np.where(sel_n, sub_n, 0)
+                        nuc_b_votes += find_boundaries(sub_n_sel, mode="inner").astype(np.int32)
+                disputed_bounds |= (nuc_b_votes > 0) & (nuc_b_votes < max(2, n_nuc_m))
+            if not np.any(disputed_bounds):
+                disputed_bounds = bound_votes > 0
+            boost_val = float(max(0.65, item.severity))
+            patch = heatmap[pr0:pr1, pc0:pc1]
+            patch[disputed_bounds] = np.maximum(patch[disputed_bounds], boost_val)
 
     disagreement_heatmap = np.clip(heatmap, 0.0, 1.0).astype(np.float32)
     agreement_map = np.clip(1.0 - disagreement_heatmap, 0.0, 1.0).astype(np.float32)
 
-    if per_cell_iou:
-        mean_iou = float(np.mean(list(per_cell_iou.values())))
-    elif any(infos[m].cell_ids.size > 0 for m in peers):
-        mean_iou = 0.0
-    else:
-        mean_iou = 1.0
+    ref_idx = methods.index(ref_method)
+    peer_ious = [iou_mat[ref_idx, j] for j in range(n_methods) if j != ref_idx]
+    mean_iou = float(np.mean(peer_ious)) if peer_ious else 1.0
 
     return DisagreementReport(
         methods=methods,

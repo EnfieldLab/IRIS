@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +15,97 @@ import numpy as np
 import pandas as pd
 
 from iris_viewer.engine.artifact_qc import coerce_region_classes, default_region_classes
+
+_SECRET_PARAM_KEYS = frozenset({"token", "api_key", "hf_token", "password"})
+
+
+def _sanitize_value(val: Any) -> Any:
+    """Recursively deep-copy *val* while stripping credential/secret keys."""
+    if isinstance(val, dict):
+        return {
+            k: _sanitize_value(v)
+            for k, v in val.items()
+            if str(k).strip().lower() not in _SECRET_PARAM_KEYS
+        }
+    if isinstance(val, list):
+        return [_sanitize_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [_sanitize_value(item) for item in val]
+    return copy.deepcopy(val)
+
+
+def _join_relative_path(base_dir: Path, rel_str: str) -> Path:
+    """Join a stored POSIX/native *rel_str* onto *base_dir* cleanly."""
+    parts = [p for p in str(rel_str).replace("\\", "/").split("/") if p]
+    return Path(os.path.normpath(os.path.join(str(base_dir), *parts)))
+
+
+def _compute_relative_path_str(target: Any, session_dir: Optional[Path]) -> Optional[str]:
+    """Return POSIX relative path from *session_dir* to *target*, or None when unavailable."""
+    if session_dir is None or not isinstance(target, Path) or not isinstance(session_dir, Path):
+        return None
+    try:
+        target_res = Path(os.path.abspath(str(target.expanduser()))).resolve()
+        sess_res = Path(os.path.abspath(str(session_dir.expanduser()))).resolve()
+        rel = os.path.relpath(str(target_res), str(sess_res))
+        return rel.replace(os.sep, "/")
+    except (ValueError, OSError):
+        return None
+
+
+def _resolve_workspace_dir_for_session(
+    image_dir: Any,
+    explicit_workspace: Any = None,
+) -> Optional[Path]:
+    """Return writable workspace path for *image_dir*, guarding foreign PurePaths."""
+    if explicit_workspace is not None:
+        return (
+            explicit_workspace
+            if isinstance(explicit_workspace, Path)
+            else Path(str(explicit_workspace))
+        )
+    if not isinstance(image_dir, Path):
+        return None
+    try:
+        from iris_viewer.io.mask_store import resolve_writable_workspace_dir
+
+        return resolve_writable_workspace_dir(image_dir, create=False)
+    except Exception:
+        return None
+
+
+def _resolve_session_path(
+    data: dict,
+    key: str,
+    session_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a portable path field preferring existing relative paths when folders moved."""
+    paths_meta = data.get("paths")
+    entry = paths_meta.get(key) if isinstance(paths_meta, dict) else None
+    abs_raw = entry.get("absolute_path") if isinstance(entry, dict) else None
+    if not abs_raw:
+        abs_raw = data.get(key)
+    rel_raw = entry.get("relative_path") if isinstance(entry, dict) else None
+
+    rel_candidate: Optional[Path] = None
+    if rel_raw and session_dir is not None:
+        try:
+            rel_candidate = _join_relative_path(session_dir, str(rel_raw))
+            if rel_candidate.exists():
+                return rel_candidate
+        except OSError:
+            rel_candidate = None
+
+    if abs_raw:
+        try:
+            abs_candidate = Path(str(abs_raw))
+            if abs_candidate.exists():
+                return abs_candidate
+        except OSError:
+            abs_candidate = Path(str(abs_raw))
+        return abs_candidate
+
+    return rel_candidate
 
 
 def normalize_coordinate_units(units: Optional[str]) -> str:
@@ -52,6 +144,7 @@ class ViewerAppState:
         self.current_sample_name: Optional[str] = None
         self.raw_image: Optional[np.ndarray] = None        # (C, H, W)
         self.raw_image_pyramid: List[Any] = []
+        self._open_pyramids: List[Any] = []
         self.channel_contrast_limits: Dict[str, list] = {} # marker -> [lo, hi]
         # Persistent Marker & Cell-Type Color Maps
         self.channel_colors: Dict[str, str] = {}            # marker_name -> hex_color
@@ -114,6 +207,7 @@ class ViewerAppState:
         self.saved_masks_dir: Optional[Path] = None
 
         # Workspace Session & Centroid Representation Settings
+        self.writable_workspace_dir: Optional[Path] = None
         self.annotation_path: Optional[Path] = None
         self.active_canvas_samples: List[str] = []
         self.canvas_grid_cols: int = 4
@@ -211,8 +305,97 @@ class ViewerAppState:
 
     # Lifecycle
 
-    def reset_sample_state(self) -> None:
-        """Reset per-sample volatile data while preserving global config."""
+    def register_open_pyramid(self, pyramid_or_store: Any) -> Any:
+        """Register an active pyramid or Zarr store so its file descriptors close on reset."""
+        if pyramid_or_store is None:
+            return pyramid_or_store
+        if all(existing is not pyramid_or_store for existing in self._open_pyramids):
+            self._open_pyramids.append(pyramid_or_store)
+        return pyramid_or_store
+
+    def close_open_pyramids(self) -> None:
+        """Close all tracked pyramid/Zarr stores and release underlying file descriptors."""
+        candidates: List[Any] = list(getattr(self, "_open_pyramids", ()) or ())
+        if hasattr(self, "_open_pyramids"):
+            self._open_pyramids.clear()
+        if getattr(self, "raw_image_pyramid", None) is not None:
+            candidates.append(self.raw_image_pyramid)
+        if getattr(self, "raw_image", None) is not None:
+            candidates.append(self.raw_image)
+        ms_imgs = getattr(self, "multi_sample_images", None)
+        if isinstance(ms_imgs, dict):
+            candidates.extend(ms_imgs.values())
+
+        seen: set[int] = set()
+        for item in candidates:
+            if item is None or id(item) in seen:
+                continue
+            seen.add(id(item))
+            close_stores_fn = getattr(item, "close_stores", None)
+            if callable(close_stores_fn):
+                try:
+                    close_stores_fn()
+                except Exception:
+                    pass
+            else:
+                close_fn = getattr(item, "close", None)
+                if callable(close_fn) and not isinstance(item, (np.ndarray, pd.DataFrame)):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            for st in getattr(item, "_zarr_stores", ()) or ():
+                if st is None or id(st) in seen:
+                    continue
+                seen.add(id(st))
+                st_close = getattr(st, "close", None)
+                if callable(st_close):
+                    try:
+                        st_close()
+                    except Exception:
+                        pass
+
+    def clear_cohort_memory_caches(self, *, drop_batch_arrays: bool = True) -> None:
+        """Clear in-memory full-res QC masks and optionally drop array payloads in ``batch_results``."""
+        self.exclusion_masks.clear()
+        self.artifact_class_maps.clear()
+        self.annotated_region_masks.clear()
+        if not drop_batch_arrays or not isinstance(self.batch_results, dict):
+            return
+
+        saved_idx = getattr(self, "saved_mask_index", None)
+        for sample_name, sample_entry in list(self.batch_results.items()):
+            if not isinstance(sample_entry, dict):
+                continue
+            sample_saved = (
+                saved_idx.get(sample_name)
+                if isinstance(saved_idx, dict)
+                else None
+            )
+            for key, val in list(sample_entry.items()):
+                if isinstance(val, dict):
+                    if (
+                        not val.get("saved_path")
+                        and isinstance(sample_saved, dict)
+                        and sample_saved.get(key) is not None
+                    ):
+                        val["saved_path"] = sample_saved[key]
+                    for sub_k, sub_v in list(val.items()):
+                        if hasattr(sub_v, "shape") and hasattr(sub_v, "dtype"):
+                            val[sub_k] = None
+                elif hasattr(val, "shape") and hasattr(val, "dtype"):
+                    if isinstance(sample_saved, dict) and sample_saved.get(key) is not None:
+                        sample_entry[key] = {
+                            "nuclear": None,
+                            "cytoplasm": None,
+                            "saved_path": sample_saved[key],
+                        }
+                    else:
+                        sample_entry[key] = None
+
+    def reset_sample_state(self, *, drop_batch_arrays: bool = False) -> None:
+        """Reset per-sample volatile data, close open pyramids, and clear QC mask caches."""
+        self.close_open_pyramids()
         self.raw_image = None
         self.raw_image_pyramid.clear()
         self.mosaic_core_slots.clear()
@@ -235,10 +418,11 @@ class ViewerAppState:
         self.resolved_dfs.clear()
         self.areas_map.clear()
         self.current_mapped_df = None
-        self.annotated_region_masks.clear()
+        self.clear_cohort_memory_caches(drop_batch_arrays=drop_batch_arrays)
 
     def reset_all(self) -> None:
-        """Full state reset — clears everything including directory and markers."""
+        """Full state reset — closes open pyramids and clears everything including directory and markers."""
+        self.close_open_pyramids()
         self.__init__()
 
     # AnnData Synchronization
@@ -296,13 +480,41 @@ class ViewerAppState:
 
     # Session Persistence
 
-    def to_session_dict(self, disagreement_threshold: float = 0.65) -> dict:
+    def to_session_dict(
+        self,
+        disagreement_threshold: float = 0.65,
+        session_dir: Optional[Path] = None,
+    ) -> dict:
         """Serialize recoverable session scalar/config fields to a JSON-safe dict."""
+        resolved_workspace = _resolve_workspace_dir_for_session(
+            self.image_dir, self.writable_workspace_dir
+        )
+        path_values = {
+            "image_dir": self.image_dir,
+            "saved_masks_dir": self.saved_masks_dir,
+            "annotation_path": self.annotation_path,
+            "writable_workspace_dir": resolved_workspace,
+        }
+        portable_paths = {
+            key: {
+                "absolute_path": str(val) if val else None,
+                "relative_path": _compute_relative_path_str(val, session_dir),
+            }
+            for key, val in path_values.items()
+        }
+        sanitized_pipelines = [
+            _sanitize_value(cfg)
+            for cfg in (self.pipeline_configs or [])
+            if isinstance(cfg, dict)
+        ]
+        is_calibrated = bool(self.scale_calibrated)
         return {
             "version": 2,
             "image_dir": str(self.image_dir) if self.image_dir else None,
             "saved_masks_dir": str(self.saved_masks_dir) if self.saved_masks_dir else None,
             "annotation_path": str(self.annotation_path) if self.annotation_path else None,
+            "writable_workspace_dir": str(resolved_workspace) if resolved_workspace else None,
+            "paths": portable_paths,
             "markers": list(self.markers),
             "current_sample_name": self.current_sample_name,
             "active_canvas_samples": [str(s) for s in (self.active_canvas_samples or [])],
@@ -328,15 +540,16 @@ class ViewerAppState:
                 str(group): [str(marker) for marker in members]
                 for group, members in self.channel_groups.items()
             },
-            "pipeline_configs": copy.deepcopy(self.pipeline_configs),
+            "pipeline_configs": sanitized_pipelines,
             "region_classes": [
                 c.to_dict() for c in coerce_region_classes(self.region_classes)
             ],
             "apply_artifact_exclusion": bool(self.apply_artifact_exclusion),
             "scale_factor": (
-                float(self.scale_factor) if self.scale_calibrated else 1.0
+                float(self.scale_factor) if is_calibrated else 1.0
             ),
-            "scale_calibrated": bool(self.scale_calibrated),
+            "scale_calibrated": is_calibrated,
+            "scale_is_calibrated": is_calibrated,
             "coordinate_units": normalize_coordinate_units(
                 getattr(self, "coordinate_units", "auto")
             ),
@@ -346,15 +559,23 @@ class ViewerAppState:
         }
 
     @classmethod
-    def from_session_dict(cls, data: dict) -> "ViewerAppState":
+    def from_session_dict(
+        cls,
+        data: dict,
+        session_dir: Optional[Path] = None,
+    ) -> "ViewerAppState":
         """Restore a ``ViewerAppState`` from a plain dict (loaded from JSON)."""
         state = cls()
-        if data.get("image_dir"):
-            state.image_dir = Path(data["image_dir"])
-        if data.get("saved_masks_dir"):
-            state.saved_masks_dir = Path(data["saved_masks_dir"])
-        if data.get("annotation_path"):
-            state.annotation_path = Path(data["annotation_path"])
+        state.image_dir = _resolve_session_path(data, "image_dir", session_dir=session_dir)
+        state.saved_masks_dir = _resolve_session_path(
+            data, "saved_masks_dir", session_dir=session_dir
+        )
+        state.annotation_path = _resolve_session_path(
+            data, "annotation_path", session_dir=session_dir
+        )
+        state.writable_workspace_dir = _resolve_session_path(
+            data, "writable_workspace_dir", session_dir=session_dir
+        )
         state.markers = list(data.get("markers", []))
         state.current_sample_name = data.get("current_sample_name")
         raw_active = data.get("active_canvas_samples") or []
@@ -394,7 +615,7 @@ class ViewerAppState:
         raw_pipeline_configs = data.get("pipeline_configs") or []
         if isinstance(raw_pipeline_configs, list):
             state.pipeline_configs = [
-                copy.deepcopy(cfg)
+                _sanitize_value(cfg)
                 for cfg in raw_pipeline_configs
                 if isinstance(cfg, dict)
             ]
@@ -406,9 +627,12 @@ class ViewerAppState:
         else:
             state.region_classes = [c.to_dict() for c in default_region_classes()]
         state.apply_artifact_exclusion = bool(data.get("apply_artifact_exclusion", True))
+        raw_calibrated = data.get("scale_is_calibrated")
+        if raw_calibrated is None:
+            raw_calibrated = data.get("scale_calibrated", False)
         state.set_scale_calibration(
             data.get("scale_factor", 1.0),
-            bool(data.get("scale_calibrated", False)),
+            bool(raw_calibrated),
         )
         state.set_coordinate_units(data.get("coordinate_units", "auto"))
         state.outer_contour_enabled = bool(data.get("outer_contour_enabled", False))
@@ -428,11 +652,19 @@ class ViewerAppState:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(self.to_session_dict(disagreement_threshold), fh, indent=2)
+            json.dump(
+                self.to_session_dict(
+                    disagreement_threshold,
+                    session_dir=path.parent,
+                ),
+                fh,
+                indent=2,
+            )
 
     @classmethod
     def load_session(cls, path: Path) -> tuple:
         """Load saved session JSON from *path* and return ``(ViewerAppState, raw_data)``."""
-        with open(path, "r", encoding="utf-8") as fh:
+        session_path = Path(path)
+        with open(session_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return cls.from_session_dict(data), data
+        return cls.from_session_dict(data, session_dir=session_path.parent), data

@@ -16,7 +16,117 @@ import numpy as np
 
 from iris_common.logging import iris_log, log_warn
 
-from .base import SegmentationBackend, has_modules
+from .base import (
+    SegmentationBackend,
+    has_modules,
+    lookup_channel_norm_limits,
+    resolve_segmentation_device,
+    tile_starts_1d,
+)
+
+
+def _stitch_cellsam_tile(
+    canvas: np.ndarray,
+    tile_mask: np.ndarray,
+    ty0: int,
+    tx0: int,
+    ty1: int,
+    tx1: int,
+    full_hw: tuple[int, int],
+    overlap: int,
+    global_areas: Dict[int, int],
+    next_id: int,
+    seam_iou_threshold: float = 0.40,
+) -> int:
+    """Stitch one CellSAM tile mask into *canvas* with seam IoU deduplication."""
+    h, w = full_hw
+    th, tw = ty1 - ty0, tx1 - tx0
+    t_arr = np.asarray(tile_mask, dtype=np.uint32)
+    pos = t_arr > 0
+    if not np.any(pos):
+        return next_id
+
+    y_nz, x_nz = np.nonzero(pos)
+    lbl_nz = np.asarray(t_arr[y_nz, x_nz], dtype=np.int64)
+    u_tids, inv = np.unique(lbl_nz, return_inverse=True)
+    n_u = int(u_tids.size)
+    areas = np.bincount(inv, minlength=n_u)
+    sum_y = np.bincount(inv, weights=y_nz.astype(np.float64), minlength=n_u)
+    sum_x = np.bincount(inv, weights=x_nz.astype(np.float64), minlength=n_u)
+    min_y = np.full(n_u, th, dtype=np.int64)
+    max_y = np.full(n_u, -1, dtype=np.int64)
+    min_x = np.full(n_u, tw, dtype=np.int64)
+    max_x = np.full(n_u, -1, dtype=np.int64)
+    np.minimum.at(min_y, inv, y_nz)
+    np.maximum.at(max_y, inv, y_nz)
+    np.minimum.at(min_x, inv, x_nz)
+    np.maximum.at(max_x, inv, x_nz)
+
+    canvas_view = canvas[ty0:ty1, tx0:tx1]
+    ov_by_tid: Dict[int, list[tuple[int, int]]] = {}
+    both = pos & (canvas_view > 0)
+    if np.any(both):
+        t_ov = np.asarray(t_arr[both], dtype=np.int64)
+        g_ov = np.asarray(canvas_view[both], dtype=np.int64)
+        u_gids, g_inv = np.unique(g_ov, return_inverse=True)
+        t_inv = np.searchsorted(u_tids, t_ov)
+        stride = int(u_gids.size) + 1
+        codes = t_inv * stride + g_inv
+        u_codes, pair_cnts = np.unique(codes, return_counts=True)
+        for code, cnt in zip(u_codes.tolist(), pair_cnts.tolist()):
+            ov_by_tid.setdefault(int(u_tids[code // stride]), []).append(
+                (int(u_gids[code % stride]), int(cnt))
+            )
+
+    half_ov = max(1, int(overlap) // 2)
+    accepted_tids: list[int] = []
+    tid_to_gid: Dict[int, int] = {}
+    for k in range(n_u):
+        tid = int(u_tids[k])
+        area_t = int(areas[k])
+        if area_t <= 0:
+            continue
+        cy = float(sum_y[k] / area_t)
+        cx = float(sum_x[k] / area_t)
+        if ty0 > 0 and min_y[k] == 0 and cy < float(half_ov):
+            continue
+        if tx0 > 0 and min_x[k] == 0 and cx < float(half_ov):
+            continue
+        if ty1 < h and (max_y[k] + 1) >= th and cy >= float(th - half_ov):
+            continue
+        if tx1 < w and (max_x[k] + 1) >= tw and cx >= float(tw - half_ov):
+            continue
+
+        dup = False
+        for gid, inter_px in ov_by_tid.get(tid, ()):
+            area_g = int(global_areas.get(gid, inter_px))
+            union_px = area_t + area_g - inter_px
+            if float(inter_px) / float(max(1, union_px)) >= seam_iou_threshold:
+                dup = True
+                break
+        if dup:
+            continue
+
+        gid_new = next_id
+        next_id += 1
+        accepted_tids.append(tid)
+        tid_to_gid[tid] = gid_new
+        global_areas[gid_new] = area_t
+
+    if accepted_tids:
+        acc_arr = np.asarray(accepted_tids, dtype=np.int64)
+        gid_arr = np.asarray([tid_to_gid[t] for t in accepted_tids], dtype=np.uint32)
+        vals = np.asarray(t_arr[pos], dtype=np.int64)
+        idx = np.searchsorted(acc_arr, vals)
+        clipped = np.minimum(idx, acc_arr.size - 1)
+        valid = (idx < acc_arr.size) & (acc_arr[clipped] == vals)
+        mapped = np.zeros((th, tw), dtype=np.uint32)
+        out_v = np.zeros(vals.size, dtype=np.uint32)
+        out_v[valid] = gid_arr[idx[valid]]
+        mapped[pos] = out_v
+        write_mask = (mapped > 0) & (canvas_view == 0)
+        canvas_view[write_mask] = mapped[write_mask]
+    return next_id
 
 
 def _resolve_use_wsi(raw_use_wsi: Any, height: int, width: int) -> bool:
@@ -133,7 +243,7 @@ class CellSAMBackend(SegmentationBackend):
         expansion_mode = str(kwargs.get("expansion_mode", "distance"))
         extra_kw = self._parse_extra_kwargs(kwargs.get("extra_kwargs"))
 
-        req_device = str(device or "cpu").strip().lower()
+        req_device = str(device or "auto").strip().lower()
         if req_device == "mps":
             log_warn(
                 "IRIS-Viewer",
@@ -142,14 +252,21 @@ class CellSAMBackend(SegmentationBackend):
             )
             actual_device = "cpu"
         elif req_device.startswith("cuda"):
-            try:
-                import torch
-
-                actual_device = req_device if torch.cuda.is_available() else "cpu"
-            except Exception:
-                actual_device = "cpu"
-        else:
+            resolved_dev = resolve_segmentation_device(req_device)
+            actual_device = req_device if resolved_dev == "cuda" else "cpu"
+        elif "cpu" in req_device:
             actual_device = "cpu"
+        else:
+            resolved_dev = resolve_segmentation_device("auto")
+            if resolved_dev == "mps":
+                log_warn(
+                    "IRIS-Viewer",
+                    "Segmentation",
+                    "CellSAM is incompatible with MPS; falling back to CPU.",
+                )
+                actual_device = "cpu"
+            else:
+                actual_device = resolved_dev
 
         import cellSAM
 
@@ -191,19 +308,53 @@ class CellSAMBackend(SegmentationBackend):
         c2_idx = kwargs.get("chan2_idx")
         c3_idx = kwargs.get("chan3_idx")
 
-        def _prep_channel(ch_arr: np.ndarray) -> np.ndarray:
-            if pre_normalize_clip:
+        norm_limits_raw = kwargs.get("norm_limits")
+        nuc_idx = (
+            max(0, min(int(nuclear_channel), image.shape[0] - 1))
+            if image.ndim == 3
+            else 0
+        )
+        has_mem_cand = (
+            image.ndim == 3
+            and membrane_channel is not None
+            and 0 <= int(membrane_channel) < image.shape[0]
+            and int(membrane_channel) != nuc_idx
+        )
+        mem_cand_idx = int(membrane_channel) if has_mem_cand and membrane_channel is not None else None
+
+        def _lookup_cs_lim(
+            ch_key: Optional[int], fallback_slot: Optional[int] = None
+        ) -> Optional[tuple[float, float]]:
+            return lookup_channel_norm_limits(
+                norm_limits_raw,
+                ch_key,
+                nuc_idx=nuc_idx,
+                mem_idx=mem_cand_idx,
+                fallback_slot=fallback_slot,
+            )
+
+        def _prep_channel(
+            ch_arr: np.ndarray,
+            ch_key: Optional[int] = None,
+            fallback_slot: Optional[int] = None,
+        ) -> np.ndarray:
+            ch_lim = _lookup_cs_lim(ch_key, fallback_slot)
+            if pre_normalize_clip or ch_lim is not None:
                 proc = self._preprocess_channel(
                     ch_arr,
                     gaussian_sigma=gaussian_sigma,
                     norm_pmin=norm_pmin,
                     norm_pmax=norm_pmax,
-                    clip=True,
+                    norm_limits=ch_lim,
+                    clip=bool(pre_normalize_clip),
                 )
                 if (
-                    norm_pmin is None
-                    or norm_pmax is None
-                    or float(norm_pmax) <= float(norm_pmin)
+                    ch_lim is None
+                    and (
+                        norm_pmin is None
+                        or norm_pmax is None
+                        or float(norm_pmax) <= float(norm_pmin)
+                    )
                 ):
                     p_min = float(np.min(proc))
                     p_max = float(np.max(proc))
@@ -211,7 +362,9 @@ class CellSAMBackend(SegmentationBackend):
                         proc = (proc - p_min) / (p_max - p_min)
                     else:
                         proc = np.zeros_like(proc, dtype=np.float32)
-                return np.clip(proc * 255.0, 0, 255).astype(np.uint8)
+                if pre_normalize_clip:
+                    return np.clip(proc * 255.0, 0, 255).astype(np.uint8)
+                return proc
 
             return self._preprocess_channel(
                 ch_arr,
@@ -220,22 +373,34 @@ class CellSAMBackend(SegmentationBackend):
                 norm_pmax=None,
             )
 
-        nuc_idx = (
-            max(0, min(int(nuclear_channel), image.shape[0] - 1))
-            if image.ndim == 3
-            else 0
+        nuc_ch = _prep_channel(
+            np.asarray(image[nuc_idx] if image.ndim == 3 else image), nuc_idx, 0
         )
-        nuc_ch = _prep_channel(np.asarray(image[nuc_idx] if image.ndim == 3 else image))
         blank_ch = np.zeros_like(nuc_ch)
 
         def get_ch(idx: Optional[int]) -> np.ndarray:
             if idx is not None and image.ndim == 3 and 0 <= int(idx) < image.shape[0]:
-                return _prep_channel(np.asarray(image[int(idx)]))
+                return _prep_channel(np.asarray(image[int(idx)]), int(idx))
             return np.zeros((h, w), dtype=nuc_ch.dtype)
 
+        has_active_norm_limits = (
+            _lookup_cs_lim(nuc_idx, 0) is not None
+            or (mem_cand_idx is not None and _lookup_cs_lim(mem_cand_idx, 1) is not None)
+            or any(
+                _lookup_cs_lim(int(cx)) is not None
+                for cx in (c1_idx, c2_idx, c3_idx)
+                if cx is not None
+            )
+            or (
+                use_all_channels
+                and image.ndim == 3
+                and any(_lookup_cs_lim(i) is not None for i in range(image.shape[0]))
+            )
+        )
+        eff_cs_normalize = False if has_active_norm_limits else normalize
         seg_kw: Dict[str, Any] = {
             "bbox_threshold": bbox_threshold,
-            "normalize": normalize,
+            "normalize": eff_cs_normalize,
             "postprocess": postprocess,
             "remove_boundaries": remove_boundaries,
             "fast": fast,
@@ -305,7 +470,7 @@ class CellSAMBackend(SegmentationBackend):
                         if callable(gaging_fn):
                             norm_fn = getattr(pipeline_mod, "normalize_image", None)
                             gaging_arr = comp_in.astype(np.float32)
-                            if normalize and callable(norm_fn):
+                            if eff_cs_normalize and callable(norm_fn):
                                 gaging_arr = norm_fn(gaging_arr)
                             inp_da = da.from_array(gaging_arr, chunks=block_size)
                             raw_mask = gaging_fn(
@@ -337,21 +502,84 @@ class CellSAMBackend(SegmentationBackend):
                     raw_mask = None
 
             if raw_mask is None:
-                try:
-                    raw_mask, _, _ = segment_cellular_image(comp_in, model, **seg_kw)
-                except (TypeError, AttributeError, ValueError, IndexError) as exc:
-                    msg = str(exc).lower()
-                    if any(
-                        tok in msg
-                        for tok in ("nonetype", "none", "no cell", "no detect", "empty", "zero-size", "0-size", "need at least one array")
-                    ):
-                        log_warn(
-                            "IRIS-Viewer",
-                            "Segmentation",
-                            f"CellSAM returned no detections ({exc}); returning empty mask.",
-                        )
-                        return np.zeros((h, w), dtype=np.uint32)
-                    raise
+                if max(comp_in.shape[0], comp_in.shape[1]) > 1024:
+                    tile_lim = 1024
+                    ov_px = max(overlap, 64)
+                    ys = tile_starts_1d(h, tile_lim, ov_px)
+                    xs = tile_starts_1d(w, tile_lim, ov_px)
+                    stitched = np.zeros((h, w), dtype=np.uint32)
+                    global_areas: Dict[int, int] = {}
+                    next_gid = 1
+                    for ty0 in ys:
+                        ty1 = min(h, ty0 + tile_lim)
+                        for tx0 in xs:
+                            tx1 = min(w, tx0 + tile_lim)
+                            tile_comp = comp_in[ty0:ty1, tx0:tx1, :]
+                            try:
+                                tile_lbl, _, _ = segment_cellular_image(tile_comp, model, **seg_kw)
+                            except (TypeError, AttributeError, ValueError, IndexError) as exc:
+                                msg = str(exc).lower()
+                                if any(
+                                    tok in msg
+                                    for tok in (
+                                        "nonetype",
+                                        "none",
+                                        "no cell",
+                                        "no detect",
+                                        "empty",
+                                        "zero-size",
+                                        "0-size",
+                                        "need at least one array",
+                                    )
+                                ):
+                                    tile_lbl = None
+                                else:
+                                    raise
+                            if tile_lbl is not None:
+                                tile_arr = np.asarray(tile_lbl)
+                                if tile_arr.ndim == 3 and tile_arr.shape[-2:] == (ty1 - ty0, tx1 - tx0):
+                                    tile_arr = tile_arr[0] if tile_arr.shape[0] <= 3 else np.squeeze(tile_arr)
+                                elif tile_arr.ndim > 2:
+                                    tile_arr = np.squeeze(tile_arr)
+                                if tile_arr.shape == (ty1 - ty0, tx1 - tx0):
+                                    next_gid = _stitch_cellsam_tile(
+                                        stitched,
+                                        tile_arr,
+                                        ty0,
+                                        tx0,
+                                        ty1,
+                                        tx1,
+                                        (h, w),
+                                        ov_px,
+                                        global_areas,
+                                        next_gid,
+                                    )
+                    raw_mask = stitched
+                else:
+                    try:
+                        raw_mask, _, _ = segment_cellular_image(comp_in, model, **seg_kw)
+                    except (TypeError, AttributeError, ValueError, IndexError) as exc:
+                        msg = str(exc).lower()
+                        if any(
+                            tok in msg
+                            for tok in (
+                                "nonetype",
+                                "none",
+                                "no cell",
+                                "no detect",
+                                "empty",
+                                "zero-size",
+                                "0-size",
+                                "need at least one array",
+                            )
+                        ):
+                            log_warn(
+                                "IRIS-Viewer",
+                                "Segmentation",
+                                f"CellSAM returned no detections ({exc}); returning empty mask.",
+                            )
+                            return np.zeros((h, w), dtype=np.uint32)
+                        raise
 
             if raw_mask is None:
                 return np.zeros((h, w), dtype=np.uint32)
@@ -407,8 +635,10 @@ class CellSAMBackend(SegmentationBackend):
                 mem_raw: Optional[np.ndarray] = None
                 mem_ch: Optional[np.ndarray] = None
                 if has_membrane:
-                    mem_raw = np.asarray(image[int(membrane_channel)])
-                    mem_ch = _prep_channel(mem_raw)
+                    assert membrane_channel is not None
+                    mem_idx_val = int(membrane_channel)
+                    mem_raw = np.asarray(image[mem_idx_val])
+                    mem_ch = _prep_channel(mem_raw, mem_idx_val, 1)
                 elif use_all_channels and image.ndim == 3 and image.shape[0] >= 2:
                     other_indices = [i for i in range(image.shape[0]) if i != nuc_idx]
                     if other_indices:
@@ -418,7 +648,7 @@ class CellSAMBackend(SegmentationBackend):
                         )
                         mem_ch = np.max(
                             np.stack(
-                                [_prep_channel(np.asarray(image[i])) for i in other_indices], axis=0
+                                [_prep_channel(np.asarray(image[i]), i) for i in other_indices], axis=0
                             ),
                             axis=0,
                         )
