@@ -16,7 +16,7 @@ import pandas as pd
 
 from iris_phenotyper.base import PhenotyperMethodBase, PhenotypingPredictionResult
 
-from .config import MODEL_NAMES, HITLEnsembleConfig
+from .config import GROUP_COL, MODEL_NAMES, HITLEnsembleConfig
 from .schema_bridge import (
     build_prior_from_rules,
     classify_default_channel_roles,
@@ -26,8 +26,10 @@ from .schema_bridge import (
 )
 from .stage1_seeds import (
     Stage1Result,
+    _resolve_cofactor,
     apply_eb_core_aligner,
     apply_prior_calibrator,
+    build_effective_cv_groups,
     run_stage1_seed_selection,
 )
 from .stage2_models import (
@@ -60,37 +62,42 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         include_morphology: bool = True,
         enable_eb_alignment: bool = True,
         model_names: Optional[Sequence[str]] = None,
+        arcsinh_cofactor: Optional[float] = None,
+        cofactor: Optional[float] = None,
+        random_state: Optional[int] = None,
+        seed: Optional[int] = None,
+        sample_col: Optional[str] = None,
+        cell_type_col: Optional[str] = None,
+        label_col: Optional[str] = None,
         **config_overrides: Any,
     ) -> None:
-        """Initialize the HITL ensemble phenotyper and optionally load saved models.
-
-        Args:
-            prior: Path, DataFrame, or rule sequence defining lineage markers.
-            config: Optional ``HITLEnsembleConfig`` instance overriding defaults.
-            model_dir: Optional directory containing saved Stage 2 model bundles.
-            mode: Stage 2 training mode (``"optuna"``, ``"fast_preset"``,
-                ``"random_search"``, or ``"grid_search"``).
-            run_outer_cv: Whether to run leak-free outer cross-validation during ``fit()``.
-            include_morphology: Whether to include morphological cell features.
-            enable_eb_alignment: Whether to apply Empirical-Bayes core alignment.
-            model_names: Optional subset of ensemble member names to train/evaluate.
-            **config_overrides: Extra field overrides merged into ``HITLEnsembleConfig``.
-        """
+        """Initialize the HITL ensemble phenotyper and optionally load saved models."""
         if config is not None:
             cfg_dict = config.to_dict()
         else:
             cfg_dict = HITLEnsembleConfig().to_dict()
+            if "arcsinh_cofactor" not in config_overrides and arcsinh_cofactor is None and cofactor is None:
+                cfg_dict["arcsinh_cofactor"] = 5.0
 
         cfg_dict["include_morphology"] = bool(include_morphology)
         cfg_dict["enable_eb_alignment"] = bool(enable_eb_alignment)
         if model_names is not None:
             cfg_dict["model_names"] = tuple(str(m) for m in model_names)
+
         cfg_dict.update(config_overrides)
+        eff_cf_override = arcsinh_cofactor if arcsinh_cofactor is not None else cofactor
+        if eff_cf_override is not None:
+            cfg_dict["arcsinh_cofactor"] = max(float(eff_cf_override), 1e-4)
+        eff_seed_override = seed if seed is not None else random_state
+        if eff_seed_override is not None:
+            cfg_dict["random_state"] = int(eff_seed_override)
 
         self.config: HITLEnsembleConfig = HITLEnsembleConfig.from_dict(cfg_dict)
         self.mode: str = str(mode)
         self.run_outer_cv: bool = bool(run_outer_cv)
         self.model_dir: Optional[Path] = Path(model_dir) if model_dir is not None else None
+        self.sample_col: Optional[str] = sample_col
+        self.gating_col: Optional[str] = cell_type_col if cell_type_col is not None else label_col
 
         self.prior_input: Optional[Union[str, Path, pd.DataFrame, Sequence[Any]]] = prior
         self.prior_: Optional[pd.DataFrame] = None
@@ -161,34 +168,40 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         markers: Optional[Sequence[str]] = None,
         sample_col: Optional[str] = None,
         gating_col: Optional[str] = None,
+        cell_type_col: Optional[str] = None,
+        label_col: Optional[str] = None,
         functional_markers: Optional[Sequence[str]] = None,
         build_adata: bool = False,
         mode: Optional[str] = None,
         run_outer_cv: Optional[bool] = None,
         progress_callback: Optional[Callable[[str, str, float], None]] = None,
+        arcsinh_cofactor: Optional[float] = None,
+        cofactor: Optional[float] = None,
+        random_state: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs: Any,
     ) -> "HITLEnsemblePhenotyper":
-        """Run Stage 1 seed selection and Stage 2 multi-model calibrated training.
-
-        Args:
-            df: Input single-cell measurement table.
-            prior: Optional prior matrix path, DataFrame, or rule sequence.
-            markers: Optional explicit list of protein marker columns.
-            sample_col: Optional column identifying tissue cores or FOVs.
-            gating_col: Optional ground-truth or manual gating label column.
-            functional_markers: Optional list of functional-state markers.
-            build_adata: Whether to construct an AnnData object during Stage 1.
-            mode: Optional training mode override for this ``fit()`` call.
-            run_outer_cv: Optional outer cross-validation flag override.
-            progress_callback: Optional callback invoked as
-                ``progress_callback(model_name, stage_label, fraction)``.
-            **kwargs: Additional keyword arguments (supports legacy ``rules`` alias).
-
-        Returns:
-            Fitted ``HITLEnsemblePhenotyper`` instance.
-        """
+        """Run Stage 1 seed selection and Stage 2 multi-model calibrated training."""
         if df is None or df.empty:
             raise ValueError("Cannot fit HITLEnsemblePhenotyper on an empty DataFrame.")
+
+        eff_sample_col = sample_col if sample_col is not None else (kwargs.get("group_col") or self.sample_col)
+        eff_gating_col = (
+            cell_type_col
+            if cell_type_col is not None
+            else (label_col if label_col is not None else (gating_col or self.gating_col))
+        )
+        eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=self.config)
+        eff_seed = int(
+            seed
+            if seed is not None
+            else (random_state if random_state is not None else self.config.random_state)
+        )
+        fit_cfg = self.config
+        if eff_cf != self.config.arcsinh_cofactor or eff_seed != self.config.random_state:
+            fit_cfg = HITLEnsembleConfig(
+                **{**self.config.to_dict(), "arcsinh_cofactor": eff_cf, "random_state": eff_seed}
+            )
 
         prior_arg = prior if prior is not None else kwargs.get("rules", self.prior_input)
         resolved_prior = self._resolve_prior(prior_arg, df, markers)
@@ -197,11 +210,11 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         df_clean, _ = prepare_cohort_dataframe(
             df,
             markers=pheno_markers,
-            sample_col=sample_col,
-            gating_col=gating_col,
-            include_morphology=self.config.include_morphology,
+            sample_col=eff_sample_col,
+            gating_col=eff_gating_col,
+            include_morphology=fit_cfg.include_morphology,
+            extra_passthrough_cols=([fit_cfg.cv_group_col] if fit_cfg.cv_group_col else None),
         )
-        # Preserve functional markers if present on the raw df
         if functional_markers is None:
             avail = detect_available_markers(df)
             roles = classify_default_channel_roles(avail)
@@ -212,35 +225,45 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             func_list = list(functional_markers)
 
         stage1_res = run_stage1_seed_selection(
-            df if sample_col is None and gating_col is None else df_clean,
+            df if eff_sample_col is None and eff_gating_col is None else df_clean,
             resolved_prior,
-            config=self.config,
-            enable_eb_alignment=self.config.enable_eb_alignment,
+            config=fit_cfg,
+            enable_eb_alignment=fit_cfg.enable_eb_alignment,
             functional_markers=func_list,
             build_adata=build_adata,
+            cofactor=eff_cf,
+            random_state=eff_seed,
         )
 
         hc_df = stage1_res.df_eb[stage1_res.df_eb["is_high_confidence"]].copy()
         eff_mode = mode or self.mode
         eff_outer_cv = self.run_outer_cv if run_outer_cv is None else bool(run_outer_cv)
 
+        eff_groups = build_effective_cv_groups(
+            stage1_res.df_clean, group_col=GROUP_COL, cv_group_col=fit_cfg.cv_group_col
+        )
+        n_groups = int(len(pd.unique(eff_groups))) if len(eff_groups) > 0 else 1
         stage2_res = train_stage2_models(
             hc_df,
             prior=resolved_prior,
-            df_full=stage1_res.df_clean,
+            df_full=stage1_res.df_eb,
             markers=pheno_markers,
-            model_names=self.config.model_names,
+            model_names=fit_cfg.model_names,
             mode=eff_mode,
             run_outer_cv=eff_outer_cv,
-            config=self.config,
+            config=fit_cfg,
             progress_callback=progress_callback,
-            cal_thresh_df=stage1_res.cal_thresh_df,
+            cal_thresh_df=(None if n_groups >= 3 else stage1_res.cal_thresh_df),
         )
 
         self.prior_ = resolved_prior
         self.stage1_result_ = stage1_res
         self.stage2_result_ = stage2_res
-        self.cal_thresh_df_ = stage1_res.cal_thresh_df
+        self.cal_thresh_df_ = (
+            stage2_res.cal_thresh_df
+            if stage2_res.cal_thresh_df is not None
+            else stage1_res.cal_thresh_df
+        )
         return self
 
     def _resolve_trained_model_names(self) -> List[str]:
@@ -256,27 +279,28 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         *,
         sample_col: Optional[str] = None,
         gating_col: Optional[str] = None,
+        cell_type_col: Optional[str] = None,
+        label_col: Optional[str] = None,
         al_support: Optional[Mapping[str, Any]] = None,
-        verified_unassigned_ids: Optional[Set[int]] = None,
+        verified_unassigned_ids: Optional[Set[Any]] = None,
+        arcsinh_cofactor: Optional[float] = None,
+        cofactor: Optional[float] = None,
         **kwargs: Any,
     ) -> PhenotypingPredictionResult:
-        """Predict cell types, probabilities, and triage flags using the fitted ensemble.
-
-        Args:
-            df: Input single-cell measurement table.
-            sample_col: Optional column identifying tissue cores or FOVs.
-            gating_col: Optional reference label column retained in cleaned output.
-            al_support: Optional active-learning support state for Stage 3 gating.
-            verified_unassigned_ids: Optional set of cell IDs verified as unassigned.
-            **kwargs: Optional inference flags (``skip_eb_alignment``,
-                ``compute_evaluations``).
-
-        Returns:
-            Standardized ``PhenotypingPredictionResult`` with labels, probabilities,
-            confidence scores, novelty flags, and Stage 3 triage metadata.
-        """
+        """Predict cell types, probabilities, and triage flags using the fitted ensemble."""
         if self.stage2_result_ is None:
             raise RuntimeError("HITLEnsemblePhenotyper must be fitted or loaded before predict().")
+
+        eff_sample_col = sample_col if sample_col is not None else (kwargs.get("group_col") or self.sample_col)
+        eff_gating_col = (
+            cell_type_col
+            if cell_type_col is not None
+            else (label_col if label_col is not None else (gating_col or self.gating_col))
+        )
+        eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=self.config)
+        pred_cfg = self.config
+        if eff_cf != self.config.arcsinh_cofactor:
+            pred_cfg = HITLEnsembleConfig(**{**self.config.to_dict(), "arcsinh_cofactor": eff_cf})
 
         if self.cal_thresh_df_ is None and self.stage2_result_.cal_thresh_df is not None:
             self.cal_thresh_df_ = self.stage2_result_.cal_thresh_df
@@ -314,20 +338,20 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         df_clean, _ = prepare_cohort_dataframe(
             df,
             markers=self.stage2_result_.phenotyping_markers,
-            sample_col=sample_col,
-            gating_col=gating_col,
+            sample_col=eff_sample_col,
+            gating_col=eff_gating_col,
             include_morphology=self.stage2_result_.include_morphology,
         )
 
         skip_eb = bool(kwargs.get("skip_eb_alignment", False))
         if (
             not skip_eb
-            and self.config.enable_eb_alignment
+            and pred_cfg.enable_eb_alignment
             and self.stage1_result_ is not None
             and self.stage1_result_.eb_aligner is not None
         ):
             df_eval, _ = apply_eb_core_aligner(
-                df_clean, self.stage1_result_.eb_aligner, config=self.config
+                df_clean, self.stage1_result_.eb_aligner, cofactor=eff_cf, config=pred_cfg
             )
         else:
             df_eval = df_clean
@@ -345,10 +369,11 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             prior=self.prior_,
             scores_df=scores_df,
             model_names=eff_models,
-            config=self.config,
+            config=pred_cfg,
             al_support=al_support,
             verified_unassigned_ids=verified_unassigned_ids,
             compute_evaluations=bool(kwargs.get("compute_evaluations", False)),
+            cofactor=eff_cf,
         )
         self.stage3_result_ = stage3_res
         elapsed = time.time() - t0

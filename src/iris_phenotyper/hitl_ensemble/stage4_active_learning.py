@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import ShuffleSplit, StratifiedGroupKFold, StratifiedShuffleSplit
 
-from .adata_io import save_cohort_adata, update_adata_stage3
+from .adata_io import extract_dataframe_view, save_cohort_adata, update_adata_stage3
 from .config import (
     ARCSINH_COFACTOR,
     CONFLICT_VIOLATION_THRESHOLD,
@@ -29,13 +30,29 @@ from .config import (
     MORPHOLOGICAL_FEATURES,
     N_CV_FOLDS,
     RANDOM_STATE,
+    TOP2_PARSE_RE,
+    UNREVIEWED_LOW_POLICIES,
     HITLEnsembleConfig,
+    normalize_al_pair_counts,
 )
-from .schema_bridge import detect_available_markers
+from .schema_bridge import (
+    build_prior_from_rules,
+    classify_default_channel_roles,
+    detect_available_markers,
+    load_external_cohort_table,
+    load_prior_marker_info,
+)
 from .stage1_seeds import (
+    Stage1Result,
+    _extract_qc_mask,
+    _is_already_arcsinh,
+    _resolve_cofactor,
+    _resolve_sample_col,
     apply_prior_calibrator,
+    build_effective_cv_groups,
     compute_prior_similarity_scores,
     is_derived_prior_feature,
+    run_stage1_seed_selection,
 )
 from .stage2_models import (
     Stage2Result,
@@ -45,10 +62,13 @@ from .stage2_models import (
     calibrate_model,
     encode_labels,
     extract_feature_importances,
+    fit_oof_temperature,
     fit_with_strategy,
     prepare_features,
     save_model_bundle,
     split_subtrain_calibration,
+    split_subtrain_es_calibration,
+    train_stage2_models,
 )
 from .stage3_ensemble import (
     Stage3Result,
@@ -57,7 +77,7 @@ from .stage3_ensemble import (
     run_stage3_ensemble,
 )
 
-_TOP2_PARSE_RE = re.compile(r"^(.+?)\s*\(\s*[\d.]+%\s*\)\s*,\s*(.+?)\s*\(\s*[\d.]+%\s*\)$")
+_TOP2_PARSE_RE = TOP2_PARSE_RE
 _TOP2_SINGLE_RE = re.compile(r"^\s*(.+?)\s*\(\s*([\d.]+)\s*(%?)\s*\)\s*$")
 _TOP2_PAIR_RE = re.compile(
     r"^\s*(.+?)\s*\(\s*([\d.]+)\s*(%?)\s*\)\s*[,/]\s*(.+?)\s*\(\s*([\d.]+)\s*(%?)\s*\)\s*$"
@@ -342,9 +362,27 @@ def initialize_review_table(
     df_pred: pd.DataFrame,
     prev_working: Optional[pd.DataFrame] = None,
     *,
-    auto_assign_pan_negative: bool = False,
+    auto_assign_pan_negative: Optional[bool] = None,
+    unreviewed_low_policy: Optional[str] = None,
+    config: Optional[HITLEnsembleConfig] = None,
 ) -> pd.DataFrame:
-    """Initialize Stage 4 working review table from Stage 3 predictions cleanly."""
+    """Initialize Stage 4 working review table honoring ``unreviewed_low_policy`` and QC quarantine."""
+    eff_auto_pan = (
+        bool(auto_assign_pan_negative)
+        if auto_assign_pan_negative is not None
+        else (bool(getattr(config, "auto_assign_pan_negative", False)) if config is not None else False)
+    )
+    raw_policy = (
+        unreviewed_low_policy
+        if unreviewed_low_policy is not None
+        else (getattr(config, "unreviewed_low_policy", "candidate") if config is not None else "candidate")
+    )
+    eff_policy = str(raw_policy or "candidate").strip().lower()
+    if eff_policy not in UNREVIEWED_LOW_POLICIES:
+        raise ValueError(
+            f"Unsupported unreviewed_low_policy {raw_policy!r}; expected one of {UNREVIEWED_LOW_POLICIES}."
+        )
+
     out = df_pred.copy()
     out["triage_category"] = _compute_triage_category_series(out)
 
@@ -367,24 +405,52 @@ def initialize_review_table(
     if (
         prev_working is not None
         and not prev_working.empty
-        and "cell_id" in prev_working.columns
-        and "cell_id" in out.columns
         and "review_status" in prev_working.columns
     ):
-        rev_prev = prev_working.drop_duplicates(subset=["cell_id"], keep="last").set_index(
-            "cell_id"
-        )
         rev_mask_prev = (
-            rev_prev["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"
+            prev_working["review_status"].fillna("").astype(str).str.strip().str.lower()
+            == "reviewed"
         )
-        rev_prev = rev_prev[rev_mask_prev]
-        if not rev_prev.empty:
-            cid_to_idx = {cid: idx for idx, cid in zip(out.index, out["cell_id"].tolist())}
-            has_notes = "review_notes" in rev_prev.columns
-            has_round = "reviewed_round" in rev_prev.columns
-            has_hlabel = "human_label" in rev_prev.columns
-            for cid, prev_row in rev_prev.iterrows():
-                target_idx = cid_to_idx.get(cid)
+        rev_prev_all = prev_working[rev_mask_prev]
+        if not rev_prev_all.empty:
+            uid_to_idx: Dict[str, Any] = {}
+            if "cell_uid" in out.columns and "cell_uid" in rev_prev_all.columns:
+                for idx, uid_v in zip(out.index, out["cell_uid"].fillna("").astype(str).tolist()):
+                    uid_s = uid_v.strip()
+                    if uid_s:
+                        uid_to_idx[uid_s] = idx
+            cid_to_idx: Dict[Any, Any] = {}
+            if "cell_id" in out.columns and "cell_id" in rev_prev_all.columns:
+                for idx, cid_v in zip(out.index, out["cell_id"].tolist()):
+                    cid_to_idx[cid_v] = idx
+
+            has_uid_prev = "cell_uid" in rev_prev_all.columns
+            has_cid_prev = "cell_id" in rev_prev_all.columns
+            has_notes = "review_notes" in rev_prev_all.columns
+            has_round = "reviewed_round" in rev_prev_all.columns
+            has_hlabel = "human_label" in rev_prev_all.columns
+            extra_prev_cols = [
+                c
+                for c in ("cluster_id", "action_mode", "adjudication_granularity", "cluster_size")
+                if c in rev_prev_all.columns
+            ]
+            for extra_c in extra_prev_cols:
+                if extra_c not in out.columns:
+                    out[extra_c] = np.nan if extra_c == "cluster_size" else ""
+
+            for _, prev_row in rev_prev_all.iterrows():
+                target_idx = None
+                if has_uid_prev and pd.notna(prev_row["cell_uid"]):
+                    u_key = str(prev_row["cell_uid"]).strip()
+                    if u_key:
+                        target_idx = uid_to_idx.get(u_key)
+                if target_idx is None and has_cid_prev and pd.notna(prev_row["cell_id"]):
+                    target_idx = cid_to_idx.get(prev_row["cell_id"])
+                    if target_idx is None:
+                        try:
+                            target_idx = cid_to_idx.get(int(prev_row["cell_id"]))
+                        except (TypeError, ValueError):
+                            target_idx = None
                 if target_idx is None:
                     continue
                 h_lbl = (
@@ -408,9 +474,42 @@ def initialize_review_table(
                 out.at[target_idx, "reviewed_round"] = r_round
                 if h_lbl:
                     out.at[target_idx, "final_phenotype"] = h_lbl
+                for extra_c in extra_prev_cols:
+                    out.at[target_idx, extra_c] = prev_row[extra_c]
 
-    if auto_assign_pan_negative:
+    if eff_auto_pan:
         out = apply_pan_negative_auto_unassign(out, enabled=True)
+
+    rev_now = out["review_status"].fillna("").astype(str).str.strip().str.lower()
+    unrev_low = is_low & (rev_now != "reviewed")
+    if eff_policy == "ambiguous" and unrev_low.any():
+        is_pan_neg = (
+            out["triage_category"].fillna("").astype(str).str.strip() == "Pan-Negative Unstained"
+        ) | (rev_now == "auto_unassigned")
+        if "triage_reason" in out.columns:
+            is_pan_neg |= (
+                out["triage_reason"]
+                .fillna("")
+                .astype(str)
+                .str.contains("pan_negative_or_artefact", case=False, regex=False)
+            )
+        if "triage_flags" in out.columns:
+            is_pan_neg |= (
+                out["triage_flags"]
+                .fillna("")
+                .astype(str)
+                .str.contains("pan_negative_or_artefact", case=False, regex=False)
+            )
+        out.loc[unrev_low & (~is_pan_neg), "final_phenotype"] = "Ambiguous"
+        out.loc[unrev_low & is_pan_neg, "final_phenotype"] = "Unassigned"
+    elif eff_policy == "unassigned" and unrev_low.any():
+        out.loc[unrev_low, "final_phenotype"] = "Unassigned"
+
+    if "qc_artifact_mask" in out.columns:
+        qc_m = pd.Series(out["qc_artifact_mask"], index=out.index).fillna(False).astype(bool)
+        if qc_m.any():
+            out.loc[qc_m, "review_status"] = "qc_excluded"
+            out.loc[qc_m, "final_phenotype"] = "Unassigned"
 
     out.attrs = dict(df_pred.attrs)
     return out
@@ -513,7 +612,11 @@ def _compute_marker_z_matrix(
         .fillna(0.0)
         .to_numpy(dtype=float)
     )
-    arc_vals = np.arcsinh(np.clip(raw_vals, 0.0, None) / eff_cofactor)
+    arc_vals = (
+        raw_vals
+        if _is_already_arcsinh(raw_vals)
+        else np.arcsinh(np.clip(raw_vals, 0.0, None) / eff_cofactor)
+    )
 
     cal_idx: Optional[pd.DataFrame] = None
     if cal_thresh_df is not None and not cal_thresh_df.empty and "marker" in cal_thresh_df.columns:
@@ -1406,9 +1509,11 @@ def build_hitl_micro_clusters(
     *,
     markers: Optional[Sequence[str]] = None,
     cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
     max_cluster_size: int = 40,
     n_prototypes: int = 16,
     random_state: int = 42,
+    seed: Optional[int] = None,
     cal_thresh_df: Optional[pd.DataFrame] = None,
     ensemble_probs: Optional[np.ndarray] = None,
     class_names: Optional[Sequence[str]] = None,
@@ -1418,6 +1523,8 @@ def build_hitl_micro_clusters(
     status_filter: Optional[str] = None,
 ) -> List[HITLMicroCluster]:
     """Cluster cells into biologically coherent expression micro-clusters for HITL review."""
+    cofactor = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    random_state = int(random_state if seed is None else seed)
     if df_working is None or df_working.empty:
         return []
 
@@ -1617,17 +1724,17 @@ def build_hitl_micro_clusters(
             n_pending = int(np.sum(pend_b[ordered_pos]))
             if b_name == "reviewed":
                 bucket_rank = 2
-                impact = float(len(ordered_pos)) * (
+                impact = float(np.log1p(len(ordered_pos))) * (
                     1.0 - 0.4 * mean_margin + 0.3 * (1.0 - float(np.clip(mean_agr, 0.0, 1.0)))
                 )
             elif n_pending > 0:
                 bucket_rank = 0
-                impact = float(n_pending) * (
+                impact = float(np.log1p(n_pending)) * (
                     1.0 - 0.4 * mean_margin + 0.3 * (1.0 - float(np.clip(mean_agr, 0.0, 1.0)))
                 )
             else:
                 bucket_rank = 1
-                impact = float(len(ordered_pos)) * (
+                impact = float(np.log1p(len(ordered_pos))) * (
                     1.0 - 0.4 * mean_margin + 0.3 * (1.0 - float(np.clip(mean_agr, 0.0, 1.0)))
                 )
 
@@ -1665,28 +1772,91 @@ def build_hitl_micro_clusters(
 build_hitl_expression_clusters = build_hitl_micro_clusters
 
 
-def normalize_al_pair_counts(raw_pair_counts: Optional[Mapping[Any, Any]]) -> Dict[frozenset, float]:
-    """Normalize serialized AL confusion pair keys (``'A || B'``) back into ``frozenset`` keys."""
-    if not raw_pair_counts:
-        return {}
-    normalized: Dict[frozenset, float] = {}
-    for raw_key, raw_val in raw_pair_counts.items():
-        try:
-            val = float(raw_val)
-        except (TypeError, ValueError):
+def _is_cluster_adjudicated_row(gran_val: Any, act_val: Any) -> bool:
+    """Return True when row metadata indicates bulk cluster adjudication."""
+    gran = "" if gran_val is None or pd.isna(gran_val) else str(gran_val).strip().lower()
+    if gran == "cluster":
+        return True
+    act = "" if act_val is None or pd.isna(act_val) else str(act_val).strip().lower()
+    return act.startswith("cluster")
+
+
+def _extract_cluster_sizes_from_reviews(
+    rev_df: Optional[pd.DataFrame],
+    uid_to_cid: Optional[Mapping[str, int]] = None,
+) -> Tuple[Dict[int, int], Dict[str, int]]:
+    """Compute per-cell cluster sizes for cluster-adjudicated rows in *rev_df*."""
+    by_id: Dict[int, int] = {}
+    by_uid: Dict[str, int] = {}
+    if rev_df is None or rev_df.empty:
+        return by_id, by_uid
+
+    work = rev_df
+    if "review_status" in work.columns:
+        work = work[work["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"]
+    if work.empty:
+        return by_id, by_uid
+
+    has_gran = "adjudication_granularity" in work.columns
+    has_act = "action_mode" in work.columns
+    if not has_gran and not has_act:
+        return by_id, by_uid
+
+    has_csize = "cluster_size" in work.columns
+    has_clid = "cluster_id" in work.columns
+    has_rnd = "round_num" in work.columns or "reviewed_round" in work.columns
+    rnd_col = "round_num" if "round_num" in work.columns else "reviewed_round"
+    has_uid = "cell_uid" in work.columns
+    has_cid = "cell_id" in work.columns
+    has_hlbl = "human_label" in work.columns
+
+    cluster_entries: List[Tuple[Optional[int], Optional[str], Optional[int], Tuple[int, str]]] = []
+    group_counts: Counter = Counter()
+
+    for _, row in work.iterrows():
+        gran_v = row["adjudication_granularity"] if has_gran else None
+        act_v = row["action_mode"] if has_act else None
+        if not _is_cluster_adjudicated_row(gran_v, act_v):
             continue
-        if isinstance(raw_key, frozenset):
-            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
-        elif isinstance(raw_key, (set, tuple, list)):
-            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
-        elif isinstance(raw_key, str):
-            parts = [p.strip() for p in raw_key.split("||") if p.strip()]
-            pair_key = frozenset(parts)
-        else:
-            continue
-        if len(pair_key) >= 1:
-            normalized[pair_key] = normalized.get(pair_key, 0.0) + val
-    return normalized
+
+        uid_s: Optional[str] = None
+        if has_uid and pd.notna(row["cell_uid"]):
+            cand_u = str(row["cell_uid"]).strip()
+            if cand_u:
+                uid_s = cand_u
+        cid_i: Optional[int] = None
+        if uid_s is not None and uid_to_cid is not None and uid_s in uid_to_cid:
+            cid_i = int(uid_to_cid[uid_s])
+        elif has_cid and pd.notna(row["cell_id"]):
+            try:
+                cid_i = int(row["cell_id"])
+            except (TypeError, ValueError):
+                cid_i = None
+
+        explicit_sz: Optional[int] = None
+        if has_csize and pd.notna(row["cluster_size"]):
+            try:
+                f_sz = float(row["cluster_size"])
+                if np.isfinite(f_sz) and f_sz >= 1.0:
+                    explicit_sz = int(round(f_sz))
+            except (TypeError, ValueError):
+                explicit_sz = None
+
+        r_val = row[rnd_col] if has_rnd else 0
+        r_int = 0 if (r_val is None or pd.isna(r_val)) else max(0, int(r_val))
+        cl_str = "" if (not has_clid or pd.isna(row["cluster_id"])) else str(row["cluster_id"]).strip()
+        h_str = "" if (not has_hlbl or pd.isna(row["human_label"])) else str(row["human_label"]).strip()
+        g_key = (r_int, cl_str if cl_str else f"__lbl__::{h_str}")
+        group_counts[g_key] += 1
+        cluster_entries.append((cid_i, uid_s, explicit_sz, g_key))
+
+    for cid_i, uid_s, explicit_sz, g_key in cluster_entries:
+        eff_sz = explicit_sz if explicit_sz is not None else max(1, int(group_counts[g_key]))
+        if cid_i is not None:
+            by_id[cid_i] = eff_sz
+        if uid_s is not None:
+            by_uid[uid_s] = eff_sz
+    return by_id, by_uid
 
 
 def restore_al_support_from_adata(adata: Optional[Any]) -> Dict[str, Any]:
@@ -1706,8 +1876,10 @@ def restore_al_support_from_adata(adata: Optional[Any]) -> Dict[str, Any]:
             except (TypeError, ValueError):
                 continue
 
-    verified_human_map: Dict[int, str] = {}
-    verified_unassigned_ids: Set[int] = set()
+    verified_human_map: Dict[Any, str] = {}
+    verified_human_uid_map: Dict[str, str] = {}
+    verified_unassigned_ids: Set[Any] = set()
+    verified_unassigned_uids: Set[str] = set()
     obs_df = getattr(adata, "obs", None)
     if isinstance(obs_df, pd.DataFrame) and "review_status" in obs_df.columns:
         cids = (
@@ -1715,30 +1887,48 @@ def restore_al_support_from_adata(adata: Optional[Any]) -> Dict[str, Any]:
             if "cell_id" in obs_df.columns
             else obs_df.index.to_numpy()
         )
+        uids = (
+            obs_df["cell_uid"].fillna("").astype(str).to_numpy()
+            if "cell_uid" in obs_df.columns
+            else None
+        )
         rev_s = obs_df["review_status"].fillna("").astype(str).str.strip().str.lower()
         human_col = obs_df["human_label"] if "human_label" in obs_df.columns else None
         for idx_pos, status_val in enumerate(rev_s):
             if status_val != "reviewed":
                 continue
+            cid: Optional[int] = None
             try:
                 cid = int(cids[idx_pos])
             except (TypeError, ValueError):
-                continue
+                cid = None
+            uid_s = str(uids[idx_pos]).strip() if uids is not None else ""
             if human_col is not None:
                 h_raw = human_col.iloc[idx_pos]
                 if pd.notna(h_raw):
                     hlabel = str(h_raw).strip()
                     if hlabel == "Unassigned":
-                        verified_unassigned_ids.add(cid)
-                        verified_human_map.pop(cid, None)
+                        if cid is not None:
+                            verified_unassigned_ids.add(cid)
+                            verified_human_map.pop(cid, None)
+                        if uid_s:
+                            verified_unassigned_uids.add(uid_s)
+                            verified_human_uid_map.pop(uid_s, None)
                     elif hlabel:
-                        verified_human_map[cid] = hlabel
+                        if cid is not None:
+                            verified_human_map[cid] = hlabel
+                        elif uid_s:
+                            verified_human_map[uid_s] = hlabel
+                        if uid_s:
+                            verified_human_uid_map[uid_s] = hlabel
 
     return {
         "pair_counts": pair_counts,
         "dim_class_counts": dim_class_counts,
         "verified_human_map": verified_human_map,
+        "verified_human_uid_map": verified_human_uid_map,
         "verified_unassigned_ids": verified_unassigned_ids,
+        "verified_unassigned_uids": verified_unassigned_uids,
     }
 
 
@@ -1754,57 +1944,108 @@ def compute_al_graduation_support(
     """Compute Active Learning graduation support and verified lock registries from reviews."""
     pair_counts: Dict[frozenset, float] = {}
     dim_class_counts: Dict[str, int] = {}
-    verified_human_map: Dict[int, str] = {}
-    verified_unassigned_ids: Set[int] = set()
+    verified_human_map: Dict[Any, str] = {}
+    verified_human_uid_map: Dict[str, str] = {}
+    verified_unassigned_ids: Set[Any] = set()
+    verified_unassigned_uids: Set[str] = set()
 
+    empty_out = {
+        "pair_counts": pair_counts,
+        "dim_class_counts": dim_class_counts,
+        "verified_human_map": verified_human_map,
+        "verified_human_uid_map": verified_human_uid_map,
+        "verified_unassigned_ids": verified_unassigned_ids,
+        "verified_unassigned_uids": verified_unassigned_uids,
+        "cluster_sizes_by_id": {},
+        "cluster_sizes_by_uid": {},
+    }
     if reviewed_df is None or len(reviewed_df) == 0:
-        return {
-            "pair_counts": pair_counts,
-            "dim_class_counts": dim_class_counts,
-            "verified_human_map": verified_human_map,
-            "verified_unassigned_ids": verified_unassigned_ids,
-        }
+        return empty_out
 
     rev = reviewed_df.copy()
     if "review_status" in rev.columns:
         rev = rev[rev["review_status"].astype(str).str.lower() == "reviewed"]
     if "human_label" not in rev.columns:
-        return {
-            "pair_counts": pair_counts,
-            "dim_class_counts": dim_class_counts,
-            "verified_human_map": verified_human_map,
-            "verified_unassigned_ids": verified_unassigned_ids,
-        }
+        return empty_out
 
     rev = rev[rev["human_label"].notna() & (rev["human_label"].astype(str).str.strip() != "")]
     if len(rev) == 0:
-        return {
-            "pair_counts": pair_counts,
-            "dim_class_counts": dim_class_counts,
-            "verified_human_map": verified_human_map,
-            "verified_unassigned_ids": verified_unassigned_ids,
-        }
+        return empty_out
 
-    rev_records: List[Tuple[int, str]] = []
-    for cid_raw, h_raw in zip(
-        rev["cell_id"].to_numpy(), rev["human_label"].astype(str).to_numpy()
+    uid_to_cid: Dict[str, int] = {}
+    if (
+        full_eb_df is not None
+        and "cell_uid" in full_eb_df.columns
+        and "cell_id" in full_eb_df.columns
     ):
-        cid = int(cid_raw)
-        hlabel = h_raw.strip()
+        for u_val, c_val in zip(
+            full_eb_df["cell_uid"].fillna("").astype(str).tolist(),
+            full_eb_df["cell_id"].tolist(),
+        ):
+            u_clean = u_val.strip()
+            if u_clean:
+                try:
+                    uid_to_cid[u_clean] = int(c_val)
+                except (TypeError, ValueError):
+                    continue
+
+    cluster_sizes_by_id, cluster_sizes_by_uid = _extract_cluster_sizes_from_reviews(
+        rev, uid_to_cid=uid_to_cid
+    )
+
+    has_uid = "cell_uid" in rev.columns
+    has_cid = "cell_id" in rev.columns
+    rev_records: List[Tuple[int, str]] = []
+    rev_uid_records: List[Tuple[str, str]] = []
+
+    for _, r_row in rev.iterrows():
+        hlabel = str(r_row["human_label"]).strip()
+        uid_s = ""
+        if has_uid and pd.notna(r_row["cell_uid"]):
+            uid_s = str(r_row["cell_uid"]).strip()
+
+        cid: Optional[int] = None
+        if uid_s and uid_s in uid_to_cid:
+            cid = uid_to_cid[uid_s]
+        elif has_cid and pd.notna(r_row["cell_id"]):
+            raw_c = r_row["cell_id"]
+            try:
+                cid = int(raw_c)
+            except (TypeError, ValueError):
+                if not uid_s:
+                    uid_s = str(raw_c).strip()
+                    if uid_s in uid_to_cid:
+                        cid = uid_to_cid[uid_s]
+
         if hlabel == "Unassigned":
-            verified_unassigned_ids.add(cid)
-            verified_human_map.pop(cid, None)
+            if cid is not None:
+                verified_unassigned_ids.add(cid)
+                verified_human_map.pop(cid, None)
+            elif uid_s:
+                verified_unassigned_ids.add(uid_s)
+                verified_human_map.pop(uid_s, None)
+            if uid_s:
+                verified_unassigned_uids.add(uid_s)
+                verified_human_uid_map.pop(uid_s, None)
         else:
-            verified_human_map[cid] = hlabel
-            verified_unassigned_ids.discard(cid)
-            rev_records.append((cid, hlabel))
+            if cid is not None:
+                verified_human_map[cid] = hlabel
+                verified_unassigned_ids.discard(cid)
+                rev_records.append((cid, hlabel))
+            elif uid_s:
+                verified_human_map[uid_s] = hlabel
+                verified_unassigned_ids.discard(uid_s)
+                rev_uid_records.append((uid_s, hlabel))
+            if uid_s:
+                verified_human_uid_map[uid_s] = hlabel
+                verified_unassigned_uids.discard(uid_s)
 
     p_markers = [str(m) for m in prior.columns] if prior is not None else []
     cal_marker_set = (
         set(cal_thresh_df["marker"].astype(str)) if cal_thresh_df is not None else set()
     )
     if (
-        rev_records
+        (rev_records or rev_uid_records)
         and full_eb_df is not None
         and prior is not None
         and cal_thresh_df is not None
@@ -1813,12 +2054,26 @@ def compute_al_graduation_support(
         and all(m in full_eb_df.columns for m in p_markers)
         and all(m in cal_marker_set for m in p_markers)
     ):
-        bio_cids = [cid for cid, _ in rev_records]
-        sub_df = (
-            full_eb_df[full_eb_df["cell_id"].isin(bio_cids)]
-            .drop_duplicates(subset=["cell_id"], keep="last")
-            .set_index("cell_id")
-        )
+        key_records: List[Tuple[Any, str]] = []
+        if rev_records and "cell_id" in full_eb_df.columns:
+            bio_cids = [cid for cid, _ in rev_records]
+            sub_df = (
+                full_eb_df[full_eb_df["cell_id"].isin(bio_cids)]
+                .drop_duplicates(subset=["cell_id"], keep="last")
+                .set_index("cell_id")
+            )
+            key_records = [(cid, h) for cid, h in rev_records]
+        elif rev_uid_records and "cell_uid" in full_eb_df.columns:
+            bio_uids = [u for u, _ in rev_uid_records]
+            sub_df = (
+                full_eb_df[full_eb_df["cell_uid"].astype(str).isin(bio_uids)]
+                .drop_duplicates(subset=["cell_uid"], keep="last")
+                .set_index("cell_uid")
+            )
+            key_records = [(u, h) for u, h in rev_uid_records]
+        else:
+            sub_df = pd.DataFrame()
+
         if len(sub_df) > 0:
             cal_dict = _build_prior_cal_dict(cal_thresh_df, p_markers, cofactor=cofactor)
             cal_res = apply_prior_calibrator(sub_df, cal_dict)
@@ -1846,10 +2101,10 @@ def compute_al_graduation_support(
                     pos_ok_map[ct] = np.ones(len(sub_df), dtype=bool)
             pos_ok_df = pd.DataFrame(pos_ok_map, index=sub_df.index)
 
-            cid_to_row = {int(cid): r for r, cid in enumerate(sub_df.index)}
+            key_to_row = {k: r for r, k in enumerate(sub_df.index)}
             prior_set = set(prior.index)
-            for cid, hlabel in rev_records:
-                row_pos = cid_to_row.get(cid)
+            for k_val, hlabel in key_records:
+                row_pos = key_to_row.get(k_val)
                 if row_pos is None:
                     continue
                 p1 = prior_classes[int(order2[row_pos, 0])]
@@ -1861,9 +2116,9 @@ def compute_al_graduation_support(
                     pair_counts[alt_key] = pair_counts.get(alt_key, 0.0) + 0.5
                 if hlabel in prior_set:
                     pos_m_h = pos_m_by_ct[hlabel]
-                    is_dim = not bool(pos_ok_df.loc[cid, hlabel]) or (
+                    is_dim = not bool(pos_ok_df.loc[k_val, hlabel]) or (
                         len(pos_m_h) == 1
-                        and float(Z.loc[cid, pos_m_h[0]])
+                        and float(Z.loc[k_val, pos_m_h[0]])
                         < float(tau_z[pos_m_h[0]]) + 0.80 * float(scale_z[pos_m_h[0]])
                     )
                     if is_dim:
@@ -1873,7 +2128,11 @@ def compute_al_graduation_support(
         "pair_counts": pair_counts,
         "dim_class_counts": dim_class_counts,
         "verified_human_map": verified_human_map,
+        "verified_human_uid_map": verified_human_uid_map,
         "verified_unassigned_ids": verified_unassigned_ids,
+        "verified_unassigned_uids": verified_unassigned_uids,
+        "cluster_sizes_by_id": cluster_sizes_by_id,
+        "cluster_sizes_by_uid": cluster_sizes_by_uid,
     }
 
 
@@ -1884,18 +2143,23 @@ def split_active_learning_subtrain_cal(
     n_classes: int,
     group_col: str = GROUP_COL,
     random_state: int = RANDOM_STATE,
+    *,
+    cv_group_col: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Partition an active-learning corpus into sub-train and calibration positions.
 
-    Splits Stage 1 seeds 80/20 by core, keeps human-verified cells of established
-    classes in ``sub_idx`` to prevent calibration memorization, and splits rare/novel
-    human-verified classes 80/20 so every class in ``y_exp`` is present in ``sub_idx``.
+    Splits Stage 1 seeds 80/20 by core (or ``cv_group_col``), keeps human-verified cells
+    of established classes in ``sub_idx`` to prevent calibration memorization, and splits
+    rare/novel human-verified classes 80/20 so every class in ``y_exp`` is present in ``sub_idx``.
     """
     _ = X_exp, n_classes
     y_arr = np.asarray(y_exp, dtype=int)
+    has_grp_col = (group_col in merged_df.columns) or bool(
+        cv_group_col and cv_group_col in merged_df.columns
+    )
     g_arr = (
-        np.asarray(merged_df[group_col].to_numpy())
-        if group_col in merged_df.columns
+        build_effective_cv_groups(merged_df, group_col=group_col, cv_group_col=cv_group_col)
+        if has_grp_col
         else np.zeros(len(merged_df), dtype=int)
     )
     if "label_source" in merged_df.columns:
@@ -1907,7 +2171,7 @@ def split_active_learning_subtrain_cal(
 
     if len(human_pos) >= 100 and len(y_arr) >= 4:
         unique_g = len(np.unique(g_arr))
-        if group_col in merged_df.columns and unique_g >= 2:
+        if has_grp_col and unique_g >= 2:
             n_sp = min(7, unique_g)
             sgkf_al = StratifiedGroupKFold(
                 n_splits=n_sp, shuffle=True, random_state=random_state + 1
@@ -1938,7 +2202,7 @@ def split_active_learning_subtrain_cal(
         X_sub, X_cal, _, _, _, _ = split_subtrain_calibration(
             X_exp.reset_index(drop=True),
             y_arr,
-            g_arr if group_col in merged_df.columns else None,
+            g_arr if has_grp_col else None,
             n_classes=n_classes,
             random_state=random_state,
         )
@@ -2058,18 +2322,101 @@ def split_active_learning_subtrain_cal(
 def _prepare_al_corpus(
     base_corpus_df: pd.DataFrame,
     full_eb_df: pd.DataFrame,
-    ver_human_map: Mapping[int, str],
-    ver_unass_ids: Set[int],
+    ver_human_map: Mapping[Any, str],
+    ver_unass_ids: Set[Any],
     feature_cols: Sequence[str],
     cfg: HITLEnsembleConfig,
     marker_cols: Optional[Sequence[str]] = None,
+    *,
+    ver_human_uid_map: Optional[Mapping[str, str]] = None,
+    ver_unass_uids: Optional[Set[str]] = None,
+    cluster_sizes_by_id: Optional[Mapping[int, int]] = None,
+    cluster_sizes_by_uid: Optional[Mapping[str, int]] = None,
+    reviewed_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Merge Stage 1 seeds with human-verified biological and Unassigned samples."""
+    if "cell_id" not in full_eb_df.columns:
+        full_eb_df = full_eb_df.copy()
+        full_eb_df["cell_id"] = np.arange(len(full_eb_df), dtype=np.int64)
+    if "cell_id" not in base_corpus_df.columns:
+        base_corpus_df = base_corpus_df.copy()
+        base_corpus_df["cell_id"] = np.arange(len(base_corpus_df), dtype=np.int64)
+
+    qc_base = _extract_qc_mask(base_corpus_df)
+    if qc_base is not None:
+        base_corpus_df = base_corpus_df.loc[~qc_base]
+    qc_full = _extract_qc_mask(full_eb_df)
+    if qc_full is not None:
+        full_eb_df = full_eb_df.loc[~qc_full]
+
+    uid_to_cid: Dict[str, int] = {}
+    if "cell_uid" in full_eb_df.columns:
+        for u_val, c_val in zip(
+            full_eb_df["cell_uid"].fillna("").astype(str).tolist(),
+            full_eb_df["cell_id"].tolist(),
+        ):
+            u_clean = u_val.strip()
+            if u_clean:
+                try:
+                    uid_to_cid[u_clean] = int(c_val)
+                except (TypeError, ValueError):
+                    continue
+
+    eff_human_map: Dict[int, str] = {}
+    for raw_k, raw_v in (ver_human_map or {}).items():
+        lbl_s = str(raw_v)
+        if isinstance(raw_k, (int, np.integer)) and not isinstance(raw_k, (bool, np.bool_)):
+            eff_human_map[int(raw_k)] = lbl_s
+        else:
+            ks = str(raw_k).strip()
+            if ks in uid_to_cid:
+                eff_human_map[uid_to_cid[ks]] = lbl_s
+            elif "::" not in ks:
+                try:
+                    eff_human_map[int(ks)] = lbl_s
+                except ValueError:
+                    pass
+    for u_k, u_v in (ver_human_uid_map or {}).items():
+        uks = str(u_k).strip()
+        if uks in uid_to_cid:
+            eff_human_map[uid_to_cid[uks]] = str(u_v)
+
+    eff_unass_ids: Set[int] = set()
+    for raw_u in list(ver_unass_ids or ()) + list(ver_unass_uids or ()):
+        if isinstance(raw_u, (int, np.integer)) and not isinstance(raw_u, (bool, np.bool_)):
+            eff_unass_ids.add(int(raw_u))
+        else:
+            ks = str(raw_u).strip()
+            if ks in uid_to_cid:
+                eff_unass_ids.add(uid_to_cid[ks])
+            elif "::" not in ks:
+                try:
+                    eff_unass_ids.add(int(ks))
+                except ValueError:
+                    pass
+
+    eff_csize_id: Dict[int, int] = {int(k): int(v) for k, v in (cluster_sizes_by_id or {}).items()}
+    for u_k, sz_v in (cluster_sizes_by_uid or {}).items():
+        uks = str(u_k).strip()
+        if uks in uid_to_cid:
+            eff_csize_id[uid_to_cid[uks]] = int(sz_v)
+    if reviewed_df is not None and not eff_csize_id:
+        ext_id, ext_uid = _extract_cluster_sizes_from_reviews(reviewed_df, uid_to_cid=uid_to_cid)
+        eff_csize_id.update(ext_id)
+        for u_k, sz_v in ext_uid.items():
+            if u_k in uid_to_cid:
+                eff_csize_id[uid_to_cid[u_k]] = int(sz_v)
+
+    cv_extra = (str(cfg.cv_group_col),) if getattr(cfg, "cv_group_col", None) else ()
     meta_candidates = (
         "cell_id",
+        "cell_uid",
+        "block_id",
+        "core_id",
         GROUP_COL,
         "voron_x",
         "voron_y",
+        *cv_extra,
         "hc_label",
         "label_source",
         "sample_weight",
@@ -2100,28 +2447,35 @@ def _prepare_al_corpus(
     ]
     raw_feats = list(dict.fromkeys([*base_feature_cols, *resolved_markers]))
 
-    keep_meta = [c for c in meta_candidates if c in base_corpus_df.columns]
+    keep_meta = [c for c in dict.fromkeys(meta_candidates) if c in base_corpus_df.columns]
     base_clean = base_corpus_df[list(dict.fromkeys([*keep_meta, *raw_feats]))].copy()
     if "label_source" not in base_clean.columns:
         base_clean["label_source"] = "stage1_seed"
     if "sample_weight" not in base_clean.columns:
         base_clean["sample_weight"] = 1.0
 
-    if 0 < len(ver_unass_ids) < cfg.min_unassigned_class_samples:
-        base_clean = base_clean[~base_clean["cell_id"].isin(ver_unass_ids)]
+    if 0 < len(eff_unass_ids) < cfg.min_unassigned_class_samples:
+        base_clean = base_clean[~base_clean["cell_id"].isin(eff_unass_ids)]
     base_clean = base_clean.reset_index(drop=True)
 
-    full_meta = [c for c in ("cell_id", GROUP_COL, "voron_x", "voron_y") if c in full_eb_df.columns]
+    full_meta = [
+        c
+        for c in dict.fromkeys(
+            ("cell_id", "cell_uid", "block_id", "core_id", GROUP_COL, "voron_x", "voron_y", *cv_extra)
+        )
+        if c in full_eb_df.columns
+    ]
     cols_needed = list(dict.fromkeys([*full_meta, *raw_feats]))
     add_frames: List[pd.DataFrame] = []
+    hv_base_w = float(cfg.human_verified_sample_weight)
 
     hv: Optional[pd.DataFrame] = None
-    if ver_human_map:
-        hv = full_eb_df[full_eb_df["cell_id"].isin(ver_human_map.keys())][cols_needed].copy()
-        hv["hc_label"] = hv["cell_id"].map(ver_human_map)
+    if eff_human_map:
+        hv = full_eb_df[full_eb_df["cell_id"].isin(eff_human_map.keys())][cols_needed].copy()
+        hv["hc_label"] = hv["cell_id"].map(eff_human_map)
         hv["label_source"] = "human_verified"
-        hv["sample_weight"] = float(cfg.human_verified_sample_weight)
-        if len(ver_human_map) >= 100 and len(hv) > 0:
+        hv_weights = np.full(len(hv), hv_base_w, dtype=float)
+        if len(eff_human_map) >= 100 and len(hv) > 0:
             hv_counts = Counter(hv["hc_label"].astype(str).tolist())
             hv_boost = (
                 hv["hc_label"]
@@ -2135,24 +2489,36 @@ def _prepare_al_corpus(
                 )
                 .to_numpy(dtype=float)
             )
-            hv["sample_weight"] = hv["sample_weight"].to_numpy(dtype=float) * hv_boost
+            hv_weights = hv_weights * hv_boost
+        if eff_csize_id and len(hv) > 0:
+            caps = np.array(
+                [
+                    hv_base_w / math.sqrt(max(1, eff_csize_id[int(cid)]))
+                    if int(cid) in eff_csize_id
+                    else np.inf
+                    for cid in hv["cell_id"].tolist()
+                ],
+                dtype=float,
+            )
+            hv_weights = np.minimum(hv_weights, caps)
+        hv["sample_weight"] = hv_weights
         add_frames.append(hv)
 
     seed_concord_map: Optional[pd.Series] = None
-    if len(ver_human_map) >= 30 and hv is not None and len(hv) >= 5 and resolved_markers:
+    if len(eff_human_map) >= 30 and hv is not None and len(hv) >= 5 and resolved_markers:
         seed_mask = (
             (base_clean["label_source"].astype(str) == "stage1_seed")
             & base_clean["hc_label"].notna()
         )
         if "cell_id" in base_clean.columns:
-            reviewed_ids = set(ver_human_map.keys()) | set(ver_unass_ids)
+            reviewed_ids = set(eff_human_map.keys()) | set(eff_unass_ids)
             seed_mask &= ~base_clean["cell_id"].isin(reviewed_ids)
         if seed_mask.any():
             eff_cofactor = max(float(cfg.arcsinh_cofactor), 1e-6)
             ref_frames = [hv[resolved_markers]]
             ref_lbl_parts = [hv["hc_label"].astype(str).to_numpy()]
-            if len(ver_unass_ids) >= cfg.min_unassigned_class_samples:
-                ua_ref = full_eb_df[full_eb_df["cell_id"].isin(ver_unass_ids)][resolved_markers]
+            if len(eff_unass_ids) >= cfg.min_unassigned_class_samples:
+                ua_ref = full_eb_df[full_eb_df["cell_id"].isin(eff_unass_ids)][resolved_markers]
                 if len(ua_ref) > 0:
                     ref_frames.append(ua_ref)
                     ref_lbl_parts.append(np.full(len(ua_ref), "__UNASSIGNED__", dtype=object))
@@ -2160,20 +2526,26 @@ def _prepare_al_corpus(
             ref_mat = pd.concat(ref_frames, ignore_index=True)[resolved_markers].to_numpy(
                 dtype=float
             )
-            ref_arc = np.arcsinh(np.clip(ref_mat, 0.0, None) / eff_cofactor)
+            ref_arc = (
+                ref_mat
+                if _is_already_arcsinh(ref_mat)
+                else np.arcsinh(np.clip(ref_mat, 0.0, None) / eff_cofactor)
+            )
             # Standardize marker axes so dim subtype markers (e.g. PD-1) carry equal kNN weight.
             ref_scale = np.maximum(np.std(ref_arc, axis=0), 0.25)
             ref_scaled = ref_arc / ref_scale
 
             seed_pos = np.flatnonzero(seed_mask.to_numpy())
             seed_sub = base_clean.iloc[seed_pos]
-            seed_arc = np.arcsinh(
-                np.clip(seed_sub[resolved_markers].to_numpy(dtype=float), 0.0, None)
-                / eff_cofactor
+            seed_raw = seed_sub[resolved_markers].to_numpy(dtype=float)
+            seed_arc = (
+                seed_raw
+                if _is_already_arcsinh(seed_raw)
+                else np.arcsinh(np.clip(seed_raw, 0.0, None) / eff_cofactor)
             )
             seed_scaled = seed_arc / ref_scale
 
-            k_nbr = min(7 if len(ver_human_map) >= 100 else 5, len(ref_scaled))
+            k_nbr = min(7 if len(eff_human_map) >= 100 else 5, len(ref_scaled))
             agree_thresh = max(4, k_nbr - 2) if k_nbr >= 5 else k_nbr
             _, nbr_idx = cKDTree(ref_scaled).query(seed_scaled, k=k_nbr)
             nbr_idx = np.asarray(nbr_idx, dtype=int).reshape(len(seed_sub), k_nbr)
@@ -2193,8 +2565,8 @@ def _prepare_al_corpus(
             has_consensus = (nbr_sorted == mid_codes[:, None]).sum(axis=1) >= agree_thresh
             prune_sub = has_consensus & (mid_codes != seed_codes)
 
-            if len(ver_human_map) >= 100:
-                human_counts = Counter(str(lbl) for lbl in ver_human_map.values())
+            if len(eff_human_map) >= 100:
+                human_counts = Counter(str(lbl) for lbl in eff_human_map.values())
                 mature_cls = np.array(
                     [human_counts.get(lbl, 0) >= 15 for lbl in seed_lbls], dtype=bool
                 )
@@ -2211,8 +2583,8 @@ def _prepare_al_corpus(
                 keep_mask[seed_pos[prune_sub]] = False
                 base_clean = base_clean.iloc[keep_mask].copy()
 
-    if ver_human_map:
-        human_counts = Counter(str(lbl) for lbl in ver_human_map.values())
+    if eff_human_map:
+        human_counts = Counter(str(lbl) for lbl in eff_human_map.values())
         seed_wt_mask = (
             (base_clean["label_source"].astype(str) == "stage1_seed")
             & base_clean["hc_label"].notna()
@@ -2220,8 +2592,8 @@ def _prepare_al_corpus(
         if seed_wt_mask.any():
             seed_lbl_ser = base_clean.loc[seed_wt_mask, "hc_label"].astype(str)
             seed_cls_counts = Counter(seed_lbl_ser.tolist())
-            mature_al = len(ver_human_map) >= 100
-            hv_wt_unit = float(cfg.human_verified_sample_weight)
+            mature_al = len(eff_human_map) >= 100
+            hv_wt_unit = hv_base_w
 
             def _seed_decay(lbl: str) -> float:
                 nh = human_counts.get(lbl, 0)
@@ -2247,20 +2619,31 @@ def _prepare_al_corpus(
                 base_clean.loc[seed_wt_mask, "sample_weight"].to_numpy(dtype=float) * decay
             )
 
-    if len(ver_unass_ids) >= cfg.min_unassigned_class_samples:
-        ua = full_eb_df[full_eb_df["cell_id"].isin(ver_unass_ids)][cols_needed].copy()
+    if len(eff_unass_ids) >= cfg.min_unassigned_class_samples:
+        ua = full_eb_df[full_eb_df["cell_id"].isin(eff_unass_ids)][cols_needed].copy()
         ua["hc_label"] = "Unassigned"
         ua["label_source"] = "human_verified_unassigned"
-        ua["sample_weight"] = float(cfg.human_verified_sample_weight)
+        ua["sample_weight"] = hv_base_w
         # Prevent massive Unassigned review pools from dominating X_sub and X_cal early stopping.
         max_ua = 2000
-        if len(ua) > max_ua and len(ver_human_map) >= 100:
+        if len(ua) > max_ua and len(eff_human_map) >= 100:
             if "cell_id" in ua.columns:
                 ua = ua.sort_values("cell_id", kind="mergesort")
             rng_ua = np.random.RandomState(int(cfg.random_state))
             keep_ua = np.sort(rng_ua.choice(len(ua), size=max_ua, replace=False))
             ua = ua.iloc[keep_ua].copy()
-            ua["sample_weight"] = float(cfg.human_verified_sample_weight) * 0.25
+            ua["sample_weight"] = hv_base_w * 0.25
+        if eff_csize_id and len(ua) > 0:
+            ua_caps = np.array(
+                [
+                    hv_base_w / math.sqrt(max(1, eff_csize_id[int(cid)]))
+                    if int(cid) in eff_csize_id
+                    else np.inf
+                    for cid in ua["cell_id"].tolist()
+                ],
+                dtype=float,
+            )
+            ua["sample_weight"] = np.minimum(ua["sample_weight"].to_numpy(dtype=float), ua_caps)
         add_frames.append(ua)
 
     merged = pd.concat([base_clean] + add_frames, ignore_index=True)
@@ -2311,9 +2694,26 @@ def run_active_learning_round(
     scores_df: Optional[pd.DataFrame] = None,
     compute_evaluations: bool = True,
     progress_callback: Optional[Callable[[str, str, float], None]] = None,
+    sample_col: Optional[str] = None,
+    group_col: Optional[str] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    cofactor: Optional[float] = None,
+    random_state: Optional[int] = None,
+    seed: Optional[int] = None,
 ) -> ActiveLearningRoundResult:
     """Merge expert reviews, compute graduation support, retrain models, and re-run Stage 3."""
     cfg = config or HITLEnsembleConfig()
+    eff_group_col = _resolve_sample_col(
+        base_corpus_df if base_corpus_df is not None else full_eb_df,
+        group_col=group_col,
+        sample_col=sample_col,
+    )
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=cfg)
+    eff_seed = int(
+        seed if seed is not None else (random_state if random_state is not None else cfg.random_state)
+    )
+    if eff_cf != cfg.arcsinh_cofactor or eff_seed != cfg.random_state:
+        cfg = HITLEnsembleConfig(**{**cfg.to_dict(), "arcsinh_cofactor": eff_cf, "random_state": eff_seed})
     selected = list(model_names or stage2_template.models.keys())
     selected = [m for m in selected if m in stage2_template.models]
     if not selected:
@@ -2337,8 +2737,8 @@ def run_active_learning_round(
         cofactor=cfg.arcsinh_cofactor,
         conflict_thresh=cfg.conflict_violation_threshold,
     )
-    ver_human_map: Dict[int, str] = al_support["verified_human_map"]
-    ver_unass_ids: Set[int] = al_support["verified_unassigned_ids"]
+    ver_human_map: Dict[Any, str] = al_support["verified_human_map"]
+    ver_unass_ids: Set[Any] = al_support["verified_unassigned_ids"]
 
     feature_cols = list(stage2_template.feature_names)
     merged = _prepare_al_corpus(
@@ -2349,6 +2749,11 @@ def run_active_learning_round(
         feature_cols,
         cfg,
         marker_cols=stage2_template.phenotyping_markers,
+        ver_human_uid_map=al_support.get("verified_human_uid_map"),
+        ver_unass_uids=al_support.get("verified_unassigned_uids"),
+        cluster_sizes_by_id=al_support.get("cluster_sizes_by_id"),
+        cluster_sizes_by_uid=al_support.get("cluster_sizes_by_uid"),
+        reviewed_df=reviewed_df,
     )
 
     base_classes = set(base_corpus_df["hc_label"].dropna().astype(str).unique())
@@ -2379,10 +2784,45 @@ def run_active_learning_round(
         X_exp,
         y_exp,
         n_classes=len(cls_new),
-        group_col=GROUP_COL,
+        group_col=eff_group_col,
         random_state=cfg.random_state,
+        cv_group_col=cfg.cv_group_col,
     )
-    X_sub, y_sub, sw_sub = X_exp.iloc[sub_idx], y_exp[sub_idx], sw_exp[sub_idx]
+    # Disjoint early-stopping split from sub_idx so X_cal stays unseen before calibration.
+    has_merged_grp = (eff_group_col in merged.columns) or bool(
+        cfg.cv_group_col and cfg.cv_group_col in merged.columns
+    )
+    if len(sub_idx) >= 24:
+        g_sub = (
+            build_effective_cv_groups(
+                merged.iloc[sub_idx], group_col=eff_group_col, cv_group_col=cfg.cv_group_col
+            )
+            if has_merged_grp
+            else None
+        )
+        fit_rel, es_rel, _ = split_subtrain_es_calibration(
+            X_exp.iloc[sub_idx],
+            y_exp[sub_idx],
+            g_sub,
+            es_fraction=0.18,
+            cal_fraction=0.01,
+            n_classes=len(cls_new),
+            random_state=cfg.random_state + 29,
+        )
+        fit_sub_idx = sub_idx[fit_rel]
+        es_idx = sub_idx[es_rel]
+    else:
+        fit_sub_idx = sub_idx
+        es_idx = np.empty(0, dtype=int)
+
+    X_fit_sub, y_fit_sub, sw_fit_sub = (
+        X_exp.iloc[fit_sub_idx],
+        y_exp[fit_sub_idx],
+        sw_exp[fit_sub_idx],
+    )
+    X_es = X_exp.iloc[es_idx] if len(es_idx) > 0 else None
+    y_es = y_exp[es_idx] if len(es_idx) > 0 else None
+    X_sub, y_sub = X_exp.iloc[sub_idx], y_exp[sub_idx]
     X_cal, y_cal = X_exp.iloc[cal_idx], y_exp[cal_idx]
 
     retrained_models: Dict[str, Any] = {}
@@ -2396,9 +2836,9 @@ def run_active_learning_round(
     val_predictions: Dict[str, Dict[str, Any]] = {}
     metric_rows: List[Dict[str, Any]] = []
 
-    sub_counts = np.bincount(y_sub, minlength=len(cls_new))
+    sub_counts = np.bincount(y_fit_sub, minlength=len(cls_new))
     present_sub = sub_counts[sub_counts > 0]
-    min_sub_cnt = int(present_sub.min()) if len(present_sub) > 0 else len(y_sub)
+    min_sub_cnt = int(present_sub.min()) if len(present_sub) > 0 else len(y_fit_sub)
 
     total_models = max(len(selected), 1)
     for m_idx, mname in enumerate(selected):
@@ -2410,16 +2850,17 @@ def run_active_learning_round(
         params = _adapt_al_model_params(
             mname,
             stage2_template.best_params_map.get(mname, {}),
-            len(y_sub),
+            len(y_fit_sub),
             min_sub_cnt,
         )
         strat = stage2_template.best_strategies.get(mname, IMBALANCE_STRATEGY)
-        use_es = (mname != "random_forest") and len(X_cal) > 0
+        use_es = (mname != "random_forest") and (X_es is not None and len(X_es) > 0)
         if mname == "xgboost":
             params["n_estimators"] = max(int(params.get("n_estimators", 0)), 1000)
         elif mname == "catboost":
             params["iterations"] = max(int(params.get("iterations", 0)), 900)
         final_es = max(int(cfg.early_stopping_rounds), 50) if use_es else None
+        strict_det = bool(getattr(cfg, "strict_deterministic", True))
         retrained_params[mname] = params
         mdl = build_model(
             mname,
@@ -2428,22 +2869,64 @@ def run_active_learning_round(
             n_classes=len(cls_new),
             random_state=cfg.random_state,
             n_jobs=cfg.n_jobs,
+            strict_deterministic=strict_det,
         )
         mdl, best_iter = fit_with_strategy(
             mdl,
-            X_sub,
-            y_sub,
+            X_fit_sub,
+            y_fit_sub,
             strategy=strat,
-            X_val=(X_cal if len(X_cal) > 0 else None),
-            y_val=(y_cal if len(y_cal) > 0 else None),
-            sample_weight=sw_sub,
+            X_val=X_es,
+            y_val=y_es,
+            sample_weight=sw_fit_sub,
             early_stopping_rounds=final_es,
             class_weight_power=cfg.class_weight_power,
             max_class_weight=cfg.max_class_weight,
+            prior=eff_prior,
+            cal_thresh_df=eff_cal_thresh,
+            cofactor=cfg.arcsinh_cofactor,
+            random_state=cfg.random_state,
         )
         if progress_callback is not None:
             progress_callback(mname, "Calibrating", base_prog + 0.65 * span_prog)
-        if len(X_cal) > 0:
+        if len(merged) < 150 and len(X_cal) < 30:
+            g_exp = (
+                build_effective_cv_groups(
+                    merged, group_col=eff_group_col, cv_group_col=cfg.cv_group_col
+                )
+                if has_merged_grp
+                else None
+            )
+            cal_mdl = fit_oof_temperature(
+                mdl,
+                mname,
+                params,
+                strat,
+                X_exp,
+                y_exp,
+                groups=g_exp,
+                n_classes=len(cls_new),
+                sample_weight=sw_exp,
+                early_stopping_rounds=final_es,
+                class_weight_power=cfg.class_weight_power,
+                max_class_weight=cfg.max_class_weight,
+                prior=eff_prior,
+                cal_thresh_df=eff_cal_thresh,
+                cofactor=cfg.arcsinh_cofactor,
+                random_state=cfg.random_state,
+                n_jobs=cfg.n_jobs,
+                strict_deterministic=strict_det,
+            )
+            if len(X_cal) > 0:
+                cal_pred_int = _as_1d_int(cal_mdl.predict(X_cal))
+                val_predictions[mname] = {
+                    "y_true": np.asarray(
+                        le_new.inverse_transform(np.asarray(y_cal, dtype=int)), dtype=str
+                    ),
+                    "y_pred": np.asarray(le_new.inverse_transform(cal_pred_int), dtype=str),
+                    "classes": [str(c) for c in cls_new],
+                }
+        elif len(X_cal) > 0:
             cal_mdl = calibrate_model(mdl, X_cal, y_cal)
             cal_pred_int = _as_1d_int(cal_mdl.predict(X_cal))
             val_predictions[mname] = {
@@ -2554,7 +3037,7 @@ def run_active_learning_round(
     df_out = initialize_review_table(
         stage3_res.df_pred,
         reviewed_df,
-        auto_assign_pan_negative=bool(getattr(cfg, "auto_assign_pan_negative", False)),
+        config=cfg,
     )
     df_out.attrs["sub_idx"] = sub_idx
     df_out.attrs["cal_idx"] = cal_idx
@@ -2658,17 +3141,556 @@ def run_active_learning_round(
     )
 
 
+ADJUDICATION_LOG_COLUMNS: Tuple[str, ...] = (
+    "event_idx",
+    "round_num",
+    "cell_uid",
+    "block_id",
+    "file",
+    "source_row_idx",
+    "voron_x",
+    "voron_y",
+    "cluster_id",
+    "action_mode",
+    "candidate_label_before",
+    "human_label",
+    "review_notes",
+)
+
+
+def _clean_str_col(series: pd.Series) -> pd.Series:
+    """Convert an arbitrary pandas Series into non-null stripped strings."""
+    return series.where(series.notna(), "").astype(str).str.strip().replace({"nan": "", "<NA>": ""})
+
+
+def _synthesize_cell_uids(
+    block_ids: Sequence[str],
+    files: Sequence[str],
+    source_rows: Sequence[int],
+    existing_uids: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Build deterministic ``cell_uid`` strings ``f'{block_id}::{file}::{source_row_idx}'``."""
+    out: List[str] = []
+    for pos, (b_val, f_val, r_val) in enumerate(zip(block_ids, files, source_rows)):
+        if existing_uids is not None:
+            ex = str(existing_uids[pos] or "").strip()
+            if ex:
+                out.append(ex)
+                continue
+        out.append(f"{b_val}::{f_val}::{int(r_val)}")
+    return out
+
+
+def export_adjudication_log(
+    review_df_or_events: Union[pd.DataFrame, Sequence[Mapping[str, Any]]],
+    path: Union[str, Path],
+) -> Path:
+    """Export human adjudications to a deterministic 13-column CSV replay ledger."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(review_df_or_events, pd.DataFrame):
+        src_df = review_df_or_events.copy()
+    else:
+        src_df = pd.DataFrame(list(review_df_or_events or ()))
+
+    if src_df.empty:
+        pd.DataFrame(columns=list(ADJUDICATION_LOG_COLUMNS)).to_csv(
+            out_path, index=False, encoding="utf-8"
+        )
+        return out_path
+
+    if "review_status" in src_df.columns:
+        src_df = src_df[
+            src_df["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"
+        ].copy()
+    if "human_label" in src_df.columns:
+        src_df = src_df[
+            src_df["human_label"].notna() & (_clean_str_col(src_df["human_label"]) != "")
+        ].copy()
+
+    if src_df.empty:
+        pd.DataFrame(columns=list(ADJUDICATION_LOG_COLUMNS)).to_csv(
+            out_path, index=False, encoding="utf-8"
+        )
+        return out_path
+
+    n_ev = len(src_df)
+    if "round_num" in src_df.columns:
+        rnd_s = pd.to_numeric(src_df["round_num"], errors="coerce").fillna(0).astype(np.int64)
+    elif "reviewed_round" in src_df.columns:
+        rnd_s = (
+            pd.to_numeric(src_df["reviewed_round"], errors="coerce")
+            .fillna(0)
+            .clip(lower=0)
+            .astype(np.int64)
+        )
+    else:
+        rnd_s = pd.Series(np.zeros(n_ev, dtype=np.int64), index=src_df.index)
+
+    block_s = (
+        _clean_str_col(src_df["block_id"])
+        if "block_id" in src_df.columns
+        else pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+    )
+    if GROUP_COL in src_df.columns:
+        file_s = _clean_str_col(src_df[GROUP_COL]).replace({"": "Sample_1"})
+    elif "Image" in src_df.columns:
+        file_s = _clean_str_col(src_df["Image"]).replace({"": "Sample_1"})
+    else:
+        file_s = pd.Series(["Sample_1"] * n_ev, index=src_df.index, dtype=object)
+
+    if "source_row_idx" in src_df.columns:
+        sri_s = pd.to_numeric(src_df["source_row_idx"], errors="coerce").fillna(0).astype(np.int64)
+    elif "_source_row_idx" in src_df.columns:
+        sri_s = pd.to_numeric(src_df["_source_row_idx"], errors="coerce").fillna(0).astype(np.int64)
+    elif "cell_id" in src_df.columns:
+        sri_s = pd.to_numeric(src_df["cell_id"], errors="coerce").fillna(0).astype(np.int64)
+    else:
+        sri_s = pd.Series(np.arange(n_ev, dtype=np.int64), index=src_df.index)
+
+    ex_uids = (
+        _clean_str_col(src_df["cell_uid"]).tolist() if "cell_uid" in src_df.columns else None
+    )
+    uid_list = _synthesize_cell_uids(
+        block_s.tolist(), file_s.tolist(), sri_s.tolist(), existing_uids=ex_uids
+    )
+
+    vx_col = "voron_x" if "voron_x" in src_df.columns else ("Pos_X" if "Pos_X" in src_df.columns else None)
+    vy_col = "voron_y" if "voron_y" in src_df.columns else ("Pos_Y" if "Pos_Y" in src_df.columns else None)
+    vx_s = (
+        pd.to_numeric(src_df[vx_col], errors="coerce").fillna(0.0).astype(np.float64)
+        if vx_col is not None
+        else pd.Series(np.zeros(n_ev, dtype=np.float64), index=src_df.index)
+    )
+    vy_s = (
+        pd.to_numeric(src_df[vy_col], errors="coerce").fillna(0.0).astype(np.float64)
+        if vy_col is not None
+        else pd.Series(np.zeros(n_ev, dtype=np.float64), index=src_df.index)
+    )
+
+    cl_s = (
+        _clean_str_col(src_df["cluster_id"])
+        if "cluster_id" in src_df.columns
+        else pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+    )
+    if "action_mode" in src_df.columns:
+        act_raw = _clean_str_col(src_df["action_mode"])
+        gran_raw = (
+            _clean_str_col(src_df["adjudication_granularity"])
+            if "adjudication_granularity" in src_df.columns
+            else pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+        )
+        act_list = [
+            a if a else ("cluster" if (g.lower() == "cluster" or bool(cid)) else "cell")
+            for a, g, cid in zip(act_raw.tolist(), gran_raw.tolist(), cl_s.tolist())
+        ]
+    elif "adjudication_granularity" in src_df.columns:
+        gran_raw = _clean_str_col(src_df["adjudication_granularity"])
+        act_list = [
+            "cluster" if (g.lower() == "cluster" or bool(cid)) else "cell"
+            for g, cid in zip(gran_raw.tolist(), cl_s.tolist())
+        ]
+    else:
+        act_list = ["cluster" if bool(cid) else "cell" for cid in cl_s.tolist()]
+
+    if "candidate_label_before" in src_df.columns:
+        cand_before = _clean_str_col(src_df["candidate_label_before"])
+    elif "candidate_label" in src_df.columns:
+        cand_before = _clean_str_col(src_df["candidate_label"])
+    elif "ensemble_label" in src_df.columns:
+        cand_before = _clean_str_col(src_df["ensemble_label"])
+    else:
+        cand_before = pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+
+    human_s = (
+        _clean_str_col(src_df["human_label"])
+        if "human_label" in src_df.columns
+        else pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+    )
+    notes_s = (
+        src_df["review_notes"].where(src_df["review_notes"].notna(), "").astype(str)
+        if "review_notes" in src_df.columns
+        else pd.Series([""] * n_ev, index=src_df.index, dtype=object)
+    )
+
+    log_df = pd.DataFrame(
+        {
+            "round_num": rnd_s.to_numpy(dtype=np.int64),
+            "cell_uid": uid_list,
+            "block_id": block_s.to_numpy(dtype=object),
+            "file": file_s.to_numpy(dtype=object),
+            "source_row_idx": sri_s.to_numpy(dtype=np.int64),
+            "voron_x": vx_s.to_numpy(dtype=np.float64),
+            "voron_y": vy_s.to_numpy(dtype=np.float64),
+            "cluster_id": cl_s.to_numpy(dtype=object),
+            "action_mode": np.asarray(act_list, dtype=object),
+            "candidate_label_before": cand_before.to_numpy(dtype=object),
+            "human_label": human_s.to_numpy(dtype=object),
+            "review_notes": notes_s.to_numpy(dtype=object),
+        }
+    )
+
+    if "event_idx" in src_df.columns and pd.to_numeric(src_df["event_idx"], errors="coerce").notna().all():
+        log_df.insert(
+            0,
+            "event_idx",
+            pd.to_numeric(src_df["event_idx"], errors="coerce").astype(np.int64).to_numpy(),
+        )
+        log_df = log_df.sort_values(
+            ["event_idx", "round_num", "cell_uid"], kind="mergesort"
+        ).reset_index(drop=True)
+    else:
+        log_df = log_df.sort_values(
+            ["round_num", "block_id", "file", "source_row_idx", "cell_uid"], kind="mergesort"
+        ).reset_index(drop=True)
+        log_df.insert(0, "event_idx", np.arange(len(log_df), dtype=np.int64))
+
+    log_df = log_df[list(ADJUDICATION_LOG_COLUMNS)]
+    log_df.to_csv(out_path, index=False, encoding="utf-8")
+    return out_path
+
+
+def load_adjudication_log(path: Union[str, Path]) -> pd.DataFrame:
+    """Load an exported adjudication CSV ledger with normalized dtypes and column order."""
+    file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Adjudication log not found: {file_path}")
+
+    raw = pd.read_csv(file_path, keep_default_na=False, encoding="utf-8")
+    if raw.empty:
+        cols = list(ADJUDICATION_LOG_COLUMNS) + [
+            c for c in raw.columns if c not in ADJUDICATION_LOG_COLUMNS
+        ]
+        return pd.DataFrame(columns=cols)
+
+    out = raw.copy()
+    for int_col in ("event_idx", "round_num", "source_row_idx"):
+        if int_col in out.columns:
+            out[int_col] = pd.to_numeric(out[int_col], errors="coerce").fillna(0).astype(np.int64)
+        else:
+            out[int_col] = (
+                np.arange(len(out), dtype=np.int64)
+                if int_col == "event_idx"
+                else np.zeros(len(out), dtype=np.int64)
+            )
+    for flt_col in ("voron_x", "voron_y"):
+        if flt_col in out.columns:
+            out[flt_col] = pd.to_numeric(out[flt_col], errors="coerce").fillna(0.0).astype(np.float64)
+        else:
+            out[flt_col] = np.zeros(len(out), dtype=np.float64)
+    for str_col in (
+        "cell_uid",
+        "block_id",
+        "file",
+        "cluster_id",
+        "action_mode",
+        "candidate_label_before",
+        "human_label",
+        "review_notes",
+    ):
+        if str_col in out.columns:
+            out[str_col] = out[str_col].fillna("").astype(str)
+        else:
+            out[str_col] = ""
+
+    extra_cols = [c for c in out.columns if c not in ADJUDICATION_LOG_COLUMNS]
+    out = out[list(ADJUDICATION_LOG_COLUMNS) + extra_cols]
+    out = out.sort_values(["event_idx", "round_num"], kind="mergesort").reset_index(drop=True)
+    return out
+
+
+def apply_adjudication_log(
+    review_df: pd.DataFrame,
+    log_df: Union[str, Path, pd.DataFrame, Sequence[Mapping[str, Any]]],
+) -> pd.DataFrame:
+    """Apply an adjudication ledger onto *review_df* matching by ``cell_uid`` (or ``cell_id``)."""
+    if isinstance(log_df, (str, Path)):
+        events_df = load_adjudication_log(log_df)
+    elif isinstance(log_df, pd.DataFrame):
+        events_df = log_df.copy()
+    else:
+        events_df = pd.DataFrame(list(log_df or ()))
+
+    out = review_df.copy()
+    out.attrs = dict(getattr(review_df, "attrs", {}) or {})
+    if "review_status" not in out.columns:
+        is_low = (
+            out["confidence_level"].fillna("").astype(str).str.strip().str.upper() == "LOW"
+            if "confidence_level" in out.columns
+            else pd.Series(False, index=out.index)
+        )
+        out["review_status"] = np.where(is_low, "pending", "not_required")
+    for str_c in ("human_label", "review_notes", "cluster_id", "action_mode", "adjudication_granularity"):
+        if str_c not in out.columns:
+            out[str_c] = ""
+    if "reviewed_round" not in out.columns:
+        out["reviewed_round"] = -1
+    if "final_phenotype" not in out.columns:
+        if "ensemble_label" in out.columns:
+            out["final_phenotype"] = out["ensemble_label"].fillna("Unassigned").astype(str)
+        elif "candidate_label" in out.columns:
+            out["final_phenotype"] = out["candidate_label"].fillna("Unassigned").astype(str)
+        else:
+            out["final_phenotype"] = "Unassigned"
+
+    if events_df.empty or len(out) == 0:
+        return out
+
+    sort_cols = [c for c in ("event_idx", "round_num") if c in events_df.columns]
+    if sort_cols:
+        events_df = events_df.sort_values(sort_cols, kind="mergesort")
+
+    n_out = len(out)
+    b_out = _clean_str_col(out["block_id"]).tolist() if "block_id" in out.columns else [""] * n_out
+    f_out = (
+        _clean_str_col(out[GROUP_COL]).replace({"": "Sample_1"}).tolist()
+        if GROUP_COL in out.columns
+        else (
+            _clean_str_col(out["Image"]).replace({"": "Sample_1"}).tolist()
+            if "Image" in out.columns
+            else ["Sample_1"] * n_out
+        )
+    )
+    if "source_row_idx" in out.columns:
+        r_out = pd.to_numeric(out["source_row_idx"], errors="coerce").fillna(-1).astype(np.int64).tolist()
+    elif "_source_row_idx" in out.columns:
+        r_out = pd.to_numeric(out["_source_row_idx"], errors="coerce").fillna(-1).astype(np.int64).tolist()
+    elif "cell_id" in out.columns:
+        r_out = pd.to_numeric(out["cell_id"], errors="coerce").fillna(-1).astype(np.int64).tolist()
+    else:
+        r_out = list(range(n_out))
+
+    ex_uids_out = _clean_str_col(out["cell_uid"]).tolist() if "cell_uid" in out.columns else None
+    synth_uids = _synthesize_cell_uids(b_out, f_out, r_out, existing_uids=ex_uids_out)
+
+    uid_to_idx: Dict[str, Any] = {}
+    bfs_to_idx: Dict[Tuple[str, str, int], Any] = {}
+    fs_to_idx: Dict[Tuple[str, int], Any] = {}
+    for df_idx, u_str, b_str, f_str, r_int in zip(out.index, synth_uids, b_out, f_out, r_out):
+        if u_str:
+            uid_to_idx[u_str] = df_idx
+        bfs_to_idx[(b_str, f_str, int(r_int))] = df_idx
+        fs_to_idx.setdefault((f_str, int(r_int)), df_idx)
+    if ex_uids_out is not None:
+        for df_idx, raw_u in zip(out.index, ex_uids_out):
+            if raw_u:
+                uid_to_idx[raw_u] = df_idx
+
+    cid_to_idx: Dict[int, Any] = {}
+    if "cell_id" in out.columns:
+        for df_idx, cid_v in zip(out.index, out["cell_id"].tolist()):
+            try:
+                cid_to_idx[int(cid_v)] = df_idx
+            except (TypeError, ValueError):
+                continue
+
+    has_ev_uid = "cell_uid" in events_df.columns
+    has_ev_cid = "cell_id" in events_df.columns
+    has_ev_bfs = all(c in events_df.columns for c in ("file", "source_row_idx"))
+
+    for _, ev in events_df.iterrows():
+        h_raw = ev.get("human_label", "")
+        h_lbl = "" if pd.isna(h_raw) else str(h_raw).strip()
+        if not h_lbl:
+            continue
+
+        target_idx = None
+        if has_ev_uid and pd.notna(ev["cell_uid"]):
+            u_key = str(ev["cell_uid"]).strip()
+            if u_key:
+                target_idx = uid_to_idx.get(u_key)
+                if target_idx is None and "::" not in u_key:
+                    try:
+                        target_idx = cid_to_idx.get(int(u_key))
+                    except ValueError:
+                        target_idx = None
+        if target_idx is None and has_ev_cid and pd.notna(ev["cell_id"]):
+            try:
+                target_idx = cid_to_idx.get(int(ev["cell_id"]))
+            except (TypeError, ValueError):
+                target_idx = None
+        if target_idx is None and has_ev_bfs and pd.notna(ev["source_row_idx"]):
+            try:
+                ev_r = int(ev["source_row_idx"])
+                ev_f = str(ev["file"]).strip()
+                ev_b = "" if ("block_id" not in events_df.columns or pd.isna(ev["block_id"])) else str(ev["block_id"]).strip()
+                target_idx = bfs_to_idx.get((ev_b, ev_f, ev_r))
+                if target_idx is None:
+                    target_idx = fs_to_idx.get((ev_f, ev_r))
+            except (TypeError, ValueError):
+                target_idx = None
+
+        if target_idx is None:
+            continue
+
+        rnd_raw = ev.get("round_num", ev.get("reviewed_round", 1))
+        rnd_int = 1 if (rnd_raw is None or pd.isna(rnd_raw)) else int(rnd_raw)
+        notes_raw = ev.get("review_notes", "")
+        notes_str = "" if (notes_raw is None or pd.isna(notes_raw)) else str(notes_raw)
+        cl_raw = ev.get("cluster_id", "")
+        cl_str = "" if (cl_raw is None or pd.isna(cl_raw)) else str(cl_raw).strip()
+        act_raw = ev.get("action_mode", "")
+        act_str = "" if (act_raw is None or pd.isna(act_raw)) else str(act_raw).strip()
+        gran_raw = ev.get("adjudication_granularity", "")
+        is_clust = _is_cluster_adjudicated_row(gran_raw, act_str)
+
+        out.at[target_idx, "review_status"] = "reviewed"
+        out.at[target_idx, "human_label"] = h_lbl
+        out.at[target_idx, "final_phenotype"] = h_lbl
+        out.at[target_idx, "review_notes"] = notes_str
+        out.at[target_idx, "reviewed_round"] = rnd_int
+        out.at[target_idx, "cluster_id"] = cl_str
+        out.at[target_idx, "action_mode"] = act_str
+        out.at[target_idx, "adjudication_granularity"] = "cluster" if is_clust else "cell"
+
+    return out
+
+
+def replay_hitl_session(
+    df_in: Union[pd.DataFrame, str, Path, Any],
+    prior: Union[pd.DataFrame, str, Path, Sequence[Any]],
+    adjudication_log: Optional[
+        Union[str, Path, pd.DataFrame, Sequence[Mapping[str, Any]]]
+    ] = None,
+    *,
+    config: Optional[HITLEnsembleConfig] = None,
+    mode: str = "fast_preset",
+    model_names: Optional[Sequence[str]] = None,
+    retrain_after_log: bool = True,
+) -> Tuple[pd.DataFrame, Stage1Result, Stage2Result, Stage3Result]:
+    """Deterministically replay a full Stage 1 -> 2 -> 3 (-> Stage 4 AL) HITL session."""
+    cfg_dict = (config.to_dict() if config is not None else HITLEnsembleConfig().to_dict())
+    if model_names is not None:
+        cfg_dict["model_names"] = tuple(str(m) for m in model_names)
+    cfg = HITLEnsembleConfig.from_dict(cfg_dict)
+
+    if isinstance(df_in, pd.DataFrame):
+        df_source = df_in
+    elif isinstance(df_in, (str, Path)):
+        df_source, _ = load_external_cohort_table(df_in)
+    elif hasattr(df_in, "obs") and hasattr(df_in, "var"):
+        layer = "eb_aligned" if "eb_aligned" in getattr(df_in, "layers", {}) else None
+        df_source = extract_dataframe_view(df_in, layer=layer, include_morphology=True)
+    else:
+        raise TypeError(f"Unsupported df_in type for replay_hitl_session: {type(df_in).__name__}")
+
+    if isinstance(prior, (pd.DataFrame, str, Path)):
+        prior_df = load_prior_marker_info(prior)
+    else:
+        avail = detect_available_markers(df_source)
+        roles = classify_default_channel_roles(avail)
+        pheno = [m for m in avail if roles.get(m) == "phenotyping"] or avail
+        prior_df = build_prior_from_rules(prior, pheno)
+
+    stage1_res = run_stage1_seed_selection(
+        df_source,
+        prior_df,
+        config=cfg,
+        enable_eb_alignment=cfg.enable_eb_alignment,
+        build_adata=False,
+    )
+    hc_df = stage1_res.df_eb[stage1_res.df_eb["is_high_confidence"].fillna(False)].copy()
+    eff_groups = build_effective_cv_groups(
+        stage1_res.df_clean, group_col=GROUP_COL, cv_group_col=cfg.cv_group_col
+    )
+    n_groups = int(len(pd.unique(eff_groups))) if len(eff_groups) > 0 else 1
+
+    stage2_res = train_stage2_models(
+        hc_df,
+        prior=prior_df,
+        df_full=stage1_res.df_eb,
+        markers=stage1_res.phenotyping_markers,
+        model_names=cfg.model_names,
+        mode=mode,
+        run_outer_cv=False,
+        config=cfg,
+        cal_thresh_df=(None if n_groups >= 3 else stage1_res.cal_thresh_df),
+    )
+
+    eff_cal_thresh = (
+        stage2_res.cal_thresh_df
+        if stage2_res.cal_thresh_df is not None
+        else stage1_res.cal_thresh_df
+    )
+    active_models = list(stage2_res.models.keys())
+    stage3_res = run_stage3_ensemble(
+        stage1_res.df_eb,
+        stage2_res,
+        cal_thresh_df=eff_cal_thresh,
+        prior=prior_df,
+        scores_df=stage1_res.scores_df,
+        model_names=active_models,
+        config=cfg,
+    )
+
+    review_df = initialize_review_table(stage3_res.df_pred, config=cfg)
+    if adjudication_log is not None:
+        review_df = apply_adjudication_log(review_df, adjudication_log)
+        rev_mask = (
+            review_df["review_status"].fillna("").astype(str).str.strip().str.lower() == "reviewed"
+        )
+        if retrain_after_log and bool(rev_mask.any()):
+            base_corpus_df = stage1_res.df_eb[
+                stage1_res.df_eb["is_high_confidence"].fillna(False)
+            ].copy()
+            base_corpus_df["label_source"] = "stage1_seed"
+            base_corpus_df["sample_weight"] = 1.0
+            al_res = run_active_learning_round(
+                base_corpus_df,
+                review_df,
+                stage1_res.df_eb,
+                eff_cal_thresh,
+                prior_df,
+                stage2_res,
+                config=cfg,
+                model_names=active_models,
+                dry_run=False,
+                scores_df=stage1_res.scores_df,
+            )
+            stage2_res = al_res.stage2_res
+            stage3_res = al_res.stage3_res
+            final_df = stage3_res.df_pred
+        else:
+            if bool(rev_mask.any()):
+                h_vals = review_df.loc[rev_mask, "human_label"].astype(str).str.strip()
+                is_ua = h_vals == "Unassigned"
+                review_df.loc[rev_mask, "ensemble_label"] = h_vals
+                review_df.loc[rev_mask, "confidence_level"] = np.where(
+                    is_ua, "VERIFIED_UNASSIGNED", "HUMAN_VERIFIED"
+                )
+                review_df.loc[rev_mask, "triage_reason"] = np.where(
+                    is_ua, "human_verified_unassigned", "human_verified_phenotype"
+                )
+                review_df.loc[rev_mask, "triage_flags"] = "none"
+                review_df.loc[rev_mask, "triage_category"] = np.where(
+                    is_ua, "Verified Unassigned", "Human Verified"
+                )
+            stage3_res.df_pred = review_df
+            final_df = review_df
+    else:
+        stage3_res.df_pred = review_df
+        final_df = review_df
+
+    return final_df, stage1_res, stage2_res, stage3_res
+
+
 __all__ = [
+    "ADJUDICATION_LOG_COLUMNS",
     "ActiveLearningRoundResult",
     "HITLMicroCluster",
+    "apply_adjudication_log",
     "apply_pan_negative_auto_unassign",
     "build_hitl_expression_clusters",
     "build_hitl_micro_clusters",
     "compute_al_graduation_support",
+    "export_adjudication_log",
     "format_cell_top2_badge",
     "initialize_review_table",
     "is_nuclear_counterstain_marker",
+    "load_adjudication_log",
     "normalize_al_pair_counts",
+    "replay_hitl_session",
     "restore_al_support_from_adata",
     "run_active_learning_round",
     "select_cluster_focus_markers",

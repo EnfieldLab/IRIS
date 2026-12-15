@@ -18,6 +18,7 @@ from .config import (
     ARCSINH_COFACTOR,
     CONFLICT_VIOLATION_THRESHOLD,
     ENSEMBLE_AGREEMENT_THRESHOLD,
+    MAX_EPISTEMIC_JSD,
     MIN_PREDICTION_PROBABILITY,
     MIN_SIMILARITY_MARGIN,
     MIN_TOP2_PROB_MARGIN,
@@ -27,6 +28,8 @@ from .config import (
     SUBTHRESH_CONFLICT_MAX,
     SUBTHRESH_TERM_PROB_FLOOR,
     HITLEnsembleConfig,
+    extract_cal_is_arcsinh,
+    normalize_al_pair_counts,
 )
 from .evaluation import (
     compute_pairwise_model_agreement,
@@ -35,35 +38,16 @@ from .evaluation import (
     evaluate_per_core_concordance,
 )
 from .stage1_seeds import (
+    _is_already_arcsinh,
+    _resolve_cofactor,
     apply_prior_calibrator,
     compute_prior_similarity_scores,
     is_derived_prior_feature,
 )
 from .stage2_models import Stage2Result, _as_1d_int, ensure_derived_features
 
-
-def _normalize_al_pair_counts(raw_pair_counts: Optional[Mapping[Any, Any]]) -> Dict[frozenset, float]:
-    """Normalize Active Learning pair keys (including ``'A || B'`` JSON strings) to frozensets."""
-    if not raw_pair_counts:
-        return {}
-    normalized: Dict[frozenset, float] = {}
-    for raw_key, raw_val in raw_pair_counts.items():
-        try:
-            val = float(raw_val)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(raw_key, frozenset):
-            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
-        elif isinstance(raw_key, (set, tuple, list)):
-            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
-        elif isinstance(raw_key, str):
-            parts = [p.strip() for p in raw_key.split("||") if p.strip()]
-            pair_key = frozenset(parts)
-        else:
-            continue
-        if len(pair_key) >= 1:
-            normalized[pair_key] = normalized.get(pair_key, 0.0) + val
-    return normalized
+_normalize_al_pair_counts = normalize_al_pair_counts
+_extract_cal_is_arcsinh = extract_cal_is_arcsinh
 
 
 @dataclass
@@ -105,11 +89,11 @@ def map_triage_reason_to_category(
     else:
         s = str(reason_or_flags).strip().lower()
 
-    if "pan_negative_or_artefact" in s:
+    if "pan_negative_or_artefact" in s or "qc_excluded_artifact" in s:
         return "Pan-Negative Unstained"
     if "lineage_conflict_coexpression" in s:
         return "Co-Expression Conflict"
-    if "model_disagreement" in s or "low_probability" in s:
+    if "model_disagreement" in s or "low_probability" in s or "epistemic" in s:
         return "Ensemble Disagreement"
     if "subthreshold_weak_support" in s or "ambiguous_boundary_tie" in s:
         return "Borderline / Subtype Tie"
@@ -124,7 +108,7 @@ def _build_prior_cal_dict(
     """Build calibrator dictionary from a calibration thresholds DataFrame."""
     cal_idx_df = cal_thresh_df.set_index("marker")
     markers = list(p_markers)
-    return {
+    cal_dict: Dict[str, Any] = {
         "markers": markers,
         "cofactor": float(cofactor),
         "tau_z": cal_idx_df.loc[markers, "final_pos_threshold_z"].to_dict(),
@@ -132,6 +116,51 @@ def _build_prior_cal_dict(
         "scale_z": cal_idx_df.loc[markers, "scale_z"].to_dict(),
         "calibration_df": cal_thresh_df,
     }
+    if "is_arcsinh" in cal_thresh_df.columns and not cal_thresh_df.empty:
+        is_asinh = _extract_cal_is_arcsinh(cal_thresh_df)
+        if is_asinh is not None:
+            cal_dict["is_arcsinh"] = bool(is_asinh)
+    return cal_dict
+
+
+def _format_top2_candidates_vectorized(
+    mean_probs: np.ndarray,
+    ref_classes: Sequence[str],
+    order2: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Format top-2 candidate label and percentage strings via unique-code lookup."""
+    n_cells = len(mean_probs)
+    n_classes = len(ref_classes)
+    if n_classes >= 2 and order2 is not None:
+        rows_idx = np.arange(n_cells)
+        i1 = order2[:, 0].astype(np.int64, copy=False)
+        i2 = order2[:, 1].astype(np.int64, copy=False)
+        b1 = np.clip(np.rint(mean_probs[rows_idx, i1] * 1000.0).astype(np.int64), 0, 1000)
+        b2 = np.clip(np.rint(mean_probs[rows_idx, i2] * 1000.0).astype(np.int64), 0, 1000)
+        packed = ((i1 * 1001 + b1) * n_classes + i2) * 1001 + b2
+        codes, u_packed = pd.factorize(packed, sort=False)
+        u_b2 = u_packed % 1001
+        rem = u_packed // 1001
+        u_i2 = rem % n_classes
+        rem //= n_classes
+        u_b1 = rem % 1001
+        u_i1 = rem // 1001
+        lut = np.array(
+            [
+                f"{ref_classes[c1]} ({p1 / 10.0:.1f}%), {ref_classes[c2]} ({p2 / 10.0:.1f}%)"
+                for c1, p1, c2, p2 in zip(
+                    u_i1.tolist(), u_b1.tolist(), u_i2.tolist(), u_b2.tolist()
+                )
+            ],
+            dtype=object,
+        )
+        return lut[codes]
+
+    b0 = np.clip(np.rint(mean_probs[:, 0] * 1000.0).astype(np.int64), 0, 1000)
+    codes, u_b0 = pd.factorize(b0, sort=False)
+    cls0 = ref_classes[0]
+    lut = np.array([f"{cls0} ({p0 / 10.0:.1f}%)" for p0 in u_b0.tolist()], dtype=object)
+    return lut[codes]
 
 
 def _compute_terminal_markers(prior: pd.DataFrame) -> Dict[Any, List[str]]:
@@ -164,10 +193,12 @@ def predict_ensemble_with_triage(
     min_prior_margin: float = MIN_SIMILARITY_MARGIN,
     pan_neg_ratio: float = PAN_NEGATIVE_RATIO_THRESHOLD,
     conflict_thresh: float = CONFLICT_VIOLATION_THRESHOLD,
-    verified_unassigned_ids: Optional[Set[int]] = None,
+    verified_unassigned_ids: Optional[Set[Any]] = None,
     al_support: Optional[Mapping[str, Any]] = None,
     *,
     cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
+    max_epistemic_jsd: float = MAX_EPISTEMIC_JSD,
     subthresh_term_floor: float = SUBTHRESH_TERM_PROB_FLOOR,
     subthresh_all_floor: float = SUBTHRESH_ALL_PROB_FLOOR,
     subthresh_conflict_max: float = SUBTHRESH_CONFLICT_MAX,
@@ -178,6 +209,8 @@ def predict_ensemble_with_triage(
     """Vectorized ensemble prediction with diversity-weighted opinion pooling and 6-bit triage."""
     if not models:
         raise ValueError("models mapping must contain at least one model.")
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    cofactor = eff_cf
 
     model_names = list(models.keys())
     ref_classes = [str(c) for c in label_encoders[model_names[0]].classes_]
@@ -218,13 +251,15 @@ def predict_ensemble_with_triage(
             "top2_prob_margin",
             "prior_sim_margin",
             "ensemble_entropy",
+            "aleatoric_entropy",
+            "epistemic_jsd",
             "max_marker_threshold_ratio",
             "max_conflict_score",
         ):
             out[col] = pd.Series(dtype=float)
         eq_w = 1.0 / n_models
         out.attrs["ensemble_weights"] = {m: float(eq_w) for m in model_names}
-        out.attrs["ensemble_probs"] = np.empty((0, n_classes), dtype=np.float32)
+        out.attrs["ensemble_probs"] = np.empty((0, n_classes), dtype=np.float64)
         out.attrs["ensemble_classes"] = ref_classes
         return out, ref_classes, ref_feats
 
@@ -241,10 +276,11 @@ def predict_ensemble_with_triage(
     probs_stack: List[np.ndarray] = []
     preds_list: List[np.ndarray] = []
 
+    ref_classes_arr = np.asarray(ref_classes, dtype=object)
     for name in model_names:
         probs = np.asarray(models[name].predict_proba(X_all), dtype=float)
         preds = _as_1d_int(models[name].predict(X_all))
-        out[f"pred_{name}"] = [ref_classes[p] for p in preds]
+        out[f"pred_{name}"] = ref_classes_arr[preds]
         probs_stack.append(probs)
         preds_list.append(preds)
         np.add.at(vote_counts, (np.arange(n_cells), preds), 1)
@@ -273,22 +309,38 @@ def predict_ensemble_with_triage(
     consensus_prob = mean_probs[rows_idx, top_idx]
 
     clipped = np.clip(mean_probs, 1e-12, 1.0)
-    denom_ent = max(float(np.log(max(n_classes, 2))), 1e-12)
-    norm_entropy = -np.sum(clipped * np.log(clipped), axis=1) / denom_ent
+    raw_total_ent = -np.sum(clipped * np.log(clipped), axis=1)
+    model_entropies: List[np.ndarray] = []
+    for i in range(n_models):
+        p_m = np.clip(probs_stack[i], 1e-12, 1.0)
+        p_m = p_m / np.maximum(p_m.sum(axis=1, keepdims=True), 1e-12)
+        model_entropies.append(-np.sum(p_m * np.log(p_m), axis=1))
+    raw_aleatoric = sum(weights[i] * model_entropies[i] for i in range(n_models))
+
+    if n_classes >= 2:
+        denom_ent = max(float(np.log(n_classes)), 1e-12)
+        norm_entropy = np.clip(raw_total_ent / denom_ent, 0.0, 1.0)
+        aleatoric_entropy = np.clip(raw_aleatoric / denom_ent, 0.0, 1.0)
+    else:
+        norm_entropy = np.zeros(n_cells, dtype=np.float64)
+        aleatoric_entropy = np.zeros(n_cells, dtype=np.float64)
+
+    if n_models < 2 or n_classes < 2:
+        epistemic_jsd = np.zeros(n_cells, dtype=np.float64)
+    else:
+        epistemic_jsd = np.clip(
+            np.maximum(0.0, raw_total_ent - raw_aleatoric) / float(np.log(2.0)),
+            0.0,
+            1.0,
+        )
 
     if n_classes >= 2:
         order2 = np.argsort(mean_probs, axis=1)[:, ::-1][:, :2]
         top2_prob_margin = mean_probs[rows_idx, order2[:, 0]] - mean_probs[rows_idx, order2[:, 1]]
-        top2_candidates = [
-            f"{ref_classes[i1]} ({mean_probs[r, i1] * 100:.1f}%), "
-            f"{ref_classes[i2]} ({mean_probs[r, i2] * 100:.1f}%)"
-            for r, (i1, i2) in enumerate(order2)
-        ]
+        top2_candidates = _format_top2_candidates_vectorized(mean_probs, ref_classes, order2)
     else:
         top2_prob_margin = np.ones(n_cells, dtype=float)
-        top2_candidates = [
-            f"{ref_classes[0]} ({mean_probs[r, 0] * 100:.1f}%)" for r in range(n_cells)
-        ]
+        top2_candidates = _format_top2_candidates_vectorized(mean_probs, ref_classes, None)
 
     cal_markers: List[str] = []
     if cal_thresh_df is not None and not cal_thresh_df.empty:
@@ -298,7 +350,13 @@ def predict_ensemble_with_triage(
         tau_vec = cal_idx_df.loc[cal_markers, "final_pos_threshold_z"].to_numpy(dtype=float)
         excl_vec = cal_idx_df.loc[cal_markers, "soft_excl_anchor_z"].to_numpy(dtype=float)
         scale_vec = cal_idx_df.loc[cal_markers, "scale_z"].to_numpy(dtype=float)
-        Z_mat = np.arcsinh(out[cal_markers].clip(lower=0.0).to_numpy(dtype=float) / cofactor)
+        raw_cal = out[cal_markers].to_numpy(dtype=float)
+        cal_is_asinh = _extract_cal_is_arcsinh(cal_thresh_df)
+        Z_mat = (
+            raw_cal
+            if _is_already_arcsinh(raw_cal, already_arcsinh=cal_is_asinh)
+            else np.arcsinh(np.clip(raw_cal, 0.0, None) / cofactor)
+        )
         max_marker_ratio = np.max(Z_mat / np.maximum(tau_vec, 1e-6), axis=1)
         is_pan_neg = max_marker_ratio < pan_neg_ratio
     else:
@@ -340,23 +398,63 @@ def predict_ensemble_with_triage(
                 conflict_markers[r] = ", ".join(mk for mk, _ in hits)
                 conflict_details[r] = ", ".join(f"{mk} (+{val:.2f})" for mk, val in hits)
 
-    al_pair_counts = _normalize_al_pair_counts(
+    al_pair_counts = normalize_al_pair_counts(
         al_support.get("pair_counts", {}) if al_support else None
     )
     al_dim_counts = al_support.get("dim_class_counts", {}) if al_support else {}
-    ver_human_map = {
-        int(k): str(v)
-        for k, v in (al_support.get("verified_human_map", {}) if al_support else {}).items()
-    }
-    ver_unass_from_al = al_support.get("verified_unassigned_ids", set()) if al_support else set()
-    ext_unass = {int(x) for x in verified_unassigned_ids} if verified_unassigned_ids else set()
-    verified_set = ext_unass | {int(x) for x in ver_unass_from_al}
-    cell_ids = out["cell_id"].to_numpy() if "cell_id" in out.columns else out.index.to_numpy()
+    ver_human_id_map: Dict[int, str] = {}
+    ver_human_uid_map: Dict[str, str] = {}
+    for raw_k, raw_v in (al_support.get("verified_human_map", {}) if al_support else {}).items():
+        lbl_v = str(raw_v)
+        if isinstance(raw_k, (int, np.integer)) and not isinstance(raw_k, (bool, np.bool_)):
+            ver_human_id_map[int(raw_k)] = lbl_v
+        else:
+            ks = str(raw_k).strip()
+            if "::" not in ks:
+                try:
+                    ver_human_id_map[int(ks)] = lbl_v
+                    continue
+                except ValueError:
+                    pass
+            if ks:
+                ver_human_uid_map[ks] = lbl_v
+    if al_support and isinstance(al_support.get("verified_human_uid_map"), Mapping):
+        for uk, uv in al_support["verified_human_uid_map"].items():
+            uks = str(uk).strip()
+            if uks:
+                ver_human_uid_map[uks] = str(uv)
 
-    top_labels = np.array([ref_classes[i] for i in top_idx], dtype=object)
+    verified_id_set: Set[int] = set()
+    verified_uid_set: Set[str] = set()
+    raw_unass_pool: List[Any] = []
+    if verified_unassigned_ids:
+        raw_unass_pool.extend(verified_unassigned_ids)
+    if al_support:
+        raw_unass_pool.extend(al_support.get("verified_unassigned_ids", ()) or ())
+        raw_unass_pool.extend(al_support.get("verified_unassigned_uids", ()) or ())
+    for item in raw_unass_pool:
+        if isinstance(item, (int, np.integer)) and not isinstance(item, (bool, np.bool_)):
+            verified_id_set.add(int(item))
+        else:
+            ks = str(item).strip()
+            if "::" not in ks:
+                try:
+                    verified_id_set.add(int(ks))
+                    continue
+                except ValueError:
+                    pass
+            if ks:
+                verified_uid_set.add(ks)
+
+    cell_ids = out["cell_id"].to_numpy() if "cell_id" in out.columns else out.index.to_numpy()
+    cell_uids = (
+        out["cell_uid"].fillna("").astype(str).to_numpy()
+        if "cell_uid" in out.columns
+        else None
+    )
+
+    top_labels = ref_classes_arr[top_idx]
     ensemble_label = top_labels.copy()
-    confidence_level = np.full(n_cells, "HIGH", dtype=object)
-    triage_reason = np.full(n_cells, "high_confidence_consensus", dtype=object)
 
     p_markers = [str(m) for m in prior.columns] if prior is not None else []
     cal_marker_set = (
@@ -388,13 +486,14 @@ def predict_ensemble_with_triage(
         if al_pair_counts:
             p_order2 = np.argsort(p_vals, axis=1)[:, ::-1][:, :2]
             p_cols = list(p_scores_df.columns)
-            n_pair = np.array(
-                [
-                    al_pair_counts.get(frozenset({p_cols[i1], p_cols[i2]}), 0.0)
-                    for i1, i2 in p_order2
-                ],
-                dtype=float,
-            )
+            n_p_cols = len(p_cols)
+            pair_mat = np.zeros((n_p_cols, n_p_cols), dtype=float)
+            for a_i in range(n_p_cols):
+                for b_i in range(n_p_cols):
+                    pair_mat[a_i, b_i] = float(
+                        al_pair_counts.get(frozenset({p_cols[a_i], p_cols[b_i]}), 0.0)
+                    )
+            n_pair = pair_mat[p_order2[:, 0], p_order2[:, 1]]
             eff_prior_margin = min_prior_margin * np.exp(-n_pair / al_pair_decay_n0)
         else:
             eff_prior_margin = min_prior_margin
@@ -415,10 +514,10 @@ def predict_ensemble_with_triage(
         has_pct_col = "pct_positive" in cal_idx_df.columns
 
         if al_dim_counts:
-            dim_cnt_arr = np.array(
-                [al_dim_counts.get(str(lbl), 0) for lbl in top_labels], dtype=float
+            dim_lut = np.array(
+                [float(al_dim_counts.get(str(c), 0.0)) for c in ref_classes], dtype=float
             )
-            decay_c = np.exp(-dim_cnt_arr / al_dim_class_decay_n0)
+            decay_c = np.exp(-dim_lut[top_idx] / al_dim_class_decay_n0)
         else:
             decay_c = np.ones(n_cells, dtype=float)
 
@@ -522,7 +621,8 @@ def predict_ensemble_with_triage(
     pan_mask = is_pan_neg & (top_labels != "Unassigned")
     conflict_mask = (max_conflict_score > conflict_thresh) & (top_labels != "Unassigned")
     subthresh_mask = (subthresh_mask | borderline_single) & (top_labels != "Unassigned")
-    low_agree = agreement < agreement_thresh
+    high_jsd = epistemic_jsd > float(max_epistemic_jsd)
+    low_agree = (agreement < agreement_thresh) | high_jsd
     narrow_margin = ((top2_prob_margin < min_prob_margin) | prior_tie | wildcard_tie) & (
         top_labels != "Unassigned"
     )
@@ -539,49 +639,72 @@ def predict_ensemble_with_triage(
     flag_codes = np.zeros(n_cells, dtype=int)
     for bit, (_, m_arr) in enumerate(flag_specs):
         flag_codes += m_arr.astype(int) << bit
+    n_flag_states = 1 << len(flag_specs)
     flag_lut = np.array(
         [
             ";".join(name for b, (name, _) in enumerate(flag_specs) if (bits >> b) & 1) or "none"
-            for bits in range(1 << len(flag_specs))
+            for bits in range(n_flag_states)
+        ],
+        dtype=object,
+    )
+    reason_lut = np.array(
+        [
+            next(
+                (name for b, (name, _) in enumerate(flag_specs) if (bits >> b) & 1),
+                "high_confidence_consensus",
+            )
+            for bits in range(n_flag_states)
+        ],
+        dtype=object,
+    )
+    cat_lut = np.array(
+        [
+            map_triage_reason_to_category(
+                reason_lut[bits], "HIGH" if bits == 0 else "LOW"
+            )
+            for bits in range(n_flag_states)
         ],
         dtype=object,
     )
     triage_flags = flag_lut[flag_codes]
-
-    confidence_level[flag_codes > 0] = "LOW"
-    triage_reason[low_prob] = "low_probability"
-    triage_reason[narrow_margin] = "ambiguous_boundary_tie"
-    triage_reason[low_agree] = "model_disagreement"
-    triage_reason[subthresh_mask] = "subthreshold_weak_support"
-    triage_reason[conflict_mask] = "lineage_conflict_coexpression"
-    triage_reason[pan_mask] = "pan_negative_or_artefact"
+    confidence_level = np.where(flag_codes > 0, "LOW", "HIGH").astype(object)
+    triage_reason = reason_lut[flag_codes]
+    triage_category = cat_lut[flag_codes]
 
     ensemble_label[pan_mask | low_prob] = "Unassigned"
 
-    if ver_human_map:
+    if ver_human_id_map or (ver_human_uid_map and cell_uids is not None):
         cid_ints = np.asarray(cell_ids, dtype=np.int64)
-        ver_h_mask = np.isin(cid_ints, list(ver_human_map.keys()))
+        ver_h_mask = np.zeros(n_cells, dtype=bool)
+        if ver_human_id_map:
+            id_hit = np.isin(cid_ints, list(ver_human_id_map.keys()))
+            if id_hit.any():
+                ensemble_label[id_hit] = [ver_human_id_map[int(c)] for c in cid_ints[id_hit]]
+                ver_h_mask |= id_hit
+        if ver_human_uid_map and cell_uids is not None:
+            uid_hit = np.isin(cell_uids, list(ver_human_uid_map.keys()))
+            if uid_hit.any():
+                ensemble_label[uid_hit] = [ver_human_uid_map[str(u)] for u in cell_uids[uid_hit]]
+                ver_h_mask |= uid_hit
         if ver_h_mask.any():
-            ensemble_label[ver_h_mask] = [ver_human_map[int(c)] for c in cid_ints[ver_h_mask]]
             confidence_level[ver_h_mask] = "HUMAN_VERIFIED"
             triage_reason[ver_h_mask] = "human_verified_phenotype"
             triage_flags[ver_h_mask] = "none"
+            triage_category[ver_h_mask] = "Human Verified"
 
-    if verified_set:
+    if verified_id_set or (verified_uid_set and cell_uids is not None):
         cid_ints = np.asarray(cell_ids, dtype=np.int64)
-        ver_mask = np.isin(cid_ints, list(verified_set))
-        ensemble_label[ver_mask] = "Unassigned"
-        confidence_level[ver_mask] = "VERIFIED_UNASSIGNED"
-        triage_reason[ver_mask] = "human_verified_unassigned"
-        triage_flags[ver_mask] = "none"
-
-    triage_category = np.array(
-        [
-            map_triage_reason_to_category(r, c)
-            for r, c in zip(triage_reason, confidence_level)
-        ],
-        dtype=object,
-    )
+        ver_mask = np.zeros(n_cells, dtype=bool)
+        if verified_id_set:
+            ver_mask |= np.isin(cid_ints, list(verified_id_set))
+        if verified_uid_set and cell_uids is not None:
+            ver_mask |= np.isin(cell_uids, list(verified_uid_set))
+        if ver_mask.any():
+            ensemble_label[ver_mask] = "Unassigned"
+            confidence_level[ver_mask] = "VERIFIED_UNASSIGNED"
+            triage_reason[ver_mask] = "human_verified_unassigned"
+            triage_flags[ver_mask] = "none"
+            triage_category[ver_mask] = "Verified Unassigned"
 
     bio_indices = [
         idx for idx, cname in enumerate(ref_classes) if str(cname) not in NON_CELLTYPE_LABELS
@@ -597,13 +720,31 @@ def predict_ensemble_with_triage(
                 if ok_v:
                     masked_b = np.where(bio_votes[pos_z] > 0, bio_probs[pos_z], -1.0)
                     bio_top_rel[pos_z] = int(np.argmax(masked_b))
-        bio_top_labels = np.array(
-            [ref_classes[bio_indices[j]] for j in bio_top_rel], dtype=object
-        )
+        bio_classes_arr = ref_classes_arr[np.asarray(bio_indices, dtype=int)]
+        bio_top_labels = bio_classes_arr[bio_top_rel]
         non_bio_top = np.isin(top_labels, list(NON_CELLTYPE_LABELS))
         candidate_label = np.where(non_bio_top, bio_top_labels, top_labels)
     else:
         candidate_label = top_labels
+
+    if "qc_artifact_mask" in out.columns:
+        qc_mask = (
+            pd.Series(out["qc_artifact_mask"], copy=False)
+            .fillna(False)
+            .astype(bool)
+            .to_numpy()
+        )
+        if qc_mask.any():
+            ensemble_label = np.asarray(ensemble_label, dtype=object).copy()
+            candidate_label = np.asarray(candidate_label, dtype=object).copy()
+            ensemble_label[qc_mask] = "Unassigned"
+            candidate_label[qc_mask] = "Unassigned"
+            confidence_level[qc_mask] = "LOW"
+            triage_reason[qc_mask] = "qc_excluded_artifact"
+            triage_flags[qc_mask] = "qc_excluded_artifact"
+            triage_category[qc_mask] = map_triage_reason_to_category(
+                "qc_excluded_artifact", "LOW"
+            )
 
     out["ensemble_label"] = ensemble_label
     out["candidate_label"] = candidate_label
@@ -612,6 +753,8 @@ def predict_ensemble_with_triage(
     out["top2_prob_margin"] = top2_prob_margin
     out["prior_sim_margin"] = prior_sim_margin
     out["ensemble_entropy"] = norm_entropy
+    out["aleatoric_entropy"] = aleatoric_entropy
+    out["epistemic_jsd"] = epistemic_jsd
     out["max_marker_threshold_ratio"] = max_marker_ratio
     out["max_conflict_score"] = max_conflict_score
     out["conflict_markers"] = conflict_markers
@@ -622,7 +765,7 @@ def predict_ensemble_with_triage(
     out["triage_category"] = triage_category
     out["top2_candidates"] = top2_candidates
     out.attrs["ensemble_weights"] = dict(zip(model_names, [float(x) for x in weights]))
-    out.attrs["ensemble_probs"] = mean_probs.astype(np.float32)
+    out.attrs["ensemble_probs"] = mean_probs.astype(np.float64)
     out.attrs["ensemble_classes"] = ref_classes
     return out, ref_classes, ref_feats
 
@@ -637,12 +780,15 @@ def run_stage3_ensemble(
     model_names: Optional[Sequence[str]] = None,
     config: Optional[HITLEnsembleConfig] = None,
     al_support: Optional[Mapping[str, Any]] = None,
-    verified_unassigned_ids: Optional[Set[int]] = None,
+    verified_unassigned_ids: Optional[Set[Any]] = None,
     adata: Optional[Any] = None,
     compute_evaluations: bool = True,
+    cofactor: Optional[float] = None,
+    arcsinh_cofactor: Optional[float] = None,
 ) -> Stage3Result:
     """Execute Stage 3 multi-model ensemble prediction, triage, and optional evaluations."""
     cfg = config or HITLEnsembleConfig()
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=cfg)
     selected = list(model_names or stage2_res.models.keys())
     selected = [m for m in selected if m in stage2_res.models]
     if not selected:
@@ -672,7 +818,8 @@ def run_stage3_ensemble(
         conflict_thresh=cfg.conflict_violation_threshold,
         verified_unassigned_ids=verified_unassigned_ids,
         al_support=al_support,
-        cofactor=cfg.arcsinh_cofactor,
+        cofactor=eff_cf,
+        max_epistemic_jsd=float(getattr(cfg, "max_epistemic_jsd", MAX_EPISTEMIC_JSD)),
         subthresh_term_floor=cfg.subthresh_term_prob_floor,
         subthresh_all_floor=cfg.subthresh_all_prob_floor,
         subthresh_conflict_max=cfg.subthresh_conflict_max,
@@ -682,7 +829,7 @@ def run_stage3_ensemble(
     )
 
     ensemble_weights = dict(df_pred.attrs["ensemble_weights"])
-    ensemble_probs = np.asarray(df_pred.attrs["ensemble_probs"], dtype=np.float32)
+    ensemble_probs = np.asarray(df_pred.attrs["ensemble_probs"], dtype=np.float64)
 
     if len(df_pred) > 0:
         triage_summary = (
@@ -742,7 +889,7 @@ def run_stage3_ensemble(
                     and all(m in cal_marker_set for m in p_markers)
                 ):
                     cal_dict = _build_prior_cal_dict(
-                        eff_cal_thresh, p_markers, cofactor=cfg.arcsinh_cofactor
+                        eff_cal_thresh, p_markers, cofactor=eff_cf
                     )
                     cal_res = apply_prior_calibrator(df, cal_dict)
                     p_scores_df, _ = compute_prior_similarity_scores(
@@ -761,7 +908,7 @@ def run_stage3_ensemble(
                     sim_df,
                     eff_cal_thresh,
                     eff_prior,
-                    cofactor=cfg.arcsinh_cofactor,
+                    cofactor=eff_cf,
                     conflict_thresh=cfg.conflict_violation_threshold,
                     min_sim_margin=cfg.min_similarity_margin,
                 )
@@ -801,7 +948,10 @@ def run_stage3_ensemble(
 
 __all__ = [
     "Stage3Result",
+    "_extract_cal_is_arcsinh",
+    "extract_cal_is_arcsinh",
     "map_triage_reason_to_category",
+    "normalize_al_pair_counts",
     "predict_ensemble_with_triage",
     "run_stage3_ensemble",
 ]

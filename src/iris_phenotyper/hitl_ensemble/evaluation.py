@@ -32,6 +32,7 @@ from .config import (
     MIN_SIMILARITY_MARGIN,
     MODEL_NAMES,
 )
+from .stage1_seeds import _is_already_arcsinh, _resolve_cofactor, _resolve_sample_col
 
 
 def compute_calibration_diagnostics(
@@ -216,6 +217,8 @@ def evaluate_against_manual_gating(
     gating_col: str = MANUAL_GATING_COL,
     collapse_map: Optional[Mapping[str, str]] = None,
     broad_lineage_groups: Optional[Sequence[Sequence[str]]] = None,
+    cell_type_col: Optional[str] = None,
+    label_col: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Validate predictions against manual gating (``GROUP``) when present.
 
@@ -223,10 +226,14 @@ def evaluate_against_manual_gating(
     matching classes. Project-specific subtype collapse rules are opt-in via
     *collapse_map* and *broad_lineage_groups* (defaulting to exact matching).
     """
-    if len(df_subset) == 0 or gating_col not in df_subset.columns:
+    eff_gating_col = next(
+        (c for c in (cell_type_col, label_col, gating_col) if c and c in df_subset.columns),
+        gating_col,
+    )
+    if len(df_subset) == 0 or eff_gating_col not in df_subset.columns:
         return _empty_manual_gating_result(model_name)
 
-    valid_mask = df_subset[gating_col].isin(list(prior_classes))
+    valid_mask = df_subset[eff_gating_col].isin(list(prior_classes))
     valid = df_subset.loc[valid_mask]
     if len(valid) == 0:
         return _empty_manual_gating_result(model_name)
@@ -238,7 +245,7 @@ def evaluate_against_manual_gating(
     )
     pred_raw = pd.Series(pred_vals, index=df_subset.index).loc[valid.index]
     pred_s = pred_raw.where(pred_raw.notna(), "Unassigned").astype(str)
-    true_s = valid[gating_col].where(valid[gating_col].notna(), "").astype(str)
+    true_s = valid[eff_gating_col].where(valid[eff_gating_col].notna(), "").astype(str)
 
     exact_match = pred_s == true_s
     if collapse_map:
@@ -308,11 +315,20 @@ def evaluate_certainty_tiers(
     prior: pd.DataFrame,
     *,
     cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
     conflict_thresh: float = CONFLICT_VIOLATION_THRESHOLD,
     min_sim_margin: float = MIN_SIMILARITY_MARGIN,
     gating_col: str = MANUAL_GATING_COL,
+    cell_type_col: Optional[str] = None,
+    label_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """Stratify predictions across 5 biological certainty tiers and evaluate concordance."""
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    gating_col = next(
+        (c for c in (cell_type_col, label_col, gating_col) if c and c in df_pred.columns),
+        gating_col,
+    )
+    cofactor = eff_cf
     if len(df_pred) == 0 or prior is None or len(prior.index) == 0:
         return pd.DataFrame(columns=_TIER_SUMMARY_COLUMNS)
 
@@ -351,7 +367,12 @@ def evaluate_certainty_tiers(
 
     markers = [m for m in prior.columns if m in raw_aligned.columns or m in df_pred.columns]
     marker_src = raw_aligned if all(m in raw_aligned.columns for m in markers) else df_pred
-    Z = np.arcsinh(marker_src[markers].clip(lower=0.0) / cofactor)
+    marker_block = marker_src[markers]
+    Z = (
+        marker_block.astype(float)
+        if _is_already_arcsinh(marker_block)
+        else np.arcsinh(marker_block.clip(lower=0.0) / cofactor)
+    )
 
     cal_idx = cal_thresh_df.set_index("marker")
     tau_z = cal_idx["final_pos_threshold_z"].to_dict()
@@ -446,11 +467,17 @@ def evaluate_per_core_concordance(
     label_col: str = "ensemble_label",
     group_col: str = GROUP_COL,
     gating_col: str = MANUAL_GATING_COL,
+    *,
+    cell_type_col: Optional[str] = None,
+    sample_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """Summarize prediction confidence breakdown and manual gating concordance per core/sample."""
     if len(df_pred) == 0:
         return pd.DataFrame()
 
+    group_col = _resolve_sample_col(df_pred, group_col=group_col, sample_col=sample_col)
+    if cell_type_col is not None and cell_type_col in df_pred.columns:
+        gating_col = cell_type_col
     has_conf = "confidence_level" in df_pred.columns
     has_group = group_col in df_pred.columns
     groups = sorted(df_pred[group_col].astype(str).unique()) if has_group else ["Sample_1"]

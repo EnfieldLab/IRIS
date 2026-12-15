@@ -30,13 +30,17 @@ from sklearn.metrics import (
     make_scorer,
 )
 from sklearn.model_selection import (
+    GroupShuffleSplit,
     ShuffleSplit,
     StratifiedGroupKFold,
     StratifiedKFold,
     StratifiedShuffleSplit,
     train_test_split,
 )
+from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import LabelEncoder, StandardScaler
+
+from iris_common.logging import log_warn
 
 from .config import (
     ARCSINH_COFACTOR,
@@ -59,6 +63,7 @@ from .config import (
     TEMP_CAL_SMOOTHING,
     TEST_SIZE,
     HITLEnsembleConfig,
+    extract_cal_is_arcsinh,
 )
 from .evaluation import compute_all_metrics, evaluate_against_manual_gating
 from .schema_bridge import (
@@ -67,6 +72,10 @@ from .schema_bridge import (
     save_prior_marker_info,
 )
 from .stage1_seeds import (
+    _extract_qc_mask,
+    _resolve_cofactor,
+    _resolve_sample_col,
+    build_effective_cv_groups,
     build_leakfree_outer_cv_splits,
     compute_prior_derived_features,
     fit_prior_calibrator,
@@ -197,6 +206,7 @@ def ensure_derived_features(
     prior: Optional[pd.DataFrame] = None,
     cal_thresh_df: Optional[pd.DataFrame] = None,
     cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
 ) -> pd.DataFrame:
     """Ensure any ``raw::*`` and ``prior_*`` derived columns in ``feature_names`` exist.
 
@@ -206,11 +216,13 @@ def ensure_derived_features(
         prior: Optional prior matrix needed to compute missing ``prior_*`` features.
         cal_thresh_df: Optional Stage 1 per-marker calibration thresholds table.
         cofactor: Arcsinh transformation cofactor for prior similarity scoring.
+        arcsinh_cofactor: Optional alias for *cofactor*.
 
     Returns:
         Input DataFrame unchanged when no derived columns are missing, or a copy
         with required ``raw::*`` and ``prior_*`` columns attached.
     """
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
     req_feats = [str(f) for f in feature_names]
     raw_req = [f for f in req_feats if f.startswith("raw::") and f not in df.columns]
     prior_req = [f for f in req_feats if is_derived_prior_feature(f)]
@@ -238,7 +250,7 @@ def ensure_derived_features(
         out,
         prior,
         cal_thresh_df,
-        cofactor=cofactor,
+        cofactor=eff_cf,
     )
     still_missing = [f for f in prior_req if f not in derived]
     if still_missing:
@@ -263,6 +275,8 @@ def prepare_features(
     cal_thresh_df: Optional[pd.DataFrame] = None,
     include_prior_features: bool = False,
     cofactor: float = ARCSINH_COFACTOR,
+    *,
+    arcsinh_cofactor: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Build ordered model feature matrix (markers + optional raw:: + morphology + prior).
 
@@ -305,7 +319,7 @@ def prepare_features(
         df,
         prior,
         cal_thresh_df,
-        cofactor=cofactor,
+        cofactor=_resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor),
     )
     if not derived_cols:
         return df[base_cols].copy(), base_cols
@@ -422,14 +436,199 @@ def _ensure_all_classes_in_sub(
     return np.sort(np.asarray(sub_list, dtype=int)), np.sort(cal_arr[keep_cal])
 
 
+def _select_group_disjoint_indices(
+    X_train: Any,
+    y_arr: np.ndarray,
+    g_arr: np.ndarray,
+    *,
+    test_size: float,
+    n_classes: int,
+    random_state: int,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Select a donor/core-grouped train/holdout split prioritizing class coverage.
+
+    Retries up to 8 deterministic seed offsets (``random_state + 17 * attempt``) and
+    steps down ``StratifiedGroupKFold`` ``n_splits`` (down to 2) before returning false.
+    """
+    best_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    best_score = (-1, -1, -10_000_000)
+    target_n = int(round(len(y_arr) * float(test_size)))
+
+    def _eval_split_iter(split_iter: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        nonlocal best_pair, best_score
+        for tr_idx, te_idx in split_iter:
+            n_tr = len(np.unique(y_arr[tr_idx]))
+            n_te = len(np.unique(y_arr[te_idx]))
+            score = (
+                1 if n_tr == n_classes else 0,
+                1 if n_te == n_classes else 0,
+                n_tr + n_te - abs(len(te_idx) - target_n) // max(1, len(y_arr) // 20),
+            )
+            if score > best_score:
+                best_score = score
+                best_pair = (np.sort(tr_idx.astype(int)), np.sort(te_idx.astype(int)))
+            if n_tr == n_classes and n_te == n_classes:
+                return np.sort(tr_idx.astype(int)), np.sort(te_idx.astype(int))
+        return None
+
+    for attempt in range(8):
+        seed_try = int(random_state) + 17 * attempt
+        gss = GroupShuffleSplit(n_splits=12, test_size=float(test_size), random_state=seed_try)
+        perfect = _eval_split_iter(gss.split(X_train, y_arr, groups=g_arr))
+        if perfect is not None:
+            return perfect[0], perfect[1], True
+        if attempt == 0 and best_score[0] == 1 and best_pair is not None:
+            return best_pair[0], best_pair[1], True
+
+    if best_score[0] < 1:
+        n_unique_g = len(np.unique(g_arr))
+        start_k = min(max(2, N_CV_FOLDS), n_unique_g)
+        for k_splits in range(start_k, 1, -1):
+            for attempt in range(8):
+                seed_try = int(random_state) + 17 * attempt
+                sgkf = StratifiedGroupKFold(
+                    n_splits=k_splits, shuffle=True, random_state=seed_try
+                )
+                perfect = _eval_split_iter(sgkf.split(X_train, y_arr, groups=g_arr))
+                if perfect is not None:
+                    return perfect[0], perfect[1], True
+            if best_score[0] == 1 and best_pair is not None:
+                return best_pair[0], best_pair[1], True
+
+    if best_pair is not None:
+        return best_pair[0], best_pair[1], best_score[0] == 1
+    return np.arange(len(y_arr), dtype=int), np.empty(0, dtype=int), False
+
+
+def split_subtrain_es_calibration(
+    X_train: Any,
+    y_train: Union[Sequence[int], np.ndarray],
+    groups_train: Optional[Sequence[Any]] = None,
+    *,
+    es_fraction: float = 0.15,
+    cal_fraction: float = 0.20,
+    n_classes: Optional[int] = None,
+    random_state: int = RANDOM_STATE,
+    seed: Optional[int] = None,
+    cv_group_col: Optional[str] = None,
+    group_col: str = GROUP_COL,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split indices cleanly into strictly disjoint ``(sub_idx, es_idx, cal_idx)``.
+
+    Uses ``GroupShuffleSplit`` (with 8 seed retries + ``StratifiedGroupKFold`` step-down)
+    when ``>= 3`` unique donor/sample groups are present so groups never cross partition
+    boundaries, falling back to ``StratifiedShuffleSplit`` (with ``log_warn``) otherwise.
+    """
+    y_arr = np.asarray(y_train, dtype=int)
+    n_tot = len(y_arr)
+    eff_rs = int(random_state if seed is None else seed)
+    if n_tot < 3:
+        all_idx = np.arange(n_tot, dtype=int)
+        empty = np.empty(0, dtype=int)
+        return all_idx, empty, empty
+
+    eff_n_classes = int(n_classes) if n_classes is not None else len(np.unique(y_arr))
+    if (
+        isinstance(X_train, pd.DataFrame)
+        and cv_group_col is not None
+        and str(cv_group_col).strip() != ""
+        and cv_group_col in X_train.columns
+    ):
+        groups_train = build_effective_cv_groups(
+            X_train, group_col=group_col, cv_group_col=cv_group_col
+        )
+    g_arr = (
+        np.asarray(groups_train)
+        if groups_train is not None
+        else np.arange(n_tot, dtype=int)
+    )
+    has_groups = groups_train is not None and len(np.unique(g_arr)) >= 3
+
+    def _strat_or_rand_split(indices: np.ndarray, test_sz: float, rs_off: int) -> Tuple[np.ndarray, np.ndarray]:
+        y_sub_local = y_arr[indices]
+        if len(indices) < 2:
+            return indices, np.empty(0, dtype=int)
+        min_cnt = min(Counter(y_sub_local).values())
+        n_cls_loc = len(np.unique(y_sub_local))
+        n_test = max(1, int(round(len(indices) * float(test_sz))))
+        if n_test >= len(indices):
+            n_test = len(indices) - 1
+        if min_cnt >= 2 and n_cls_loc >= 2 and n_test >= n_cls_loc and (len(indices) - n_test) >= n_cls_loc:
+            splitter = StratifiedShuffleSplit(n_splits=1, test_size=n_test, random_state=rs_off)
+            a_rel, b_rel = next(splitter.split(np.zeros((len(indices), 1)), y_sub_local))
+        else:
+            splitter = ShuffleSplit(n_splits=1, test_size=n_test, random_state=rs_off)
+            a_rel, b_rel = next(splitter.split(np.zeros((len(indices), 1))))
+        return np.sort(indices[a_rel].astype(int)), np.sort(indices[b_rel].astype(int))
+
+    if has_groups:
+        rem_idx, cal_idx, ok_rem = _select_group_disjoint_indices(
+            X_train,
+            y_arr,
+            g_arr,
+            test_size=float(np.clip(cal_fraction, 0.10, 0.45)),
+            n_classes=eff_n_classes,
+            random_state=eff_rs + 1,
+        )
+        if not ok_rem or len(rem_idx) < 2 or len(cal_idx) == 0:
+            log_warn(
+                "IRIS-Phenotyper",
+                "HITLEnsemble",
+                f"Grouped calibration split missed rare class(es) across {len(np.unique(g_arr))} "
+                f"groups after 8 seed retries and stepping n_splits down to 2; falling back to cell-level split.",
+            )
+            rem_idx, cal_idx = _strat_or_rand_split(np.arange(n_tot, dtype=int), cal_fraction, eff_rs + 1)
+            rem_idx, cal_idx = _ensure_all_classes_in_sub(y_arr, rem_idx, cal_idx)
+            rem_groups = np.unique(g_arr[rem_idx])
+        else:
+            rem_groups = np.unique(g_arr[rem_idx])
+
+        rel_es = min(0.40, max(0.10, float(es_fraction) / max(1.0 - float(cal_fraction), 0.25)))
+        if len(rem_groups) >= 2 and len(rem_idx) >= 3:
+            sub_rel, es_rel, ok_sub = _select_group_disjoint_indices(
+                X_train.iloc[rem_idx] if hasattr(X_train, "iloc") else np.zeros((len(rem_idx), 1)),
+                y_arr[rem_idx],
+                g_arr[rem_idx],
+                test_size=rel_es,
+                n_classes=eff_n_classes,
+                random_state=eff_rs + 17,
+            )
+            if ok_sub and len(sub_rel) > 0 and len(es_rel) > 0:
+                sub_idx = np.sort(rem_idx[sub_rel].astype(int))
+                es_idx = np.sort(rem_idx[es_rel].astype(int))
+            else:
+                log_warn(
+                    "IRIS-Phenotyper",
+                    "HITLEnsemble",
+                    f"Grouped early-stopping split missed rare class(es) across {len(rem_groups)} "
+                    f"groups after 8 seed retries and stepping n_splits down to 2; falling back to cell-level split.",
+                )
+                sub_idx, es_idx = _strat_or_rand_split(rem_idx, rel_es, eff_rs + 17)
+                sub_idx, es_idx = _ensure_all_classes_in_sub(y_arr, sub_idx, es_idx)
+        else:
+            sub_idx, es_idx = _strat_or_rand_split(rem_idx, rel_es, eff_rs + 17)
+            sub_idx, es_idx = _ensure_all_classes_in_sub(y_arr, sub_idx, es_idx)
+        return np.sort(sub_idx), np.sort(es_idx), np.sort(cal_idx)
+
+    rem_idx, cal_idx = _strat_or_rand_split(np.arange(n_tot, dtype=int), cal_fraction, eff_rs + 1)
+    rem_idx, cal_idx = _ensure_all_classes_in_sub(y_arr, rem_idx, cal_idx)
+    rel_es = min(0.40, max(0.10, float(es_fraction) / max(1.0 - float(cal_fraction), 0.25)))
+    sub_idx, es_idx = _strat_or_rand_split(rem_idx, rel_es, eff_rs + 17)
+    sub_idx, es_idx = _ensure_all_classes_in_sub(y_arr, sub_idx, es_idx)
+    return np.sort(sub_idx), np.sort(es_idx), np.sort(cal_idx)
+
+
 def split_subtrain_calibration(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
     groups_train: Optional[Sequence[Any]] = None,
     n_classes: Optional[int] = None,
     random_state: int = RANDOM_STATE,
+    *,
+    seed: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Carve a calibration fold out of ``X_train`` (group-disjoint when >= 2 groups exist)."""
+    random_state = int(random_state if seed is None else seed)
     y_arr = np.asarray(y_train, dtype=int)
     eff_n_classes = int(n_classes) if n_classes is not None else len(np.unique(y_arr))
     g_arr = (
@@ -451,6 +650,25 @@ def split_subtrain_calibration(
         )
 
     unique_groups = len(np.unique(g_arr))
+    if groups_train is not None and unique_groups >= 3:
+        sub_idx, cal_idx, ok_sub = _select_group_disjoint_indices(
+            X_train,
+            y_arr,
+            g_arr,
+            test_size=0.20,
+            n_classes=eff_n_classes,
+            random_state=random_state + 1,
+        )
+        if ok_sub and len(cal_idx) > 0:
+            return (
+                X_train.iloc[sub_idx],
+                X_train.iloc[cal_idx],
+                y_arr[sub_idx],
+                y_arr[cal_idx],
+                g_arr[sub_idx],
+                g_arr[cal_idx],
+            )
+
     if groups_train is not None and unique_groups >= 2:
         n_splits = min(N_CV_FOLDS, unique_groups)
         sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state + 1)
@@ -526,78 +744,259 @@ def get_cv_splitter(
     return StratifiedKFold(n_splits=eff_splits, shuffle=True, random_state=random_state)
 
 
+def _reconstruct_resampled_frame(
+    orig_df: pd.DataFrame,
+    X_res_base: np.ndarray,
+    y_res: np.ndarray,
+    base_cols: List[str],
+    raw_snap_cols: List[str],
+    prior_cols: List[str],
+    y_orig: np.ndarray,
+    n_orig: int,
+    *,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+) -> pd.DataFrame:
+    """Reassemble full DataFrame after raw-space SMOTE without corrupting prior_* columns."""
+    orig_cols = list(orig_df.columns)
+    n_total = len(X_res_base)
+    n_syn = max(0, n_total - n_orig)
+    res_base_df = pd.DataFrame(X_res_base, columns=base_cols)
+
+    if n_syn == 0:
+        out_df = orig_df.iloc[:n_total].copy().reset_index(drop=True)
+        out_df[base_cols] = res_base_df[base_cols].to_numpy(dtype=float)
+        return out_df[orig_cols]
+
+    parts: Dict[str, np.ndarray] = {}
+    for c in base_cols:
+        parts[c] = res_base_df[c].to_numpy(dtype=float)
+
+    for rc in raw_snap_cols:
+        m = rc[5:]
+        arr = np.empty(n_total, dtype=float)
+        arr[:n_orig] = orig_df[rc].to_numpy(dtype=float)
+        if m in base_cols:
+            arr[n_orig:] = np.clip(res_base_df[m].to_numpy(dtype=float)[n_orig:], 0.0, None)
+        else:
+            arr[n_orig:] = np.median(arr[:n_orig]) if n_orig > 0 else 0.0
+        parts[rc] = arr
+
+    if prior_cols:
+        syn_prior_df: Optional[pd.DataFrame] = None
+        if prior is not None and cal_thresh_df is not None:
+            try:
+                derived_syn, _ = compute_prior_derived_features(
+                    res_base_df.iloc[n_orig:].reset_index(drop=True),
+                    prior,
+                    cal_thresh_df,
+                    cofactor=cofactor,
+                )
+                if all(pc in derived_syn for pc in prior_cols):
+                    syn_prior_df = pd.DataFrame({pc: derived_syn[pc] for pc in prior_cols})
+            except Exception:
+                syn_prior_df = None
+
+        if syn_prior_df is None:
+            syn_prior_arr = np.zeros((n_syn, len(prior_cols)), dtype=float)
+            orig_base = orig_df[base_cols].to_numpy(dtype=float)
+            orig_prior = orig_df[prior_cols].to_numpy(dtype=float)
+            syn_base = res_base_df[base_cols].to_numpy(dtype=float)[n_orig:]
+            syn_y = np.asarray(y_res[n_orig:], dtype=int)
+            scaler_nn = StandardScaler()
+            orig_s = scaler_nn.fit_transform(orig_base)
+            syn_s = scaler_nn.transform(syn_base)
+            for cls in np.unique(syn_y):
+                orig_mask = np.flatnonzero(y_orig == cls)
+                syn_mask = np.flatnonzero(syn_y == cls)
+                if len(orig_mask) == 0:
+                    orig_mask = np.arange(len(y_orig), dtype=int)
+                nn = NearestNeighbors(n_neighbors=1).fit(orig_s[orig_mask])
+                _, nn_idx = nn.kneighbors(syn_s[syn_mask])
+                syn_prior_arr[syn_mask] = orig_prior[orig_mask[nn_idx.ravel()]]
+            syn_prior_df = pd.DataFrame(syn_prior_arr, columns=prior_cols)
+
+        for pc in prior_cols:
+            arr = np.empty(n_total, dtype=float)
+            arr[:n_orig] = orig_df[pc].to_numpy(dtype=float)
+            arr[n_orig:] = syn_prior_df[pc].to_numpy(dtype=float)
+            parts[pc] = arr
+
+    out_df = pd.DataFrame(parts)
+    return out_df[orig_cols]
+
+
+def _apply_smote(
+    X_train: Any,
+    y_train: np.ndarray,
+    sample_weight: Optional[np.ndarray] = None,
+    *,
+    sampling_strategy: Union[str, Dict[int, int]] = "auto",
+    random_state: int = RANDOM_STATE,
+    k_neighbors: Optional[int] = None,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+) -> Tuple[Any, np.ndarray, np.ndarray]:
+    """Run raw-space SMOTE returning ``(X_res, y_res, sw_res)`` with ``1.0`` for synthetic rows."""
+    y_arr = np.asarray(y_train, dtype=int)
+    n_orig = len(y_arr)
+    sw_orig = (
+        np.asarray(sample_weight, dtype=float).ravel()
+        if sample_weight is not None
+        else np.ones(n_orig, dtype=float)
+    )
+    if n_orig == 0:
+        return X_train, y_arr, sw_orig
+
+    counts = Counter(y_arr)
+    min_count = min(counts.values())
+    if min_count < 2:
+        return X_train, y_arr, sw_orig
+
+    try:
+        from imblearn.over_sampling import SMOTE
+    except (ImportError, OSError, Exception):
+        return X_train, y_arr, sw_orig
+
+    is_df = isinstance(X_train, pd.DataFrame)
+    if is_df:
+        orig_cols = list(X_train.columns)
+        prior_cols = [c for c in orig_cols if is_derived_prior_feature(c)]
+        raw_snap_cols = [c for c in orig_cols if str(c).startswith("raw::")]
+        base_cols = [c for c in orig_cols if c not in prior_cols and c not in raw_snap_cols]
+        if not base_cols:
+            base_cols = orig_cols
+        X_base_arr = X_train[base_cols].to_numpy(dtype=float)
+    else:
+        prior_cols, raw_snap_cols, base_cols = [], [], []
+        X_base_arr = np.asarray(X_train, dtype=float)
+
+    if sampling_strategy == "auto":
+        target_n = int(np.percentile(list(counts.values()), 75))
+        eff_strategy: Any = {cls: max(c, target_n) for cls, c in counts.items()}
+    else:
+        eff_strategy = sampling_strategy
+
+    if isinstance(eff_strategy, dict) and all(counts.get(k, 0) >= v for k, v in eff_strategy.items()):
+        return X_train, y_arr, sw_orig
+
+    eff_k = int(k_neighbors) if k_neighbors is not None else min(5, min_count - 1)
+    eff_k = max(1, min(eff_k, min_count - 1))
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X_base_arr)
+    smote = SMOTE(sampling_strategy=eff_strategy, random_state=int(random_state), k_neighbors=eff_k)
+    X_res_s, y_res = smote.fit_resample(X_scaled, y_arr)
+    X_res_base = scaler.inverse_transform(X_res_s)
+
+    n_res = len(y_res)
+    sw_res = np.ones(n_res, dtype=float)
+    n_prefix = min(n_orig, n_res)
+    sw_res[:n_prefix] = sw_orig[:n_prefix]
+
+    if is_df:
+        X_res_out = _reconstruct_resampled_frame(
+            X_train,
+            X_res_base,
+            y_res,
+            base_cols=base_cols,
+            raw_snap_cols=raw_snap_cols,
+            prior_cols=prior_cols,
+            y_orig=y_arr,
+            n_orig=n_orig,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            cofactor=_resolve_cofactor(cofactor),
+        )
+    else:
+        X_res_out = X_res_base
+    return X_res_out, y_res, sw_res
+
+
 def apply_resampling(
     X_train: Any,
     y_train: np.ndarray,
     strategy: str = "smote",
     random_state: int = RANDOM_STATE,
-) -> Tuple[Any, np.ndarray]:
-    """Apply class-imbalance resampling to training fold ONLY."""
-    if strategy in ("none", "class_weight", "balanced_subsample", "balanced_bagging"):
-        return X_train, y_train
+    *,
+    sample_weight: Optional[np.ndarray] = None,
+    return_weights: bool = False,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+    seed: Optional[int] = None,
+) -> Union[Tuple[Any, np.ndarray], Tuple[Any, np.ndarray, np.ndarray]]:
+    """Apply class-imbalance resampling to training fold ONLY (preserving real weights)."""
+    eff_seed = int(random_state if seed is None else seed)
+    y_arr = np.asarray(y_train, dtype=int)
+    sw_orig = (
+        np.asarray(sample_weight, dtype=float).ravel()
+        if sample_weight is not None
+        else np.ones(len(y_arr), dtype=float)
+    )
 
-    counts = Counter(y_train)
-    min_count = min(counts.values())
-    k = min(5, min_count - 1) if min_count > 1 else 1
-    is_df = isinstance(X_train, pd.DataFrame)
-    cols = X_train.columns if is_df else None
-    X_arr = X_train.to_numpy() if is_df else np.asarray(X_train)
+    if strategy in ("none", "class_weight", "balanced_subsample", "balanced_bagging"):
+        return (X_train, y_arr, sw_orig) if return_weights else (X_train, y_arr)
+
+    counts = Counter(y_arr)
+    if not counts:
+        return (X_train, y_arr, sw_orig) if return_weights else (X_train, y_arr)
 
     try:
-        from imblearn.over_sampling import SMOTE
-        from imblearn.pipeline import Pipeline as ImbPipeline
         from imblearn.under_sampling import RandomUnderSampler
     except (ImportError, OSError, Exception):
-        return X_train, y_train
+        return (X_train, y_arr, sw_orig) if return_weights else (X_train, y_arr)
 
     try:
         if strategy == "undersample":
-            sampler = RandomUnderSampler(random_state=random_state)
-            X_res, y_res = sampler.fit_resample(X_arr, y_train)
+            rus = RandomUnderSampler(random_state=eff_seed)
+            rus.fit_resample(np.zeros((len(y_arr), 1)), y_arr)
+            sel = rus.sample_indices_
+            X_res = X_train.iloc[sel].copy() if isinstance(X_train, pd.DataFrame) else np.asarray(X_train)[sel]
+            y_res = y_arr[sel]
+            sw_res = sw_orig[sel]
         elif strategy == "smote":
             target_n = int(np.percentile(list(counts.values()), 75))
             over_strategy = {cls: max(c, target_n) for cls, c in counts.items()}
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X_arr)
-            X_res_s, y_res = SMOTE(
-                sampling_strategy=over_strategy, random_state=random_state, k_neighbors=k
-            ).fit_resample(X_scaled, y_train)
-            X_res = scaler.inverse_transform(X_res_s)
+            X_res, y_res, sw_res = _apply_smote(
+                X_train,
+                y_arr,
+                sample_weight=sw_orig,
+                sampling_strategy=over_strategy,
+                random_state=eff_seed,
+                prior=prior,
+                cal_thresh_df=cal_thresh_df,
+                cofactor=cofactor,
+            )
         elif strategy == "combined":
             med_n = int(np.median(list(counts.values())))
             cap_n = max(med_n, int(1.5 * med_n))
             over_strategy = {cls: max(c, med_n) for cls, c in counts.items()}
             under_strategy = {cls: min(max(c, med_n), cap_n) for cls, c in counts.items()}
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X_arr)
-            pipe = ImbPipeline(
-                [
-                    (
-                        "smote",
-                        SMOTE(
-                            sampling_strategy=over_strategy,
-                            random_state=random_state,
-                            k_neighbors=k,
-                        ),
-                    ),
-                    (
-                        "undersample",
-                        RandomUnderSampler(
-                            sampling_strategy=under_strategy, random_state=random_state
-                        ),
-                    ),
-                ]
+            X_sm, y_sm, sw_sm = _apply_smote(
+                X_train,
+                y_arr,
+                sample_weight=sw_orig,
+                sampling_strategy=over_strategy,
+                random_state=eff_seed,
+                prior=prior,
+                cal_thresh_df=cal_thresh_df,
+                cofactor=cofactor,
             )
-            X_res_s, y_res = pipe.fit_resample(X_scaled, y_train)
-            X_res = scaler.inverse_transform(X_res_s)
+            rus = RandomUnderSampler(sampling_strategy=under_strategy, random_state=eff_seed)
+            rus.fit_resample(np.zeros((len(y_sm), 1)), y_sm)
+            sel = rus.sample_indices_
+            X_res = X_sm.iloc[sel].copy() if isinstance(X_sm, pd.DataFrame) else np.asarray(X_sm)[sel]
+            y_res = y_sm[sel]
+            sw_res = sw_sm[sel]
         else:
             raise ValueError(f"Unknown resampling strategy: {strategy}")
     except (ImportError, ValueError):
-        return X_train, y_train
+        return (X_train, y_arr, sw_orig) if return_weights else (X_train, y_arr)
 
-    if is_df:
-        X_res = pd.DataFrame(X_res, columns=cols)
-    return X_res, y_res
+    return (X_res, y_res, sw_res) if return_weights else (X_res, y_res)
 
 
 def compute_sample_weights_for_fit(
@@ -650,8 +1049,15 @@ def fit_with_strategy(
     early_stopping_rounds: Optional[int] = EARLY_STOPPING_ROUNDS,
     class_weight_power: float = CLASS_WEIGHT_POWER,
     max_class_weight: float = MAX_CLASS_WEIGHT,
+    *,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+    random_state: int = RANDOM_STATE,
+    seed: Optional[int] = None,
 ) -> Tuple[Any, Optional[int]]:
     """Fit ``model`` on ``(X_tr, y_tr)`` with fold-local weights and optional early stopping."""
+    eff_seed = int(random_state if seed is None else seed)
     if strategy == "class_weight":
         sw_fit, sw_val = compute_sample_weights_for_fit(
             y_tr,
@@ -668,8 +1074,19 @@ def fit_with_strategy(
         X_fit, y_fit = X_tr, y_tr
         sw_fit, sw_val = None, None
     else:
-        X_fit, y_fit = apply_resampling(X_tr, y_tr, strategy=strategy)
-        sw_fit, sw_val = None, None
+        X_fit, y_fit, sw_res = apply_resampling(
+            X_tr,
+            y_tr,
+            strategy=strategy,
+            random_state=eff_seed,
+            sample_weight=sample_weight,
+            return_weights=True,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            cofactor=_resolve_cofactor(cofactor),
+        )
+        sw_fit = sw_res if sample_weight is not None else None
+        sw_val = None
 
     family = _detect_family(model)
     best_iter: Optional[int] = None
@@ -822,6 +1239,7 @@ def build_model(
     *,
     random_state: int = RANDOM_STATE,
     n_jobs: int = N_JOBS,
+    strict_deterministic: bool = False,
 ) -> Any:
     """Construct an unfitted estimator for any of the 4 HITL ensemble model families.
 
@@ -833,12 +1251,15 @@ def build_model(
         n_classes: Number of target cell-type classes.
         random_state: Deterministic random seed forwarded to the estimator.
         n_jobs: Thread parallelism factor for supported estimators.
+        strict_deterministic: Pin thread counts to 1 and enable deterministic GBDT kernels.
 
     Returns:
         Unfitted classifier instance ready for ``fit()``.
     """
     p = dict(params)
-    eff_omp_jobs = 1 if _should_clamp_omp_threads() else n_jobs
+    rs_int = int(random_state)
+    eff_jobs = 1 if (strict_deterministic or _should_clamp_omp_threads()) else n_jobs
+    eff_tree_jobs = 1 if strict_deterministic else n_jobs
     if model_name == "xgboost":
         xgb = _require_model_backend("xgboost")
 
@@ -849,11 +1270,13 @@ def build_model(
                 "eval_metric": "logloss" if is_binary else "mlogloss",
                 "tree_method": "hist",
                 "max_delta_step": 1,
-                "random_state": random_state,
-                "n_jobs": eff_omp_jobs,
+                "random_state": rs_int,
+                "n_jobs": eff_jobs,
                 "verbosity": 0,
             }
         )
+        if strict_deterministic:
+            p["nthread"] = 1
         if int(n_classes) >= 3:
             p["num_class"] = int(n_classes)
         return xgb.XGBClassifier(**p)
@@ -867,8 +1290,8 @@ def build_model(
                 "eval_metric": "MultiClass",
                 "od_type": "IncToDec",
                 "od_pval": 1e-3,
-                "random_seed": random_state,
-                "thread_count": n_jobs,
+                "random_seed": rs_int,
+                "thread_count": eff_tree_jobs,
                 "verbose": 0,
                 "allow_writing_files": False,
             }
@@ -880,15 +1303,28 @@ def build_model(
 
         if p.get("subsample", 1.0) < 1.0:
             p.setdefault("subsample_freq", 1)
+        for th_alias in ("nthread", "num_threads"):
+            p.pop(th_alias, None)
         p.update(
             {
                 "objective": "multiclass",
                 "num_class": max(int(n_classes), 2),
-                "random_state": random_state,
-                "n_jobs": eff_omp_jobs,
+                "random_state": rs_int,
+                "n_jobs": eff_jobs,
                 "verbose": -1,
             }
         )
+        if strict_deterministic:
+            p.update(
+                {
+                    "n_jobs": 1,
+                    "deterministic": True,
+                    "force_col_wise": True,
+                    "bagging_seed": rs_int,
+                    "feature_fraction_seed": rs_int,
+                    "data_random_seed": rs_int,
+                }
+            )
         return lgb.LGBMClassifier(**p)
 
     if model_name == "random_forest":
@@ -902,7 +1338,7 @@ def build_model(
                 "min_samples_split": p.get("min_samples_split", 4),
                 "min_samples_leaf": p.get("min_samples_leaf", 2),
                 "max_features": p.get("max_features", "sqrt"),
-                "random_state": random_state,
+                "random_state": rs_int,
             }
             n_estimators = p.get("n_estimators", 150)
             try:
@@ -911,22 +1347,57 @@ def build_model(
                 return BalancedBaggingClassifier(
                     estimator=DecisionTreeClassifier(**tree_kwargs),
                     n_estimators=n_estimators,
-                    n_jobs=n_jobs,
-                    random_state=random_state,
+                    n_jobs=eff_tree_jobs,
+                    random_state=rs_int,
                 )
             except (ImportError, Exception):
                 return BaggingClassifier(
                     estimator=DecisionTreeClassifier(class_weight="balanced", **tree_kwargs),
                     n_estimators=n_estimators,
-                    n_jobs=n_jobs,
-                    random_state=random_state,
+                    n_jobs=eff_tree_jobs,
+                    random_state=rs_int,
                 )
         if strategy == "balanced_subsample":
             p["class_weight"] = "balanced_subsample"
-        p.update({"random_state": random_state, "n_jobs": n_jobs})
+        p.update({"random_state": rs_int, "n_jobs": eff_tree_jobs})
         return RandomForestClassifier(**p)
 
     raise ValueError(f"Unknown model_name: {model_name}")
+
+
+def _resolve_grouped_cv_folds(
+    X: Any,
+    y_arr: np.ndarray,
+    g_arr: np.ndarray,
+    *,
+    base_splits: int,
+    base_seed: int,
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], bool]:
+    """Find grouped CV folds covering all classes in every training fold, stepping down to 2."""
+    n_total_classes = len(np.unique(y_arr))
+    n_unique_g = len(np.unique(g_arr))
+    start_k = min(max(2, int(base_splits)), n_unique_g)
+    for k_splits in range(start_k, 1, -1):
+        for attempt in range(8):
+            seed_try = int(base_seed) + 17 * attempt
+            sgkf = StratifiedGroupKFold(n_splits=k_splits, shuffle=True, random_state=seed_try)
+            cand_folds = list(sgkf.split(X, y_arr, g_arr))
+            if all(len(np.unique(y_arr[tr_idx])) == n_total_classes for tr_idx, _ in cand_folds):
+                return cand_folds, False
+
+    log_warn(
+        "IRIS-Phenotyper",
+        "HITLEnsemble",
+        f"Grouped CV missed rare training class(es) across {n_unique_g} groups after 8 seed "
+        f"retries and stepping n_splits down to 2; falling back to cell-level StratifiedKFold.",
+    )
+    fallback_cv = get_cv_splitter(
+        groups=None,
+        y=y_arr,
+        n_splits=base_splits,
+        random_state=base_seed,
+    )
+    return list(fallback_cv.split(X, y_arr)), True
 
 
 def cross_validate_with_resampling(
@@ -942,26 +1413,46 @@ def cross_validate_with_resampling(
     trial: Any = None,
     class_weight_power: float = CLASS_WEIGHT_POWER,
     max_class_weight: float = MAX_CLASS_WEIGHT,
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    random_state: int = RANDOM_STATE,
+    seed: Optional[int] = None,
+    cv_group_col: Optional[str] = None,
+    group_col: str = GROUP_COL,
 ) -> Dict[str, Any]:
-    """Core-grouped CV applying resampling/weights strictly inside each training fold."""
+    """Core/patient-grouped CV applying resampling/weights strictly inside each training fold."""
     y_arr = np.asarray(y, dtype=int)
     n_total_classes = len(np.unique(y_arr))
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    eff_rs = int(random_state if seed is None else seed)
+
+    if (
+        isinstance(X, pd.DataFrame)
+        and cv_group_col is not None
+        and str(cv_group_col).strip() != ""
+        and cv_group_col in X.columns
+    ):
+        groups = build_effective_cv_groups(X, group_col=group_col, cv_group_col=cv_group_col)
 
     use_groups = groups is not None and len(np.unique(groups)) >= 2
-    eff_cv = cv or get_cv_splitter(groups=(groups if use_groups else None), y=y_arr)
+    eff_cv = cv or get_cv_splitter(
+        groups=(groups if use_groups else None), y=y_arr, random_state=eff_rs
+    )
     is_callable = callable(model_or_fn)
 
     if use_groups and isinstance(eff_cv, StratifiedGroupKFold):
-        folds = list(eff_cv.split(X, y_arr, groups))
-        # Fall back to StratifiedKFold if any grouped fold loses a training class
+        g_arr = np.asarray(groups)
+        folds = list(eff_cv.split(X, y_arr, g_arr))
         if any(len(np.unique(y_arr[tr_idx])) < n_total_classes for tr_idx, _ in folds):
-            fallback_cv = get_cv_splitter(
-                groups=None,
-                y=y_arr,
-                n_splits=getattr(eff_cv, "n_splits", N_CV_FOLDS),
-                random_state=getattr(eff_cv, "random_state", RANDOM_STATE),
+            base_sp = int(getattr(eff_cv, "n_splits", N_CV_FOLDS))
+            cv_rs = getattr(eff_cv, "random_state", None)
+            base_rs = int(cv_rs) if isinstance(cv_rs, (int, np.integer)) else eff_rs
+            folds, _ = _resolve_grouped_cv_folds(
+                X, y_arr, g_arr, base_splits=base_sp, base_seed=base_rs
             )
-            folds = list(fallback_cv.split(X, y_arr))
     else:
         folds = list(eff_cv.split(X, y_arr))
 
@@ -984,6 +1475,10 @@ def cross_validate_with_resampling(
             early_stopping_rounds=es_rounds,
             class_weight_power=class_weight_power,
             max_class_weight=max_class_weight,
+            cofactor=eff_cf,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            random_state=eff_rs,
         )
         if bi is not None:
             best_iters.append(bi)
@@ -1124,6 +1619,11 @@ def _eval_candidate(
     max_class_weight: float = MAX_CLASS_WEIGHT,
     cv: Any = None,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    random_state: int = RANDOM_STATE,
 ) -> Dict[str, Any]:
     res = cross_validate_with_resampling(
         lambda: build_model_fn(params),
@@ -1137,6 +1637,10 @@ def _eval_candidate(
         trial=trial,
         class_weight_power=class_weight_power,
         max_class_weight=max_class_weight,
+        cofactor=cofactor,
+        prior=prior,
+        cal_thresh_df=cal_thresh_df,
+        random_state=random_state,
     )
     return {
         "reg_score": float(res["reg_score"].mean()),
@@ -1161,6 +1665,11 @@ def run_grid_search(
     max_class_weight: float = MAX_CLASS_WEIGHT,
     cv: Any = None,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    random_state: int = RANDOM_STATE,
 ) -> Dict[str, Any]:
     """Deterministic Grid Search over key structural hyperparameters."""
     t0 = time.time()
@@ -1181,6 +1690,10 @@ def run_grid_search(
             max_class_weight=max_class_weight,
             cv=cv,
             early_stopping_rounds=early_stopping_rounds,
+            cofactor=cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            random_state=random_state,
         )
         if best_record is None or rec["reg_score"] > best_record["reg_score"]:
             best_record, best_params = rec, dict(params)
@@ -1209,6 +1722,10 @@ def run_random_search(
     max_class_weight: float = MAX_CLASS_WEIGHT,
     cv: Any = None,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Randomized Search over continuous/discrete parameter distributions."""
     t0 = time.time()
@@ -1229,6 +1746,10 @@ def run_random_search(
             max_class_weight=max_class_weight,
             cv=cv,
             early_stopping_rounds=early_stopping_rounds,
+            cofactor=cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            random_state=random_state,
         )
         if best_record is None or rec["reg_score"] > best_record["reg_score"]:
             best_record, best_params = rec, dict(params)
@@ -1260,6 +1781,10 @@ def run_bayesian_search(
     max_class_weight: float = MAX_CLASS_WEIGHT,
     cv: Any = None,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
+    *,
+    cofactor: float = ARCSINH_COFACTOR,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Bayesian Optimization (Optuna TPE + MedianPruner) with warm-start seed trial."""
     import optuna
@@ -1291,6 +1816,10 @@ def run_bayesian_search(
             max_class_weight=max_class_weight,
             cv=cv,
             early_stopping_rounds=early_stopping_rounds,
+            cofactor=cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            random_state=random_state,
         )
         trial.set_user_attr("metrics", rec)
         return float(rec["reg_score"])
@@ -1450,12 +1979,110 @@ def get_default_param_grid(model_name: str) -> Dict[str, List[Any]]:
     raise ValueError(f"Unknown model_name: {model_name}")
 
 
+def estimate_target_priors_em(
+    probs: np.ndarray,
+    train_priors: Sequence[float],
+    *,
+    max_iter: int = 25,
+    tol: float = 1e-6,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Estimate target class priors via Saerens-Latinne-Decaestecker iterative EM."""
+    pi_tr = np.maximum(np.asarray(train_priors, dtype=np.float64).ravel(), float(eps))
+    pi_tr = pi_tr / pi_tr.sum()
+    P = np.asarray(probs, dtype=np.float64)
+    if P.ndim != 2 or len(P) == 0 or P.shape[1] != len(pi_tr):
+        return pi_tr.copy()
+    P = np.clip(P, float(eps), 1.0)
+    P = P / np.maximum(P.sum(axis=1, keepdims=True), 1e-12)
+    pi_curr = pi_tr.copy()
+    for _ in range(max(1, int(max_iter))):
+        post = P * (pi_curr / pi_tr)[None, :]
+        post /= np.maximum(post.sum(axis=1, keepdims=True), 1e-12)
+        pi_next = np.maximum(post.mean(axis=0), float(eps))
+        pi_next /= pi_next.sum()
+        if float(np.max(np.abs(pi_next - pi_curr))) < float(tol):
+            pi_curr = pi_next
+            break
+        pi_curr = pi_next
+    return pi_curr
+
+
+def adjust_probabilities_for_priors(
+    probs: np.ndarray,
+    train_priors: Sequence[float],
+    target_priors: Optional[Sequence[float]] = None,
+    *,
+    max_iter: int = 25,
+    tol: float = 1e-6,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Adjust posterior probabilities from *train_priors* to *target_priors* (EM when omitted)."""
+    P = np.asarray(probs, dtype=np.float64)
+    if P.ndim != 2 or len(P) == 0:
+        return P.copy()
+    pi_tr = np.maximum(np.asarray(train_priors, dtype=np.float64).ravel(), float(eps))
+    pi_tr = pi_tr / pi_tr.sum()
+    if target_priors is None:
+        pi_tar = estimate_target_priors_em(P, pi_tr, max_iter=max_iter, tol=tol, eps=eps)
+    else:
+        pi_tar = np.maximum(np.asarray(target_priors, dtype=np.float64).ravel(), float(eps))
+        pi_tar = pi_tar / pi_tar.sum()
+    scaled = np.clip(P, 0.0, 1.0) * (pi_tar / pi_tr)[None, :]
+    denom = scaled.sum(axis=1, keepdims=True)
+    return np.where(denom > 1e-12, scaled / np.maximum(denom, 1e-12), pi_tar[None, :])
+
+
+def _compute_effective_train_priors(
+    y_sub: np.ndarray,
+    n_classes: int,
+    strategy: str,
+    *,
+    power: float = CLASS_WEIGHT_POWER,
+    max_weight: float = MAX_CLASS_WEIGHT,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Compute effective training class prior distribution learned under *strategy*."""
+    y_arr = np.asarray(y_sub, dtype=int)
+    if len(y_arr) == 0 or n_classes <= 0:
+        return np.full(max(n_classes, 1), 1.0 / max(n_classes, 1), dtype=np.float64)
+    if strategy == "class_weight":
+        sw_sub, _ = compute_sample_weights_for_fit(y_arr, power=power, max_weight=max_weight)
+        pri = np.bincount(y_arr, weights=sw_sub, minlength=n_classes).astype(np.float64)
+    elif strategy in ("balanced_subsample", "balanced_bagging"):
+        pri = np.ones(n_classes, dtype=np.float64)
+    else:
+        pri = np.bincount(y_arr, minlength=n_classes).astype(np.float64)
+    pri = np.maximum(pri, float(eps))
+    return pri / pri.sum()
+
+
 class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
-    """Regularized 1-parameter temperature scaling on smoothed log-probabilities."""
+    """Regularized 1-parameter temperature scaling with optional EM prior shift correction."""
 
     def __init__(self, base_model: Any, smoothing: float = TEMP_CAL_SMOOTHING) -> None:
         self.base_model = base_model
         self.smoothing = smoothing
+        self.train_priors_: Optional[np.ndarray] = None
+        self.target_priors_: Optional[np.ndarray] = None
+
+    def set_prior_adjustment(
+        self,
+        train_priors: Optional[Sequence[float]],
+        target_priors: Optional[Sequence[float]],
+    ) -> "TemperatureCalibrator":
+        """Configure source training priors and EM-estimated target cohort priors."""
+        self.train_priors_ = (
+            np.asarray(train_priors, dtype=np.float64).ravel()
+            if train_priors is not None
+            else None
+        )
+        self.target_priors_ = (
+            np.asarray(target_priors, dtype=np.float64).ravel()
+            if target_priors is not None
+            else None
+        )
+        return self
 
     def _smoothed_log_probs(self, X: Any) -> np.ndarray:
         _clamp_estimator_omp_threads(self.base_model)
@@ -1463,6 +2090,35 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
         n_classes = raw.shape[1]
         p_smooth = (1.0 - self.smoothing) * raw + (self.smoothing / max(n_classes, 1))
         return np.log(np.clip(p_smooth, 1e-12, 1.0))
+
+    def fit_from_log_probs(
+        self,
+        log_probs: np.ndarray,
+        y_cal: np.ndarray,
+        classes: Optional[Sequence[int]] = None,
+    ) -> "TemperatureCalibrator":
+        """Optimize ``temperature_`` in ``(0.05, 10.0)`` directly on log-probabilities."""
+        y_arr = np.asarray(y_cal, dtype=int)
+        log_p = np.asarray(log_probs, dtype=float)
+        n_classes = int(log_p.shape[1]) if log_p.ndim == 2 else 1
+        self.classes_ = (
+            np.asarray(list(classes), dtype=int)
+            if classes is not None
+            else np.arange(n_classes, dtype=int)
+        )
+        if len(y_arr) == 0 or n_classes < 2:
+            self.temperature_ = 1.0
+            self.cal_log_loss_ = 0.0 if len(y_arr) > 0 else float("nan")
+            return self
+
+        res = minimize_scalar(
+            lambda T: log_loss(y_arr, softmax(log_p / T, axis=1), labels=list(self.classes_)),
+            bounds=(0.05, 10.0),
+            method="bounded",
+        )
+        self.temperature_ = float(res.x)
+        self.cal_log_loss_ = float(res.fun)
+        return self
 
     def fit(self, X_cal: Any, y_cal: np.ndarray) -> "TemperatureCalibrator":
         """Fit temperature scalar ``T`` minimizing NLL on calibration holdout data."""
@@ -1476,32 +2132,20 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
             return self
 
         log_p = self._smoothed_log_probs(X_cal)
-        n_classes = log_p.shape[1]
-        self.classes_ = np.arange(n_classes, dtype=int)
-        if n_classes < 2:
-            self.temperature_ = 1.0
-            self.cal_log_loss_ = 0.0
-            return self
-
-        res = minimize_scalar(
-            lambda T: log_loss(y_arr, softmax(log_p / T, axis=1), labels=list(self.classes_)),
-            bounds=(1.0, 5.0),
-            method="bounded",
-        )
-        self.temperature_ = float(res.x)
-        self.cal_log_loss_ = float(res.fun)
-        return self
+        return self.fit_from_log_probs(log_p, y_arr)
 
     def predict_proba(self, X: Any) -> np.ndarray:
-        """Return temperature-scaled multiclass probabilities."""
-        return softmax(self._smoothed_log_probs(X) / self.temperature_, axis=1)
+        """Return temperature-scaled (and optionally prior-adjusted) multiclass probabilities."""
+        probs = softmax(self._smoothed_log_probs(X) / self.temperature_, axis=1)
+        tr_p = getattr(self, "train_priors_", None)
+        tar_p = getattr(self, "target_priors_", None)
+        if tr_p is not None and tar_p is not None:
+            return adjust_probabilities_for_priors(probs, tr_p, tar_p)
+        return probs
 
     def predict(self, X: Any) -> np.ndarray:
         """Return argmax calibrated class indices."""
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
-
-
-VectorPlattCalibrator = TemperatureCalibrator
 
 
 def calibrate_model(
@@ -1515,6 +2159,87 @@ def calibrate_model(
     cal_model = TemperatureCalibrator(fitted_model)
     cal_model.fit(X_cal, y_cal)
     return cal_model
+
+
+def fit_oof_temperature(
+    final_raw_model: Any,
+    model_name: str,
+    params: Mapping[str, Any],
+    strategy: str,
+    X_data: pd.DataFrame,
+    y_data: np.ndarray,
+    *,
+    groups: Optional[Sequence[Any]] = None,
+    n_classes: int,
+    sample_weight: Optional[np.ndarray] = None,
+    early_stopping_rounds: Optional[int] = EARLY_STOPPING_ROUNDS,
+    class_weight_power: float = CLASS_WEIGHT_POWER,
+    max_class_weight: float = MAX_CLASS_WEIGHT,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
+    cofactor: float = ARCSINH_COFACTOR,
+    random_state: int = RANDOM_STATE,
+    n_jobs: int = N_JOBS,
+    strict_deterministic: bool = True,
+) -> TemperatureCalibrator:
+    """Fit ``TemperatureCalibrator`` via stratified OOF log-probs on small (<150) seed cohorts."""
+    y_arr = np.asarray(y_data, dtype=int)
+    min_cnt = min(Counter(y_arr).values()) if len(y_arr) > 0 else 0
+    if len(y_arr) < 10 or min_cnt < 2 or n_classes < 2:
+        cal = TemperatureCalibrator(final_raw_model)
+        cal.classes_ = np.arange(max(n_classes, 1), dtype=int)
+        cal.temperature_ = 1.0
+        cal.cal_log_loss_ = float("nan")
+        return cal
+
+    n_splits = min(5, min_cnt)
+    use_groups = groups is not None and len(np.unique(groups)) >= 2
+    if use_groups:
+        folds, _ = _resolve_grouped_cv_folds(
+            X_data,
+            y_arr,
+            np.asarray(groups),
+            base_splits=min(n_splits, len(np.unique(groups))),
+            base_seed=random_state,
+        )
+    else:
+        splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        folds = list(splitter.split(X_data, y_arr))
+
+    oof_log_p = np.zeros((len(y_arr), n_classes), dtype=float)
+    use_es = model_name != "random_forest"
+    for f_i, (tr_idx, val_idx) in enumerate(folds):
+        f_mdl = build_model(
+            model_name,
+            params,
+            strategy=strategy,
+            n_classes=n_classes,
+            random_state=random_state + f_i,
+            n_jobs=n_jobs,
+            strict_deterministic=strict_deterministic,
+        )
+        sw_tr = sample_weight[tr_idx] if sample_weight is not None else None
+        f_mdl, _ = fit_with_strategy(
+            f_mdl,
+            X_data.iloc[tr_idx],
+            y_arr[tr_idx],
+            strategy=strategy,
+            X_val=(X_data.iloc[val_idx] if use_es else None),
+            y_val=(y_arr[val_idx] if use_es else None),
+            sample_weight=sw_tr,
+            early_stopping_rounds=(early_stopping_rounds if use_es else None),
+            class_weight_power=class_weight_power,
+            max_class_weight=max_class_weight,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            cofactor=cofactor,
+            random_state=random_state + f_i,
+        )
+        tmp_cal = TemperatureCalibrator(f_mdl)
+        oof_log_p[val_idx] = tmp_cal._smoothed_log_probs(X_data.iloc[val_idx])
+
+    cal_model = TemperatureCalibrator(final_raw_model)
+    return cal_model.fit_from_log_probs(oof_log_p, y_arr)
 
 
 def extract_feature_importances(model: Any) -> Optional[np.ndarray]:
@@ -1591,6 +2316,23 @@ def run_leakfree_outer_cv(
 
         sp_cal = sp.get("calibrator")
         sp_cal_df = sp_cal.get("calibration_df") if isinstance(sp_cal, Mapping) else None
+        if (
+            sp_cal_df is None
+            and bool(getattr(cfg, "include_prior_features", True))
+            and prior is not None
+        ):
+            tr_cal_src = sp.get("df_train_cores", hc_tr)
+            if isinstance(tr_cal_src, pd.DataFrame) and len(tr_cal_src) > 0 and all(
+                str(m) in tr_cal_src.columns for m in prior.columns
+            ):
+                sp_cal_ref = fit_prior_calibrator(
+                    tr_cal_src,
+                    prior,
+                    cofactor=cfg.arcsinh_cofactor,
+                    spillover_q=cfg.spillover_quantile,
+                    random_state=cfg.random_state + fold_idx,
+                )
+                sp_cal_df = sp_cal_ref["calibration_df"]
         use_prior_feats = (
             bool(getattr(cfg, "include_prior_features", True))
             and (prior is not None)
@@ -1607,7 +2349,14 @@ def run_leakfree_outer_cv(
             cofactor=cfg.arcsinh_cofactor,
         )
         y_tr, le, _ = encode_labels(hc_tr["hc_label"], class_order=class_names)
-        g_tr = hc_tr[GROUP_COL].to_numpy() if GROUP_COL in hc_tr.columns else None
+        has_tr_grp = (GROUP_COL in hc_tr.columns) or bool(
+            cfg.cv_group_col and cfg.cv_group_col in hc_tr.columns
+        )
+        g_tr = (
+            build_effective_cv_groups(hc_tr, group_col=GROUP_COL, cv_group_col=cfg.cv_group_col)
+            if has_tr_grp
+            else None
+        )
 
         X_te, _ = prepare_features(
             hc_te,
@@ -1620,9 +2369,14 @@ def run_leakfree_outer_cv(
         )
         y_te, _, _ = encode_labels(hc_te["hc_label"], class_order=class_names)
 
-        X_sub, X_cal, y_sub, y_cal, _, _ = split_subtrain_calibration(
+        sub_idx, es_idx, cal_idx = split_subtrain_es_calibration(
             X_tr, y_tr, g_tr, n_classes=len(class_names), random_state=cfg.random_state
         )
+        X_sub, y_sub = X_tr.iloc[sub_idx], y_tr[sub_idx]
+        X_es, y_es = X_tr.iloc[es_idx], y_tr[es_idx]
+        X_cal, y_cal = X_tr.iloc[cal_idx], y_tr[cal_idx]
+
+        strict_det = bool(getattr(cfg, "strict_deterministic", True))
         mdl = build_model(
             model_name,
             best_params,
@@ -1630,19 +2384,45 @@ def run_leakfree_outer_cv(
             n_classes=len(class_names),
             random_state=cfg.random_state,
             n_jobs=cfg.n_jobs,
+            strict_deterministic=strict_det,
         )
         mdl, _ = fit_with_strategy(
             mdl,
             X_sub,
             y_sub,
             strategy=best_strategy,
-            X_val=X_cal,
-            y_val=y_cal,
+            X_val=X_es,
+            y_val=y_es,
             early_stopping_rounds=(cfg.early_stopping_rounds if use_es else None),
             class_weight_power=cfg.class_weight_power,
             max_class_weight=cfg.max_class_weight,
+            prior=prior,
+            cal_thresh_df=sp_cal_df,
+            cofactor=cfg.arcsinh_cofactor,
+            random_state=cfg.random_state,
         )
-        cal_mdl = calibrate_model(mdl, X_cal, y_cal)
+        if len(y_tr) < 150 and len(y_cal) < 30:
+            cal_mdl = fit_oof_temperature(
+                mdl,
+                model_name,
+                best_params,
+                best_strategy,
+                X_tr,
+                y_tr,
+                groups=g_tr,
+                n_classes=len(class_names),
+                early_stopping_rounds=cfg.early_stopping_rounds,
+                class_weight_power=cfg.class_weight_power,
+                max_class_weight=cfg.max_class_weight,
+                prior=prior,
+                cal_thresh_df=sp_cal_df,
+                cofactor=cfg.arcsinh_cofactor,
+                random_state=cfg.random_state,
+                n_jobs=cfg.n_jobs,
+                strict_deterministic=strict_det,
+            )
+        else:
+            cal_mdl = calibrate_model(mdl, X_cal, y_cal)
 
         train_ba = float(balanced_accuracy_score(y_sub, _as_1d_int(mdl.predict(X_sub))))
         cal_ba = (
@@ -1851,11 +2631,14 @@ def _select_hyperparams_for_model(
     strategy: str,
     cfg: HITLEnsembleConfig,
     *,
+    prior: Optional[pd.DataFrame] = None,
+    cal_thresh_df: Optional[pd.DataFrame] = None,
     optuna_callbacks: Optional[Sequence[Callable[[Any, Any], None]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Run preset or search mode to obtain best hyperparameters and a search record."""
     base_defaults = dict(BASE_DEFAULTS_MAP[model_name])
     use_es = model_name != "random_forest"
+    strict_det = bool(getattr(cfg, "strict_deterministic", True))
 
     if mode == "fast_preset":
         return base_defaults, {
@@ -1893,6 +2676,7 @@ def _select_hyperparams_for_model(
             n_classes=n_classes,
             random_state=cfg.random_state,
             n_jobs=cfg.n_jobs,
+            strict_deterministic=strict_det,
         )
 
     if mode == "optuna":
@@ -1916,6 +2700,9 @@ def _select_hyperparams_for_model(
             max_class_weight=cfg.max_class_weight,
             cv=search_cv,
             early_stopping_rounds=search_es,
+            cofactor=cfg.arcsinh_cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
         )
     elif mode == "random_search":
         rec = run_random_search(
@@ -1932,6 +2719,9 @@ def _select_hyperparams_for_model(
             max_class_weight=cfg.max_class_weight,
             cv=search_cv,
             early_stopping_rounds=search_es,
+            cofactor=cfg.arcsinh_cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
         )
     elif mode == "grid_search":
         rec = run_grid_search(
@@ -1946,6 +2736,10 @@ def _select_hyperparams_for_model(
             max_class_weight=cfg.max_class_weight,
             cv=search_cv,
             early_stopping_rounds=search_es,
+            cofactor=cfg.arcsinh_cofactor,
+            prior=prior,
+            cal_thresh_df=cal_thresh_df,
+            random_state=cfg.random_state,
         )
     else:
         raise ValueError(
@@ -1973,34 +2767,45 @@ def train_stage2_models(
     config: Optional[HITLEnsembleConfig] = None,
     progress_callback: Optional[Callable[[str, str, float], None]] = None,
     cal_thresh_df: Optional[pd.DataFrame] = None,
+    sample_col: Optional[str] = None,
+    group_col: Optional[str] = None,
+    cell_type_col: Optional[str] = None,
+    label_col: Optional[str] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    cofactor: Optional[float] = None,
+    random_state: Optional[int] = None,
+    seed: Optional[int] = None,
 ) -> Stage2Result:
-    """Train, optionally optimize/outer-CV, and temperature-calibrate selected base models.
-
-    Args:
-        hc_df: High-confidence Stage 1 seed DataFrame containing ``hc_label``.
-        prior: Optional lineage marker prior DataFrame.
-        df_full: Optional full cohort DataFrame used to construct outer CV splits.
-        outer_splits: Optional precomputed core-grouped outer CV split dictionaries.
-        markers: Optional explicit sequence of phenotyping markers.
-        model_names: Subset of ensemble member names to train (defaults to config).
-        mode: Search mode (``"fast_preset"``, ``"optuna"``, ``"random_search"``, or
-            ``"grid_search"``).
-        run_outer_cv: Whether to run leak-free core-grouped outer cross-validation.
-        config: Optional ``HITLEnsembleConfig`` instance.
-        progress_callback: Optional callback invoked as ``(model_name, stage, fraction)``.
-        cal_thresh_df: Optional Stage 1 per-marker threshold calibration DataFrame.
-
-    Returns:
-        Populated ``Stage2Result`` with calibrated models, encoders, features, and metrics.
-    """
+    """Train, optionally optimize/outer-CV, and temperature-calibrate selected base models."""
     cfg = config or HITLEnsembleConfig()
+    eff_group_col = _resolve_sample_col(
+        df_full if df_full is not None else hc_df,
+        group_col=group_col,
+        sample_col=sample_col,
+    )
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=cfg)
+    eff_seed = int(
+        seed if seed is not None else (random_state if random_state is not None else cfg.random_state)
+    )
+    if eff_cf != cfg.arcsinh_cofactor or eff_seed != cfg.random_state:
+        cfg = HITLEnsembleConfig(**{**cfg.to_dict(), "arcsinh_cofactor": eff_cf, "random_state": eff_seed})
     if mode not in ("fast_preset", "optuna", "random_search", "grid_search"):
         raise ValueError(
             f"Invalid mode {mode!r}; expected 'fast_preset', 'optuna', "
             "'random_search', or 'grid_search'."
         )
 
-    hc_valid = hc_df[hc_df["hc_label"].notna()].reset_index(drop=True)
+    seed_label_col = next(
+        (c for c in (cell_type_col, label_col, "hc_label") if c and c in hc_df.columns),
+        "hc_label",
+    )
+    valid_mask = hc_df[seed_label_col].notna()
+    if "qc_artifact_mask" in hc_df.columns:
+        valid_mask &= ~pd.Series(hc_df["qc_artifact_mask"], index=hc_df.index).fillna(False).astype(bool)
+    hc_orig_index = hc_df.index[valid_mask]
+    hc_valid = hc_df[valid_mask].reset_index(drop=True)
+    if seed_label_col != "hc_label":
+        hc_valid["hc_label"] = hc_valid[seed_label_col]
     if len(hc_valid) == 0:
         raise ValueError("No high-confidence seed cells available for Stage 2 training.")
 
@@ -2033,10 +2838,75 @@ def train_stage2_models(
     else:
         class_order = list(ORDERED_CELL_TYPES)
 
+    y_all, label_encoder, class_names = encode_labels(
+        hc_valid["hc_label"], class_order=class_order
+    )
+    has_grp_cols = (eff_group_col in hc_valid.columns) or bool(
+        cfg.cv_group_col and cfg.cv_group_col in hc_valid.columns
+    )
+    g_all = (
+        build_effective_cv_groups(
+            hc_valid, group_col=eff_group_col, cv_group_col=cfg.cv_group_col
+        )
+        if has_grp_cols
+        else None
+    )
+
+    sub_idx, es_idx, cal_idx = split_subtrain_es_calibration(
+        hc_valid,
+        y_all,
+        g_all,
+        n_classes=len(class_names),
+        random_state=cfg.random_state,
+        cv_group_col=cfg.cv_group_col,
+        group_col=eff_group_col,
+    )
+
     use_prior_feats = bool(getattr(cfg, "include_prior_features", True)) and (prior is not None)
     eff_cal_thresh_df = cal_thresh_df
-    if eff_cal_thresh_df is None and use_prior_feats and prior is not None:
-        cal_src = df_full if (df_full is not None and len(df_full) > 0) else hc_valid
+    should_refit_prior = use_prior_feats and prior is not None and (
+        eff_cal_thresh_df is None or (df_full is not None and len(df_full) > 0)
+    )
+    if should_refit_prior and prior is not None:
+        hint_asinh = extract_cal_is_arcsinh(cal_thresh_df)
+
+        if df_full is not None and len(df_full) > 0 and len(sub_idx) > 0:
+            holdout_idx = np.concatenate([es_idx, cal_idx])
+            group_disjoint = False
+            sub_groups: set[Any] = set()
+            has_full_grp = (eff_group_col in df_full.columns) or bool(
+                cfg.cv_group_col and cfg.cv_group_col in df_full.columns
+            )
+            if g_all is not None and has_full_grp:
+                sub_groups = set(np.asarray(g_all)[sub_idx].tolist())
+                holdout_groups = (
+                    set(np.asarray(g_all)[holdout_idx].tolist()) if len(holdout_idx) > 0 else set()
+                )
+                group_disjoint = bool(
+                    sub_groups and holdout_groups and sub_groups.isdisjoint(holdout_groups)
+                )
+
+            if group_disjoint:
+                full_groups = build_effective_cv_groups(
+                    df_full, group_col=eff_group_col, cv_group_col=cfg.cv_group_col
+                )
+                cal_src = df_full[pd.Series(full_groups, index=df_full.index).isin(sub_groups)]
+            elif "cell_id" in hc_valid.columns and "cell_id" in df_full.columns:
+                sub_cids = set(hc_valid.iloc[sub_idx]["cell_id"].tolist())
+                cal_src = df_full[df_full["cell_id"].isin(sub_cids)]
+            else:
+                sub_orig_idx = hc_orig_index[sub_idx]
+                matched_idx = df_full.index.intersection(sub_orig_idx)
+                cal_src = (
+                    df_full.loc[matched_idx]
+                    if len(matched_idx) == len(sub_orig_idx)
+                    else hc_valid.iloc[sub_idx]
+                )
+            if len(cal_src) == 0:
+                cal_src = hc_valid.iloc[sub_idx]
+        else:
+            cal_src = hc_valid.iloc[sub_idx] if len(sub_idx) > 0 else hc_valid
+
         if all(str(m) in cal_src.columns for m in prior.columns):
             cal_ref = fit_prior_calibrator(
                 cal_src,
@@ -2044,6 +2914,7 @@ def train_stage2_models(
                 cofactor=cfg.arcsinh_cofactor,
                 spillover_q=cfg.spillover_quantile,
                 random_state=cfg.random_state,
+                already_arcsinh=hint_asinh,
             )
             eff_cal_thresh_df = cal_ref["calibration_df"]
 
@@ -2056,18 +2927,13 @@ def train_stage2_models(
         include_prior_features=use_prior_feats,
         cofactor=cfg.arcsinh_cofactor,
     )
-    y_all, label_encoder, class_names = encode_labels(
-        hc_valid["hc_label"], class_order=class_order
-    )
-    g_all = hc_valid[GROUP_COL].to_numpy() if GROUP_COL in hc_valid.columns else None
 
     if run_outer_cv and outer_splits is None and df_full is not None and prior is not None:
-        n_cores = int(df_full[GROUP_COL].nunique()) if GROUP_COL in df_full.columns else 1
-        if n_cores >= 2 and len(hc_valid) >= 40:
+        if len(hc_valid) >= 40:
             outer_splits, _ = build_leakfree_outer_cv_splits(
                 df_full,
                 prior,
-                group_col=GROUP_COL,
+                group_col=eff_group_col,
                 n_splits=cfg.n_cv_folds,
                 random_state=cfg.random_state,
                 enable_eb_alignment=cfg.enable_eb_alignment,
@@ -2093,19 +2959,59 @@ def train_stage2_models(
                 cofactor=cfg.arcsinh_cofactor,
             )
             y_sel, _, _ = encode_labels(sel_df["hc_label"], class_order=class_names)
-            g_sel = sel_df[GROUP_COL].to_numpy() if GROUP_COL in sel_df.columns else None
+            has_sel_grp = (eff_group_col in sel_df.columns) or bool(
+                cfg.cv_group_col and cfg.cv_group_col in sel_df.columns
+            )
+            g_sel = (
+                build_effective_cv_groups(
+                    sel_df, group_col=eff_group_col, cv_group_col=cfg.cv_group_col
+                )
+                if has_sel_grp
+                else None
+            )
+            hpo_cal_df = sel_cal_df
         else:
-            X_sel, y_sel, g_sel = X_all, y_all, g_all
+            X_sel, y_sel, g_sel, hpo_cal_df = X_all, y_all, g_all, eff_cal_thresh_df
     else:
-        X_sel, y_sel, g_sel = X_all, y_all, g_all
+        X_sel, y_sel, g_sel, hpo_cal_df = X_all, y_all, g_all, eff_cal_thresh_df
 
-    X_sub, X_cal, y_sub, y_cal, _, _ = split_subtrain_calibration(
-        X_all,
-        y_all,
-        g_all,
-        n_classes=len(class_names),
-        random_state=cfg.random_state,
+    X_sub, y_sub = X_all.iloc[sub_idx], y_all[sub_idx]
+    X_es, y_es = X_all.iloc[es_idx], y_all[es_idx]
+    X_cal, y_cal = X_all.iloc[cal_idx], y_all[cal_idx]
+
+    strict_det = bool(getattr(cfg, "strict_deterministic", True))
+    train_priors = _compute_effective_train_priors(
+        y_sub,
+        len(class_names),
+        cfg.imbalance_strategy,
+        power=cfg.class_weight_power,
+        max_weight=cfg.max_class_weight,
     )
+    X_full_em: Optional[pd.DataFrame] = None
+    if df_full is not None and len(df_full) > 0 and all(m in df_full.columns for m in pheno_markers):
+        qc_full = _extract_qc_mask(df_full)
+        df_em_src = df_full.loc[~qc_full] if (qc_full is not None and bool((~qc_full).any())) else df_full
+        if len(df_em_src) > 0:
+            try:
+                X_full_em, full_em_cols = prepare_features(
+                    df_em_src,
+                    include_morphology=cfg.include_morphology,
+                    markers=pheno_markers,
+                    prior=prior,
+                    cal_thresh_df=eff_cal_thresh_df,
+                    include_prior_features=use_prior_feats,
+                    cofactor=cfg.arcsinh_cofactor,
+                )
+                if list(full_em_cols) != list(feature_names):
+                    X_full_em = ensure_derived_features(
+                        df_em_src,
+                        feature_names,
+                        prior=prior,
+                        cal_thresh_df=eff_cal_thresh_df,
+                        cofactor=cfg.arcsinh_cofactor,
+                    )[feature_names]
+            except Exception:
+                X_full_em = None
 
     models_out: Dict[str, Any] = {}
     raw_models_out: Dict[str, Any] = {}
@@ -2160,6 +3066,8 @@ def train_stage2_models(
             len(class_names),
             cfg.imbalance_strategy,
             cfg,
+            prior=prior,
+            cal_thresh_df=hpo_cal_df,
             optuna_callbacks=optuna_cbs,
         )
         search_rows.append(search_row)
@@ -2179,21 +3087,47 @@ def train_stage2_models(
             n_classes=len(class_names),
             random_state=cfg.random_state,
             n_jobs=cfg.n_jobs,
+            strict_deterministic=strict_det,
         )
         final_raw, best_iter = fit_with_strategy(
             final_raw,
             X_sub,
             y_sub,
             strategy=cfg.imbalance_strategy,
-            X_val=X_cal,
-            y_val=y_cal,
+            X_val=X_es,
+            y_val=y_es,
             early_stopping_rounds=(final_es if use_es else None),
             class_weight_power=cfg.class_weight_power,
             max_class_weight=cfg.max_class_weight,
+            prior=prior,
+            cal_thresh_df=eff_cal_thresh_df,
+            cofactor=cfg.arcsinh_cofactor,
+            random_state=cfg.random_state,
         )
         if progress_callback is not None:
             progress_callback(mname, "Calibrating", base + 0.60 * span)
-        cal_model = calibrate_model(final_raw, X_cal, y_cal)
+        if len(y_all) < 150 and len(y_cal) < 30:
+            cal_model = fit_oof_temperature(
+                final_raw,
+                mname,
+                final_params,
+                cfg.imbalance_strategy,
+                X_all,
+                y_all,
+                groups=g_all,
+                n_classes=len(class_names),
+                early_stopping_rounds=final_es,
+                class_weight_power=cfg.class_weight_power,
+                max_class_weight=cfg.max_class_weight,
+                prior=prior,
+                cal_thresh_df=eff_cal_thresh_df,
+                cofactor=cfg.arcsinh_cofactor,
+                random_state=cfg.random_state,
+                n_jobs=cfg.n_jobs,
+                strict_deterministic=strict_det,
+            )
+        else:
+            cal_model = calibrate_model(final_raw, X_cal, y_cal)
 
         train_ba = float(balanced_accuracy_score(y_sub, _as_1d_int(final_raw.predict(X_sub))))
         cal_ba = (
@@ -2216,6 +3150,14 @@ def train_stage2_models(
                 "y_pred": np.asarray(label_encoder.inverse_transform(cal_pred), dtype=str),
                 "classes": list(class_str_list),
             }
+
+        # Saerens-Latinne-Decaestecker iterative EM target prior estimation on full-cohort uncalibrated probs
+        em_source_X = X_full_em if (X_full_em is not None and len(X_full_em) > 0) else X_all
+        uncal_full_probs = np.asarray(final_raw.predict_proba(em_source_X), dtype=np.float64)
+        target_priors = estimate_target_priors_em(
+            uncal_full_probs, train_priors, max_iter=25, tol=1e-6, eps=1e-6
+        )
+        cal_model.set_prior_adjustment(train_priors, target_priors)
 
         oof_metrics: Dict[str, Any] = {"model": mname}
         if run_outer_cv and outer_splits:
@@ -2314,6 +3256,8 @@ def train_stage2_models(
             "train_ba": train_ba,
             "cal_ba": cal_ba,
             "train_cal_gap": gap,
+            "train_priors": [float(x) for x in train_priors],
+            "target_priors": [float(x) for x in target_priors],
         }
         metric_rows.append(oof_metrics)
 
@@ -2378,9 +3322,11 @@ def save_model_bundle(stage2_res: Stage2Result, save_dir: Union[str, Path]) -> P
         joblib.dump(meta, out_dir / f"{mname}_best_params.joblib")
 
     if not stage2_res.metrics_df.empty:
-        stage2_res.metrics_df.to_csv(out_dir / "stage2_metrics.csv", index=False)
+        stage2_res.metrics_df.to_csv(out_dir / "stage2_metrics.csv", index=False, encoding="utf-8")
     if stage2_res.cal_thresh_df is not None and not stage2_res.cal_thresh_df.empty:
-        stage2_res.cal_thresh_df.to_csv(out_dir / "cal_thresh_df.csv", index=False)
+        stage2_res.cal_thresh_df.to_csv(
+            out_dir / "cal_thresh_df.csv", index=False, encoding="utf-8"
+        )
     if stage2_res.prior is not None and not stage2_res.prior.empty:
         save_prior_marker_info(stage2_res.prior, out_dir / "prior_matrix.csv")
 
@@ -2515,9 +3461,13 @@ def load_model_bundle(
     include_morphology = any(f in morph_set for f in ref_feats)
 
     metrics_csv = src_dir / "stage2_metrics.csv"
-    metrics_df = pd.read_csv(metrics_csv) if metrics_csv.exists() else pd.DataFrame(metric_rows)
+    metrics_df = (
+        pd.read_csv(metrics_csv, encoding="utf-8")
+        if metrics_csv.exists()
+        else pd.DataFrame(metric_rows)
+    )
     cal_csv = src_dir / "cal_thresh_df.csv"
-    cal_thresh_df = pd.read_csv(cal_csv) if cal_csv.exists() else None
+    cal_thresh_df = pd.read_csv(cal_csv, encoding="utf-8") if cal_csv.exists() else None
     prior_csv = src_dir / "prior_matrix.csv"
     prior_df = load_prior_marker_info(prior_csv) if prior_csv.exists() else None
 
@@ -2550,8 +3500,9 @@ __all__ = [
     "SCORING",
     "Stage2Result",
     "TemperatureCalibrator",
-    "VectorPlattCalibrator",
+    "_apply_smote",
     "_clamp_estimator_omp_threads",
+    "adjust_probabilities_for_priors",
     "apply_resampling",
     "benchmark_feature_sets",
     "build_model",
@@ -2561,8 +3512,10 @@ __all__ = [
     "cross_validate_with_resampling",
     "encode_labels",
     "ensure_derived_features",
+    "estimate_target_priors_em",
     "extract_feature_importances",
     "find_best_resampling",
+    "fit_oof_temperature",
     "fit_with_strategy",
     "get_cv_splitter",
     "get_default_param_grid",
@@ -2577,6 +3530,7 @@ __all__ = [
     "run_random_search",
     "save_model_bundle",
     "split_subtrain_calibration",
+    "split_subtrain_es_calibration",
     "split_train_test",
     "summarize_search_results",
     "train_stage2_models",

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -31,6 +31,7 @@ from .config import (
     SOFT_EXCLUSION_WEIGHT,
     SPILLOVER_QUANTILE,
     HITLEnsembleConfig,
+    extract_cal_is_arcsinh,
 )
 from .schema_bridge import (
     classify_default_channel_roles,
@@ -58,6 +59,141 @@ _CANONICAL_ELEV_MARKERS: Tuple[str, ...] = (
     "CD11c",
     "PD-1",
 )
+
+
+def _resolve_cofactor(
+    cofactor: Optional[float] = None,
+    *,
+    arcsinh_cofactor: Optional[float] = None,
+    config: Optional[HITLEnsembleConfig] = None,
+) -> float:
+    """Resolve effective arcsinh cofactor honoring ``arcsinh_cofactor`` / ``cofactor`` aliases."""
+    raw = (
+        arcsinh_cofactor
+        if arcsinh_cofactor is not None
+        else (
+            cofactor
+            if cofactor is not None
+            else (config.arcsinh_cofactor if config is not None else ARCSINH_COFACTOR)
+        )
+    )
+    return max(float(raw), 1e-4)
+
+
+def _resolve_sample_col(
+    df: Optional[pd.DataFrame] = None,
+    group_col: Optional[str] = None,
+    sample_col: Optional[str] = None,
+) -> str:
+    """Resolve sample/core column name honoring ``sample_col`` and ``group_col`` aliases."""
+    cand = sample_col if sample_col is not None else (group_col or GROUP_COL)
+    if df is None or cand in df.columns:
+        return str(cand)
+    for alt in (GROUP_COL, "sample_id", "Sample", "core_id", "TMA core", "FOV", "file"):
+        if alt in df.columns:
+            return alt
+    return str(cand)
+
+
+def _extract_qc_mask(df: Optional[pd.DataFrame]) -> Optional[np.ndarray]:
+    """Return boolean ``qc_artifact_mask`` array when present and True for at least one row."""
+    if df is None or "qc_artifact_mask" not in df.columns or len(df) == 0:
+        return None
+    mask = pd.Series(df["qc_artifact_mask"], copy=False).fillna(False).astype(bool).to_numpy()
+    return mask if bool(mask.any()) else None
+
+
+def _format_cv_group_token(val: Any) -> Optional[str]:
+    """Normalize a non-null replicate/patient ID to string, returning ``None`` for null/NaN."""
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, (float, np.floating)):
+        if not np.isfinite(val):
+            return None
+        return str(int(val)) if float(val).is_integer() else str(float(val))
+    if isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_)):
+        return str(int(val))
+    s = str(val).strip()
+    if not s or s.lower() in {"nan", "none", "<na>", "null"}:
+        return None
+    return s
+
+
+def build_effective_cv_groups(
+    df: pd.DataFrame,
+    *,
+    group_col: str = GROUP_COL,
+    cv_group_col: Optional[str] = None,
+) -> np.ndarray:
+    """Build effective CV group keys (``rep::<val>`` for patients, ``core::<file>`` for NaN controls)."""
+    n_rows = len(df)
+    if n_rows == 0:
+        return np.empty(0, dtype=object)
+
+    core_col = _resolve_sample_col(df, group_col=group_col)
+    if cv_group_col is None or str(cv_group_col).strip() == "" or cv_group_col not in df.columns:
+        if core_col in df.columns:
+            return df[core_col].to_numpy()
+        return np.full(n_rows, "Sample_1", dtype=object)
+
+    core_vals = (
+        df[core_col].astype(str).to_numpy()
+        if core_col in df.columns
+        else np.array([f"Sample_{i}" for i in range(n_rows)], dtype=object)
+    )
+    codes, uniques = pd.factorize(df[cv_group_col], sort=False, use_na_sentinel=True)
+    rep_tokens = [_format_cv_group_token(u) for u in uniques]
+
+    out = np.empty(n_rows, dtype=object)
+    for pos, code in enumerate(codes.tolist()):
+        tok = rep_tokens[code] if code >= 0 else None
+        if tok is not None:
+            out[pos] = f"rep::{tok}"
+        else:
+            c_str = str(core_vals[pos]).strip() or f"row_{pos}"
+            out[pos] = f"core::{c_str}"
+    return out
+
+
+def _is_already_arcsinh(
+    values: Union[pd.DataFrame, np.ndarray],
+    already_arcsinh: Optional[bool] = None,
+) -> bool:
+    """Detect whether *values* are already arcsinh/standardized so double-arcsinh is avoided."""
+    if already_arcsinh is not None:
+        return bool(already_arcsinh)
+    arr = (
+        values.to_numpy(dtype=float, copy=False)
+        if isinstance(values, pd.DataFrame)
+        else np.asarray(values, dtype=float)
+    )
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return False
+    vmin = float(np.min(finite))
+    vmax = float(np.max(finite))
+    q99 = float(np.quantile(finite, 0.99))
+    if vmin < -1e-6 and q99 <= 12.0:
+        return True
+    if vmin >= -1e-6 and vmax <= 5.5:
+        return True
+    return False
+
+
+def _to_arcsinh_frame(
+    df: pd.DataFrame,
+    markers: Sequence[str],
+    cofactor: float,
+    already_arcsinh: Optional[bool] = None,
+) -> Tuple[pd.DataFrame, bool]:
+    """Convert marker columns to arcsinh scale while guarding against double-arcsinh."""
+    cols = [str(m) for m in markers if str(m) in df.columns]
+    mat = df[cols].copy()
+    eff_cf = max(float(cofactor), 1e-4)
+    is_asinh = _is_already_arcsinh(mat, already_arcsinh=already_arcsinh)
+    if is_asinh:
+        return mat.astype(float), True
+    return np.arcsinh(mat.clip(lower=0.0).astype(float) / eff_cf), False
 
 
 @dataclass
@@ -217,13 +353,24 @@ def fit_prior_calibrator(
     cofactor: float = ARCSINH_COFACTOR,
     spillover_q: float = SPILLOVER_QUANTILE,
     random_state: int = RANDOM_STATE,
+    *,
+    arcsinh_cofactor: Optional[float] = None,
+    seed: Optional[int] = None,
+    already_arcsinh: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Fit two-regime marker thresholds strictly on ``df_fit`` (preventing leakage)."""
     markers = [str(m) for m in prior.columns if str(m) in df_fit.columns]
     if not markers:
         raise ValueError("None of prior.columns exist in df_fit.")
 
-    Z = np.arcsinh(df_fit[markers].clip(lower=0.0) / cofactor)
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    eff_seed = int(random_state if seed is None else seed)
+    qc_mask = _extract_qc_mask(df_fit)
+    if qc_mask is not None and bool((~qc_mask).any()):
+        df_fit = df_fit.loc[~qc_mask]
+    Z, is_asinh = _to_arcsinh_frame(df_fit, markers, eff_cf, already_arcsinh=already_arcsinh)
+    cofactor = eff_cf
+    random_state = eff_seed
     n_fit = len(df_fit)
     min_cond = 500 if n_fit >= 2000 else max(20, int(0.10 * n_fit))
     min_ctrl = 500 if n_fit >= 2000 else max(15, int(0.05 * n_fit))
@@ -311,10 +458,10 @@ def fit_prior_calibrator(
                 "marker": m,
                 "parent_markers": ",".join(parents[m]) if parents[m] else "none",
                 "n_neg_ctrl_cells": int(ctrl_mask.sum()),
-                "gmm_threshold_z": round(gmm_tau[m], 4),
-                "final_pos_threshold_z": round(final_tau, 4),
-                "soft_excl_anchor_z": round(final_excl, 4),
-                "scale_z": round(sc, 4),
+                "gmm_threshold_z": float(gmm_tau[m]),
+                "final_pos_threshold_z": float(final_tau),
+                "soft_excl_anchor_z": float(final_excl),
+                "scale_z": float(sc),
                 "gmm_threshold_raw": round(float(np.sinh(gmm_tau[m]) * cofactor), 3),
                 "bg_floor_raw": round(float(np.sinh(bg_floor) * cofactor), 3),
                 "final_pos_threshold_raw": round(float(np.sinh(final_tau) * cofactor), 3),
@@ -324,9 +471,11 @@ def fit_prior_calibrator(
         )
 
     cal_df = pd.DataFrame(cal_rows).set_index("marker").reindex(markers).reset_index()
+    cal_df["is_arcsinh"] = bool(is_asinh)
     return {
         "markers": markers,
         "cofactor": float(cofactor),
+        "is_arcsinh": bool(is_asinh),
         "parents": parents,
         "tau_z": tau_z,
         "excl_z": excl_z,
@@ -338,13 +487,19 @@ def fit_prior_calibrator(
 def apply_prior_calibrator(
     df_target: pd.DataFrame,
     calibrator: Dict[str, Any],
+    *,
+    already_arcsinh: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Apply a fitted prior calibrator out-of-sample to any DataFrame ``df_target``."""
     markers = list(calibrator["markers"])
-    cofactor = float(calibrator["cofactor"])
+    cofactor = _resolve_cofactor(calibrator.get("cofactor", ARCSINH_COFACTOR))
     tau_z, excl_z, scale_z = calibrator["tau_z"], calibrator["excl_z"], calibrator["scale_z"]
 
-    Z = np.arcsinh(df_target[markers].clip(lower=0.0) / cofactor)
+    stored_flag = calibrator.get("is_arcsinh")
+    if stored_flag is None:
+        stored_flag = extract_cal_is_arcsinh(calibrator.get("calibration_df"))
+    eff_flag = already_arcsinh if already_arcsinh is not None else stored_flag
+    Z, _ = _to_arcsinh_frame(df_target, markers, cofactor, already_arcsinh=eff_flag)
     act_pos = pd.DataFrame(index=df_target.index, columns=markers, dtype=float)
     act_neg_excess = pd.DataFrame(index=df_target.index, columns=markers, dtype=float)
     prob_pos = pd.DataFrame(index=df_target.index, columns=markers, dtype=float)
@@ -357,7 +512,7 @@ def apply_prior_calibrator(
         exponent = np.clip(-2.5 * (vals - t) / sc, -60.0, 60.0)
         prob_pos[m] = 1.0 / (1.0 + np.exp(exponent))
 
-    return {
+    res_out: Dict[str, Any] = {
         "Z": Z,
         "act_pos": act_pos,
         "act_neg_excess": act_neg_excess,
@@ -367,6 +522,14 @@ def apply_prior_calibrator(
         "scale_z": scale_z,
         "calibration_df": calibrator["calibration_df"],
     }
+    if "qc_artifact_mask" in df_target.columns:
+        res_out["qc_artifact_mask"] = (
+            pd.Series(df_target["qc_artifact_mask"], copy=False)
+            .fillna(False)
+            .astype(bool)
+            .to_numpy()
+        )
+    return res_out
 
 
 def calibrate_markers_from_prior(
@@ -375,16 +538,23 @@ def calibrate_markers_from_prior(
     cofactor: float = ARCSINH_COFACTOR,
     spillover_q: float = SPILLOVER_QUANTILE,
     random_state: int = RANDOM_STATE,
+    *,
+    arcsinh_cofactor: Optional[float] = None,
+    seed: Optional[int] = None,
+    already_arcsinh: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Fit and apply two-regime prior calibration on ``df``."""
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    eff_seed = int(random_state if seed is None else seed)
     calibrator = fit_prior_calibrator(
         df,
         prior,
-        cofactor=cofactor,
+        cofactor=eff_cf,
         spillover_q=spillover_q,
-        random_state=random_state,
+        random_state=eff_seed,
+        already_arcsinh=already_arcsinh,
     )
-    return apply_prior_calibrator(df, calibrator)
+    return apply_prior_calibrator(df, calibrator, already_arcsinh=already_arcsinh)
 
 
 def assign_unsupervised_core_folds(
@@ -393,14 +563,32 @@ def assign_unsupervised_core_folds(
     group_col: str = GROUP_COL,
     n_splits: int = N_CV_FOLDS,
     random_state: int = RANDOM_STATE,
+    *,
+    cv_group_col: Optional[str] = None,
+    config: Optional[HITLEnsembleConfig] = None,
+    sample_col: Optional[str] = None,
+    cofactor: Optional[float] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    seed: Optional[int] = None,
+    already_arcsinh: Optional[bool] = None,
 ) -> Dict[Any, int]:
-    """Partition cores/samples into balanced outer folds using per-core 90th-percentile arcsinh."""
+    """Partition cores/patient-groups into balanced outer folds using 90th-percentile arcsinh."""
+    group_col = _resolve_sample_col(df, group_col=group_col, sample_col=sample_col)
+    eff_cv_col = (
+        cv_group_col
+        if cv_group_col is not None
+        else (config.cv_group_col if config is not None else None)
+    )
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=config)
+    random_state = int(random_state if seed is None else seed)
     if markers is None:
         cand = [m for m in DEFAULT_PROTEIN_MARKERS if m in df.columns]
         markers = cand if cand else detect_available_markers(df)
     marker_list = [str(m) for m in markers if str(m) in df.columns]
 
-    core_names = list(df[group_col].unique())
+    eff_groups = build_effective_cv_groups(df, group_col=group_col, cv_group_col=eff_cv_col)
+    group_series = pd.Series(eff_groups, index=df.index)
+    core_names = list(pd.unique(group_series))
     if len(core_names) <= 1:
         return {c: 0 for c in core_names}
 
@@ -411,7 +599,19 @@ def assign_unsupervised_core_folds(
         rng.shuffle(shuffled)
         return {c: idx % eff_splits for idx, c in enumerate(shuffled)}
 
-    core_q90 = np.arcsinh(df.groupby(group_col)[marker_list].quantile(0.90) / ARCSINH_COFACTOR)
+    qc_mask = _extract_qc_mask(df)
+    if qc_mask is not None and bool((~qc_mask).any()):
+        df_q = df.loc[~qc_mask]
+        grp_q = group_series.loc[~qc_mask]
+    else:
+        df_q = df
+        grp_q = group_series
+
+    q90_raw = df_q[marker_list].groupby(grp_q).quantile(0.90).reindex(core_names).fillna(0.0)
+    if _is_already_arcsinh(q90_raw, already_arcsinh=already_arcsinh):
+        core_q90 = q90_raw.astype(float)
+    else:
+        core_q90 = np.arcsinh(q90_raw.clip(lower=0.0).astype(float) / eff_cf)
     core_names = list(core_q90.index)
     n_clusters = min(6, max(1, len(core_names) // eff_splits))
     scaled = StandardScaler().fit_transform(core_q90.to_numpy(dtype=float))
@@ -462,10 +662,19 @@ def _extract_isolated_neg_ctrl_core(
     tau_z: Dict[str, float],
     neg_ctrls_map: Dict[str, List[str]],
     r_iso: float,
+    marker_iqr_z: Optional[Dict[str, float]] = None,
 ) -> Dict[str, np.ndarray]:
     """Extract arcsinh intensities on spatially isolated internal negative-control cells."""
     n_c = len(Z_c)
-    pos_masks = {m: (Z_c[m].to_numpy() > tau_z[m] + 0.25) for m in markers}
+    iqr_map = marker_iqr_z or {}
+    pos_masks = {
+        m: (
+            Z_c[m].to_numpy()
+            > float(tau_z[m])
+            + max(0.10 * max(float(tau_z[m]), 1e-3), 0.15 * float(iqr_map.get(m, 0.0)))
+        )
+        for m in markers
+    }
     spatial_ok = _has_spatial_variation(coords) and r_iso > 0.0
     isolated: Dict[str, np.ndarray] = {}
 
@@ -506,19 +715,33 @@ def fit_eb_core_aligner(
     cal_ref: Optional[Dict[str, Any]] = None,
     group_col: str = GROUP_COL,
     *,
+    sample_col: Optional[str] = None,
+    cofactor: Optional[float] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    already_arcsinh: Optional[bool] = None,
     config: Optional[HITLEnsembleConfig] = None,
 ) -> Dict[str, Any]:
     """Fit Composition-Safe Linear-Photon Empirical-Bayes (EB) Core Aligner on ``df_fit``."""
     cfg = config or HITLEnsembleConfig()
+    group_col = _resolve_sample_col(df_fit, group_col=group_col, sample_col=sample_col)
+    qc_mask = _extract_qc_mask(df_fit)
+    if qc_mask is not None and bool((~qc_mask).any()):
+        df_fit = df_fit.loc[~qc_mask]
+    eff_cf = _resolve_cofactor(
+        cofactor if cofactor is not None else (cal_ref.get("cofactor") if cal_ref else None),
+        arcsinh_cofactor=arcsinh_cofactor,
+        config=cfg,
+    )
     cal_ref = cal_ref or fit_prior_calibrator(
         df_fit,
         prior,
-        cofactor=cfg.arcsinh_cofactor,
+        cofactor=eff_cf,
         spillover_q=cfg.spillover_quantile,
         random_state=cfg.random_state,
+        already_arcsinh=already_arcsinh,
     )
     markers = list(cal_ref["markers"])
-    cofactor = float(cal_ref.get("cofactor", cfg.arcsinh_cofactor))
+    cofactor_val = eff_cf
     tau_z = cal_ref["tau_z"]
 
     pos_sets = {m: set(prior.index[prior[m] == 1]) for m in markers}
@@ -527,6 +750,29 @@ def fit_eb_core_aligner(
         m: [k for k in markers if k != m and pos_sets[k] and pos_sets[k].issubset(neg_sets[m])]
         for m in markers
     }
+    raw_parents = cal_ref.get("parents")
+    if isinstance(raw_parents, dict):
+        parents_map = {
+            m: [str(p) for p in raw_parents.get(m, []) if str(p) in markers] for m in markers
+        }
+    else:
+        parents_map = {
+            m: [p for p in markers if p != m and pos_sets[m] and pos_sets[m] < pos_sets[p]]
+            for m in markers
+        }
+    host_parents_map: Dict[str, List[str]] = {}
+    for m in markers:
+        if parents_map[m]:
+            host_parents_map[m] = list(parents_map[m])
+        else:
+            host_parents_map[m] = [
+                p
+                for p in markers
+                if p != m
+                and bool(pos_sets[p] & pos_sets[m])
+                and bool(pos_sets[p] & neg_sets[m])
+                and pos_sets[p].issubset(pos_sets[m] | neg_sets[m])
+            ]
 
     has_coords = "voron_x" in df_fit.columns and "voron_y" in df_fit.columns
     nn1_dists: List[np.ndarray] = []
@@ -549,9 +795,28 @@ def fit_eb_core_aligner(
         median_1nn_dist = 20.0
     r_iso = float(cfg.eb_neighbor_radius_mult) * median_1nn_dist
 
-    Z_fit = np.arcsinh(df_fit[markers].clip(lower=0.0) / cofactor)
+    eff_flag = already_arcsinh if already_arcsinh is not None else cal_ref.get("is_arcsinh")
+    Z_fit, is_asinh = _to_arcsinh_frame(df_fit, markers, cofactor_val, already_arcsinh=eff_flag)
+    X_lin_fit = (
+        cofactor_val * np.sinh(Z_fit.clip(lower=0.0))
+        if is_asinh
+        else df_fit[markers].clip(lower=0.0).astype(float)
+    )
+    marker_iqr_z: Dict[str, float] = {}
+    for m in markers:
+        z_col = Z_fit[m].to_numpy(dtype=float)
+        if len(z_col) > 0:
+            q25_m, q75_m = np.quantile(z_col, [0.25, 0.75])
+            iqr_all = max(0.0, float(q75_m - q25_m))
+        else:
+            iqr_all = 0.0
+        tau_m = max(float(tau_z[m]), 1e-3)
+        marker_iqr_z[m] = float(max(iqr_all, 0.15 * tau_m, 1e-3))
+
     iso_pools: Dict[str, List[np.ndarray]] = {m: [] for m in markers}
-    ck_pdl1_q20s: List[float] = []
+    parent_q20_pools: Dict[str, List[float]] = {
+        m: [] for m, hosts in host_parents_map.items() if hosts
+    }
 
     for _, pos_rows in core_indices.items():
         Zc = Z_fit.iloc[pos_rows]
@@ -560,14 +825,22 @@ def fit_eb_core_aligner(
             if has_coords
             else np.zeros((len(pos_rows), 2), dtype=float)
         )
-        core_iso = _extract_isolated_neg_ctrl_core(Zc, coords, markers, tau_z, neg_ctrls_map, r_iso)
+        core_iso = _extract_isolated_neg_ctrl_core(
+            Zc, coords, markers, tau_z, neg_ctrls_map, r_iso, marker_iqr_z=marker_iqr_z
+        )
         for m, vals in core_iso.items():
             if len(vals) > 0:
                 iso_pools[m].append(vals)
-        if "CK" in markers and "PD-L1" in markers:
-            ck_mask = Zc["CK"].to_numpy() > tau_z["CK"]
-            if int(ck_mask.sum()) >= 100:
-                ck_pdl1_q20s.append(float(np.quantile(Zc["PD-L1"].to_numpy()[ck_mask], 0.20)))
+        for m, hosts in host_parents_map.items():
+            if not hosts:
+                continue
+            cond_c = np.logical_and.reduce(
+                [Zc[p].to_numpy(dtype=float) > float(tau_z[p]) for p in hosts]
+            )
+            if int(cond_c.sum()) >= 100:
+                parent_q20_pools[m].append(
+                    float(np.quantile(Zc[m].to_numpy(dtype=float)[cond_c], 0.20))
+                )
 
     mu_ctrl_global: Dict[str, float] = {}
     for m in markers:
@@ -582,36 +855,52 @@ def fit_eb_core_aligner(
     if group_col in df_fit.columns:
         core_q95_glob = Z_fit.groupby(df_fit[group_col]).quantile(0.95).median().to_dict()
         core_q20_glob = Z_fit.groupby(df_fit[group_col]).quantile(0.20).median().to_dict()
+        core_q95_lin_glob = X_lin_fit.groupby(df_fit[group_col]).quantile(0.95).median().to_dict()
+        core_q20_lin_glob = X_lin_fit.groupby(df_fit[group_col]).quantile(0.20).median().to_dict()
     else:
         core_q95_glob = Z_fit.quantile(0.95).to_dict()
         core_q20_glob = Z_fit.quantile(0.20).to_dict()
+        core_q95_lin_glob = X_lin_fit.quantile(0.95).to_dict()
+        core_q20_lin_glob = X_lin_fit.quantile(0.20).to_dict()
 
-    if not ck_pdl1_q20s and "CK" in markers and "PD-L1" in markers:
-        ck_pos_pdl1 = Z_fit["PD-L1"].to_numpy()[Z_fit["CK"].to_numpy() > tau_z["CK"]]
-        if len(ck_pos_pdl1) > 20:
-            ck_pdl1_q20s.append(float(np.quantile(ck_pos_pdl1, 0.20)))
+    parent_bg_q20: Dict[str, float] = {}
+    for m, hosts in host_parents_map.items():
+        if not hosts:
+            continue
+        if not parent_q20_pools[m]:
+            cond_glob = np.logical_and.reduce(
+                [Z_fit[p].to_numpy(dtype=float) > float(tau_z[p]) for p in hosts]
+            )
+            sub_glob = Z_fit[m].to_numpy(dtype=float)[cond_glob]
+            if len(sub_glob) > 20:
+                parent_q20_pools[m].append(float(np.quantile(sub_glob, 0.20)))
+        b0_val = (
+            float(np.median(parent_q20_pools[m]))
+            if parent_q20_pools[m]
+            else float(mu_ctrl_global.get(m, 0.0))
+        )
+        parent_bg_q20[m] = max(0.0, float(b0_val))
 
-    b0_ck_pdl1 = (
-        float(np.median(ck_pdl1_q20s))
-        if ck_pdl1_q20s
-        else float(mu_ctrl_global.get("PD-L1", 0.0))
-    )
-    b0_ck_pdl1 = max(0.0, float(b0_ck_pdl1))
     gain_markers, elev_markers = _resolve_eb_marker_sets(markers, prior=prior)
 
     return {
         "markers": markers,
         "gain_markers": gain_markers,
         "elev_markers": elev_markers,
-        "cofactor": cofactor,
+        "cofactor": cofactor_val,
+        "is_arcsinh": bool(is_asinh),
         "tau_z": tau_z,
+        "marker_iqr_z": marker_iqr_z,
+        "host_parents_map": host_parents_map,
+        "parent_bg_q20": parent_bg_q20,
         "neg_ctrls_map": neg_ctrls_map,
         "r_iso": r_iso,
         "median_1nn_dist": median_1nn_dist,
         "mu_ctrl_global": mu_ctrl_global,
         "core_q95_glob": {str(k): float(v) for k, v in core_q95_glob.items()},
         "core_q20_glob": {str(k): float(v) for k, v in core_q20_glob.items()},
-        "b0_ck_pdl1": b0_ck_pdl1,
+        "core_q95_lin_glob": {str(k): float(v) for k, v in core_q95_lin_glob.items()},
+        "core_q20_lin_glob": {str(k): float(v) for k, v in core_q20_lin_glob.items()},
         "cal_ref": cal_ref,
     }
 
@@ -621,25 +910,55 @@ def apply_eb_core_aligner(
     aligner: Dict[str, Any],
     group_col: str = GROUP_COL,
     *,
+    sample_col: Optional[str] = None,
+    cofactor: Optional[float] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    already_arcsinh: Optional[bool] = None,
     config: Optional[HITLEnsembleConfig] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Apply a fitted Empirical-Bayes core aligner out-of-sample in linear-photon space."""
     cfg = config or HITLEnsembleConfig()
+    group_col = _resolve_sample_col(df_target, group_col=group_col, sample_col=sample_col)
     markers = list(aligner["markers"])
-    cofactor = float(aligner["cofactor"])
+    eff_cf = _resolve_cofactor(
+        cofactor if cofactor is not None else aligner.get("cofactor"),
+        arcsinh_cofactor=arcsinh_cofactor,
+        config=cfg,
+    )
     tau_z = aligner["tau_z"]
     neg_ctrls_map = aligner["neg_ctrls_map"]
     r_iso = float(aligner["r_iso"])
     mu_ctrl_global = aligner["mu_ctrl_global"]
     core_q95_glob = aligner["core_q95_glob"]
     core_q20_glob = aligner["core_q20_glob"]
-    b0_ck_pdl1 = max(0.0, float(aligner["b0_ck_pdl1"]))
+    core_q95_lin_glob = aligner.get("core_q95_lin_glob") or {
+        k: float(eff_cf * np.sinh(max(float(v), 0.0))) for k, v in core_q95_glob.items()
+    }
+    marker_iqr_z: Dict[str, float] = {
+        str(k): float(v) for k, v in aligner.get("marker_iqr_z", {}).items()
+    }
+    cal_ref_stored = aligner.get("cal_ref") or {}
+    raw_hosts = aligner.get("host_parents_map")
+    if isinstance(raw_hosts, dict):
+        host_parents_map: Dict[str, List[str]] = {
+            str(m): [str(p) for p in raw_hosts.get(m, []) if str(p) in markers] for m in markers
+        }
+    else:
+        stored_parents = cal_ref_stored.get("parents", {}) if isinstance(cal_ref_stored, dict) else {}
+        host_parents_map = {
+            str(m): [str(p) for p in stored_parents.get(m, []) if str(p) in markers]
+            for m in markers
+        }
+    parent_bg_q20: Dict[str, float] = {
+        str(k): max(0.0, float(v)) for k, v in aligner.get("parent_bg_q20", {}).items()
+    }
 
     default_gain, default_elev = _resolve_eb_marker_sets(markers)
     gain_markers = [m for m in aligner.get("gain_markers", default_gain) if m in markers]
     elev_markers = [m for m in aligner.get("elev_markers", default_elev) if m in markers]
 
     df_eb = df_target.copy()
+    df_eb.attrs = dict(getattr(df_target, "attrs", {}) or {})
     if len(df_eb) == 0:
         raw_empty = {
             f"raw::{m}": np.empty(0, dtype=float)
@@ -647,7 +966,9 @@ def apply_eb_core_aligner(
             if f"raw::{m}" not in df_eb.columns
         }
         if raw_empty:
+            attrs_keep0 = dict(df_eb.attrs)
             df_eb = pd.concat([df_eb, pd.DataFrame(raw_empty, index=df_eb.index)], axis=1)
+            df_eb.attrs = attrs_keep0
         empty_diag = pd.DataFrame(
             columns=[
                 "file",
@@ -656,23 +977,32 @@ def apply_eb_core_aligner(
                 "n_elev_ch",
                 "n_bg_markers_shifted",
                 "bg_shifted_markers",
-                "pdl1_ck_bg_raw",
+                "parent_cond_bg_raw",
             ]
         )
         return df_eb, empty_diag
 
+    eff_flag = already_arcsinh if already_arcsinh is not None else aligner.get("is_arcsinh")
+    Z_all, target_is_asinh = _to_arcsinh_frame(df_eb, markers, eff_cf, already_arcsinh=eff_flag)
+
     raw_to_add: Dict[str, np.ndarray] = {}
     for m in markers:
-        clipped = df_eb[m].clip(lower=0.0)
+        vals_col = df_eb[m] if target_is_asinh else df_eb[m].clip(lower=0.0)
         raw_col = f"raw::{m}"
         if raw_col not in df_eb.columns:
-            raw_to_add[raw_col] = clipped.to_numpy(dtype=float)
-        df_eb[m] = clipped
+            raw_to_add[raw_col] = vals_col.to_numpy(dtype=float)
+        if not target_is_asinh:
+            df_eb[m] = vals_col
     if raw_to_add:
         attrs_keep = dict(df_eb.attrs)
         df_eb = pd.concat([df_eb, pd.DataFrame(raw_to_add, index=df_eb.index)], axis=1)
         df_eb.attrs = attrs_keep
-    Z_all = np.arcsinh(df_eb[markers] / cofactor)
+
+    X_lin_all = (
+        eff_cf * np.sinh(Z_all.clip(lower=0.0))
+        if target_is_asinh
+        else df_eb[markers].clip(lower=0.0).astype(float)
+    )
 
     marker_pos = [df_eb.columns.get_loc(m) for m in markers]
     has_coords = "voron_x" in df_eb.columns and "voron_y" in df_eb.columns
@@ -683,97 +1013,177 @@ def apply_eb_core_aligner(
     )
     elev_thresh = min(4, max(2, len(elev_markers) - 3)) if len(elev_markers) >= 2 else 1
 
+    qc_mask_target = _extract_qc_mask(df_eb)
     diag_rows: List[Dict[str, Any]] = []
     for c, pos_rows in core_indices.items():
-        Zc = Z_all.iloc[pos_rows]
+        pos_arr = np.asarray(pos_rows, dtype=int)
+        if qc_mask_target is not None:
+            clean_pos = pos_arr[~qc_mask_target[pos_arr]]
+            stat_rows = clean_pos if len(clean_pos) > 0 else pos_arr
+        else:
+            stat_rows = pos_arr
+        Zc = Z_all.iloc[stat_rows]
+        Xc_lin = X_lin_all.iloc[stat_rows]
+        Xc_lin_full = X_lin_all.iloc[pos_arr]
         coords = (
-            df_eb.iloc[pos_rows][["voron_x", "voron_y"]].to_numpy(dtype=float)
+            df_eb.iloc[stat_rows][["voron_x", "voron_y"]].to_numpy(dtype=float)
             if has_coords
-            else np.zeros((len(pos_rows), 2), dtype=float)
+            else np.zeros((len(stat_rows), 2), dtype=float)
         )
-        n_c = len(pos_rows)
+        n_c = len(stat_rows)
 
-        # Dim-core illumination recovery gain
+        if not marker_iqr_z:
+            for m in markers:
+                z_col = Z_all[m].to_numpy(dtype=float)
+                q25_m, q75_m = np.quantile(z_col, [0.25, 0.75]) if len(z_col) > 0 else (0.0, 0.0)
+                tau_m = max(float(tau_z.get(m, 0.0)), 1e-3)
+                marker_iqr_z[m] = float(max(q75_m - q25_m, 0.15 * tau_m, 1e-3))
+
+        # True linear-photon multiplicative illumination recovery across markers.
         ratios = []
         for gm in gain_markers:
-            q95_c = float(np.quantile(Zc[gm].to_numpy(), 0.95))
-            if core_q95_glob.get(gm, 0.0) > 1.0 and q95_c > 0.35:
-                ratios.append(q95_c / core_q95_glob[gm])
+            q95_lin_c = float(np.quantile(Xc_lin[gm].to_numpy(), 0.95))
+            q95_z_c = float(np.quantile(Zc[gm].to_numpy(), 0.95))
+            ref_lin = float(core_q95_lin_glob.get(gm, 0.0))
+            ref_z = float(core_q95_glob.get(gm, 0.0))
+            unit_gm = max(float(tau_z.get(gm, 0.0)), float(marker_iqr_z.get(gm, 0.0)), 1e-3)
+            if (
+                ref_z > 0.20 * unit_gm
+                and q95_z_c > 0.08 * unit_gm
+                and ref_lin > 1e-6
+                and q95_lin_c > 1e-6
+            ):
+                ratios.append(q95_lin_c / ref_lin)
         med_r = float(np.median(ratios)) if ratios else 1.0
-        eb_r = (n_c / (n_c + cfg.eb_gain_shrinkage_kappa)) * med_r + (
-            cfg.eb_gain_shrinkage_kappa / (n_c + cfg.eb_gain_shrinkage_kappa)
-        ) * 1.0
-        gain = 1.0 / float(np.clip(eb_r, cfg.eb_min_core_gain_ratio, 1.0))
+        eff_kappa = min(float(cfg.eb_gain_shrinkage_kappa), 10.0 if len(ratios) >= 2 else 40.0)
+        eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
+        min_r = min(float(cfg.eb_min_core_gain_ratio), 0.20)
+        max_r = 5.0
+        gain = 1.0 / float(np.clip(eb_r, min_r, max_r))
 
-        Z_g = Zc * gain
-        X_g = np.sinh(Z_g) * cofactor
+        X_g_stat = Xc_lin * gain
+        Z_g = np.arcsinh(X_g_stat.clip(lower=0.0) / eff_cf)
+        X_g = Xc_lin_full * gain
         X_eb = X_g.copy()
 
-        # Isolated negative-control background subtraction
-        n_elev_ch = sum(
-            float(np.quantile(Z_g[em].to_numpy(), 0.20)) > core_q20_glob.get(em, 0.0) + 0.25
-            for em in elev_markers
-        )
+        # Isolated negative-control background subtraction in linear space.
+        n_elev_ch = 0
+        for em in elev_markers:
+            z_em = Z_g[em].to_numpy(dtype=float)
+            q20_em = float(np.quantile(z_em, 0.20))
+            q90_em = float(np.quantile(z_em, 0.90))
+            tau_em = max(float(tau_z.get(em, 0.0)), 1e-3)
+            iqr_em = min(max(float(marker_iqr_z.get(em, 0.0)), 0.20 * tau_em), 0.75 * tau_em)
+            ref_q95_em = max(float(core_q95_glob.get(em, tau_em)), tau_em)
+            uni_cap_em = min(tau_em + 1.20 * iqr_em, max(tau_em + 0.35 * iqr_em, 0.85 * ref_q95_em))
+            is_uni_high_em = q20_em >= tau_em and q90_em >= uni_cap_em
+            elev_delta = max(0.10 * tau_em, 0.15 * iqr_em)
+            if not is_uni_high_em and q20_em > float(core_q20_glob.get(em, 0.0)) + elev_delta:
+                n_elev_ch += 1
+
         core_iso = _extract_isolated_neg_ctrl_core(
-            Z_g, coords, markers, tau_z, neg_ctrls_map, r_iso
+            Z_g, coords, markers, tau_z, neg_ctrls_map, r_iso, marker_iqr_z=marker_iqr_z
         )
         bg_shifted_markers: List[str] = []
+        shifted_b_raw: Dict[str, float] = {}
 
         for m, iso_vals in core_iso.items():
             n_iso = len(iso_vals)
             if n_iso >= 20:
+                # Unimodal-high core shift protection in cofactor-invariant (tau_z, IQR) units.
+                z_core_m = Z_g[m].to_numpy(dtype=float)
+                tau_m = max(float(tau_z.get(m, 0.0)), 1e-3)
+                iqr_unit = min(max(float(marker_iqr_z.get(m, 0.0)), 0.20 * tau_m), 0.75 * tau_m)
+                ref_q95_m = max(float(core_q95_glob.get(m, tau_m)), tau_m)
+                uni_cap_m = min(
+                    tau_m + 1.20 * iqr_unit, max(tau_m + 0.35 * iqr_unit, 0.85 * ref_q95_m)
+                )
+                q20_core = float(np.quantile(z_core_m, 0.20))
+                q90_core = float(np.quantile(z_core_m, 0.90))
+                if q20_core >= tau_m and q90_core >= uni_cap_m:
+                    continue
+
                 q80 = np.quantile(iso_vals, 0.80)
                 sub_iso = iso_vals[iso_vals <= q80]
                 loc_med_z = float(np.median(sub_iso if len(sub_iso) > 0 else iso_vals))
-                mu_glob = mu_ctrl_global.get(m, 0.0)
-                if loc_med_z > mu_glob + cfg.eb_bg_deadzone_z:
-                    eff_loc_z = min(loc_med_z, mu_glob + cfg.eb_max_bg_shift_z)
-                    b_raw = (
+                mu_glob = float(mu_ctrl_global.get(m, 0.0))
+                z_unit = min(1.0, max(0.5 * tau_m, iqr_unit))
+                eff_deadzone = float(cfg.eb_bg_deadzone_z) * z_unit
+                eff_max_shift = float(cfg.eb_max_bg_shift_z) * max(z_unit, 0.5 * tau_m)
+                if loc_med_z > mu_glob + eff_deadzone:
+                    eff_loc_z = min(loc_med_z, mu_glob + eff_max_shift)
+                    b_raw = float(
                         (n_iso / (n_iso + cfg.eb_bg_shrinkage_kappa))
-                        * (np.sinh(eff_loc_z) - np.sinh(mu_glob + cfg.eb_bg_deadzone_z))
-                        * cofactor
+                        * (np.sinh(eff_loc_z) - np.sinh(mu_glob + eff_deadzone))
+                        * eff_cf
                     )
                     X_eb[m] = np.clip(X_g[m].to_numpy() - b_raw, 0.0, None)
+                    shifted_b_raw[m] = b_raw
                     bg_shifted_markers.append(m)
 
-        pdl1_ck_b_raw = 0.0
-        if "PD-L1" in markers and "CK" in markers and n_elev_ch >= elev_thresh:
-            ck_pos = Z_g["PD-L1"].to_numpy()[Z_g["CK"].to_numpy() > tau_z["CK"]]
-            if len(ck_pos) >= 150:
-                q20_p = float(np.quantile(ck_pos, 0.20))
-                q90_p = float(np.quantile(ck_pos, 0.90))
+        parent_cond_bg_raw = 0.0
+        if n_elev_ch >= elev_thresh:
+            for m, hosts in host_parents_map.items():
+                if not hosts or m not in markers:
+                    continue
+                cond_mask = np.logical_and.reduce(
+                    [Z_g[p].to_numpy(dtype=float) > float(tau_z[p]) for p in hosts]
+                )
+                sub_pos = Z_g[m].to_numpy(dtype=float)[cond_mask]
+                if len(sub_pos) < 150:
+                    continue
+                q20_p = float(np.quantile(sub_pos, 0.20))
+                q90_p = float(np.quantile(sub_pos, 0.90))
+                tau_m = max(float(tau_z[m]), 1e-3)
+                iqr_unit = min(max(float(marker_iqr_z.get(m, 0.0)), 0.20 * tau_m), 0.75 * tau_m)
+                ref_q95_m = max(float(core_q95_glob.get(m, tau_m)), tau_m)
+                uni_cap_m = min(
+                    tau_m + 1.20 * iqr_unit, max(tau_m + 0.35 * iqr_unit, 0.85 * ref_q95_m)
+                )
+                b0_m = max(0.0, float(parent_bg_q20.get(m, mu_ctrl_global.get(m, 0.0))))
+                deadzone_m = max(0.10 * tau_m, 0.15 * iqr_unit)
                 if (
-                    q20_p > 1.60
-                    and q90_p < 3.55
-                    and (q90_p - q20_p) < 1.35
-                    and q20_p > b0_ck_pdl1 + 0.25
+                    q20_p > max(0.75 * tau_m, tau_m - 0.50 * iqr_unit)
+                    and q90_p < uni_cap_m
+                    and (q90_p - q20_p) < 1.15 * iqr_unit
+                    and q20_p > b0_m + deadzone_m
                 ):
-                    eff_pdl1_z = min(q20_p, b0_ck_pdl1 + cfg.eb_max_bg_shift_z)
-                    if eff_pdl1_z > b0_ck_pdl1 + 0.25:
-                        pdl1_ck_b_raw = max(
+                    max_shift_m = max(0.75 * tau_m, iqr_unit)
+                    eff_m_z = min(q20_p, b0_m + max_shift_m)
+                    if eff_m_z > b0_m + deadzone_m:
+                        b_cond = max(
                             0.0,
                             float(
-                                (len(ck_pos) / (len(ck_pos) + 150.0))
-                                * (np.sinh(eff_pdl1_z) - np.sinh(b0_ck_pdl1 + 0.25))
-                                * cofactor
+                                (len(sub_pos) / (len(sub_pos) + 150.0))
+                                * (np.sinh(eff_m_z) - np.sinh(b0_m + deadzone_m))
+                                * eff_cf
                             ),
                         )
-                        X_eb["PD-L1"] = np.clip(X_g["PD-L1"].to_numpy() - pdl1_ck_b_raw, 0.0, None)
-                        if "PD-L1" not in bg_shifted_markers:
-                            bg_shifted_markers.append("PD-L1(CK+)")
+                        if b_cond > shifted_b_raw.get(m, 0.0):
+                            X_eb[m] = np.clip(X_g[m].to_numpy() - b_cond, 0.0, None)
+                            shifted_b_raw[m] = b_cond
+                            parent_cond_bg_raw = max(parent_cond_bg_raw, b_cond)
+                            tag = f"{m}({'+'.join(hosts)}+)"
+                            if m not in bg_shifted_markers and tag not in bg_shifted_markers:
+                                bg_shifted_markers.append(tag)
 
-        df_eb.iloc[pos_rows, marker_pos] = X_eb[markers].to_numpy()
+        out_block = (
+            np.arcsinh(X_eb[markers].clip(lower=0.0).to_numpy() / eff_cf)
+            if target_is_asinh
+            else X_eb[markers].to_numpy()
+        )
+        df_eb.iloc[pos_arr, marker_pos] = out_block
         diag_rows.append(
             {
                 "file": str(c),
-                "n_cells": int(n_c),
+                "n_cells": int(len(pos_arr)),
                 "gain": round(gain, 4),
                 "n_elev_ch": int(n_elev_ch),
                 "n_bg_markers_shifted": int(len(bg_shifted_markers)),
                 "bg_shifted_markers": (
                     ",".join(bg_shifted_markers) if bg_shifted_markers else "none"
                 ),
-                "pdl1_ck_bg_raw": round(pdl1_ck_b_raw, 3),
+                "parent_cond_bg_raw": round(parent_cond_bg_raw, 3),
             }
         )
 
@@ -946,6 +1356,8 @@ def select_high_confidence_cells(
     min_rare_boost: int = MIN_CELLS_RARE_BOOST,
     n_intensity_bins: int = 5,
     random_state: int = RANDOM_STATE,
+    *,
+    qc_artifact_mask: Optional[Union[pd.Series, np.ndarray]] = None,
 ) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
     """Select unambiguous, conjunctively valid high-confidence seeds per phenotype."""
     if len(scores_df) == 0 or scores_df.shape[1] == 0:
@@ -964,7 +1376,14 @@ def select_high_confidence_cells(
     best_type = scores_df.idxmax(axis=1)
     best_is_valid = valid_df.to_numpy()[
         np.arange(len(scores_df)), scores_df.columns.get_indexer(best_type)
-    ]
+    ].copy()
+
+    eff_qc = qc_artifact_mask
+    if eff_qc is None and cal_result is not None:
+        eff_qc = cal_result.get("qc_artifact_mask")
+    if eff_qc is not None and len(eff_qc) == len(scores_df):
+        qc_arr = pd.Series(eff_qc, copy=False).fillna(False).astype(bool).to_numpy()
+        best_is_valid &= ~qc_arr
 
     rng = np.random.RandomState(random_state)
     Z = cal_result["Z"] if cal_result is not None else None
@@ -1030,28 +1449,39 @@ def build_leakfree_outer_cv_splits(
     n_splits: int = N_CV_FOLDS,
     random_state: int = RANDOM_STATE,
     *,
+    cv_group_col: Optional[str] = None,
+    sample_col: Optional[str] = None,
+    seed: Optional[int] = None,
     enable_eb_alignment: bool = True,
     config: Optional[HITLEnsembleConfig] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[Any, int]]:
-    """Construct leak-free outer core-grouped CV splits with per-fold Stage 1 fitting."""
+    """Construct leak-free outer core/patient-grouped CV splits with per-fold Stage 1 fitting."""
     cfg = config or HITLEnsembleConfig()
+    group_col = _resolve_sample_col(df_full, group_col=group_col, sample_col=sample_col)
+    eff_cv_col = cv_group_col if cv_group_col is not None else cfg.cv_group_col
+    random_state = int(random_state if seed is None else seed)
     markers = [str(m) for m in prior.columns if str(m) in df_full.columns]
-    n_cores = int(df_full[group_col].nunique()) if group_col in df_full.columns else 1
+    eff_groups = build_effective_cv_groups(
+        df_full, group_col=group_col, cv_group_col=eff_cv_col
+    )
+    n_groups = int(len(pd.unique(eff_groups))) if len(df_full) > 0 else 0
 
-    if n_cores >= 2:
-        eff_splits = max(2, min(int(n_splits), n_cores))
+    if n_groups >= 2:
+        eff_splits = max(2, min(int(n_splits), n_groups))
         core_to_fold = assign_unsupervised_core_folds(
             df_full,
             markers=markers,
             group_col=group_col,
             n_splits=eff_splits,
             random_state=random_state,
+            cv_group_col=eff_cv_col,
+            config=cfg,
         )
-        fold_series = df_full[group_col].map(core_to_fold)
+        fold_series = pd.Series(eff_groups, index=df_full.index).map(core_to_fold)
     else:
         eff_splits = max(2, min(int(n_splits), max(2, len(df_full) // 50)))
         if len(df_full) < eff_splits * 2:
-            return [], {df_full[group_col].iloc[0]: 0} if len(df_full) > 0 else {}
+            return [], ({eff_groups[0]: 0} if len(eff_groups) > 0 else {})
         skf = StratifiedKFold(n_splits=eff_splits, shuffle=True, random_state=random_state)
         dummy_y = np.zeros(len(df_full), dtype=int)
         fold_arr = np.zeros(len(df_full), dtype=int)
@@ -1138,8 +1568,18 @@ def build_leakfree_outer_cv_splits(
         splits.append(
             {
                 "fold": fold_idx,
-                "train_cores": sorted(df_tr_cores[group_col].astype(str).unique()),
-                "test_cores": sorted(df_te_cores[group_col].astype(str).unique()),
+                "train_cores": (
+                    sorted(df_tr_cores[group_col].astype(str).unique())
+                    if group_col in df_tr_cores.columns
+                    else []
+                ),
+                "test_cores": (
+                    sorted(df_te_cores[group_col].astype(str).unique())
+                    if group_col in df_te_cores.columns
+                    else []
+                ),
+                "train_groups": sorted(str(x) for x in pd.unique(eff_groups[~te_mask])),
+                "test_groups": sorted(str(x) for x in pd.unique(eff_groups[te_mask])),
                 "calibrator": cal_tr_ref,
                 "eb_aligner": eb_aligner,
                 "hc_train_df": hc_tr_df,
@@ -1165,12 +1605,16 @@ def compute_prior_derived_features(
     cal_thresh_df: Optional[pd.DataFrame],
     *,
     cofactor: float = ARCSINH_COFACTOR,
+    arcsinh_cofactor: Optional[float] = None,
     lambda_excl: float = SOFT_EXCLUSION_WEIGHT,
     conflict_thresh: Optional[float] = CONFLICT_VIOLATION_THRESHOLD,
     cal_result: Optional[Dict[str, Any]] = None,
     scores_df: Optional[pd.DataFrame] = None,
+    already_arcsinh: Optional[bool] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """Compute calibrated prior-derived features deterministically from prior calibration."""
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    cofactor = eff_cf
     if (
         prior is None
         or prior.empty
@@ -1200,15 +1644,19 @@ def compute_prior_derived_features(
         return {col: np.empty(0, dtype=float) for col in ordered_cols}, ordered_cols
 
     if cal_result is None:
+        eff_asinh = already_arcsinh
+        if eff_asinh is None:
+            eff_asinh = extract_cal_is_arcsinh(cal_thresh_df)
         cal_dict = {
             "markers": p_markers,
-            "cofactor": float(cofactor),
+            "cofactor": float(eff_cf),
+            "is_arcsinh": eff_asinh,
             "tau_z": cal_idx_df.loc[p_markers, "final_pos_threshold_z"].to_dict(),
             "excl_z": cal_idx_df.loc[p_markers, "soft_excl_anchor_z"].to_dict(),
             "scale_z": cal_idx_df.loc[p_markers, "scale_z"].to_dict(),
             "calibration_df": cal_thresh_df,
         }
-        cal_res = apply_prior_calibrator(df, cal_dict)
+        cal_res = apply_prior_calibrator(df, cal_dict, already_arcsinh=eff_asinh)
     else:
         cal_res = cal_result
 
@@ -1259,9 +1707,23 @@ def run_stage1_seed_selection(
     enable_eb_alignment: bool = True,
     functional_markers: Optional[Sequence[str]] = None,
     build_adata: bool = True,
+    sample_col: Optional[str] = None,
+    group_col: Optional[str] = None,
+    arcsinh_cofactor: Optional[float] = None,
+    cofactor: Optional[float] = None,
+    random_state: Optional[int] = None,
+    seed: Optional[int] = None,
+    already_arcsinh: Optional[bool] = None,
 ) -> Stage1Result:
     """Execute end-to-end Stage 1 calibration, optional EB core alignment, and seed selection."""
     cfg = config or HITLEnsembleConfig()
+    eff_group_col = _resolve_sample_col(df_raw, group_col=group_col, sample_col=sample_col)
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=cfg)
+    eff_seed = int(
+        seed
+        if seed is not None
+        else (random_state if random_state is not None else cfg.random_state)
+    )
     prior_clean = prior.copy()
     pheno_markers = [str(m) for m in prior_clean.columns]
 
@@ -1275,11 +1737,17 @@ def run_stage1_seed_selection(
         func_markers = [str(m) for m in functional_markers if str(m) not in pheno_markers]
 
     requested_markers = list(dict.fromkeys([*pheno_markers, *func_markers]))
+    extra_pt = [cfg.cv_group_col] if cfg.cv_group_col else None
+    req_sample_col = sample_col if sample_col is not None else group_col
+    if req_sample_col is not None and req_sample_col not in df_raw.columns:
+        req_sample_col = None
     # Filter functional markers to ones actually resolvable in df_raw
     df_clean, _ = prepare_cohort_dataframe(
         df_raw,
         markers=pheno_markers,
+        sample_col=req_sample_col,
         include_morphology=cfg.include_morphology,
+        extra_passthrough_cols=extra_pt,
     )
     resolved_func: List[str] = []
     if func_markers:
@@ -1287,27 +1755,42 @@ def run_stage1_seed_selection(
             df_with_func, _ = prepare_cohort_dataframe(
                 df_raw,
                 markers=requested_markers,
+                sample_col=req_sample_col,
                 include_morphology=cfg.include_morphology,
+                extra_passthrough_cols=extra_pt,
             )
             df_clean = df_with_func
             resolved_func = [m for m in func_markers if m in df_clean.columns]
         except ValueError:
             resolved_func = []
+    eff_group_col = _resolve_sample_col(df_clean, group_col=group_col, sample_col=sample_col)
 
     cal_ref = fit_prior_calibrator(
         df_clean,
         prior_clean,
-        cofactor=cfg.arcsinh_cofactor,
+        cofactor=eff_cf,
         spillover_q=cfg.spillover_quantile,
-        random_state=cfg.random_state,
+        random_state=eff_seed,
+        already_arcsinh=already_arcsinh,
     )
 
     if enable_eb_alignment and cfg.enable_eb_alignment:
         eb_aligner: Optional[Dict[str, Any]] = fit_eb_core_aligner(
-            df_clean, prior_clean, cal_ref=cal_ref, group_col=GROUP_COL, config=cfg
+            df_clean,
+            prior_clean,
+            cal_ref=cal_ref,
+            group_col=eff_group_col,
+            cofactor=eff_cf,
+            already_arcsinh=already_arcsinh,
+            config=cfg,
         )
         df_eb, eb_diag_df = apply_eb_core_aligner(
-            df_clean, eb_aligner, group_col=GROUP_COL, config=cfg
+            df_clean,
+            eb_aligner,
+            group_col=eff_group_col,
+            cofactor=eff_cf,
+            already_arcsinh=already_arcsinh,
+            config=cfg,
         )
     else:
         eb_aligner = None
@@ -1320,11 +1803,11 @@ def run_stage1_seed_selection(
                 "n_elev_ch",
                 "n_bg_markers_shifted",
                 "bg_shifted_markers",
-                "pdl1_ck_bg_raw",
+                "parent_cond_bg_raw",
             ]
         )
 
-    cal_result = apply_prior_calibrator(df_eb, cal_ref)
+    cal_result = apply_prior_calibrator(df_eb, cal_ref, already_arcsinh=already_arcsinh)
     cal_thresh_df = cal_result["calibration_df"]
 
     scores_df, valid_df = compute_prior_similarity_scores(
@@ -1343,11 +1826,20 @@ def run_stage1_seed_selection(
         min_cells=cfg.min_cells_per_type,
         min_rare_boost=cfg.min_cells_rare_boost,
         n_intensity_bins=cfg.n_intensity_bins,
-        random_state=cfg.random_state,
+        random_state=eff_seed,
+        qc_artifact_mask=(
+            df_eb["qc_artifact_mask"] if "qc_artifact_mask" in df_eb.columns else None
+        ),
     )
 
+    qc_m_eb = _extract_qc_mask(df_eb)
+    if qc_m_eb is not None:
+        hc_labels = hc_labels.copy()
+        hc_labels.iloc[np.flatnonzero(qc_m_eb)] = np.nan
     df_eb["hc_label"] = hc_labels
     df_eb["is_high_confidence"] = df_eb["hc_label"].notna()
+    if qc_m_eb is not None:
+        df_eb.loc[qc_m_eb, "is_high_confidence"] = False
     df_eb["sim_best_type"] = best_type
     df_eb["sim_best_score"] = scores_df.max(axis=1) if len(scores_df.columns) > 0 else 0.0
     df_eb["sim_margin"] = margin
@@ -1356,18 +1848,21 @@ def run_stage1_seed_selection(
             df_eb,
             prior_clean,
             cal_thresh_df,
-            cofactor=cfg.arcsinh_cofactor,
+            cofactor=eff_cf,
             lambda_excl=cfg.soft_exclusion_weight,
             conflict_thresh=cfg.conflict_violation_threshold,
             cal_result=cal_result,
             scores_df=scores_df,
+            already_arcsinh=already_arcsinh,
         )
         if ordered_derived:
             derived_df = pd.DataFrame(
                 {c: derived_cols[c] for c in ordered_derived},
                 index=df_eb.index,
             )
+            attrs_eb = dict(getattr(df_eb, "attrs", {}) or {})
             df_eb = pd.concat([df_eb, derived_df], axis=1)
+            df_eb.attrs = attrs_eb
 
     adata = None
     if build_adata:
@@ -1376,6 +1871,8 @@ def run_stage1_seed_selection(
             phenotyping_markers=pheno_markers,
             functional_markers=resolved_func,
             prior=prior_clean,
+            config=cfg,
+            already_arcsinh=bool(cal_ref["is_arcsinh"]),
         )
         update_adata_stage1(adata, df_eb, cal_ref, eb_aligner, eb_diag_df, scores_df, prior_clean)
 
@@ -1388,7 +1885,7 @@ def run_stage1_seed_selection(
         "seed_pct": round(100.0 * n_seeds / max(n_cells, 1), 2),
         "n_classes_seeded": int(len(class_counts)),
         "class_counts": {str(k): int(v) for k, v in class_counts.items()},
-        "n_cores": int(df_eb[GROUP_COL].nunique()) if GROUP_COL in df_eb.columns else 1,
+        "n_cores": int(df_eb[eff_group_col].nunique()) if eff_group_col in df_eb.columns else 1,
         "eb_enabled": bool(eb_aligner is not None),
     }
 
@@ -1419,6 +1916,7 @@ __all__ = [
     "apply_eb_core_aligner",
     "apply_prior_calibrator",
     "assign_unsupervised_core_folds",
+    "build_effective_cv_groups",
     "build_leakfree_outer_cv_splits",
     "calibrate_markers_from_prior",
     "clean_cell_features",

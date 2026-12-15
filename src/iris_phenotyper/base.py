@@ -5,9 +5,10 @@ for all single-cell phenotyping methods in ``iris_phenotyper``.
 """
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Optional, Sequence
+from typing import Any, Callable, ClassVar, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -250,6 +251,74 @@ class PhenotyperMethodBase(ABC):
     @abstractmethod
     def predict(self, *args: Any, **kwargs: Any) -> PhenotypingPredictionResult:
         """Run inference and return a ``PhenotypingPredictionResult``."""
+
+    _KWARG_ALIAS_GROUPS: ClassVar[Tuple[Tuple[str, ...], ...]] = (
+        ("cell_type_col", "label_col", "gating_col"),
+        ("sample_col", "group_col"),
+        ("random_state", "seed"),
+        ("arcsinh_cofactor", "cofactor"),
+    )
+
+    @classmethod
+    def normalize_method_kwargs(
+        cls,
+        target_fn: Callable[..., Any],
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Resolve standard IRIS keyword aliases against *target_fn*'s signature.
+
+        Supports aliasing between ``cell_type_col`` / ``label_col`` / ``gating_col``,
+        ``sample_col`` / ``group_col``, ``random_state`` / ``seed``, and
+        ``arcsinh_cofactor`` / ``cofactor``.
+        """
+        sig = inspect.signature(target_fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+        out: Dict[str, Any] = {}
+        handled_keys = set()
+        for group in cls._KWARG_ALIAS_GROUPS:
+            present = [(k, kwargs[k]) for k in group if k in kwargs and kwargs[k] is not None]
+            if not present:
+                continue
+            for k in group:
+                handled_keys.add(k)
+            val = present[0][1]
+            matched_param = next((k for k in group if k in params), None)
+            if matched_param is not None:
+                out[matched_param] = val
+            elif accepts_var_kw:
+                out[present[0][0]] = val
+
+        for k, v in kwargs.items():
+            if k in handled_keys:
+                continue
+            if k in params or accepts_var_kw:
+                out[k] = v
+        return out
+
+    def fit_predict(
+        self,
+        data: Any,
+        *args: Any,
+        target_data: Any = None,
+        **kwargs: Any,
+    ) -> PhenotypingPredictionResult:
+        """Fit on *data* and immediately predict on *target_data* (or *data* if omitted).
+
+        Standardizes keyword aliases (``cell_type_col``/``label_col``, ``sample_col``,
+        ``random_state``/``seed``, ``arcsinh_cofactor``/``cofactor``) before dispatching
+        to subclass ``fit()`` and ``predict()`` implementations.
+        """
+        fit_in = dict(kwargs)
+        if target_data is not None:
+            fit_in["target_data"] = target_data
+        fit_kwargs = self.normalize_method_kwargs(self.fit, fit_in)
+        pred_kwargs = self.normalize_method_kwargs(self.predict, kwargs)
+
+        self.fit(data, *args, **fit_kwargs)
+        pred_input = data if target_data is None else target_data
+        return self.predict(pred_input, *args, **pred_kwargs)
 
     @staticmethod
     def coerce_tabular_input(

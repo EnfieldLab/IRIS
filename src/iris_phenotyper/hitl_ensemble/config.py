@@ -5,9 +5,10 @@ the 4-stage semi-automated Human-in-the-Loop (HITL) ensemble phenotyper.
 """
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import asdict, dataclass, fields
-from typing import Any, Dict, Mapping, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 # Core panel & feature definitions
 MODEL_NAMES: Tuple[str, ...] = ("xgboost", "catboost", "lightgbm", "random_forest")
@@ -120,6 +121,7 @@ TEMP_CAL_SMOOTHING: float = 1e-2
 ENSEMBLE_AGREEMENT_THRESHOLD: float = 0.75
 MIN_PREDICTION_PROBABILITY: float = 0.50
 MIN_TOP2_PROB_MARGIN: float = 0.20
+MAX_EPISTEMIC_JSD: float = 0.20
 PAN_NEGATIVE_RATIO_THRESHOLD: float = 0.85
 CONFLICT_VIOLATION_THRESHOLD: float = 1.00
 SUBTHRESH_TERM_PROB_FLOOR: float = 0.40
@@ -136,6 +138,58 @@ TRIAGE_CATEGORIES: Tuple[str, ...] = (
     "Co-Expression Conflict",
     "Pan-Negative Unstained",
 )
+
+UNREVIEWED_LOW_POLICIES: Tuple[str, ...] = ("candidate", "ambiguous", "unassigned")
+
+TOP2_PARSE_RE = re.compile(r"^(.+?)\s*\(\s*[\d.]+%\s*\)\s*,\s*(.+?)\s*\(\s*[\d.]+%\s*\)$")
+
+
+def normalize_al_pair_counts(raw_pair_counts: Optional[Mapping[Any, Any]]) -> Dict[frozenset, float]:
+    """Normalize Active Learning pair keys (including ``'A || B'`` JSON strings) to frozensets."""
+    if not raw_pair_counts:
+        return {}
+    normalized: Dict[frozenset, float] = {}
+    for raw_key, raw_val in raw_pair_counts.items():
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(raw_key, frozenset):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, (set, tuple, list)):
+            pair_key = frozenset(str(x).strip() for x in raw_key if str(x).strip())
+        elif isinstance(raw_key, str):
+            parts = [p.strip() for p in raw_key.split("||") if p.strip()]
+            pair_key = frozenset(parts)
+        else:
+            continue
+        if len(pair_key) >= 1:
+            normalized[pair_key] = normalized.get(pair_key, 0.0) + val
+    return normalized
+
+
+def extract_cal_is_arcsinh(cal_thresh_df: Optional[Any]) -> Optional[bool]:
+    """Extract persisted boolean ``is_arcsinh`` flag from *cal_thresh_df* when present."""
+    if (
+        cal_thresh_df is None
+        or getattr(cal_thresh_df, "empty", True)
+        or "is_arcsinh" not in getattr(cal_thresh_df, "columns", ())
+    ):
+        return None
+    val = cal_thresh_df["is_arcsinh"].iloc[0]
+    if val is None:
+        return None
+    try:
+        if val != val:
+            return None
+    except TypeError:
+        return None
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("", "nan", "none", "<na>"):
+            return None
+        return s in ("true", "1", "yes")
+    return bool(val)
 
 # Canonical model base defaults
 BASE_DEFAULTS_MAP: Dict[str, Dict[str, Any]] = {
@@ -190,7 +244,7 @@ class HITLEnsembleConfig:
     model_names: Tuple[str, ...] = DEFAULT_MODEL_NAMES
 
     # Stage 1: Calibration & Seed Selection
-    arcsinh_cofactor: float = ARCSINH_COFACTOR
+    arcsinh_cofactor: float = 5.0
     soft_exclusion_weight: float = SOFT_EXCLUSION_WEIGHT
     spillover_quantile: float = SPILLOVER_QUANTILE
     min_similarity_margin: float = MIN_SIMILARITY_MARGIN
@@ -209,6 +263,8 @@ class HITLEnsembleConfig:
 
     # Stage 2: Cross-Validation, Optimization & Calibration
     random_state: int = RANDOM_STATE
+    strict_deterministic: bool = True
+    cv_group_col: Optional[str] = None
     test_size: float = TEST_SIZE
     n_cv_folds: int = N_CV_FOLDS
     n_jobs: int = N_JOBS
@@ -226,6 +282,8 @@ class HITLEnsembleConfig:
     ensemble_agreement_threshold: float = ENSEMBLE_AGREEMENT_THRESHOLD
     min_prediction_probability: float = MIN_PREDICTION_PROBABILITY
     min_top2_prob_margin: float = MIN_TOP2_PROB_MARGIN
+    max_epistemic_jsd: float = MAX_EPISTEMIC_JSD
+    unreviewed_low_policy: str = "candidate"
     pan_negative_ratio_threshold: float = PAN_NEGATIVE_RATIO_THRESHOLD
     conflict_violation_threshold: float = CONFLICT_VIOLATION_THRESHOLD
     subthresh_term_prob_floor: float = SUBTHRESH_TERM_PROB_FLOOR
@@ -259,9 +317,23 @@ class HITLEnsembleConfig:
                 "include_prior_features",
                 "unanimous_prior_tie_relief",
                 "auto_assign_pan_negative",
+                "strict_deterministic",
             ):
                 if v is not None:
                     kwargs[k] = bool(v)
+            elif k == "cv_group_col":
+                kwargs[k] = None if v is None or str(v).strip() == "" else str(v).strip()
+            elif k == "max_epistemic_jsd":
+                if v is not None:
+                    kwargs[k] = float(v)
+            elif k == "unreviewed_low_policy":
+                if v is not None:
+                    pol = str(v).strip().lower()
+                    if pol not in UNREVIEWED_LOW_POLICIES:
+                        raise ValueError(
+                            f"Invalid unreviewed_low_policy {v!r}; expected one of {UNREVIEWED_LOW_POLICIES}."
+                        )
+                    kwargs[k] = pol
             elif k == "micro_cluster_target_k":
                 if v is not None:
                     kwargs[k] = int(v)
@@ -297,6 +369,7 @@ __all__ = [
     "INCLUDE_MORPHOLOGY",
     "MANUAL_GATING_COL",
     "MAX_CLASS_WEIGHT",
+    "MAX_EPISTEMIC_JSD",
     "MIN_CELLS_PER_TYPE",
     "MIN_CELLS_RARE_BOOST",
     "MIN_PREDICTION_PROBABILITY",
@@ -323,5 +396,9 @@ __all__ = [
     "TECHNICAL_CHANNEL_ALIASES",
     "TEMP_CAL_SMOOTHING",
     "TEST_SIZE",
+    "TOP2_PARSE_RE",
     "TRIAGE_CATEGORIES",
+    "UNREVIEWED_LOW_POLICIES",
+    "extract_cal_is_arcsinh",
+    "normalize_al_pair_counts",
 ]

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         run_minibatch_kmeans,
         run_phenograph,
     )
+    from .gating import GateDefinition, GatingHierarchyEngine, compute_auto_threshold
     from .hitl_ensemble import HITLEnsemblePhenotyper
     from .maps import MAPSPhenotyper
     from .nimbus import NimbusPhenotyper
@@ -48,9 +49,20 @@ _LAZY_CLUSTERING_EXPORTS = {
 }
 
 
+_LAZY_GATING_EXPORTS = {
+    "GateDefinition": "iris_phenotyper.gating",
+    "GatingHierarchyEngine": "iris_phenotyper.gating",
+    "compute_auto_threshold": "iris_phenotyper.gating",
+}
+
+
 def __getattr__(name: str) -> Any:
-    """Lazily resolve phenotyper adapters and clustering helpers on attribute access."""
-    target_module = _LAZY_ADAPTER_SUBPACKAGES.get(name) or _LAZY_CLUSTERING_EXPORTS.get(name)
+    """Lazily resolve phenotyper adapters, clustering, and gating helpers on access."""
+    target_module = (
+        _LAZY_ADAPTER_SUBPACKAGES.get(name)
+        or _LAZY_CLUSTERING_EXPORTS.get(name)
+        or _LAZY_GATING_EXPORTS.get(name)
+    )
     if target_module is not None:
         module = importlib.import_module(target_module)
         value = getattr(module, name)
@@ -83,4 +95,7 @@ __all__ = [
     "run_leiden",
     "run_minibatch_kmeans",
     "run_phenograph",
+    "GateDefinition",
+    "GatingHierarchyEngine",
+    "compute_auto_threshold",
 ]
