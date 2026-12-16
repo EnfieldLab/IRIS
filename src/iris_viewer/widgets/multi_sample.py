@@ -47,11 +47,13 @@ class MultiSampleComparisonWidget(QWidget):
     addSamplesTriggered  = Signal(list)
     clearCanvasTriggered = Signal()
     coordinateUnitsChanged = Signal(str)
+    gridSpacingChanged = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
+        self._pending_editing_dedup_px: Optional[int] = None
         self.setStyleSheet(SHARED_DARK_THEME)
 
         outer = QVBoxLayout(self)
@@ -119,11 +121,14 @@ class MultiSampleComparisonWidget(QWidget):
         self.spin_gap.setDecimals(0)
         self.spin_gap.setRange(0.0, 50000.0)
         self.spin_gap.setSingleStep(1.0)
+        self.spin_gap.setKeyboardTracking(False)
         self.spin_gap.setValue(10.0)
         self.spin_gap.setToolTip(
             "Spacing in image pixels between samples on the canvas.\n"
             "TMA grids are laid out using the _rxcx_ pattern in sample names."
         )
+        self.spin_gap.valueChanged.connect(self._on_spin_gap_value_changed)
+        self.spin_gap.editingFinished.connect(self._on_spin_gap_editing_finished)
         row_gap.addWidget(self.spin_gap)
         layout.addLayout(row_gap)
 
@@ -156,6 +161,19 @@ class MultiSampleComparisonWidget(QWidget):
         layout.addWidget(info)
 
         self._main_layout.addWidget(box)
+
+    def _on_spin_gap_value_changed(self, _val: float) -> None:
+        gap_px = self.get_grid_gap()
+        self._pending_editing_dedup_px = gap_px
+        self.gridSpacingChanged.emit(gap_px)
+
+    def _on_spin_gap_editing_finished(self) -> None:
+        gap_px = self.get_grid_gap()
+        if self._pending_editing_dedup_px == gap_px:
+            self._pending_editing_dedup_px = None
+            return
+        self._pending_editing_dedup_px = None
+        self.gridSpacingChanged.emit(gap_px)
 
     def _on_select_all_toggled(self, checked: bool) -> None:
         self.list_samples.blockSignals(True)
@@ -299,3 +317,6 @@ class MultiSampleComparisonWidget(QWidget):
         if emit:
             self.coordinateUnitsChanged.emit(norm)
         return norm
+
+
+MultiSampleWidget = MultiSampleComparisonWidget

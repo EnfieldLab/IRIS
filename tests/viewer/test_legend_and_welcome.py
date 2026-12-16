@@ -124,11 +124,11 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
         legend.create_channel_group("Immune & Prolif", ["DAPI", "CD3", "CD8", "Ki67", "Marker_07"])
         legend.create_channel_group("Epithelial Check", ["PanCK", "Ki67", "Marker_08"])
 
-        # Canonical channel_rows stays at 45 while shared markers mirror in multiple groups
+        # Canonical channel_rows stays at 45 while shared markers mirror in groups + Channels
         assert len(legend.channel_rows) == 45
-        assert len(legend._channel_row_mirrors["DAPI"]) == 2
-        assert len(legend._channel_row_mirrors["PanCK"]) == 2
-        assert len(legend._channel_row_mirrors["Ki67"]) == 3
+        assert len(legend._channel_row_mirrors["DAPI"]) == 3
+        assert len(legend._channel_row_mirrors["PanCK"]) == 3
+        assert len(legend._channel_row_mirrors["Ki67"]) == 4
         assert len(groups_emitted) == 3
 
         # Synchronized checkboxes across mirrored copies of DAPI
@@ -136,7 +136,7 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
         assert all(r.checkbox.isChecked() is True for r in dapi_mirrors)
         dapi_mirrors[0].checkbox.setChecked(False)
         assert viewer.layers["DAPI"].visible is False
-        assert dapi_mirrors[1].checkbox.isChecked() is False
+        assert all(r.checkbox.isChecked() is False for r in dapi_mirrors)
 
         # Synchronized color swatches across mirrored copies of Ki67
         ki67_mirrors = legend._channel_row_mirrors["Ki67"]
@@ -172,7 +172,7 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
         rem_act.trigger()
         assert "Ki67" not in legend.channel_groups["Nuclear & Tumor"]
         assert "Ki67" in legend.channel_groups["Immune & Prolif"]
-        assert len(legend._channel_row_mirrors["Ki67"]) == 2
+        assert len(legend._channel_row_mirrors["Ki67"]) == 3
 
         # Solo Channel API preserved (menu action removed in Round 8)
         legend.solo_single_channel("Ki67")
@@ -205,9 +205,10 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
         for m in markers:
             assert viewer.layers[m].visible is (m in epi_set)
 
-        # Ungrouped remainder section uses "Channels" label
+        # Permanent main section uses "Channels" label and retains all 45 registered markers
         assert legend._ungrouped_section is not None
-        assert legend._ungrouped_section.lbl_title.text().startswith("Channels (")
+        assert len(legend._ungrouped_section.rows) == 45
+        assert legend._ungrouped_section.lbl_title.text() == "Channels (3/45)"
 
         # Search & Active filter
         legend.txt_channel_search.setText("Marker_08")
@@ -234,7 +235,8 @@ def test_round7_legend_non_exclusive_channel_groups_45_markers(qapp):
         for m in markers:
             legend.add_channel_row(viewer.layers[m], m, "#FFFFFF")
         assert len(legend.channel_rows) == 45
-        assert len(legend._channel_row_mirrors["Ki67"]) == 2
+        assert len(legend._ungrouped_section.rows) == 45
+        assert len(legend._channel_row_mirrors["Ki67"]) == 3
     finally:
         viewer.close()
         qapp.processEvents()
@@ -469,7 +471,8 @@ def test_round8_legend_context_menu_chevrons_dark_surface_and_show_hide_all(qapp
         assert sec_tumor.btn_solo is None
         assert u_sec is not None
         assert u_sec.btn_solo is None
-        assert u_sec.lbl_title.text() == "Channels (0/1)"
+        assert [r.name for r in u_sec.rows] == markers
+        assert u_sec.lbl_title.text() == "Channels (2/5)"
         assert "Ungrouped Channels" not in u_sec.lbl_title.text()
 
         assert sec_tumor.btn_expand.text() == "\u25be"
@@ -497,7 +500,7 @@ def test_round8_legend_context_menu_chevrons_dark_surface_and_show_hide_all(qapp
         rem_one = next(a for a in menu_after.actions() if a.text() == 'Remove from "Tumor"')
         rem_one.trigger()
         assert "CD3" not in legend.channel_groups["Tumor"]
-        assert legend._ungrouped_section.lbl_title.text() == "Channels (0/2)"
+        assert legend._ungrouped_section.lbl_title.text() == "Channels (2/5)"
 
         # Samples (N) header: Show All / Hide All + _collapse_all_samples()
         mask_arr = np.zeros((16, 16), dtype=np.uint32)
@@ -897,4 +900,301 @@ def test_active_legend_consolidation_two_tier_and_single_sample(qapp, tmp_path):
         ]
     finally:
         _close_controller(ctrl_single, qapp)
+
+
+def test_laptop_geometry_dark_tooltips_spatial_overlay_and_engine_metadata(qapp, monkeypatch):
+    """Verify laptop clamp, dark tooltips, elided-only labels, gridSpacingChanged, lazy ROI norm, and feature scale attrs."""
+    import sys
+    import types
+
+    import dask.array as da
+    import pandas as pd
+    from qtpy.QtCore import QRect, QSize
+    from qtpy.QtGui import QPalette
+    from qtpy.QtWidgets import QDialog, QSizePolicy, QToolTip
+
+    from iris_common.widgets.publication_studio import PublicationPlotStudioDialog
+    from iris_common.widgets.sample_scope import SCOPE_SELECTED, SampleScopeBar
+    from iris_common.widgets.theme import apply_dark_tooltip_theme, configure_independent_window
+    from iris_viewer.engine.feature_extraction import extract_cell_features
+    from iris_viewer.engine.pipeline import (
+        SegmentationSequence,
+        SegmentationStep,
+        crop_roi_and_segment_sync,
+    )
+    from iris_viewer.engine.segmentation.base import SegmentationBackend
+    from iris_viewer.engine.segmentation.instanseg_backend import InstanSegBackend
+    from iris_viewer.widgets.image_control import ImageControlWidget
+    from iris_viewer.widgets.multi_sample import MultiSampleComparisonWidget
+    from iris_viewer.widgets.segmentation_studio_dialog import SegmentationStudioDialog
+    from iris_viewer.widgets.welcome_overlay import (
+        IrisCanvasLogoOverlay,
+        IrisWelcomeLaunchpad,
+    )
+
+    # 1. Welcome blinking eye laptop-safe sizing & dead signal cleanup
+    assert IrisWelcomeLaunchpad is IrisCanvasLogoOverlay
+    for dead_sig in (
+        "loadSingleImageRequested",
+        "loadDirectoryRequested",
+        "loadAnnotationRequested",
+        "loadSessionRequested",
+    ):
+        assert not hasattr(IrisCanvasLogoOverlay, dead_sig)
+
+    host_canvas = QWidget()
+    host_canvas.resize(1280, 720)
+    overlay = IrisCanvasLogoOverlay(host_canvas, target_canvas=host_canvas)
+    try:
+        assert overlay.minimumSizeHint() == QSize(0, 0)
+        assert overlay.sizeHint() == QSize(240, 160)
+        assert overlay.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+        assert overlay.lbl_logo.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+        if overlay._movie.isValid():
+            scaled = overlay._movie.scaledSize()
+            assert 0 < scaled.width() <= 560
+            assert 0 < scaled.height() <= 372
+    finally:
+        overlay.close()
+        host_canvas.close()
+
+    # 2. Laptop 1280x720 window clamp + SegmentationStudioDialog right_tabs minimum width
+    class _FakeLaptopScreen:
+        def availableGeometry(self):
+            return QRect(0, 25, 1280, 695)
+
+    dlg_laptop = QDialog()
+    dlg_laptop.resize(1380, 820)
+    dlg_laptop.setMinimumSize(980, 700)
+    monkeypatch.setattr(dlg_laptop, "screen", lambda: _FakeLaptopScreen())
+    configure_independent_window(dlg_laptop)
+    assert dlg_laptop.width() <= int(1280 * 0.92)
+    assert dlg_laptop.height() <= int(695 * 0.92)
+    dlg_laptop.close()
+
+    studio_dlg = SegmentationStudioDialog()
+    try:
+        assert studio_dlg.right_tabs.minimumWidth() == 520
+        assert hasattr(studio_dlg, "_legacy_base_container")
+        assert hasattr(studio_dlg, "lbl_threshold_val")
+    finally:
+        studio_dlg.close()
+
+    # 3. Dark QToolTip theme, scoped QLabel rules, and elided-only tooltips
+    apply_dark_tooltip_theme(qapp)
+    qss_once = qapp.styleSheet()
+    apply_dark_tooltip_theme(qapp)
+    assert qapp.styleSheet() == qss_once
+    assert qapp.styleSheet().count("QToolTip") == qss_once.count("QToolTip")
+    tip_pal = QToolTip.palette()
+    role_base = getattr(QPalette, "ToolTipBase", QPalette.ColorRole.ToolTipBase)
+    role_text = getattr(QPalette, "ToolTipText", QPalette.ColorRole.ToolTipText)
+    assert tip_pal.color(role_base).name().lower() == "#161b22"
+    assert tip_pal.color(role_text).name().lower() == "#e6edf3"
+
+    viewer = napari.Viewer(show=False)
+    legend = ViewerLegendWidget(viewer)
+    ctrl_w = ImageControlWidget(viewer=viewer)
+    try:
+        short_lyr = viewer.add_image(
+            np.zeros((32, 32), dtype=np.uint8),
+            name="DAPI",
+            metadata={"marker": "DAPI", "layer_type": "channel"},
+        )
+        long_name = "Ultra_Long_Fluorescence_Channel_Marker_Label_For_Elision_Check"
+        long_lyr = viewer.add_image(
+            np.zeros((32, 32), dtype=np.uint8),
+            name=long_name,
+            metadata={"marker": long_name, "layer_type": "channel"},
+        )
+        legend.add_channel_row(short_lyr, "DAPI", "#0088FF")
+        legend.add_channel_row(long_lyr, long_name, "#FF8800")
+        legend.resize(260, 500)
+        legend.show()
+        qapp.processEvents()
+
+        short_row = next(r for r in legend.channel_rows if r.name == "DAPI")
+        long_row = next(r for r in legend.channel_rows if r.name == long_name)
+        assert "QLabel#LegendRowLabel" in short_row.label.styleSheet()
+        assert short_row.label.displayed_text() == "DAPI"
+        assert short_row.label.toolTip() == ""
+
+        long_row.label.resize(60, 20)
+        qapp.processEvents()
+        assert long_row.label.displayed_text() != long_name
+        assert long_row.label.toolTip() == long_name
+
+        # Custom ROI action tooltip is preserved even when not elided
+        roi_lyr = viewer.add_shapes(
+            [np.array([[2.0, 2.0], [2.0, 14.0], [14.0, 14.0], [14.0, 2.0]])],
+            shape_type="polygon",
+            name="Segmentation Preview ROI",
+            metadata={"layer_type": "roi_preview"},
+        )
+        legend.add_ref_row(roi_lyr, "Segmentation Preview ROI", "#00FFAA", layer_type="shapes")
+        roi_row = next(r for r in legend.seg_rows if r.name == "Segmentation Preview ROI")
+        roi_row.label.resize(320, 20)
+        qapp.processEvents()
+        assert "Click to select and edit ROI on canvas" in roi_row.label.toolTip()
+        roi_row.label.setToolTip("")
+        assert roi_row.label.toolTip() == ""
+
+        # spatial_overlay layer routes to Spatial Overlays in both Legend and CanvasLegendOverlay
+        sp_lyr = viewer.add_shapes(
+            [np.array([[4.0, 4.0], [4.0, 20.0], [20.0, 20.0], [20.0, 4.0]])],
+            shape_type="polygon",
+            name="NN Distance - Core1",
+            metadata={
+                "layer_type": "spatial_overlay",
+                "sample_name": "Core1",
+                "base_name": "NN Distance",
+                "vmin": 0.0,
+                "vmax": 50.0,
+                "cmap": "viridis",
+                "colorbar_label": "NN Distance (um)",
+            },
+        )
+        legend.add_ref_row(sp_lyr, "NN Distance", "#44AAFF", layer_type="shapes")
+        assert any(r.name == "NN Distance" for r in legend.spatial_overlay_rows)
+        assert all(r.name != "NN Distance" for r in legend.seg_rows)
+
+        # Screenshot hook flushes pending timers and scales overlays on custom size=(W, H)
+        ctrl_w.chk_canvas_legend.setChecked(True)
+        ctrl_w.canvas_legend.set_visible(True)
+        ctrl_w.canvas_legend._schedule_refresh()
+        assert ctrl_w.canvas_legend._refresh_timer.isActive() is True
+        hi_shot = viewer.screenshot(canvas_only=True, size=(900, 1200))
+        assert hi_shot.shape[:2] == (900, 1200)
+        assert ctrl_w.canvas_legend._refresh_timer.isActive() is False
+    finally:
+        ctrl_w.close()
+        legend.close()
+        viewer.close()
+        qapp.processEvents()
+
+    scope_bar = SampleScopeBar()
+    try:
+        scope_bar.set_samples(["CoreA", "CoreB"], active_samples=["CoreA"])
+        scope_bar.set_scope_mode(SCOPE_SELECTED)
+        scope_bar.set_checked_samples(["CoreA", "CoreB"])
+        assert scope_bar.btn_sample_picker.toolTip() == "CoreA, CoreB"
+        scope_bar.set_checked_samples(["CoreA"])
+        assert scope_bar.btn_sample_picker.text() == "CoreA"
+        assert scope_bar.btn_sample_picker.toolTip() == ""
+    finally:
+        scope_bar.close()
+
+    pub_dlg = PublicationPlotStudioDialog(
+        summary_df=pd.DataFrame({"cell_type": ["CD8", "VeryLongCategoryNameExceedingOneHundredPixels"], "Value": [1.0, 2.0]})
+    )
+    try:
+        pub_dlg.sidebar.set_categories(["CD8", "VeryLongCategoryNameExceedingOneHundredPixels"])
+        cat_labels = [
+            w for w in pub_dlg.findChildren(QLabel)
+            if w.text() in {"CD8", "VeryLongCategoryNameExceedingOneHundredPixels"}
+        ]
+        short_cat = next(w for w in cat_labels if w.text() == "CD8")
+        long_cat = next(w for w in cat_labels if "VeryLongCategory" in w.text())
+        assert short_cat.toolTip() == ""
+        assert long_cat.toolTip() == "VeryLongCategoryNameExceedingOneHundredPixels"
+    finally:
+        pub_dlg.close()
+
+    # 4. MultiSampleComparisonWidget.gridSpacingChanged, lazy Dask ROI norm, InstanSeg & feature attrs
+    comp = MultiSampleComparisonWidget()
+    try:
+        emitted_gaps: List[int] = []
+        comp.gridSpacingChanged.connect(emitted_gaps.append)
+        comp.spin_gap.setValue(24.0)
+        comp.spin_gap.editingFinished.emit()
+        assert emitted_gaps == [24]
+    finally:
+        comp.close()
+
+    seen_limits: List[Any] = []
+
+    class _CaptureLimitsBackend(SegmentationBackend):
+        name = "CaptureBackend"
+        supports_cytoplasm = False
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, diameter=None, **kwargs):
+            seen_limits.append(kwargs.get("norm_limits"))
+            return {"nuclear": np.zeros(image.shape[-2:], dtype=np.uint32), "cytoplasm": None}
+
+    full_np = np.zeros((1, 128, 128), dtype=np.float32)
+    full_np[0, 0:64, 0:64] = np.linspace(100.0, 1000.0, 64 * 64, dtype=np.float32).reshape(64, 64)
+    full_np[0, 64:128, 64:128] = 20.0
+    lazy_dask = da.from_array(full_np, chunks=(1, 64, 64))
+    seq_lazy = SegmentationSequence(
+        steps=[SegmentationStep("CaptureBackend", {"nuclear_channel": 0}, rule="Nuclear (Base)")]
+    )
+    crop_roi_and_segment_sync(
+        seq_lazy,
+        full_np,
+        (64, 64, 128, 128),
+        {"CaptureBackend": _CaptureLimitsBackend()},
+        device="cpu",
+    )
+    crop_roi_and_segment_sync(
+        seq_lazy,
+        lazy_dask,
+        (64, 64, 128, 128),
+        {"CaptureBackend": _CaptureLimitsBackend()},
+        device="cpu",
+    )
+    assert len(seen_limits) == 2
+    assert seen_limits[0] is not None and seen_limits[1] is not None
+    assert seen_limits[1][0][1] == pytest.approx(seen_limits[0][0][1], rel=1e-4)
+    assert seen_limits[1][0][1] > 500.0
+
+    import torch
+
+    captured_tensors: List[np.ndarray] = []
+
+    class _FakeIS:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def eval_medium_image(self, tensor, **_kw):
+            captured_tensors.append(tensor.detach().cpu().numpy().copy())
+            h_t, w_t = tensor.shape[-2:]
+            return (torch.zeros((1, 2, h_t, w_t), dtype=torch.int32),)
+
+    fake_is_mod = types.ModuleType("instanseg")
+    fake_is_mod.InstanSeg = _FakeIS
+    monkeypatch.setitem(sys.modules, "instanseg", fake_is_mod)
+
+    is_b = InstanSegBackend()
+    ramp = np.linspace(10.0, 500.0, 32 * 32, dtype=np.float32).reshape(1, 32, 32)
+    p5, p95 = np.percentile(ramp[0], [5.0, 95.0])
+    is_b.segment(ramp, nuclear_channel=0, membrane_channel=None, device="cpu", norm_pmin=5.0, norm_pmax=95.0)
+    is_b.segment(
+        ramp,
+        nuclear_channel=0,
+        membrane_channel=None,
+        device="cpu",
+        norm_pmin=5.0,
+        norm_pmax=95.0,
+        norm_limits={0: (float(p5), float(p95))},
+    )
+    np.testing.assert_allclose(captured_tensors[0], captured_tensors[1], rtol=1e-5, atol=1e-5)
+
+    mask_feat = np.zeros((16, 16), dtype=np.uint32)
+    mask_feat[4:10, 4:10] = 1
+    feat_df = extract_cell_features(
+        mask_feat,
+        np.ones((1, 16, 16), dtype=np.float32) * 50.0,
+        ["DAPI"],
+        scale_factor=0.5,
+        calibrated=True,
+    )
+    assert feat_df.attrs["scale_factor"] == pytest.approx(0.5)
+    assert feat_df.attrs["scale_calibrated"] is True
+    assert feat_df.attrs["coordinate_units"] == "px"
 

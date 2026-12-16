@@ -5,9 +5,9 @@ import importlib.resources
 from pathlib import Path
 from typing import Optional
 
-from qtpy.QtCore import QEvent, QObject, QSize, Qt, Signal
+from qtpy.QtCore import QEvent, QObject, QSize, Qt
 from qtpy.QtGui import QColor, QMovie, QPainter, QPen, QRadialGradient
-from qtpy.QtWidgets import QLabel, QVBoxLayout, QWidget
+from qtpy.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 
 def resolve_iris_welcome_gif_path() -> Optional[Path]:
@@ -106,11 +106,6 @@ class _PaintedEyeEmblem(QWidget):
 class IrisCanvasLogoOverlay(QWidget):
     """Pure borderless centered IRIS eye animation shown while the canvas has zero layers."""
 
-    loadSingleImageRequested = Signal()
-    loadDirectoryRequested = Signal()
-    loadAnnotationRequested = Signal()
-    loadSessionRequested = Signal()
-
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -120,6 +115,8 @@ class IrisCanvasLogoOverlay(QWidget):
         super().__init__(parent)
         self._target_canvas = target_canvas
         self.setObjectName("IrisCanvasLogoOverlay")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setMinimumSize(0, 0)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet(
@@ -133,6 +130,8 @@ class IrisCanvasLogoOverlay(QWidget):
 
         self.lbl_logo = QLabel(self)
         self.lbl_logo.setObjectName("IrisCanvasLogo")
+        self.lbl_logo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.lbl_logo.setMinimumSize(0, 0)
         self.lbl_logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.lbl_logo.setStyleSheet(
             "QLabel#IrisCanvasLogo { background-color: transparent; border: none; }"
@@ -175,6 +174,12 @@ class IrisCanvasLogoOverlay(QWidget):
         else:
             self._apply_scaled_logo_size()
 
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, 0)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(240, 160)
+
     def _apply_scaled_logo_size(self) -> None:
         """Rescale ``QMovie`` proportionally so both horizontal ends fit with clean padding."""
         w = int(self.width())
@@ -187,14 +192,17 @@ class IrisCanvasLogoOverlay(QWidget):
         if w <= 1 or h <= 1:
             w, h = 640, 480
 
+        max_w = max(96, min(int(w * 0.58), 560))
+        max_h = max(64, min(int(h * 0.58), 372))
         scaled = self._orig_size.scaled(
-            max(120, int(w * 0.68)),
-            max(80, int(h * 0.68)),
+            max_w,
+            max_h,
             Qt.KeepAspectRatio,
         )
         if self._movie.isValid():
             if self._movie.scaledSize() != scaled:
                 self._movie.setScaledSize(scaled)
+                self._movie.jumpToFrame(max(0, self._movie.currentFrameNumber()))
             self.lbl_logo.updateGeometry()
         elif self._emblem is not None:
             self._emblem.setFixedSize(scaled)

@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import matplotlib.colors as mcolors
 import numpy as np
 from napari.utils.colormaps import Colormap
-from qtpy.QtCore import QSize, Qt, Signal
+from qtpy.QtCore import QEvent, QSize, Qt, Signal
 from qtpy.QtGui import QColor, QFontMetrics, QPainter, QPalette
 from qtpy.QtWidgets import (
     QAction,
@@ -37,6 +37,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import iris_common.widgets.theme as _theme_mod
 from iris_viewer.core.layers import (
     get_layer_base_name,
     get_layer_metadata,
@@ -201,7 +202,9 @@ def _is_spatial_overlay_layer(layer: Any) -> bool:
         return False
     meta = getattr(layer, "metadata", None)
     return isinstance(meta, dict) and bool(
-        meta.get("_iris_overlay") or isinstance(meta.get("_iris_colorbar_spec"), dict)
+        meta.get("_iris_overlay")
+        or meta.get("layer_type") == "spatial_overlay"
+        or isinstance(meta.get("_iris_colorbar_spec"), dict)
     )
 
 
@@ -324,19 +327,50 @@ class _ElidedLegendLabel(QLabel):
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
         self._full_text = "" if text is None else str(text)
+        self._custom_tooltip: Optional[str] = None
         super().__init__(self._full_text, parent)
         self.setTextFormat(Qt.PlainText)
         self.setWordWrap(False)
         self.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
-        if self._full_text:
-            self.setToolTip(self._full_text)
+        self._sync_elided_tooltip()
+
+    def _sync_elided_tooltip(self) -> None:
+        if self._custom_tooltip is not None:
+            super().setToolTip(self._custom_tooltip)
+            return
+        super().setToolTip(
+            self._full_text
+            if (self._full_text and self.displayed_text() != self._full_text)
+            else ""
+        )
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        clean = "" if tip is None else str(tip)
+        if clean == "":
+            self._custom_tooltip = None
+            super().setToolTip("")
+        elif clean != self._full_text:
+            self._custom_tooltip = clean
+            super().setToolTip(clean)
+        else:
+            self._custom_tooltip = None
+            self._sync_elided_tooltip()
 
     def setText(self, text: str) -> None:
         self._full_text = "" if text is None else str(text)
         super().setText(self._full_text)
-        self.setToolTip(self._full_text)
+        self._sync_elided_tooltip()
         self.updateGeometry()
         self.update()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_elided_tooltip()
+
+    def event(self, event: Any) -> bool:
+        if event is not None and event.type() == QEvent.ToolTip:
+            self._sync_elided_tooltip()
+        return super().event(event)
 
     def text(self) -> str:
         return self._full_text
@@ -454,8 +488,9 @@ class ViewerLegendRow(QWidget):
         self.layout.addWidget(self.swatch)
 
         self.label = _ElidedLegendLabel(name)
+        self.label.setObjectName("LegendRowLabel")
         self.label.setStyleSheet(
-            "color: #E0E0E0; font-size: 12px; font-weight: bold; background-color: transparent;"
+            "QLabel#LegendRowLabel { color: #E0E0E0; font-size: 12px; font-weight: bold; background-color: transparent; }"
         )
         self.label.mousePressEvent = self._on_label_click
         self.label.mouseDoubleClickEvent = self._on_double_click
@@ -733,8 +768,9 @@ class _ChannelGroupSection(QFrame):
         header.addWidget(self.checkbox)
 
         self.lbl_title = _ElidedLegendLabel(f"{group_name} (0/0)")
+        self.lbl_title.setObjectName("LegendGroupTitle")
         self.lbl_title.setStyleSheet(
-            "color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent;"
+            "QLabel#LegendGroupTitle { color: #F0F2F5; font-size: 12px; font-weight: bold; background-color: transparent; }"
         )
         header.addWidget(self.lbl_title, stretch=1)
 
@@ -871,9 +907,9 @@ class _SampleMaskGroupWidget(QFrame):
         header.addWidget(self.master_checkbox)
 
         self.lbl_name = _ElidedLegendLabel(sample_name)
-        self.lbl_name.setToolTip(sample_name)
+        self.lbl_name.setObjectName("LegendSampleName")
         self.lbl_name.setStyleSheet(
-            "color: #F0F2F5; font-size: 11px; font-weight: bold; background-color: transparent;"
+            "QLabel#LegendSampleName { color: #F0F2F5; font-size: 11px; font-weight: bold; background-color: transparent; }"
         )
         header.addWidget(self.lbl_name, stretch=1)
 
@@ -1037,6 +1073,9 @@ class ViewerLegendWidget(QWidget):
         super().__init__(parent)
         self.viewer = viewer
         self._viewer = viewer
+        _apply_tip_fn = getattr(_theme_mod, "apply_dark_tooltip_theme", None)
+        if callable(_apply_tip_fn):
+            _apply_tip_fn()
         self.setStyleSheet(SHARED_DARK_THEME)
         self.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding))
         self._scale_factor: float = 1.0
@@ -2041,13 +2080,15 @@ class ViewerLegendWidget(QWidget):
         if group_name not in self.channel_groups:
             return
         target_set = set(self.channel_groups[group_name])
-        for marker in list(self._channel_registry.keys()):
-            self._set_channel_visibility(marker, marker in target_set)
+        with self.suspend_refresh():
+            for marker in list(self._channel_registry.keys()):
+                self._set_channel_visibility(marker, marker in target_set)
 
     def solo_single_channel(self, marker: str) -> None:
         """Show only *marker* and hide all other registered channels."""
-        for m in list(self._channel_registry.keys()):
-            self._set_channel_visibility(m, m == marker)
+        with self.suspend_refresh():
+            for m in list(self._channel_registry.keys()):
+                self._set_channel_visibility(m, m == marker)
 
     def _on_new_channel_group_clicked(self) -> None:
         markers = list(self._channel_registry.keys())
@@ -2252,7 +2293,6 @@ class ViewerLegendWidget(QWidget):
                 self.channel_layout.addWidget(row)
                 canonical_by_marker[marker] = row
         else:
-            assigned_markers: set[str] = set()
             for g_name, members in self.channel_groups.items():
                 expanded = self._group_expanded.get(g_name, True)
                 section = _ChannelGroupSection(g_name, expanded=expanded, show_solo=False)
@@ -2276,37 +2316,31 @@ class ViewerLegendWidget(QWidget):
                 for marker in members:
                     if marker not in self._channel_registry:
                         continue
-                    assigned_markers.add(marker)
                     row = self._create_channel_row_instance(marker, group_name=g_name)
                     section.body_layout.addWidget(row)
                     section.rows.append(row)
-                    if marker not in canonical_by_marker:
-                        canonical_by_marker[marker] = row
 
                 self._channel_group_widgets[g_name] = section
                 self.channel_layout.addWidget(section)
 
-            ungrouped = [m for m in self._channel_registry if m not in assigned_markers]
-            if ungrouped:
-                u_sec = _ChannelGroupSection(
-                    "Channels",
-                    expanded=self._ungrouped_expanded,
-                    show_solo=False,
+            u_sec = _ChannelGroupSection(
+                "Channels",
+                expanded=self._ungrouped_expanded,
+                show_solo=False,
+            )
+            u_sec.btn_expand.clicked.connect(
+                lambda _checked=False, s=u_sec: setattr(
+                    self, "_ungrouped_expanded", s.expanded
                 )
-                u_sec.btn_expand.clicked.connect(
-                    lambda _checked=False, s=u_sec: setattr(
-                        self, "_ungrouped_expanded", s.expanded
-                    )
-                )
-                u_sec.checkbox.stateChanged.connect(self._on_ungrouped_master_changed)
-                for marker in ungrouped:
-                    row = self._create_channel_row_instance(marker, group_name=None)
-                    u_sec.body_layout.addWidget(row)
-                    u_sec.rows.append(row)
-                    if marker not in canonical_by_marker:
-                        canonical_by_marker[marker] = row
-                self._ungrouped_section = u_sec
-                self.channel_layout.addWidget(u_sec)
+            )
+            u_sec.checkbox.stateChanged.connect(self._on_ungrouped_master_changed)
+            for marker in self._channel_registry:
+                row = self._create_channel_row_instance(marker, group_name=None)
+                u_sec.body_layout.addWidget(row)
+                u_sec.rows.append(row)
+                canonical_by_marker[marker] = row
+            self._ungrouped_section = u_sec
+            self.channel_layout.addWidget(u_sec)
 
         # Keep self.channel_rows holding exactly 1 canonical row per unique marker
         for marker in self._channel_registry:
@@ -2323,16 +2357,18 @@ class ViewerLegendWidget(QWidget):
         if _state_matches(state, Qt.PartiallyChecked):
             return
         target_vis = _state_matches(state, Qt.Checked)
-        for marker in self.channel_groups.get(group_name, []):
-            if marker in self._channel_registry:
-                self._set_channel_visibility(marker, target_vis)
+        with self.suspend_refresh():
+            for marker in self.channel_groups.get(group_name, []):
+                if marker in self._channel_registry:
+                    self._set_channel_visibility(marker, target_vis)
 
     def _on_ungrouped_master_changed(self, state: int) -> None:
         if _state_matches(state, Qt.PartiallyChecked) or self._ungrouped_section is None:
             return
         target_vis = _state_matches(state, Qt.Checked)
-        for row in self._ungrouped_section.rows:
-            self._set_channel_visibility(row.name, target_vis)
+        with self.suspend_refresh():
+            for row in self._ungrouped_section.rows:
+                self._set_channel_visibility(row.name, target_vis)
 
     def _refresh_channel_group_headers(self) -> None:
         for g_name, section in self._channel_group_widgets.items():
@@ -2565,34 +2601,24 @@ class ViewerLegendWidget(QWidget):
             self._apply_channel_filters()
             return
 
-        # Append incrementally to matching groups or Channels section
+        # Append incrementally to matching groups AND permanent Channels section
         matching_groups = [g for g, ms in self.channel_groups.items() if name in ms]
-        if matching_groups:
-            canonical: Optional[ViewerLegendRow] = None
-            for g_name in matching_groups:
-                section = self._channel_group_widgets.get(g_name)
-                if section is None:
-                    self._rebuild_channel_panel()
-                    return
-                row = self._create_channel_row_instance(name, group_name=g_name)
-                section.body_layout.addWidget(row)
-                section.rows.append(row)
-                if canonical is None:
-                    canonical = row
-            if canonical is not None:
-                self.channel_rows.append(canonical)
-            self._refresh_channel_group_headers()
-            self._apply_channel_filters()
-        else:
-            if self._ungrouped_section is None:
-                self._rebuild_channel_panel()
-                return
-            row = self._create_channel_row_instance(name, group_name=None)
-            self._ungrouped_section.body_layout.addWidget(row)
-            self._ungrouped_section.rows.append(row)
-            self.channel_rows.append(row)
-            self._refresh_channel_group_headers()
-            self._apply_channel_filters()
+        if self._ungrouped_section is None or any(
+            g_name not in self._channel_group_widgets for g_name in matching_groups
+        ):
+            self._rebuild_channel_panel()
+            return
+        for g_name in matching_groups:
+            section = self._channel_group_widgets[g_name]
+            g_row = self._create_channel_row_instance(name, group_name=g_name)
+            section.body_layout.addWidget(g_row)
+            section.rows.append(g_row)
+        main_row = self._create_channel_row_instance(name, group_name=None)
+        self._ungrouped_section.body_layout.addWidget(main_row)
+        self._ungrouped_section.rows.append(main_row)
+        self.channel_rows.append(main_row)
+        self._refresh_channel_group_headers()
+        self._apply_channel_filters()
 
     def add_grouped_channel_row(
         self, layer: Any, name: str, initial_color: str, group_name: str = "Channels"

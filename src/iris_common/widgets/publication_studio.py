@@ -1857,7 +1857,7 @@ class PublicationStyleSidebar(QWidget):
         self._updating: bool = False
         self._style_debounce_timer = QTimer(self)
         self._style_debounce_timer.setSingleShot(True)
-        self._style_debounce_timer.setInterval(150)
+        self._style_debounce_timer.setInterval(0)
         self._style_debounce_timer.timeout.connect(self._emit_style_changed)
 
         self.setStyleSheet(STUDIO_DARK_STYLESHEET)
@@ -2371,10 +2371,10 @@ class PublicationStyleSidebar(QWidget):
         self._schedule_style_changed()
 
     def _schedule_style_changed(self) -> None:
-        """Coalesce rapid text and spinbox edits via a 150 ms single-shot timer."""
+        """Coalesce rapid text and spinbox edits via a single-shot event-loop timer."""
         self._config = self.get_config()
         try:
-            self._style_debounce_timer.start(150)
+            self._style_debounce_timer.start(0)
         except RuntimeError:
             self._emit_style_changed()
 
@@ -2585,7 +2585,8 @@ class PublicationStyleSidebar(QWidget):
             lbl_name = QLabel(cat)
             lbl_name.setMinimumWidth(65)
             lbl_name.setMaximumWidth(100)
-            lbl_name.setToolTip(cat)
+            if lbl_name.fontMetrics().horizontalAdvance(str(cat)) > lbl_name.maximumWidth():
+                lbl_name.setToolTip(cat)
 
             edit_lbl = QLineEdit()
             edit_lbl.setPlaceholderText(cat)

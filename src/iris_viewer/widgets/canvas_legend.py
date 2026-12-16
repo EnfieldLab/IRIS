@@ -80,7 +80,14 @@ def _resolve_mask_group_info(layer):
     )
 
     is_consolidatable = not is_skipped and (
-        layer_type in ("segmentation", "annotated_regions", "artifact_exclusion", "centroids")
+        layer_type
+        in (
+            "segmentation",
+            "annotated_regions",
+            "artifact_exclusion",
+            "centroids",
+            "spatial_overlay",
+        )
         or effective_base in ("Annotated Regions Mask", "Artifact Exclusion Mask")
         or base_name.startswith(("Annotated Regions Mask", "Artifact Exclusion Mask"))
         or (
@@ -489,6 +496,9 @@ class CanvasLegendOverlay(QWidget):
         if self._refresh_timer.isActive():
             self._refresh_timer.stop()
             self._update_legend()
+            if self.layout is not None:
+                self.layout.activate()
+            self.adjustSize()
 
     def _bind_layer_events(self, layer):
         """Bind legend update listeners once per layer in O(1)."""
@@ -744,8 +754,25 @@ class CanvasLegendOverlay(QWidget):
                     continue
 
             cbar_spec = meta.get("_iris_colorbar_spec") if isinstance(meta, dict) else None
+            if (
+                not isinstance(cbar_spec, dict)
+                and layer_type == "spatial_overlay"
+                and isinstance(meta, dict)
+                and ("vmin" in meta and "vmax" in meta)
+                and (meta.get("cmap") or meta.get("cmap_name") or meta.get("colorbar_label"))
+            ):
+                cbar_spec = {
+                    "title": str(meta.get("colorbar_label") or effective_base or base_name),
+                    "vmin": meta.get("vmin"),
+                    "vmax": meta.get("vmax"),
+                    "cmap": meta.get("cmap") or meta.get("cmap_name"),
+                }
             if isinstance(cbar_spec, dict):
-                _append_colorbar_row(cbar_spec, layer, base_name)
+                _append_colorbar_row(
+                    cbar_spec,
+                    layer,
+                    effective_base if layer_type == "spatial_overlay" else base_name,
+                )
                 continue
 
             if (

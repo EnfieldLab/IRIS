@@ -392,7 +392,9 @@ class SampleScopeBar(QWidget):
         elif len(self._checked_samples) == 1:
             only = self._checked_samples[0]
             self.btn_sample_picker.setText(only)
-            self.btn_sample_picker.setToolTip(only)
+            self.btn_sample_picker.setToolTip(
+                "" if self.btn_sample_picker.text() == only else only
+            )
         else:
             self.btn_sample_picker.setText(
                 f"{len(self._checked_samples)} of {total} selected"

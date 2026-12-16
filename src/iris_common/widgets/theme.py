@@ -270,6 +270,7 @@ _DARK_THEME_BODY = """
         border: 1px solid #4B5364;
         border-radius: 4px;
         padding: 4px 6px;
+        font-size: 12px;
     }
     QFrame[frameShape="4"] {
         color: #3c4352;
@@ -579,11 +580,143 @@ def segmented_nav_button_style(active: bool) -> str:
     )
 
 
-def configure_independent_window(dialog: Any) -> Any:
-    """Apply ``Qt.Window`` flag lazily so pop-out dialogs behave as independent windows."""
-    from qtpy.QtCore import Qt
+_DARK_TOOLTIP_QSS = (
+    "QToolTip {"
+    " background-color: #161b22;"
+    " color: #e6edf3;"
+    " border: 1px solid #4B5364;"
+    " border-radius: 4px;"
+    " padding: 4px 6px;"
+    " font-size: 12px;"
+    "}"
+)
 
+
+def apply_dark_tooltip_theme(app: Any = None) -> None:
+    """Configure global dark QPalette and idempotent app QSS for QToolTip popups."""
+    try:
+        from qtpy.QtGui import QColor, QPalette
+        from qtpy.QtWidgets import QApplication, QToolTip
+    except Exception:
+        return
+
+    if app is None:
+        app = QApplication.instance()
+
+    bg = QColor("#161b22")
+    fg = QColor("#e6edf3")
+    pal = QToolTip.palette()
+    for grp_name in ("Active", "Inactive", "Disabled"):
+        grp = getattr(QPalette, grp_name, None)
+        if grp is None and hasattr(QPalette, "ColorGroup"):
+            grp = getattr(QPalette.ColorGroup, grp_name, None)
+        for role_name, col in (
+            ("ToolTipBase", bg),
+            ("ToolTipText", fg),
+            ("Window", bg),
+            ("WindowText", fg),
+            ("Base", bg),
+            ("Text", fg),
+        ):
+            role = getattr(QPalette, role_name, None)
+            if role is None and hasattr(QPalette, "ColorRole"):
+                role = getattr(QPalette.ColorRole, role_name, None)
+            if role is not None:
+                if grp is not None:
+                    pal.setColor(grp, role, col)
+                else:
+                    pal.setColor(role, col)
+    try:
+        QToolTip.setPalette(pal)
+    except Exception:
+        pass
+
+    if app is not None and hasattr(app, "styleSheet") and hasattr(app, "setStyleSheet"):
+        cur_qss = str(app.styleSheet() or "")
+        if "QToolTip" not in cur_qss:
+            sep = "\n" if cur_qss and not cur_qss.endswith("\n") else ""
+            app.setStyleSheet(f"{cur_qss}{sep}{_DARK_TOOLTIP_QSS}")
+
+
+def _clamp_window_to_available_screen(dialog: Any) -> None:
+    """Clamp *dialog* geometry to 92% of the target QScreen availableGeometry and center it."""
+    try:
+        from qtpy.QtWidgets import QApplication
+    except Exception:
+        return
+
+    screen = None
+    screen_fn = getattr(dialog, "screen", None)
+    if callable(screen_fn):
+        try:
+            screen = screen_fn()
+        except Exception:
+            screen = None
+    if screen is None:
+        app = QApplication.instance()
+        if app is not None and hasattr(app, "primaryScreen"):
+            screen = app.primaryScreen()
+    if screen is None or not hasattr(screen, "availableGeometry"):
+        return
+
+    avail = screen.availableGeometry()
+    if not avail.isValid() or avail.width() <= 0 or avail.height() <= 0:
+        return
+
+    max_w = max(320, int(avail.width() * 0.92))
+    max_h = max(240, int(avail.height() * 0.92))
+
+    if hasattr(dialog, "minimumWidth") and int(dialog.minimumWidth()) > max_w:
+        dialog.setMinimumWidth(max_w)
+    if hasattr(dialog, "minimumHeight") and int(dialog.minimumHeight()) > max_h:
+        dialog.setMinimumHeight(max_h)
+
+    cur_w = int(dialog.width()) if hasattr(dialog, "width") else 0
+    cur_h = int(dialog.height()) if hasattr(dialog, "height") else 0
+    new_w = min(cur_w, max_w) if cur_w > 0 else max_w
+    new_h = min(cur_h, max_h) if cur_h > 0 else max_h
+    if (new_w != cur_w or new_h != cur_h) and hasattr(dialog, "resize"):
+        dialog.resize(new_w, new_h)
+
+    if hasattr(dialog, "move"):
+        w_eff = int(dialog.width()) if hasattr(dialog, "width") else new_w
+        h_eff = int(dialog.height()) if hasattr(dialog, "height") else new_h
+        cx = int(avail.x()) + max(0, (int(avail.width()) - w_eff) // 2)
+        cy = int(avail.y()) + max(0, (int(avail.height()) - h_eff) // 2)
+        dialog.move(cx, cy)
+
+
+def configure_independent_window(dialog: Any) -> Any:
+    """Apply ``Qt.Window`` flag, dark tooltips, and laptop-safe screen geometry clamping."""
+    from qtpy.QtCore import QEvent, QObject, Qt
+
+    apply_dark_tooltip_theme()
     dialog.setWindowFlags(dialog.windowFlags() | Qt.Window)
+    _clamp_window_to_available_screen(dialog)
+
+    if not getattr(dialog, "_iris_screen_clamp_installed", False) and hasattr(
+        dialog, "installEventFilter"
+    ):
+        class _FirstShowClampFilter(QObject):
+            def __init__(self, parent_dlg: Any) -> None:
+                super().__init__(parent_dlg)
+                self._clamped_on_show = False
+
+            def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+                if (
+                    obj is dialog
+                    and not self._clamped_on_show
+                    and event.type() == QEvent.Show
+                ):
+                    self._clamped_on_show = True
+                    _clamp_window_to_available_screen(dialog)
+                return super().eventFilter(obj, event)
+
+        filt = _FirstShowClampFilter(dialog)
+        dialog._iris_screen_clamp_filter = filt
+        dialog._iris_screen_clamp_installed = True
+        dialog.installEventFilter(filt)
+
     return dialog
 
 
@@ -769,6 +902,7 @@ __all__ = [
     "DEFAULT_MARKER_COLORS",
     "DEFAULT_CELLTYPE_PALETTE",
     "segmented_nav_button_style",
+    "apply_dark_tooltip_theme",
     "configure_independent_window",
     "configure_tab_widget",
     "configure_dark_combobox",

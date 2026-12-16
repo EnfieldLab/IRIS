@@ -873,29 +873,47 @@ class ImageControlWidget(QWidget):
 
                 overlay_layer = PIL.Image.new("RGBA", canvas_pil.size, (0, 0, 0, 0))
 
-                if has_leg:
-                    leg_pix = self.canvas_legend.grab().toImage()
-                    leg_arr = QImg2array(leg_pix).copy()
-                    leg_pil = PIL.Image.fromarray(leg_arr)
-                    if scale != 1.0:
-                        leg_pil = leg_pil.resize(
-                            (max(1, int(leg_pil.width * scale)), max(1, int(leg_pil.height * scale))),
+                def _grab_scaled_overlay(overlay_widget):
+                    qimg = overlay_widget.grab().toImage()
+                    dpr_fn = getattr(qimg, "devicePixelRatioF", None) or getattr(
+                        qimg, "devicePixelRatio", None
+                    )
+                    overlay_dpr = float(dpr_fn()) if callable(dpr_fn) else 1.0
+                    if not (overlay_dpr > 0.0):
+                        overlay_dpr = 1.0
+                    arr = QImg2array(qimg).copy()
+                    pil_img = PIL.Image.fromarray(arr)
+                    rx = sx / overlay_dpr
+                    ry = sy / overlay_dpr
+                    if abs(rx - 1.0) > 1e-3 or abs(ry - 1.0) > 1e-3:
+                        pil_img = pil_img.resize(
+                            (
+                                max(1, int(round(pil_img.width * rx))),
+                                max(1, int(round(pil_img.height * ry))),
+                            ),
                             PIL.Image.Resampling.LANCZOS,
                         )
+                    return pil_img
+
+                if has_leg:
+                    flush_leg = getattr(self.canvas_legend, "flush_pending_refresh", None)
+                    if callable(flush_leg):
+                        flush_leg()
+                    leg_pil = _grab_scaled_overlay(self.canvas_legend)
                     l_pos = self.canvas_legend.pos()
-                    overlay_layer.paste(leg_pil, (int(l_pos.x() * sx), int(l_pos.y() * sy)))
+                    overlay_layer.paste(
+                        leg_pil, (int(round(l_pos.x() * sx)), int(round(l_pos.y() * sy)))
+                    )
 
                 if has_sb:
-                    sb_pix = self.custom_scale_bar.grab().toImage()
-                    sb_arr = QImg2array(sb_pix).copy()
-                    sb_pil = PIL.Image.fromarray(sb_arr)
-                    if scale != 1.0:
-                        sb_pil = sb_pil.resize(
-                            (max(1, int(sb_pil.width * scale)), max(1, int(sb_pil.height * scale))),
-                            PIL.Image.Resampling.LANCZOS,
-                        )
+                    flush_sb = getattr(self.custom_scale_bar, "flush_pending_update", None)
+                    if callable(flush_sb):
+                        flush_sb()
+                    sb_pil = _grab_scaled_overlay(self.custom_scale_bar)
                     s_pos = self.custom_scale_bar.pos()
-                    overlay_layer.paste(sb_pil, (int(s_pos.x() * sx), int(s_pos.y() * sy)))
+                    overlay_layer.paste(
+                        sb_pil, (int(round(s_pos.x() * sx)), int(round(s_pos.y() * sy)))
+                    )
 
                 canvas_pil = PIL.Image.alpha_composite(canvas_pil, overlay_layer)
                 final_arr = np.ascontiguousarray(np.array(canvas_pil))

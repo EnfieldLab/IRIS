@@ -409,7 +409,7 @@ class SegmentationStudioDialog(QDialog):
         # Right: Analytics, Hotspot Patch Inspector & Feature Exploration Tabs
         self.right_tabs = QTabWidget()
         configure_tab_widget(self.right_tabs)
-        self.right_tabs.setMinimumWidth(780)
+        self.right_tabs.setMinimumWidth(520)
 
         # Tab 0: IoU & Category Breakdown
         tab_iou = QWidget()

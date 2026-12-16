@@ -326,6 +326,7 @@ def _precompute_sequence_norm_limits(
     excl: Optional[np.ndarray],
     *,
     wsi_tile_threshold_px: int = 4096 * 4096,
+    force_slide_limits: bool = False,
 ) -> Dict[int, Dict[int, Tuple[float, float]]]:
     """Precompute frozen slide-level tissue-support foreground limits per step."""
     if image.ndim < 2 or min(int(image.shape[-2]), int(image.shape[-1])) <= 0:
@@ -382,7 +383,7 @@ def _precompute_sequence_norm_limits(
         if "norm_limits" in params and params["norm_limits"] is not None:
             continue
         pre_clip = bool(params.get("pre_normalize_clip", False))
-        if not (wsi_active or excl_active or pre_clip):
+        if not (force_slide_limits or wsi_active or excl_active or pre_clip):
             continue
         if params.get("normalise") is False:
             continue
@@ -394,10 +395,13 @@ def _precompute_sequence_norm_limits(
             if step.method_name == "StarDist" and params.get("normalize_input") is False:
                 continue
 
-        raw_pmin = params.get("norm_pmin", 1.0)
-        raw_pmax = params.get("norm_pmax", 99.8)
-        p_low = float(1.0 if raw_pmin is None else raw_pmin)
-        p_high = float(99.8 if raw_pmax is None else raw_pmax)
+        is_native_instanseg = step.method_name == "InstanSeg" and not pre_clip
+        def_pmin = 0.1 if is_native_instanseg else 1.0
+        def_pmax = 99.9 if is_native_instanseg else 99.8
+        raw_pmin = params.get("norm_pmin")
+        raw_pmax = params.get("norm_pmax")
+        p_low = float(def_pmin if raw_pmin is None else raw_pmin)
+        p_high = float(def_pmax if raw_pmax is None else raw_pmax)
         nuc_c = int(params.get("nuclear_channel", 0))
 
         if step.rule == "Nuclear (Base)":
@@ -437,7 +441,7 @@ def _precompute_sequence_norm_limits(
             )
             if mem_lim is not None:
                 step_limits[step_idx] = {0: _ch_lim(nuc_c, p_low, p_high), 1: mem_lim}
-            elif hasattr(image, "compute") or image.ndim == 2:
+            elif image.ndim == 2:
                 step_limits[step_idx] = {0: _ch_lim(nuc_c, p_low, p_high)}
             else:
                 n_c = int(image.shape[0])
@@ -1652,10 +1656,8 @@ def crop_roi_and_segment_sync(
     t0 = time.perf_counter()
     cropped = image[y0:y1, x0:x1] if image.ndim == 2 else image[..., y0:y1, x0:x1]
     cropped_excl = excl_full[y0:y1, x0:x1] if excl_full is not None else None
-    slide_norm_limits = (
-        _precompute_sequence_norm_limits(sequence, cropped, cropped_excl)
-        if hasattr(image, "compute")
-        else _precompute_sequence_norm_limits(sequence, image, excl_full)
+    slide_norm_limits = _precompute_sequence_norm_limits(
+        sequence, image, excl_full, force_slide_limits=True
     )
     iris_log(
         "IRIS-Viewer",

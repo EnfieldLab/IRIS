@@ -737,6 +737,9 @@ def extract_cell_features(
         empty_df = pd.DataFrame()
         empty_df.attrs["length_unit"] = length_unit
         empty_df.attrs["area_unit"] = area_unit
+        empty_df.attrs["scale_factor"] = float(eff_scale)
+        empty_df.attrs["scale_calibrated"] = bool(is_cal)
+        empty_df.attrs["coordinate_units"] = "px"
         return empty_df
 
     if not has_nuc and has_cyto_in:
@@ -814,6 +817,9 @@ def extract_cell_features(
         empty_df = pd.DataFrame()
         empty_df.attrs["length_unit"] = length_unit
         empty_df.attrs["area_unit"] = area_unit
+        empty_df.attrs["scale_factor"] = float(eff_scale)
+        empty_df.attrs["scale_calibrated"] = bool(is_cal)
+        empty_df.attrs["coordinate_units"] = "px"
         return empty_df
 
     object_ids_arr = base_csr.unique_ids
@@ -1186,6 +1192,9 @@ def extract_cell_features(
 
     df.attrs["length_unit"] = length_unit
     df.attrs["area_unit"] = area_unit
+    df.attrs["scale_factor"] = float(eff_scale)
+    df.attrs["scale_calibrated"] = bool(is_cal)
+    df.attrs["coordinate_units"] = "px"
     return df
 
 

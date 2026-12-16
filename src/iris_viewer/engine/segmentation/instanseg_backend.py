@@ -290,8 +290,10 @@ class InstanSegBackend(SegmentationBackend):
         tile_size = max(64, int(kwargs.get("tile_size", 512) or 512))
         batch_size = max(1, int(kwargs.get("batch_size", 1) or 1))
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
-        norm_pmin = kwargs.get("norm_pmin", 1.0)
-        norm_pmax = kwargs.get("norm_pmax", 99.8)
+        raw_norm_pmin = kwargs.get("norm_pmin")
+        raw_norm_pmax = kwargs.get("norm_pmax")
+        norm_pmin = 1.0 if raw_norm_pmin is None else raw_norm_pmin
+        norm_pmax = 99.8 if raw_norm_pmax is None else raw_norm_pmax
         min_cell_area = int(kwargs.get("min_cell_area", 0) or 0)
         max_cell_area = int(kwargs.get("max_cell_area", 0) or 0)
         expand_radius = int(expand_radius or 0)
@@ -404,21 +406,20 @@ class InstanSegBackend(SegmentationBackend):
                 )
                 if normalise:
                     if ch_lim is not None:
-                        p_low, p_high = ch_lim
-                        if float(p_high) <= float(p_low):
-                            norm_planes.append(np.zeros_like(smoothed, dtype=np.float32))
-                        else:
-                            denom = np.float32(max(1e-3, float(p_high) - float(p_low)))
-                            norm_planes.append(
-                                ((smoothed - np.float32(p_low)) / denom).astype(
-                                    np.float32, copy=False
-                                )
-                            )
+                        p_low_f, p_high_f = float(ch_lim[0]), float(ch_lim[1])
                     else:
-                        p_low_v, p_high_v = np.percentile(smoothed, [0.1, 99.9])
-                        denom = np.float32(max(1e-3, float(p_high_v) - float(p_low_v)))
+                        loc_pmin = float(0.1 if raw_norm_pmin is None else raw_norm_pmin)
+                        loc_pmax = float(99.9 if raw_norm_pmax is None else raw_norm_pmax)
+                        if loc_pmax <= loc_pmin:
+                            loc_pmin, loc_pmax = 0.1, 99.9
+                        p_low_v, p_high_v = np.percentile(smoothed, [loc_pmin, loc_pmax])
+                        p_low_f, p_high_f = float(p_low_v), float(p_high_v)
+                    if p_high_f <= p_low_f:
+                        norm_planes.append(np.zeros_like(smoothed, dtype=np.float32))
+                    else:
+                        denom = np.float32(max(1e-3, p_high_f - p_low_f))
                         norm_planes.append(
-                            ((smoothed - np.float32(p_low_v)) / denom).astype(
+                            ((smoothed - np.float32(p_low_f)) / denom).astype(
                                 np.float32, copy=False
                             )
                         )
