@@ -437,27 +437,130 @@ def _compute_fast_mask_max_id(mask_arr: Any, sub_df: Optional[pd.DataFrame] = No
     return int(raw_max)
 
 
+def _extract_tma_row_col(sample_name: str) -> Optional[Tuple[int, int]]:
+    """Extract ``(row, col)`` integers from a TMA sample identifier via ``_TMA_COORD_RE``."""
+    cleaned = _clean_sample_identifier(sample_name)
+    m = _TMA_COORD_RE.search(cleaned) or _TMA_COORD_RE.search(str(sample_name))
+    if m is None:
+        return None
+    rc = re.match(r"r(\d+)c(\d+)", m.group(1), re.IGNORECASE)
+    if rc is None:
+        return None
+    return int(rc.group(1)), int(rc.group(2))
+
+
+def _assign_tma_grid_rows_cols(sample_names: List[str]) -> List[Tuple[int, int]]:
+    """Assign unified 2D ``(row, col)`` grid coordinates across TMA and non-TMA cohorts."""
+    raw_coords = [_extract_tma_row_col(name) for name in sample_names]
+    if any(rc is not None for rc in raw_coords):
+        out: List[Tuple[int, int]] = []
+        extra_row = 0
+        for rc in raw_coords:
+            if rc is not None:
+                out.append(rc)
+            else:
+                out.append((999 + extra_row, 0))
+                extra_row += 1
+        return out
+    if len(sample_names) > 4:
+        n_cols = max(1, int(math.ceil(math.sqrt(len(sample_names)))))
+        return [(idx // n_cols, idx % n_cols) for idx in range(len(sample_names))]
+    return [(999 + idx, 0) for idx in range(len(sample_names))]
+
+
+def _mask_nonzero_bounds_if_positive(
+    mask_arr: Any, pad: int = 40
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return ``(min_y, min_x, max_y, max_x)`` if *mask_arr* has positive labels, else ``None``."""
+    arr = mask_arr[0] if isinstance(mask_arr, (list, tuple)) and mask_arr else mask_arr
+    while arr is not None and hasattr(arr, "ndim") and arr.ndim > 2:
+        arr = arr[0]
+    if arr is None or not hasattr(arr, "shape") or len(arr.shape) < 2:
+        return None
+    h, w = int(arr.shape[-2]), int(arr.shape[-1])
+    if h <= 0 or w <= 0:
+        return None
+    step = max(1, max(h, w) // 1024) if (_is_dask_array(arr) or max(h, w) > 2048) else 1
+    pos = np.asarray(arr[::step, ::step]) > 0
+    row_any = np.any(pos, axis=1)
+    if not np.any(row_any):
+        return None
+    col_any = np.any(pos, axis=0)
+    ys = np.flatnonzero(row_any)
+    xs = np.flatnonzero(col_any)
+    eff_pad = int(pad) + (step - 1)
+    return (
+        max(0, int(ys[0]) * step - eff_pad),
+        max(0, int(xs[0]) * step - eff_pad),
+        min(h, int(ys[-1]) * step + 1 + eff_pad),
+        min(w, int(xs[-1]) * step + 1 + eff_pad),
+    )
+
+
 def _fast_mask_nonzero_bounds(mask_arr: Any, pad: int = 40) -> Tuple[int, int, int, int]:
-    """Compute bounding box via 1D axis projections (no O(H*W) np.nonzero allocs)."""
-    arr = mask_arr[0] if isinstance(mask_arr, (list, tuple)) else mask_arr
+    """Compute bounding box via 1D axis projections (striding large/Dask 2D masks)."""
+    arr = mask_arr[0] if isinstance(mask_arr, (list, tuple)) and mask_arr else mask_arr
+    while arr is not None and hasattr(arr, "ndim") and arr.ndim > 2:
+        arr = arr[0]
     if arr is None or not hasattr(arr, "shape") or len(arr.shape) < 2:
         return 0, 0, 2000, 2000
     h, w = int(arr.shape[-2]), int(arr.shape[-1])
-    if _is_dask_array(arr) or max(h, w) > 2048:
-        return 0, 0, h, w
-    np_arr = np.asarray(arr)
-    row_any = np.any(np_arr > 0, axis=1)
-    if not np.any(row_any):
-        return 0, 0, h, w
-    col_any = np.any(np_arr > 0, axis=0)
-    ys = np.flatnonzero(row_any)
-    xs = np.flatnonzero(col_any)
-    return (
-        max(0, int(ys[0]) - pad),
-        max(0, int(xs[0]) - pad),
-        min(h, int(ys[-1]) + pad),
-        min(w, int(xs[-1]) + pad),
-    )
+    if h <= 0 or w <= 0:
+        return 0, 0, max(1, h), max(1, w)
+    mb = _mask_nonzero_bounds_if_positive(arr, pad=pad)
+    if mb is not None:
+        return mb
+    return 0, 0, h, w
+
+
+def _compute_sample_content_bounds(
+    sub_df: Optional[pd.DataFrame],
+    mask_arr: Any,
+    *,
+    has_raster: bool,
+    raster_h: int,
+    raster_w: int,
+    pad: int = 40,
+) -> Tuple[float, float, float, float]:
+    """Compute ``(min_y, min_x, max_y, max_x)`` outer-edge content bounds in native sample coords."""
+    rh = float(max(1, int(raster_h)))
+    rw = float(max(1, int(raster_w)))
+    f_pad = float(pad)
+    if (
+        sub_df is not None
+        and not sub_df.empty
+        and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+    ):
+        ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+        xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+        fin = np.isfinite(ys) & np.isfinite(xs)
+        if np.any(fin):
+            min_y = float(np.min(ys[fin]))
+            max_y = float(np.max(ys[fin]))
+            min_x = float(np.min(xs[fin]))
+            max_x = float(np.max(xs[fin]))
+            if not has_raster:
+                y0, x0 = min_y - f_pad, min_x - f_pad
+                y1, x1 = max_y + f_pad, max_x + f_pad
+                if y1 <= y0:
+                    y1 = y0 + 1.0
+                if x1 <= x0:
+                    x1 = x0 + 1.0
+                return (y0, x0, y1, x1)
+            if max_y >= 0.0 and min_y < rh and max_x >= 0.0 and min_x < rw:
+                y0 = max(0.0, min_y - f_pad)
+                x0 = max(0.0, min_x - f_pad)
+                y1 = min(rh, max_y + f_pad)
+                x1 = min(rw, max_x + f_pad)
+                if y1 > y0 and x1 > x0:
+                    return (y0, x0, y1, x1)
+                return (0.0, 0.0, rh, rw)
+    mb = _mask_nonzero_bounds_if_positive(mask_arr, pad=pad)
+    if mb is not None:
+        y0_m, x0_m, y1_m, x1_m = mb
+        if y1_m > y0_m and x1_m > x0_m:
+            return (float(y0_m), float(x0_m), float(y1_m), float(x1_m))
+    return (0.0, 0.0, rh, rw)
 
 
 def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 5) -> List[Any]:
@@ -532,7 +635,7 @@ def _rebase_maskless_core_df_and_shape(
     img_w: int = 2000,
     pad: int = 40,
 ) -> Tuple[Optional[pd.DataFrame], int, int, float, float]:
-    """Rebase slide-global or imageless maskless TMA core coordinates to compact tile origin."""
+    """Rebase disjoint slide-global maskless TMA core coordinates proportionally onto the core image."""
     if (
         has_mask
         or sub_df is None
@@ -555,37 +658,29 @@ def _rebase_maskless_core_df_and_shape(
     span_x = max_x - min_x
 
     if not has_image:
-        off_y = min_y - float(pad)
-        off_x = min_x - float(pad)
-        tile_h = max(int(2 * pad), int(np.ceil(span_y + 2.0 * float(pad))))
-        tile_w = max(int(2 * pad), int(np.ceil(span_x + 2.0 * float(pad))))
-    else:
-        is_slide_global = (
-            (
-                min_x >= float(img_w)
-                or min_y >= float(img_h)
-                or (
-                    (min_x > 256.0 or min_y > 256.0)
-                    and (max_x > float(img_w) * 1.1 or max_y > float(img_h) * 1.1)
-                    and (
-                        span_x < max_x * 0.65
-                        or span_y < max_y * 0.65
-                    )
-                )
-            )
-            and span_x <= max(float(img_w) * 1.25, 4096.0)
-            and span_y <= max(float(img_h) * 1.25, 4096.0)
-        )
-        if not is_slide_global:
-            return sub_df, img_h, img_w, 0.0, 0.0
-        off_y = min_y - float(pad)
-        off_x = min_x - float(pad)
-        tile_h, tile_w = img_h, img_w
+        tile_h = max(64, int(np.ceil(span_y + 2.0 * float(pad))))
+        tile_w = max(64, int(np.ceil(span_x + 2.0 * float(pad))))
+        return sub_df, tile_h, tile_w, 0.0, 0.0
 
+    is_disjoint = (
+        min_x >= float(img_w)
+        or min_y >= float(img_h)
+        or max_x < 0.0
+        or max_y < 0.0
+    )
+    if not (
+        is_disjoint
+        and span_x <= float(img_w) * 1.25
+        and span_y <= float(img_h) * 1.25
+    ):
+        return sub_df, img_h, img_w, 0.0, 0.0
+
+    off_y = 0.5 * (min_y + max_y) - 0.5 * float(img_h)
+    off_x = 0.5 * (min_x + max_x) - 0.5 * float(img_w)
     rebased = sub_df.copy()
     rebased["Pos_Y"] = ys - off_y
     rebased["Pos_X"] = xs - off_x
-    return rebased, tile_h, tile_w, off_y, off_x
+    return rebased, img_h, img_w, off_y, off_x
 
 
 class MultiSampleService:
@@ -1328,10 +1423,12 @@ class MultiSampleService:
                 return None
             ty = float(slot.get("ty", 0.0))
             tx = float(slot.get("tx", 0.0))
+            orig_y = float(slot.get("origin_y", 0.0))
+            orig_x = float(slot.get("origin_x", 0.0))
             h = float(slot.get("h", 0.0))
             w = float(slot.get("w", 0.0))
             if ty <= py < ty + h and tx <= px < tx + w:
-                return cand_name, py - ty, px - tx
+                return cand_name, py - ty + orig_y, px - tx + orig_x
             return None
 
         for s_name, slot in slots.items():
@@ -1339,10 +1436,12 @@ class MultiSampleService:
                 continue
             ty = float(slot.get("ty", 0.0))
             tx = float(slot.get("tx", 0.0))
+            orig_y = float(slot.get("origin_y", 0.0))
+            orig_x = float(slot.get("origin_x", 0.0))
             h = float(slot.get("h", 0.0))
             w = float(slot.get("w", 0.0))
             if ty <= py < ty + h and tx <= px < tx + w:
-                return str(s_name), py - ty, px - tx
+                return str(s_name), py - ty + orig_y, px - tx + orig_x
         return None
 
     def resolve_mosaic_label_id(
@@ -1367,92 +1466,95 @@ class MultiSampleService:
         *,
         gap: int,
         align_step: int = 1,
+        integer_grid: bool = False,
     ) -> Tuple[Dict[str, Dict[str, Any]], List[float], List[float], Dict[Tuple[int, int], str], int, int]:
         """Compute proportional TMA grid layout upfront before layer creation."""
         if not core_dims:
             return {}, [], [], {}, 0, 0
+        use_int = bool(integer_grid or align_step > 1)
+        names = [str(entry["name"]) for entry in core_dims]
+        rc_list = _assign_tma_grid_rows_cols(names)
         parsed: List[Dict[str, Any]] = []
-        has_any_tma_coord = False
-        unmatched = 0
-        for entry in core_dims:
+        for entry, (r, c) in zip(core_dims, rc_list):
             s_name = str(entry["name"])
-            h = max(1, int(entry["h"]))
-            w = max(1, int(entry["w"]))
-            match = re.search(r"_r(\d+)c(\d+)", s_name, re.IGNORECASE)
-            if match:
-                has_any_tma_coord = True
-                r, c = int(match.group(1)), int(match.group(2))
+            if use_int:
+                h: float = float(max(1, int(round(float(entry["h"])))))
+                w: float = float(max(1, int(round(float(entry["w"])))))
             else:
-                r = -1
-                c = unmatched
-                unmatched += 1
+                h = max(1.0, float(entry["h"]))
+                w = max(1.0, float(entry["w"]))
             parsed.append({"name": s_name, "r": r, "c": c, "h": h, "w": w})
-
-        if has_any_tma_coord:
-            extra_row = 0
-            for item in parsed:
-                if item["r"] < 0:
-                    item["r"] = 999 + extra_row
-                    item["c"] = 0
-                    extra_row += 1
-        elif len(parsed) > 4:
-            n_cols = max(1, int(math.ceil(math.sqrt(len(parsed)))))
-            for idx, item in enumerate(parsed):
-                item["r"] = idx // n_cols
-                item["c"] = idx % n_cols
-        else:
-            for idx, item in enumerate(parsed):
-                item["r"] = 999 + idx
-                item["c"] = 0
 
         unique_rows = sorted({item["r"] for item in parsed})
         unique_cols = sorted({item["c"] for item in parsed})
 
-        def _round_up(val: int, step: int) -> int:
+        def _round_up(val: float, step: int) -> int:
+            iv = int(round(val))
             if step <= 1:
-                return val
-            return ((int(val) + step - 1) // step) * step
+                return iv
+            return ((iv + step - 1) // step) * step
 
-        row_heights = {
-            r: _round_up(max(item["h"] for item in parsed if item["r"] == r), align_step)
-            for r in unique_rows
-        }
-        col_widths = {
-            c: _round_up(max(item["w"] for item in parsed if item["c"] == c), align_step)
-            for c in unique_cols
-        }
-        gap_aligned = _round_up(max(0, int(gap)), align_step) if align_step > 1 else max(0, int(gap))
+        if use_int:
+            row_heights: Dict[int, float] = {
+                r: float(_round_up(max(item["h"] for item in parsed if item["r"] == r), align_step))
+                for r in unique_rows
+            }
+            col_widths: Dict[int, float] = {
+                c: float(_round_up(max(item["w"] for item in parsed if item["c"] == c), align_step))
+                for c in unique_cols
+            }
+            gap_aligned: float = float(
+                _round_up(max(0, int(gap)), align_step) if align_step > 1 else max(0, int(gap))
+            )
+        else:
+            row_heights = {
+                r: float(max(item["h"] for item in parsed if item["r"] == r))
+                for r in unique_rows
+            }
+            col_widths = {
+                c: float(max(item["w"] for item in parsed if item["c"] == c))
+                for c in unique_cols
+            }
+            gap_aligned = float(max(0, gap))
 
         row_tops: List[float] = []
         row_to_idx: Dict[int, int] = {}
-        cur_y = 0
+        cur_y = 0.0
         for ri, r in enumerate(unique_rows):
             row_to_idx[r] = ri
             row_tops.append(float(cur_y))
-            cur_y += row_heights[r] + (gap_aligned if ri < len(unique_rows) - 1 else 0)
-        total_h = max(1, cur_y)
+            cur_y += row_heights[r] + (gap_aligned if ri < len(unique_rows) - 1 else 0.0)
+        total_h = max(1, int(math.ceil(cur_y)))
 
         col_lefts: List[float] = []
         col_to_idx: Dict[int, int] = {}
-        cur_x = 0
+        cur_x = 0.0
         for ci, c in enumerate(unique_cols):
             col_to_idx[c] = ci
             col_lefts.append(float(cur_x))
-            cur_x += col_widths[c] + (gap_aligned if ci < len(unique_cols) - 1 else 0)
-        total_w = max(1, cur_x)
+            cur_x += col_widths[c] + (gap_aligned if ci < len(unique_cols) - 1 else 0.0)
+        total_w = max(1, int(math.ceil(cur_x)))
 
         slots: Dict[str, Dict[str, Any]] = {}
         slot_grid: Dict[Tuple[int, int], str] = {}
         for item in parsed:
             ri = row_to_idx[item["r"]]
             ci = col_to_idx[item["c"]]
-            pad_top = ((row_heights[item["r"]] - item["h"]) // 2)
-            pad_left = ((col_widths[item["c"]] - item["w"]) // 2)
-            if align_step > 1:
-                pad_top = (pad_top // align_step) * align_step
-                pad_left = (pad_left // align_step) * align_step
-            ty = int(row_tops[ri]) + max(0, pad_top)
-            tx = int(col_lefts[ci]) + max(0, pad_left)
+            if use_int:
+                pad_top_i = (int(row_heights[item["r"]]) - int(round(item["h"]))) // 2
+                pad_left_i = (int(col_widths[item["c"]]) - int(round(item["w"]))) // 2
+                if align_step > 1:
+                    pad_top_i = (pad_top_i // align_step) * align_step
+                    pad_left_i = (pad_left_i // align_step) * align_step
+                pad_top_f = float(max(0, pad_top_i))
+                pad_left_f = float(max(0, pad_left_i))
+                ty = float(int(row_tops[ri]) + int(pad_top_f))
+                tx = float(int(col_lefts[ci]) + int(pad_left_f))
+            else:
+                pad_top_f = max(0.0, (row_heights[item["r"]] - item["h"]) / 2.0)
+                pad_left_f = max(0.0, (col_widths[item["c"]] - item["w"]) / 2.0)
+                ty = float(row_tops[ri]) + pad_top_f
+                tx = float(col_lefts[ci]) + pad_left_f
             slots[item["name"]] = {
                 "ty": float(ty),
                 "tx": float(tx),
@@ -1464,14 +1566,161 @@ class MultiSampleService:
                 "ci": ci,
                 "row_h": row_heights[item["r"]],
                 "col_w": col_widths[item["c"]],
-                "cell_h": row_heights[item["r"]] + (gap_aligned if ri < len(unique_rows) - 1 else 0),
-                "cell_w": col_widths[item["c"]] + (gap_aligned if ci < len(unique_cols) - 1 else 0),
-                "pad_top": max(0, pad_top),
-                "pad_left": max(0, pad_left),
+                "cell_h": row_heights[item["r"]] + (gap_aligned if ri < len(unique_rows) - 1 else 0.0),
+                "cell_w": col_widths[item["c"]] + (gap_aligned if ci < len(unique_cols) - 1 else 0.0),
+                "pad_top": int(pad_top_f) if use_int else pad_top_f,
+                "pad_left": int(pad_left_f) if use_int else pad_left_f,
             }
             slot_grid[(ri, ci)] = item["name"]
 
         return slots, row_tops, col_lefts, slot_grid, total_h, total_w
+
+    def _sync_rebased_sample_coords_to_state(
+        self,
+        sample_name: str,
+        *,
+        img_h: int,
+        img_w: int,
+    ) -> None:
+        """Sync slide-global rebased coordinates back into master_df and features_df."""
+        state = getattr(self.ctx, "state", None)
+        if state is None:
+            return
+        for attr_name, sync_fn_name in (
+            ("master_df", "sync_master_anndata"),
+            ("features_df", "sync_features_anndata"),
+        ):
+            target_df = getattr(state, attr_name, None)
+            if target_df is None or not isinstance(target_df, pd.DataFrame) or target_df.empty:
+                continue
+            if not {"Pos_X", "Pos_Y"}.issubset(target_df.columns):
+                try:
+                    ensure_spatial_coordinates(target_df)
+                except (ValueError, KeyError):
+                    continue
+            if "Image" not in target_df.columns:
+                if not _is_single_sample_master_df(target_df):
+                    continue
+                matched_iloc = np.arange(len(target_df), dtype=np.intp)
+            else:
+                _ = get_sample_sub_df(target_df, sample_name)
+                idx_entry = _get_df_sample_index_entry(target_df)
+                matched_iloc = idx_entry["resolved"].get(str(sample_name).strip())
+                if matched_iloc is None or matched_iloc.size == 0:
+                    continue
+            sub_slice = target_df.iloc[matched_iloc]
+            rebased_slice, _, _, off_y, off_x = _rebase_maskless_core_df_and_shape(
+                sub_slice,
+                has_image=True,
+                has_mask=False,
+                img_h=img_h,
+                img_w=img_w,
+            )
+            if (off_y != 0.0 or off_x != 0.0) and rebased_slice is not None:
+                col_y = target_df.columns.get_loc("Pos_Y")
+                col_x = target_df.columns.get_loc("Pos_X")
+                target_df.iloc[matched_iloc, col_y] = rebased_slice["Pos_Y"].to_numpy(
+                    dtype=np.float64
+                )
+                target_df.iloc[matched_iloc, col_x] = rebased_slice["Pos_X"].to_numpy(
+                    dtype=np.float64
+                )
+                sync_fn = getattr(state, sync_fn_name, None)
+                if callable(sync_fn):
+                    try:
+                        sync_fn()
+                    except Exception:
+                        pass
+
+    def _resolve_sample_raster_info(
+        self,
+        sample_name: str,
+        sample_layers: List[Any],
+        mask: Any = None,
+    ) -> Tuple[bool, int, int, bool]:
+        """Resolve ``(has_raster, raster_h, raster_w, has_image)`` for *sample_name*."""
+        ctx = self.ctx
+        ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
+        raw_cand = ms_imgs.get(sample_name)
+        if raw_cand is None and sample_name == getattr(ctx.state, "current_sample_name", None):
+            raw_cand = getattr(ctx.state, "raw_image", None)
+        ch_lyr = next((l for l in sample_layers if get_layer_type(l) == "channel"), None)
+        has_image = raw_cand is not None or ch_lyr is not None
+        raster_h, raster_w = 2000, 2000
+        if raw_cand is not None and hasattr(raw_cand, "shape") and len(raw_cand.shape) >= 2:
+            raster_h, raster_w = int(raw_cand.shape[-2]), int(raw_cand.shape[-1])
+        elif ch_lyr is not None and getattr(ch_lyr, "data", None) is not None:
+            cd = ch_lyr.data[0] if isinstance(ch_lyr.data, (list, tuple)) else ch_lyr.data
+            if hasattr(cd, "shape") and len(cd.shape) >= 2:
+                raster_h, raster_w = int(cd.shape[-2]), int(cd.shape[-1])
+        elif mask is not None:
+            md = mask[0] if isinstance(mask, (list, tuple)) and mask else mask
+            if hasattr(md, "shape") and len(md.shape) >= 2:
+                raster_h, raster_w = int(md.shape[-2]), int(md.shape[-1])
+        has_raster = bool(has_image or mask is not None)
+        return has_raster, raster_h, raster_w, has_image
+
+    @staticmethod
+    def _compute_mosaic_n_levels_and_step(
+        core_list: List[Dict[str, Any]],
+    ) -> Tuple[int, int]:
+        """Return ``(n_levels, align_step)`` for Virtual Dask Mosaic assembly."""
+        avail_pyrs = [len(c["img_pyr"]) for c in core_list if c.get("img_pyr")]
+        max_core_dim = max(
+            max(int(c.get("full_h", c.get("h", 1))), int(c.get("full_w", c.get("w", 1))))
+            for c in core_list
+        )
+        if avail_pyrs and min(avail_pyrs) > 1 and max_core_dim > 256:
+            n_levels = min(5, min(avail_pyrs))
+        elif max_core_dim > 2048:
+            n_levels = min(5, max(1, int(math.floor(math.log2(max_core_dim))) - 7))
+        else:
+            n_levels = 1
+        align_step = 1 << max(0, n_levels - 1)
+        return n_levels, align_step
+
+    @staticmethod
+    def _compute_mosaic_core_crop(
+        core: Dict[str, Any],
+        align_step: int,
+    ) -> Tuple[float, float, int, int, Optional[Tuple[int, int, int, int]]]:
+        """Compute ``(origin_y, origin_x, crop_h, crop_w, raster_crop_box)`` for a mosaic core."""
+        full_h = int(core.get("full_h", core.get("h", 2000)))
+        full_w = int(core.get("full_w", core.get("w", 2000)))
+        has_image = bool(core.get("img_pyr"))
+        primary_m = (
+            core.get("nuc_mask")
+            if core.get("nuc_mask") is not None
+            else core.get("cyto_mask")
+        )
+        has_raster = bool(has_image or primary_m is not None)
+        y0_f, x0_f, y1_f, x1_f = _compute_sample_content_bounds(
+            core.get("sub_df"),
+            primary_m,
+            has_raster=has_raster,
+            raster_h=full_h,
+            raster_w=full_w,
+        )
+        if has_raster:
+            step = max(1, int(align_step))
+            y0 = max(0, (int(math.floor(y0_f)) // step) * step)
+            x0 = max(0, (int(math.floor(x0_f)) // step) * step)
+            y1 = min(
+                full_h,
+                ((max(y0 + 1, int(math.ceil(y1_f))) + step - 1) // step) * step,
+            )
+            x1 = min(
+                full_w,
+                ((max(x0 + 1, int(math.ceil(x1_f))) + step - 1) // step) * step,
+            )
+            if y1 <= y0:
+                y0, y1 = 0, max(1, full_h)
+            if x1 <= x0:
+                x0, x1 = 0, max(1, full_w)
+            return float(y0), float(x0), max(1, y1 - y0), max(1, x1 - x0), (y0, x0, y1, x1)
+        crop_h = max(64, int(math.ceil(y1_f - y0_f)))
+        crop_w = max(64, int(math.ceil(x1_f - x0_f)))
+        return float(y0_f), float(x0_f), crop_h, crop_w, None
 
     def _add_consolidated_phenotype_layer(
         self,
@@ -1722,6 +1971,60 @@ class MultiSampleService:
         cached_cores = getattr(self, "_mosaic_cached_cores", None) or {}
         ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
 
+        if cached_cores:
+            _n_lvl_chk, align_step_chk = self._compute_mosaic_n_levels_and_step(
+                list(cached_cores.values())
+            )
+            needs_mosaic_rebuild = False
+            for s_name, c_entry in cached_cores.items():
+                sub_chk = get_sample_sub_df(source_df, s_name)
+                full_h_c = int(c_entry.get("full_h", c_entry.get("h", 2000)))
+                full_w_c = int(c_entry.get("full_w", c_entry.get("w", 2000)))
+                has_img_c = bool(s_name in ms_imgs or c_entry.get("img_pyr"))
+                pm_c = (
+                    c_entry.get("nuc_mask")
+                    if c_entry.get("nuc_mask") is not None
+                    else c_entry.get("cyto_mask")
+                )
+                has_pos_c = bool(
+                    pm_c is not None
+                    and _mask_nonzero_bounds_if_positive(pm_c, pad=0) is not None
+                )
+                if not has_pos_c and not sub_chk.empty:
+                    reb_chk, th_c, tw_c, off_yc, off_xc = _rebase_maskless_core_df_and_shape(
+                        sub_chk,
+                        has_image=has_img_c,
+                        has_mask=False,
+                        img_h=full_h_c,
+                        img_w=full_w_c,
+                    )
+                    if off_yc != 0.0 or off_xc != 0.0:
+                        self._sync_rebased_sample_coords_to_state(
+                            s_name, img_h=full_h_c, img_w=full_w_c
+                        )
+                    sub_chk = (reb_chk if reb_chk is not None else sub_chk).copy()
+                    if not has_img_c and pm_c is None:
+                        c_entry["full_h"] = th_c
+                        c_entry["full_w"] = tw_c
+                c_entry["sub_df"] = sub_chk
+                c_entry["ref_col_text"] = ref_col
+                new_oy, new_ox, new_h, new_w, _ = self._compute_mosaic_core_crop(
+                    c_entry, align_step_chk
+                )
+                cur_slot = slots.get(s_name) or {}
+                if (
+                    abs(new_oy - float(cur_slot.get("origin_y", 0.0))) > 1e-4
+                    or abs(new_ox - float(cur_slot.get("origin_x", 0.0))) > 1e-4
+                    or abs(float(new_h) - float(cur_slot.get("h", 0.0))) > 1e-4
+                    or abs(float(new_w) - float(cur_slot.get("w", 0.0))) > 1e-4
+                ):
+                    needs_mosaic_rebuild = True
+            if needs_mosaic_rebuild:
+                self._on_samples_loaded_virtual_mosaic(
+                    [], list(cached_cores.keys()), scale_val
+                )
+                return
+
         for s_name, slot in slots.items():
             sub_df = get_sample_sub_df(source_df, s_name)
             if sub_df.empty:
@@ -1748,13 +2051,27 @@ class MultiSampleService:
                     s_name in ms_imgs
                     or (s_name in cached_cores and cached_cores[s_name].get("img_pyr"))
                 )
-                rebased_sub, _, _, _, _ = _rebase_maskless_core_df_and_shape(
+                full_h_s = int(
+                    cached_cores[s_name].get("full_h", slot.get("h", 2000))
+                    if s_name in cached_cores
+                    else slot.get("h", 2000)
+                )
+                full_w_s = int(
+                    cached_cores[s_name].get("full_w", slot.get("w", 2000))
+                    if s_name in cached_cores
+                    else slot.get("w", 2000)
+                )
+                rebased_sub, _, _, off_ys, off_xs = _rebase_maskless_core_df_and_shape(
                     sub_df,
                     has_image=has_img,
                     has_mask=False,
-                    img_h=int(slot.get("h", 2000)),
-                    img_w=int(slot.get("w", 2000)),
+                    img_h=full_h_s,
+                    img_w=full_w_s,
                 )
+                if off_ys != 0.0 or off_xs != 0.0:
+                    self._sync_rebased_sample_coords_to_state(
+                        s_name, img_h=full_h_s, img_w=full_w_s
+                    )
                 res_df = (rebased_sub if rebased_sub is not None else sub_df).copy()
                 if s_name in cached_cores:
                     cached_cores[s_name]["sub_df"] = res_df
@@ -1786,8 +2103,12 @@ class MultiSampleService:
                 )
                 valid = np.isfinite(xs) & np.isfinite(ys)
                 if np.any(valid):
-                    off_y_slot = float(slot.get("ty", slot.get("offset_y", 0.0)))
-                    off_x_slot = float(slot.get("tx", slot.get("offset_x", 0.0)))
+                    off_y_slot = float(slot.get("ty", slot.get("offset_y", 0.0))) - float(
+                        slot.get("origin_y", 0.0)
+                    )
+                    off_x_slot = float(slot.get("tx", slot.get("offset_x", 0.0))) - float(
+                        slot.get("origin_x", 0.0)
+                    )
                     pts = np.column_stack([ys[valid] + off_y_slot, xs[valid] + off_x_slot])
                     centroid_pts_list.append(pts)
                     cts = (
@@ -1908,58 +2229,108 @@ class MultiSampleService:
         self._sync_centroid_legend_mode()
 
     def refresh_canvas_after_coordinate_reconcile(self, *, has_raster: bool) -> None:
-        """Refresh canvas overlays and re-layout maskless synthetic tiles after unit/scale reconciliation."""
+        """Refresh canvas overlays and re-layout sample bounds after unit/scale reconciliation."""
         ctx = self.ctx
         source_df = self._resolve_active_source_df()
         if source_df is None or source_df.empty:
             return
-        if not has_raster:
-            cached_cores = getattr(self, "_mosaic_cached_cores", None)
-            if getattr(ctx.state, "mosaic_core_slots", None) and cached_cores:
-                for s_name, c_entry in list(cached_cores.items()):
-                    sub = get_sample_sub_df(source_df, s_name)
-                    rebased_sub, th, tw, _, _ = _rebase_maskless_core_df_and_shape(
-                        sub,
-                        has_image=bool(c_entry.get("img_pyr")),
-                        has_mask=bool(
-                            c_entry.get("nuc_mask") is not None
-                            or c_entry.get("cyto_mask") is not None
-                        ),
-                        img_h=int(c_entry.get("h", 2000)),
-                        img_w=int(c_entry.get("w", 2000)),
+        cached_cores = getattr(self, "_mosaic_cached_cores", None)
+        if getattr(ctx.state, "mosaic_core_slots", None) and cached_cores:
+            for s_name, c_entry in list(cached_cores.items()):
+                sub = get_sample_sub_df(source_df, s_name)
+                has_img = bool(c_entry.get("img_pyr"))
+                pm = (
+                    c_entry.get("nuc_mask")
+                    if c_entry.get("nuc_mask") is not None
+                    else c_entry.get("cyto_mask")
+                )
+                has_m = bool(
+                    pm is not None
+                    and _mask_nonzero_bounds_if_positive(pm, pad=0) is not None
+                )
+                full_h_c = int(c_entry.get("full_h", c_entry.get("h", 2000)))
+                full_w_c = int(c_entry.get("full_w", c_entry.get("w", 2000)))
+                rebased_sub, th, tw, off_yc, off_xc = _rebase_maskless_core_df_and_shape(
+                    sub,
+                    has_image=has_img,
+                    has_mask=has_m,
+                    img_h=full_h_c,
+                    img_w=full_w_c,
+                )
+                if off_yc != 0.0 or off_xc != 0.0:
+                    self._sync_rebased_sample_coords_to_state(
+                        s_name, img_h=full_h_c, img_w=full_w_c
                     )
-                    c_entry["sub_df"] = rebased_sub
-                    c_entry["h"] = th
-                    c_entry["w"] = tw
-                self._on_samples_loaded_virtual_mosaic(
-                    [], list(cached_cores.keys()), self._get_effective_scale()
-                )
-                return
+                c_entry["sub_df"] = rebased_sub
+                if not has_img and pm is None:
+                    c_entry["full_h"] = th
+                    c_entry["full_w"] = tw
+            self._on_samples_loaded_virtual_mosaic(
+                [], list(cached_cores.keys()), self._get_effective_scale()
+            )
+            return
 
-            updated_any_bounds = False
-            for sn, s_layers in list(ctx.state.sample_layers_map.items()):
-                bbox_lyr = next(
-                    (l for l in s_layers if getattr(l, "name", "") == f"Bounds - {sn}"),
-                    None,
+        updated_any_bounds = False
+        for sn, s_layers in list(ctx.state.sample_layers_map.items()):
+            bbox_lyr = next(
+                (l for l in s_layers if getattr(l, "name", "") == f"Bounds - {sn}"),
+                None,
+            )
+            if bbox_lyr is None:
+                continue
+            mask = ctx.state.masks_map.get(sn)
+            if mask is None and sn == getattr(ctx.state, "current_sample_name", None):
+                mask = getattr(ctx.state, "current_mask", None)
+            has_mask_s = _has_positive_labels(mask)
+            has_rast_s, rast_h_s, rast_w_s, has_img_s = self._resolve_sample_raster_info(
+                sn, s_layers, mask
+            )
+            sub = get_sample_sub_df(source_df, sn)
+            if (
+                sub.empty
+                and len(ctx.state.sample_layers_map) == 1
+                and _is_single_sample_master_df(source_df)
+            ):
+                sub = source_df.copy()
+            if not has_mask_s and not sub.empty:
+                rebased_sub, _, _, off_ys, off_xs = _rebase_maskless_core_df_and_shape(
+                    sub,
+                    has_image=has_img_s,
+                    has_mask=False,
+                    img_h=rast_h_s,
+                    img_w=rast_w_s,
                 )
-                if bbox_lyr is None:
-                    continue
-                sub = get_sample_sub_df(source_df, sn)
-                if (
-                    sub.empty
-                    and len(ctx.state.sample_layers_map) == 1
-                    and _is_single_sample_master_df(source_df)
-                ):
-                    sub = source_df.copy()
-                _, th, tw, _, _ = _rebase_maskless_core_df_and_shape(
-                    sub, has_image=False, has_mask=False
-                )
-                bbox_lyr.data = [
-                    np.array([[0.0, 0.0], [0.0, float(tw)], [float(th), float(tw)], [float(th), 0.0]])
-                ]
+                if off_ys != 0.0 or off_xs != 0.0:
+                    self._sync_rebased_sample_coords_to_state(
+                        sn, img_h=rast_h_s, img_w=rast_w_s
+                    )
+                if rebased_sub is not None:
+                    sub = rebased_sub
+            min_y, min_x, max_y, max_x = _compute_sample_content_bounds(
+                sub,
+                mask if has_mask_s else None,
+                has_raster=has_rast_s,
+                raster_h=rast_h_s,
+                raster_w=rast_w_s,
+            )
+            new_verts = np.array(
+                [[min_y, min_x], [min_y, max_x], [max_y, max_x], [max_y, min_x]],
+                dtype=np.float64,
+            )
+            old_verts = (
+                np.asarray(bbox_lyr.data[0], dtype=np.float64)
+                if len(bbox_lyr.data) > 0
+                else None
+            )
+            if (
+                old_verts is None
+                or old_verts.shape != new_verts.shape
+                or not np.allclose(old_verts, new_verts, atol=1e-4)
+            ):
+                bbox_lyr.data = [new_verts]
                 updated_any_bounds = True
-            if updated_any_bounds and len(ctx.state.sample_layers_map) > 1:
-                self.align_samples_on_canvas(list(ctx.state.sample_layers_map.keys()))
+        if updated_any_bounds and (len(ctx.state.sample_layers_map) > 1 or not has_raster):
+            self.align_samples_on_canvas(list(ctx.state.sample_layers_map.keys()))
 
         self.update_phenotypes_on_canvas()
 
@@ -1987,12 +2358,19 @@ class MultiSampleService:
         scale_val = self._get_effective_scale()
         removed_pheno_names: set[str] = set()
         removed_any_centroids = False
+        updated_any_bounds = False
+        any_sample_has_raster = False
 
         for sample_name, sample_layers in list(ctx.state.sample_layers_map.items()):
             mask = ctx.state.masks_map.get(sample_name)
             if mask is None and sample_name == getattr(ctx.state, "current_sample_name", None):
                 mask = getattr(ctx.state, "current_mask", None)
             has_mask = _has_positive_labels(mask)
+            has_rast_s, img_h_s, img_w_s, has_img_for_sample = self._resolve_sample_raster_info(
+                sample_name, sample_layers, mask
+            )
+            if has_rast_s:
+                any_sample_has_raster = True
 
             sub_df = get_sample_sub_df(source_df, sample_name)
             if (
@@ -2035,31 +2413,45 @@ class MultiSampleService:
                 eff_ref_col = self._resolve_effective_phenotype_col(sub_df, ref_col)
                 if not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns) or eff_ref_col not in sub_df.columns:
                     continue
-                ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
-                raw_cand = ms_imgs.get(sample_name)
-                if raw_cand is None and sample_name == getattr(ctx.state, "current_sample_name", None):
-                    raw_cand = getattr(ctx.state, "raw_image", None)
-                has_img_for_sample = raw_cand is not None or any(
-                    get_layer_type(l) == "channel" for l in sample_layers
-                )
-                img_h_s, img_w_s = 2000, 2000
-                if raw_cand is not None and hasattr(raw_cand, "shape") and len(raw_cand.shape) >= 2:
-                    img_h_s, img_w_s = int(raw_cand.shape[-2]), int(raw_cand.shape[-1])
-                else:
-                    ch_lyr = next((l for l in sample_layers if get_layer_type(l) == "channel"), None)
-                    if ch_lyr is not None and getattr(ch_lyr, "data", None) is not None:
-                        cd = ch_lyr.data[0] if isinstance(ch_lyr.data, (list, tuple)) else ch_lyr.data
-                        if hasattr(cd, "shape") and len(cd.shape) >= 2:
-                            img_h_s, img_w_s = int(cd.shape[-2]), int(cd.shape[-1])
-                rebased_df, _, _, _, _ = _rebase_maskless_core_df_and_shape(
+                rebased_df, _, _, off_ys, off_xs = _rebase_maskless_core_df_and_shape(
                     sub_df,
                     has_image=has_img_for_sample,
                     has_mask=False,
                     img_h=img_h_s,
                     img_w=img_w_s,
                 )
+                if off_ys != 0.0 or off_xs != 0.0:
+                    self._sync_rebased_sample_coords_to_state(
+                        sample_name, img_h=img_h_s, img_w=img_w_s
+                    )
                 sub_df = rebased_df if rebased_df is not None else sub_df
 
+            if bbox_lyr is not None:
+                min_y, min_x, max_y, max_x = _compute_sample_content_bounds(
+                    sub_df,
+                    mask if has_mask else None,
+                    has_raster=has_rast_s,
+                    raster_h=img_h_s,
+                    raster_w=img_w_s,
+                )
+                new_verts = np.array(
+                    [[min_y, min_x], [min_y, max_x], [max_y, max_x], [max_y, min_x]],
+                    dtype=np.float64,
+                )
+                old_verts = (
+                    np.asarray(bbox_lyr.data[0], dtype=np.float64)
+                    if len(bbox_lyr.data) > 0
+                    else None
+                )
+                if (
+                    old_verts is None
+                    or old_verts.shape != new_verts.shape
+                    or not np.allclose(old_verts, new_verts, atol=1e-4)
+                ):
+                    bbox_lyr.data = [new_verts]
+                    updated_any_bounds = True
+
+            if not has_mask:
                 layers_to_remove = [
                     l
                     for l in list(sample_layers)
@@ -2158,6 +2550,11 @@ class MultiSampleService:
             # Update the resolved dataframes cache for analytics/export
             resolved_df["Image"] = sample_name
             ctx.state.resolved_dfs[sample_name] = resolved_df
+
+        if updated_any_bounds and (
+            len(ctx.state.sample_layers_map) > 1 or not any_sample_has_raster
+        ):
+            self.align_samples_on_canvas(list(ctx.state.sample_layers_map.keys()))
 
         # Remove shared legend rows only if no remaining sample still renders that phenotype
         if removed_pheno_names:
@@ -3305,19 +3702,32 @@ class MultiSampleService:
                             da.stack([_ensure_dask_2d(c) for _m, c, _cl in img_data], axis=0)
                         ]
 
-            sample_h = sample_w = 2000
+            full_h = full_w = 2000
             if img_pyr:
-                sample_h, sample_w = int(img_pyr[0].shape[-2]), int(img_pyr[0].shape[-1])
+                full_h, full_w = int(img_pyr[0].shape[-2]), int(img_pyr[0].shape[-1])
             elif active_nuc is not None:
-                sample_h, sample_w = int(active_nuc.shape[-2]), int(active_nuc.shape[-1])
+                full_h, full_w = int(active_nuc.shape[-2]), int(active_nuc.shape[-1])
+            elif active_cyto is not None:
+                full_h, full_w = int(active_cyto.shape[-2]), int(active_cyto.shape[-1])
 
-            sub_df, sample_h, sample_w, _, _ = _rebase_maskless_core_df_and_shape(
+            primary_m_raw = active_nuc if active_nuc is not None else active_cyto
+            has_pos_m = bool(
+                primary_m_raw is not None
+                and _mask_nonzero_bounds_if_positive(primary_m_raw, pad=0) is not None
+            )
+            sub_df, tile_h, tile_w, off_y, off_x = _rebase_maskless_core_df_and_shape(
                 sub_df,
                 has_image=bool(img_pyr),
-                has_mask=bool(active_nuc is not None or active_cyto is not None),
-                img_h=sample_h,
-                img_w=sample_w,
+                has_mask=has_pos_m,
+                img_h=full_h,
+                img_w=full_w,
             )
+            if off_y != 0.0 or off_x != 0.0:
+                self._sync_rebased_sample_coords_to_state(
+                    sample_name, img_h=full_h, img_w=full_w
+                )
+            if not img_pyr and primary_m_raw is None:
+                full_h, full_w = tile_h, tile_w
             ctx.state.resolved_dfs[sample_name] = sub_df
 
             if excl_mask is not None:
@@ -3337,8 +3747,10 @@ class MultiSampleService:
                 "ann_mask": loaded_ann_mask,
                 "excl_mask": excl_mask,
                 "cls_map": cls_map,
-                "h": sample_h,
-                "w": sample_w,
+                "full_h": full_h,
+                "full_w": full_w,
+                "h": full_h,
+                "w": full_w,
             }
 
         core_list = list(self._mosaic_cached_cores.values())
@@ -3354,19 +3766,19 @@ class MultiSampleService:
         gap = self._get_comparison_gap()
 
         # Determine unified multiscale pyramid depth & power-of-2 cell alignment
-        avail_pyrs = [len(c["img_pyr"]) for c in core_list if c["img_pyr"]]
-        max_core_dim = max(max(c["h"], c["w"]) for c in core_list)
-        if avail_pyrs and min(avail_pyrs) > 1 and max_core_dim > 256:
-            n_levels = min(5, min(avail_pyrs))
-        elif max_core_dim > 2048:
-            n_levels = min(5, max(1, int(math.floor(math.log2(max_core_dim))) - 7))
-        else:
-            n_levels = 1
-        align_step = 1 << (n_levels - 1) if n_levels > 1 else 1
+        n_levels, align_step = self._compute_mosaic_n_levels_and_step(core_list)
 
-        core_dims = [{"name": c["name"], "h": c["h"], "w": c["w"]} for c in core_list]
+        crop_meta_by_name: Dict[str, Tuple[float, float, int, int, Optional[Tuple[int, int, int, int]]]] = {}
+        core_dims: List[Dict[str, Any]] = []
+        for c in core_list:
+            oy, ox, ch_crop, cw_crop, cbox = self._compute_mosaic_core_crop(c, align_step)
+            c["h"] = ch_crop
+            c["w"] = cw_crop
+            crop_meta_by_name[c["name"]] = (oy, ox, ch_crop, cw_crop, cbox)
+            core_dims.append({"name": c["name"], "h": ch_crop, "w": cw_crop})
+
         slots, row_tops, col_lefts, slot_grid, _tot_h, _tot_w = self._compute_grid_slots_from_dims(
-            core_dims, gap=gap, align_step=align_step
+            core_dims, gap=gap, align_step=align_step, integer_grid=True
         )
         self._mosaic_row_tops = row_tops
         self._mosaic_col_lefts = col_lefts
@@ -3412,9 +3824,12 @@ class MultiSampleService:
                 if max_local > 0:
                     running_offset += max_local + 1
                     ctx.state.mosaic_id_ranges.append((id_off + 1, id_off + max_local, s_name))
+                orig_y, orig_x, _ch_c, _cw_c, _cbox = crop_meta_by_name[s_name]
                 ctx.state.mosaic_core_slots[s_name] = {
                     "ty": float(slot["ty"]),
                     "tx": float(slot["tx"]),
+                    "origin_y": float(orig_y),
+                    "origin_x": float(orig_x),
                     "h": float(slot["h"]),
                     "w": float(slot["w"]),
                     "id_offset": int(id_off),
@@ -3455,10 +3870,21 @@ class MultiSampleService:
                         s_name = slot_grid.get((ri, ci))
                         if s_name is not None and cores_by_name[s_name]["img_pyr"]:
                             c_pyr = cores_by_name[s_name]["img_pyr"]
+                            c_box = crop_meta_by_name[s_name][4]
                             if lvl_idx < len(c_pyr):
                                 src_lvl = c_pyr[lvl_idx]
+                                if c_box is not None:
+                                    cy0, cx0, cy1, cx1 = c_box
+                                    y0_s, x0_s = cy0 // s_pow, cx0 // s_pow
+                                    y1_s = max(y0_s + 1, cy1 // s_pow)
+                                    x1_s = max(x0_s + 1, cx1 // s_pow)
+                                    src_lvl = src_lvl[..., y0_s:y1_s, x0_s:x1_s]
                             else:
-                                src_lvl = c_pyr[0][:, ::s_pow, ::s_pow]
+                                base_lvl = c_pyr[0]
+                                if c_box is not None:
+                                    cy0, cx0, cy1, cx1 = c_box
+                                    base_lvl = base_lvl[..., cy0:cy1, cx0:cx1]
+                                src_lvl = base_lvl[:, ::s_pow, ::s_pow]
                             d_lvl = (
                                 src_lvl
                                 if _is_dask_array(src_lvl)
@@ -3500,6 +3926,10 @@ class MultiSampleService:
                         m_arr = cores_by_name[s_name][mask_key] if s_name else None
                         if m_arr is not None:
                             m_2d = m_arr[0] if getattr(m_arr, "ndim", 2) > 2 else m_arr
+                            c_box = crop_meta_by_name[s_name][4]
+                            if c_box is not None:
+                                cy0, cx0, cy1, cx1 = c_box
+                                m_2d = m_2d[cy0:cy1, cx0:cx1]
                             m_lvl = m_2d[::s_pow, ::s_pow] if s_pow > 1 else m_2d
                             d_m = _ensure_dask_2d(m_lvl)
                             if apply_id_offset:
@@ -3697,7 +4127,14 @@ class MultiSampleService:
                     ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
                     valid = np.isfinite(xs) & np.isfinite(ys)
                     if np.any(valid):
-                        pts = np.column_stack([ys[valid] + float(m_slot["ty"]), xs[valid] + float(m_slot["tx"])])
+                        orig_y_m = float(m_slot.get("origin_y", 0.0))
+                        orig_x_m = float(m_slot.get("origin_x", 0.0))
+                        pts = np.column_stack(
+                            [
+                                ys[valid] - orig_y_m + float(m_slot["ty"]),
+                                xs[valid] - orig_x_m + float(m_slot["tx"]),
+                            ]
+                        )
                         centroid_pts_list.append(pts)
                         cts = sub_df[eff_ref_col].astype(object).where(sub_df[eff_ref_col].notna(), "Unassigned").astype(str).to_numpy()[valid]
                         rgba_arr = np.array([hex_to_rgba_tuple(s_colors.get(ct, "#CCCCCC"), 0.7) for ct in cts], dtype=np.float32)
@@ -3782,8 +4219,13 @@ class MultiSampleService:
                 bounds_names.append(s_name)
                 if lw is not None and hasattr(lw, "register_mosaic_sample"):
                     lw.register_mosaic_sample(s_name)
+                c_full = cores_by_name.get(s_name, {})
+                full_hw = (
+                    int(c_full.get("full_h", round(h))),
+                    int(c_full.get("full_w", round(w))),
+                )
                 self._load_mosaic_saved_boundary_area(
-                    s_name, (int(round(h)), int(round(w))), scale_val
+                    s_name, full_hw, scale_val
                 )
 
             if bounds_polys:
@@ -3801,6 +4243,7 @@ class MultiSampleService:
                         "layer_type": "bounds",
                         "base_name": "Sample Bounds",
                         "mosaic": True,
+                        "mosaic_core_slots": dict(ctx.state.mosaic_core_slots),
                     },
                 )
                 global_layers.append(bounds_lyr)
@@ -3859,42 +4302,89 @@ class MultiSampleService:
         active_method = getattr(ctx.state, "active_segmentation_method", None)
         max_dim = 0
 
+        prepared_items: List[tuple] = []
+        core_dims: List[Dict[str, Any]] = []
+        for it in unpacked_items:
+            sn, img_d, m_chans, it_df, rc_txt, raw_arr, saved_d, em_arr, cm_arr, qb_dict = it
+            sh = sw = 2000
+            has_img_it = bool(img_d or raw_arr is not None)
+            nuc_a, cyto_a, _, _ = self._resolve_active_masks_for_item(
+                saved_d, m_chans, active_method
+            )
+            primary_m_it = nuc_a if nuc_a is not None else cyto_a
+            if img_d:
+                c0 = img_d[0][1]
+                c0_arr = c0[0] if isinstance(c0, (list, tuple)) else c0
+                sh, sw = int(c0_arr.shape[-2]), int(c0_arr.shape[-1])
+            elif raw_arr is not None:
+                sh, sw = int(raw_arr.shape[-2]), int(raw_arr.shape[-1])
+            elif primary_m_it is not None:
+                pm0 = (
+                    primary_m_it[0]
+                    if isinstance(primary_m_it, (list, tuple)) and primary_m_it
+                    else primary_m_it
+                )
+                sh, sw = int(pm0.shape[-2]), int(pm0.shape[-1])
+            max_dim = max(max_dim, sh, sw)
+
+            has_pos_m_it = bool(
+                primary_m_it is not None
+                and _mask_nonzero_bounds_if_positive(primary_m_it, pad=0) is not None
+            )
+            eff_df = it_df
+            if not has_pos_m_it:
+                reb_it, sh, sw, off_yi, off_xi = _rebase_maskless_core_df_and_shape(
+                    it_df,
+                    has_image=has_img_it,
+                    has_mask=False,
+                    img_h=sh,
+                    img_w=sw,
+                )
+                if off_yi != 0.0 or off_xi != 0.0:
+                    self._sync_rebased_sample_coords_to_state(sn, img_h=sh, img_w=sw)
+                if reb_it is not None:
+                    eff_df = reb_it
+            has_rast_it = bool(has_img_it or primary_m_it is not None)
+            c_bounds = _compute_sample_content_bounds(
+                eff_df,
+                primary_m_it if has_pos_m_it else None,
+                has_raster=has_rast_it,
+                raster_h=sh,
+                raster_w=sw,
+            )
+            prepared_items.append(
+                (
+                    sn,
+                    img_d,
+                    m_chans,
+                    eff_df,
+                    rc_txt,
+                    raw_arr,
+                    saved_d,
+                    em_arr,
+                    cm_arr,
+                    qb_dict,
+                    sh,
+                    sw,
+                    c_bounds,
+                )
+            )
+            if can_prealign:
+                by0, bx0, by1, bx1 = c_bounds
+                core_dims.append(
+                    {"name": sn, "h": max(1.0, by1 - by0), "w": max(1.0, bx1 - bx0)}
+                )
+
         if can_prealign:
-            core_dims: List[Dict[str, Any]] = []
-            for it in unpacked_items:
-                sn, img_d, m_chans, it_df, _rc, raw_arr, saved_d, _em, _cm, _qb = it
-                sh = sw = 2000
-                if img_d:
-                    c0 = img_d[0][1]
-                    c0_arr = c0[0] if isinstance(c0, (list, tuple)) else c0
-                    sh, sw = int(c0_arr.shape[-2]), int(c0_arr.shape[-1])
-                elif raw_arr is not None:
-                    sh, sw = int(raw_arr.shape[-2]), int(raw_arr.shape[-1])
-                else:
-                    nuc_a, _, _, _ = self._resolve_active_masks_for_item(saved_d, m_chans, active_method)
-                    if nuc_a is not None:
-                        sh, sw = int(nuc_a.shape[-2]), int(nuc_a.shape[-1])
-                    elif it_df is not None and not it_df.empty and {"Pos_X", "Pos_Y"}.issubset(it_df.columns):
-                        _, sh, sw, _, _ = _rebase_maskless_core_df_and_shape(
-                            it_df, has_image=False, has_mask=False
-                        )
-                max_dim = max(max_dim, sh, sw)
-                core_dims.append({"name": sn, "h": sh, "w": sw})
             gap = self._get_comparison_gap()
             pre_slots, *_rest = self._compute_grid_slots_from_dims(core_dims, gap=gap, align_step=1)
-        else:
-            for it in unpacked_items:
-                if it[1]:
-                    c0 = it[1][0][1]
-                    c0_arr = c0[0] if isinstance(c0, (list, tuple)) else c0
-                    max_dim = max(max_dim, int(c0_arr.shape[-2]), int(c0_arr.shape[-1]))
 
-        lazy_inactive = len(unpacked_items) > 4 or max_dim > 2048
+        lazy_inactive = len(prepared_items) > 4 or max_dim > 2048
         all_created_pheno_layers: List[Any] = []
         merged_pheno_hex_map: Dict[str, str] = {}
 
         def _render_per_sample_items() -> None:
-            for item in unpacked_items:
+            for item in prepared_items:
                 (
                     sample_name,
                     img_data,
@@ -3906,16 +4396,22 @@ class MultiSampleService:
                     excl_mask,
                     cls_map,
                     qc_bundle,
+                    sample_h,
+                    sample_w,
+                    content_bounds,
                 ) = item
 
                 loaded_ann_mask, _ = self._sync_qc_bundle_and_state(
                     sample_name, sub_df, raw, saved_seg_dict, qc_bundle, loaded_pipeline_samples
                 )
                 sample_layers: List[Any] = []
-                sample_h, sample_w = 2000, 2000
+                min_y, min_x, max_y, max_x = content_bounds
                 pre_slot = pre_slots.get(sample_name)
                 pre_tr = (
-                    (float(pre_slot["ty"]) * scale_val, float(pre_slot["tx"]) * scale_val)
+                    (
+                        (float(pre_slot["ty"]) - min_y) * scale_val,
+                        (float(pre_slot["tx"]) - min_x) * scale_val,
+                    )
                     if pre_slot is not None
                     else None
                 )
@@ -4319,17 +4815,8 @@ class MultiSampleService:
                 has_positive_mask = bool(
                     active_mask_list and _has_positive_labels(active_mask_list[0])
                 )
-                if not has_positive_mask:
-                    rebased_sub, sample_h, sample_w, _, _ = _rebase_maskless_core_df_and_shape(
-                        sub_df,
-                        has_image=bool(img_data or raw is not None),
-                        has_mask=bool(active_mask_list),
-                        img_h=sample_h,
-                        img_w=sample_w,
-                    )
-                    if rebased_sub is not None:
-                        sub_df = rebased_sub
-                        ctx.state.resolved_dfs[sample_name] = sub_df
+                if not has_positive_mask and sub_df is not None:
+                    ctx.state.resolved_dfs[sample_name] = sub_df
 
                 # Cell type overlays & masked-mode Centroids
                 eff_ref_col = (
@@ -4390,15 +4877,15 @@ class MultiSampleService:
                     ctx.state.resolved_dfs[sample_name] = resolved_df
 
                 # Bounding box
-                min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
-
-                min_y = max(0, min_y)
-                min_x = max(0, min_x)
-
-                bbox_verts = np.array([
-                    [min_y, min_x], [min_y, max_x],
-                    [max_y, max_x], [max_y, min_x],
-                ])
+                bbox_verts = np.array(
+                    [
+                        [min_y, min_x],
+                        [min_y, max_x],
+                        [max_y, max_x],
+                        [max_y, min_x],
+                    ],
+                    dtype=np.float64,
+                )
                 bbox_name = f"Bounds - {sample_name}"
                 b_kw: Dict[str, Any] = {
                     "shape_type": "polygon",
@@ -4523,7 +5010,6 @@ class MultiSampleService:
             sample_names = list(ctx.state.sample_layers_map.keys())
 
         parsed = []
-        unmatched = 0
         for s_name in sample_names:
             layers = ctx.state.sample_layers_map.get(s_name, [])
             bbox_lyr = next(
@@ -4541,22 +5027,20 @@ class MultiSampleService:
             native_cy = (min_y + max_y) / 2.0
             native_cx = (min_x + max_x) / 2.0
 
-            match = re.search(r"_r(\d+)c(\d+)", s_name, re.IGNORECASE)
-            if match:
-                r, c = int(match.group(1)), int(match.group(2))
-            else:
-                r = 999 + unmatched
-                c = 0
-                unmatched += 1
-
             parsed.append(dict(
-                name=s_name, r=r, c=c, h=h, w=w,
+                name=s_name, r=0, c=0, h=h, w=w,
                 native_cy=native_cy, native_cx=native_cx,
                 scale_y=sy, scale_x=sx, bbox_lyr=bbox_lyr,
             ))
 
         if not parsed:
             return
+
+        for s_item, (r, c) in zip(
+            parsed, _assign_tma_grid_rows_cols([str(s["name"]) for s in parsed])
+        ):
+            s_item["r"] = r
+            s_item["c"] = c
 
         unique_rows = sorted({s["r"] for s in parsed})
         unique_cols = sorted({s["c"] for s in parsed})

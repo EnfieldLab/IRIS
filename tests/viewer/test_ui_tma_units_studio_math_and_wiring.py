@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
+import dask.array as da
 import matplotlib.colors as mcolors
 import napari
 import numpy as np
@@ -25,6 +26,10 @@ from iris_analyzer import (
     run_cozi_neighborhood_cn,
     run_pairwise_interactions,
 )
+from iris_analyzer.widgets.density_widget import (
+    _collect_viewer_sample_bounds,
+    resolve_spatial_canvas_context,
+)
 from iris_common.anndata_io import read_spatial_anndata, write_spatial_anndata
 from iris_common.widgets.theme import apply_dark_tooltip_theme, configure_independent_window
 from iris_phenotyper.gating import GateDefinition
@@ -40,7 +45,11 @@ from iris_phenotyper.hitl_ensemble import (
 from iris_phenotyper.hitl_ensemble.stage1_seeds import _to_arcsinh_frame
 from iris_viewer.app.controller import ViewerController
 from iris_viewer.app.services.image_service import standardize_directory_samples
-from iris_viewer.app.services.multi_sample_service import _rebase_maskless_core_df_and_shape
+from iris_viewer.app.services.multi_sample_service import (
+    _compute_sample_content_bounds,
+    _fast_mask_nonzero_bounds,
+    _rebase_maskless_core_df_and_shape,
+)
 from iris_viewer.core.context import AppContext
 from iris_viewer.core.state import ViewerAppState
 from iris_viewer.engine.artifact_qc import coerce_region_classes
@@ -188,8 +197,20 @@ class _SyntheticMaskBackend(SegmentationBackend):
         return {"nuclear": nuc, "cytoplasm": None}
 
 
+def _count_nonblack_grab_pixels(widget: QWidget, threshold: int = 10) -> int:
+    """Grab *widget* into an RGB32 buffer and count non-black rendered pixels."""
+    img = widget.grab().toImage().convertToFormat(4)
+    w, h = int(img.width()), int(img.height())
+    if w <= 0 or h <= 0:
+        return 0
+    ptr = img.bits()
+    ptr.setsize(img.byteCount())
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, w, 4)
+    return int(np.any(arr[:, :, :3] > threshold, axis=-1).sum())
+
+
 def test_laptop_welcome_eye_and_studio_window_geometry(qapp: Any, monkeypatch: Any) -> None:
-    """Verify welcome eye sizing/signal cleanup and 92% laptop screen clamping."""
+    """Verify welcome eye non-empty geometry/rendered pixels on launch & Clear Canvas, plus 92% laptop clamping."""
     assert IrisWelcomeLaunchpad is IrisCanvasLogoOverlay
     for dead_signal in (
         "loadSingleImageRequested",
@@ -203,25 +224,52 @@ def test_laptop_welcome_eye_and_studio_window_geometry(qapp: Any, monkeypatch: A
     large_canvas.resize(1920, 1200)
     overlay = IrisCanvasLogoOverlay(large_canvas, target_canvas=large_canvas)
     try:
+        large_canvas.show()
+        qapp.processEvents()
         assert overlay.minimumSizeHint() == QSize(0, 0)
         assert overlay.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
         assert overlay.sizePolicy().verticalPolicy() == QSizePolicy.Ignored
         assert overlay.lbl_logo.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
         assert overlay.lbl_logo.sizePolicy().verticalPolicy() == QSizePolicy.Ignored
+        assert not overlay.lbl_logo.geometry().isEmpty()
+        assert _count_nonblack_grab_pixels(overlay) > 0
 
         assert overlay._movie.isValid()
         scaled_0 = overlay._movie.scaledSize()
-        assert 0 < scaled_0.width() <= 560
-        assert 0 < scaled_0.height() <= 372
+        assert 96 < scaled_0.width() <= 560
+        assert 64 < scaled_0.height() <= 372
 
         large_canvas.resize(800, 480)
         overlay.sync_geometry_to_canvas()
+        qapp.processEvents()
         scaled_laptop = overlay._movie.scaledSize()
         assert 0 < scaled_laptop.width() <= int(800 * 0.58)
         assert 0 < scaled_laptop.height() <= int(480 * 0.58)
+        assert not overlay.lbl_logo.geometry().isEmpty()
+        assert _count_nonblack_grab_pixels(overlay) > 0
     finally:
         overlay.close()
         large_canvas.close()
+
+    ctrl_welcome = ViewerController()
+    try:
+        qapp.processEvents()
+        welcome = ctrl_welcome.iris_welcome
+        assert welcome.isVisible() is True
+        assert not welcome.lbl_logo.geometry().isEmpty()
+        assert _count_nonblack_grab_pixels(welcome) > 0
+
+        ctrl_welcome.viewer.add_image(np.zeros((24, 24), dtype=np.uint8), name="TmpProbe")
+        qapp.processEvents()
+        assert welcome.isVisible() is False
+
+        ctrl_welcome.multi_sample_svc.clear_canvas()
+        qapp.processEvents()
+        assert welcome.isVisible() is True
+        assert not welcome.lbl_logo.geometry().isEmpty()
+        assert _count_nonblack_grab_pixels(welcome) > 0
+    finally:
+        _close_controller(qapp, ctrl_welcome)
 
     class _LaptopScreenStub:
         def availableGeometry(self) -> QRect:  # noqa: N802
@@ -324,7 +372,7 @@ def test_tma_coord_units_reconciliation_bounds_rebasing_and_multiblock_anndata(
         rtol=1e-6,
     )
 
-    # 2. Slide-global and imageless maskless TMA core origin rebasing (40 px padding)
+    # 2. Centered disjoint slide-global rebasing, partial-punch preservation, table-only native bounds, and strided Dask mask bounds
     slide_df = pd.DataFrame(
         {
             "Image": ["CoreSlide", "CoreSlide"],
@@ -338,17 +386,44 @@ def test_tma_coord_units_reconciliation_bounds_rebasing_and_multiblock_anndata(
     )
     assert reb_with_img is not None
     assert (th_img, tw_img) == (100, 120)
-    assert (off_y, off_x) == pytest.approx((9160.0, 14460.0))
-    np.testing.assert_allclose(reb_with_img["Pos_X"].to_numpy(dtype=float), [40.0, 100.0])
-    np.testing.assert_allclose(reb_with_img["Pos_Y"].to_numpy(dtype=float), [40.0, 90.0])
+    assert (off_y, off_x) == pytest.approx((9175.0, 14470.0))
+    np.testing.assert_allclose(reb_with_img["Pos_X"].to_numpy(dtype=float), [30.0, 90.0])
+    np.testing.assert_allclose(reb_with_img["Pos_Y"].to_numpy(dtype=float), [25.0, 75.0])
 
-    reb_no_img, th_no, tw_no, _, _ = _rebase_maskless_core_df_and_shape(
+    partial_punch_df = pd.DataFrame(
+        {
+            "Image": ["PunchCore", "PunchCore"],
+            "Pos_X": [320.0, 460.0],
+            "Pos_Y": [280.0, 420.0],
+            "cell_type": ["Tumor", "CD8_T"],
+        }
+    )
+    reb_partial, _, _, off_yp, off_xp = _rebase_maskless_core_df_and_shape(
+        partial_punch_df, has_image=True, has_mask=False, img_h=500, img_w=500, pad=40
+    )
+    assert (off_yp, off_xp) == (0.0, 0.0)
+    np.testing.assert_allclose(reb_partial["Pos_X"].to_numpy(dtype=float), [320.0, 460.0])
+
+    reb_no_img, th_no, tw_no, off_yn, off_xn = _rebase_maskless_core_df_and_shape(
         slide_df, has_image=False, has_mask=False, pad=40
     )
     assert reb_no_img is not None
     assert (th_no, tw_no) == (130, 140)
-    np.testing.assert_allclose(reb_no_img["Pos_X"].to_numpy(dtype=float), [40.0, 100.0])
-    np.testing.assert_allclose(reb_no_img["Pos_Y"].to_numpy(dtype=float), [40.0, 90.0])
+    assert (off_yn, off_xn) == (0.0, 0.0)
+    np.testing.assert_allclose(reb_no_img["Pos_X"].to_numpy(dtype=float), [14500.0, 14560.0])
+    np.testing.assert_allclose(reb_no_img["Pos_Y"].to_numpy(dtype=float), [9200.0, 9250.0])
+    assert _compute_sample_content_bounds(
+        reb_no_img, None, has_raster=False, raster_h=th_no, raster_w=tw_no, pad=40
+    ) == pytest.approx((9160.0, 14460.0, 9290.0, 14600.0))
+
+    big_mask = np.zeros((3072, 3072), dtype=np.uint16)
+    big_mask[1200:1400, 1800:2100] = 7
+    dask_big_mask = da.from_array(big_mask, chunks=(1024, 1024))
+    by0, bx0, by1, bx1 = _fast_mask_nonzero_bounds(dask_big_mask, pad=40)
+    assert 1150 <= by0 <= 1160
+    assert 1750 <= bx0 <= 1760
+    assert 1438 <= by1 <= 1445
+    assert 2138 <= bx1 <= 2145
 
     # 3. Table-first um load -> 0.5 um/px OME-TIFF TMA load -> live Coord units & Scale updates -> full (0, 0, H, W) bounds
     sample_names = ["Core1", "Core2"]
@@ -1357,5 +1432,261 @@ def test_image_first_features_df_wiring_export_guard_cluster_and_batch_regions(
         batch_feat_df = pd.read_csv(batch_feat_candidates[0], encoding="utf-8")
         assert "Annotated_Region" in batch_feat_df.columns
         assert batch_feat_df["Annotated_Region"].tolist() == ["Germinal_Center", "Valid Tissue"]
+    finally:
+        _close_controller(qapp, ctrl)
+
+
+def test_outer_edge_tma_alignment_disjoint_sync_and_virtual_mosaic(
+    qapp: Any, tmp_path: Path
+) -> None:
+    """Verify off-center TMA outer-edge cell alignment (table-first, image-first, scale change), disjoint master_df sync, and >16-core Virtual Mosaic spatial registration."""
+    # 1. Off-center partial TMA punches: table-first, live um/px scale update, and image-first
+    punch_names = ["Punch_r1c1", "Punch_r1c2"]
+    punch_dir = _write_calibrated_ome_tiffs(
+        tmp_path / "partial_punches",
+        punch_names,
+        markers=("CD3", "CD8"),
+        shape=(240, 300),
+        pixel_size_um=0.5,
+    )
+    # At 0.5 um/px: Punch_r1c1 cells occupy [60..140, 20..90] px -> outer bounds (20, 0, 180, 130)
+    # Punch_r1c2 cells occupy [60..140, 190..260] px -> outer bounds (20, 150, 180, 300)
+    punch_um_df = pd.DataFrame(
+        {
+            "Image": ["Punch_r1c1", "Punch_r1c1", "Punch_r1c2", "Punch_r1c2"],
+            "ObjectNumber": [1, 2, 1, 2],
+            "Centroid X \u00b5m": [10.0, 45.0, 95.0, 130.0],
+            "Centroid Y \u00b5m": [30.0, 70.0, 30.0, 70.0],
+            "cell_type": ["Tumor", "CD8_T", "Tumor", "CD8_T"],
+            "CD3": [20.0, 110.0, 22.0, 115.0],
+            "CD8": [12.0, 95.0, 14.0, 98.0],
+        }
+    )
+    punch_csv = tmp_path / "partial_punches_um.csv"
+    punch_um_df.to_csv(punch_csv, index=False, encoding="utf-8")
+
+    ctrl = ViewerController()
+    try:
+        qapp.processEvents()
+        ctrl.comparison_widget.spin_gap.setValue(10)
+
+        # Table-first load
+        ctrl.annotation_svc.load_annotation_file(str(punch_csv), show_dialog=False)
+        qapp.processEvents()
+        _bind_directory(ctrl, punch_dir, ("CD3", "CD8"))
+        ctrl.multi_sample_svc.add_samples_to_canvas(punch_names)
+        _pump_until(
+            qapp,
+            lambda: len(ctrl._active_workers) == 0
+            and set(punch_names).issubset(ctrl.state.multi_sample_images.keys()),
+        )
+        qapp.processEvents()
+
+        b_p1 = ctrl.viewer.layers["Bounds - Punch_r1c1"]
+        b_p2 = ctrl.viewer.layers["Bounds - Punch_r1c2"]
+        np.testing.assert_allclose(
+            np.asarray(b_p1.data[0], dtype=float),
+            np.array([[20.0, 0.0], [20.0, 130.0], [180.0, 130.0], [180.0, 0.0]]),
+        )
+        np.testing.assert_allclose(
+            np.asarray(b_p2.data[0], dtype=float),
+            np.array([[20.0, 150.0], [20.0, 300.0], [180.0, 300.0], [180.0, 150.0]]),
+        )
+        w1_right = float(np.max(b_p1.data[0][:, 1]) * b_p1.scale[-1] + b_p1.translate[-1])
+        w2_left = float(np.min(b_p2.data[0][:, 1]) * b_p2.scale[-1] + b_p2.translate[-1])
+        assert (w2_left - w1_right) == pytest.approx(10.0 * 0.5)
+
+        # Live scale change (0.5 -> 1.0 um/px) refreshes raster core outer-edge bounds & grid
+        ctrl.control_widget.spin_scale.setValue(1.0)
+        qapp.processEvents()
+        # At 1.0 um/px: Punch_r1c2 Pos_X = [95, 130] -> outer X bounds [55, 170]
+        np.testing.assert_allclose(
+            np.asarray(b_p2.data[0], dtype=float),
+            np.array([[0.0, 55.0], [0.0, 170.0], [110.0, 170.0], [110.0, 55.0]]),
+        )
+        w1_right_1x = float(np.max(b_p1.data[0][:, 1]) * b_p1.scale[-1] + b_p1.translate[-1])
+        w2_left_1x = float(np.min(b_p2.data[0][:, 1]) * b_p2.scale[-1] + b_p2.translate[-1])
+        assert (w2_left_1x - w1_right_1x) == pytest.approx(10.0 * 1.0)
+
+        # Image-first load: start empty without table, load cores, then attach table
+        ctrl.multi_sample_svc.clear_canvas()
+        ctrl.state.master_df = None
+        ctrl.state.master_adapter = None
+        ctrl.state.scale_calibrated = False
+        ctrl.state.scale_factor = 1.0
+        _bind_directory(ctrl, punch_dir, ("CD3", "CD8"))
+        ctrl.multi_sample_svc.add_samples_to_canvas(punch_names)
+        _pump_until(
+            qapp,
+            lambda: len(ctrl._active_workers) == 0
+            and set(punch_names).issubset(ctrl.state.multi_sample_images.keys()),
+        )
+        qapp.processEvents()
+        np.testing.assert_allclose(
+            np.asarray(ctrl.viewer.layers["Bounds - Punch_r1c2"].data[0], dtype=float),
+            np.array([[0.0, 0.0], [0.0, 300.0], [240.0, 300.0], [240.0, 0.0]]),
+        )
+
+        ctrl.annotation_svc.load_annotation_file(str(punch_csv), show_dialog=False)
+        qapp.processEvents()
+        b_if1 = ctrl.viewer.layers["Bounds - Punch_r1c1"]
+        b_if2 = ctrl.viewer.layers["Bounds - Punch_r1c2"]
+        np.testing.assert_allclose(
+            np.asarray(b_if2.data[0], dtype=float),
+            np.array([[20.0, 150.0], [20.0, 300.0], [180.0, 300.0], [180.0, 150.0]]),
+        )
+        assert float(
+            np.min(b_if2.data[0][:, 1]) * b_if2.scale[-1]
+            + b_if2.translate[-1]
+            - (np.max(b_if1.data[0][:, 1]) * b_if1.scale[-1] + b_if1.translate[-1])
+        ) == pytest.approx(10.0 * 0.5)
+
+        # >4 non-rXcY cohort preserves 2D grid when Grid gap changes
+        ctrl.multi_sample_svc.clear_canvas()
+        ctrl.state.master_df = None
+        ctrl.state.master_adapter = None
+        non_tma_names = [f"CohortSample_{idx}" for idx in range(6)]
+        non_tma_dir = _write_calibrated_ome_tiffs(
+            tmp_path / "non_tma_6",
+            non_tma_names,
+            markers=("CD3", "CD8"),
+            shape=(60, 80),
+            pixel_size_um=1.0,
+        )
+        _bind_directory(ctrl, non_tma_dir, ("CD3", "CD8"))
+        ctrl.multi_sample_svc.add_samples_to_canvas(non_tma_names)
+        _pump_until(
+            qapp,
+            lambda: len(ctrl._active_workers) == 0
+            and set(non_tma_names).issubset(ctrl.state.multi_sample_images.keys()),
+        )
+        qapp.processEvents()
+        ctrl.multi_sample_svc.align_samples_on_canvas(non_tma_names, gap=24)
+        unique_tx = {
+            round(float(ctrl.viewer.layers[f"Bounds - {sn}"].translate[-1]), 3)
+            for sn in non_tma_names
+        }
+        assert len(unique_tx) == 3
+
+        # 2. Disjoint slide-global rebasing centers cell cloud & syncs master_df for Spatial Analyzer
+        ctrl.multi_sample_svc.clear_canvas()
+        disjoint_dir = _write_calibrated_ome_tiffs(
+            tmp_path / "disjoint_core",
+            ["DisjointCore"],
+            markers=("CD3", "CD8"),
+            shape=(100, 120),
+            pixel_size_um=1.0,
+        )
+        disjoint_csv = tmp_path / "disjoint_cells.csv"
+        pd.DataFrame(
+            {
+                "Image": ["DisjointCore", "DisjointCore"],
+                "ObjectNumber": [1, 2],
+                "Pos_X": [14500.0, 14560.0],
+                "Pos_Y": [9200.0, 9250.0],
+                "cell_type": ["Tumor", "CD8_T"],
+                "CD3": [15.0, 120.0],
+                "CD8": [10.0, 105.0],
+            }
+        ).to_csv(disjoint_csv, index=False, encoding="utf-8")
+
+        _bind_directory(ctrl, disjoint_dir, ("CD3", "CD8"))
+        ctrl.annotation_svc.load_annotation_file(str(disjoint_csv), show_dialog=False)
+        ctrl.multi_sample_svc.add_samples_to_canvas(["DisjointCore"])
+        _pump_until(
+            qapp,
+            lambda: len(ctrl._active_workers) == 0
+            and "DisjointCore" in ctrl.state.multi_sample_images,
+        )
+        qapp.processEvents()
+        np.testing.assert_allclose(
+            ctrl.state.master_df["Pos_X"].to_numpy(dtype=float), [30.0, 90.0]
+        )
+        np.testing.assert_allclose(
+            ctrl.state.master_df["Pos_Y"].to_numpy(dtype=float), [25.0, 75.0]
+        )
+        np.testing.assert_allclose(
+            ctrl.state.resolved_dfs["DisjointCore"]["Pos_X"].to_numpy(dtype=float),
+            [30.0, 90.0],
+        )
+
+        # 3. >16-core Virtual Dask Mosaic outer-edge bounds, rebuild after image-only load, and Spatial Analyzer context
+        ctrl.multi_sample_svc.clear_canvas()
+        ctrl.state.master_df = None
+        ctrl.state.master_adapter = None
+        mosaic_names = [f"Mos_r{(i // 6) + 1}c{(i % 6) + 1}" for i in range(18)]
+        mosaic_dir = _write_calibrated_ome_tiffs(
+            tmp_path / "mosaic_18",
+            mosaic_names,
+            markers=("CD3", "CD8"),
+            shape=(240, 300),
+            pixel_size_um=0.5,
+        )
+        _bind_directory(ctrl, mosaic_dir, ("CD3", "CD8"))
+        ctrl.multi_sample_svc.add_samples_to_canvas(mosaic_names)
+        _pump_until(
+            qapp,
+            lambda: len(ctrl._active_workers) == 0
+            and len(ctrl.state.mosaic_core_slots) == 18,
+        )
+        qapp.processEvents()
+        assert ctrl.state.mosaic_core_slots["Mos_r1c1"]["w"] == pytest.approx(300.0)
+        assert ctrl.state.mosaic_core_slots["Mos_r1c1"]["origin_x"] == pytest.approx(0.0)
+
+        # Attach off-center cell table ([70..130, 170..230] px at 0.5 um/px -> outer bounds (30, 130, 170, 270))
+        mos_rows: List[Dict[str, Any]] = []
+        for sname in mosaic_names:
+            mos_rows.append(
+                {
+                    "Image": sname,
+                    "ObjectNumber": 1,
+                    "Pos_X": 170.0,
+                    "Pos_Y": 70.0,
+                    "cell_type": "Tumor",
+                    "CD3": 15.0,
+                    "CD8": 10.0,
+                }
+            )
+            mos_rows.append(
+                {
+                    "Image": sname,
+                    "ObjectNumber": 2,
+                    "Pos_X": 230.0,
+                    "Pos_Y": 130.0,
+                    "cell_type": "CD8_T",
+                    "CD3": 115.0,
+                    "CD8": 98.0,
+                }
+            )
+        mos_csv = tmp_path / "mosaic_18_cells.csv"
+        pd.DataFrame(mos_rows).to_csv(mos_csv, index=False, encoding="utf-8")
+        ctrl.annotation_svc.load_annotation_file(str(mos_csv), show_dialog=False)
+        qapp.processEvents()
+
+        slot_target = ctrl.state.mosaic_core_slots["Mos_r2c3"]
+        assert slot_target["origin_y"] == pytest.approx(30.0)
+        assert slot_target["origin_x"] == pytest.approx(130.0)
+        assert slot_target["h"] == pytest.approx(140.0)
+        assert slot_target["w"] == pytest.approx(140.0)
+
+        eff_sc = ctrl.multi_sample_svc._get_effective_scale()
+        wy_probe = (float(slot_target["ty"]) + (100.0 - float(slot_target["origin_y"]))) * eff_sc
+        wx_probe = (float(slot_target["tx"]) + (200.0 - float(slot_target["origin_x"]))) * eff_sc
+        hit_mos = ctrl.multi_sample_svc.resolve_mosaic_point(wy_probe, wx_probe)
+        assert hit_mos is not None
+        assert hit_mos[0] == "Mos_r2c3"
+        assert hit_mos[1] == pytest.approx(100.0)
+        assert hit_mos[2] == pytest.approx(200.0)
+
+        sp_ctx = resolve_spatial_canvas_context(ctrl._ctx, df=ctrl.state.master_df)
+        expected_tr = (
+            (float(slot_target["ty"]) - float(slot_target["origin_y"])) * eff_sc,
+            (float(slot_target["tx"]) - float(slot_target["origin_x"])) * eff_sc,
+        )
+        assert sp_ctx.translation_for("Mos_r2c3") == pytest.approx(expected_tr)
+
+        v_bounds = _collect_viewer_sample_bounds(ctrl.viewer, default_scale=eff_sc)
+        assert "Mos_r2c3" in v_bounds
+        assert v_bounds["Mos_r2c3"]["translate"] == pytest.approx(expected_tr)
     finally:
         _close_controller(qapp, ctrl)

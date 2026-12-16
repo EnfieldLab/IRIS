@@ -1197,6 +1197,10 @@ def resolve_spatial_canvas_context(
         if isinstance(smap, dict):
             for k in smap.keys():
                 _add_candidate(k)
+        mslots = getattr(state, "mosaic_core_slots", None)
+        if isinstance(mslots, dict):
+            for k in mslots.keys():
+                _add_candidate(k)
         multi = getattr(state, "multi_sample_images", None)
         if isinstance(multi, dict):
             for k in multi.keys():
@@ -1221,6 +1225,13 @@ def resolve_spatial_canvas_context(
                 _add_candidate(lname[len("Bounds - ") :].strip())
             elif lname.startswith("Boundary - "):
                 _add_candidate(lname[len("Boundary - ") :].strip())
+            elif lname == "Sample Bounds" or (
+                isinstance(meta, dict) and meta.get("layer_type") == "bounds"
+            ):
+                feat = getattr(lyr, "features", None)
+                if feat is not None and "name" in feat:
+                    for raw_n in list(feat["name"]):
+                        _add_candidate(raw_n)
 
     df_samples = resolve_scoped_samples(coerced_df, scoped_samples, ctx=ctx)
     if canvas_candidates and df_samples:
@@ -1258,20 +1269,67 @@ def resolve_spatial_canvas_context(
         if nkey and nkey not in translations:
             translations[nkey] = tr
 
+    mosaic_slots = (
+        getattr(state, "mosaic_core_slots", None) if state is not None else None
+    )
+    if isinstance(mosaic_slots, dict) and mosaic_slots:
+        for sname, slot in mosaic_slots.items():
+            if not isinstance(slot, dict):
+                continue
+            tr = (
+                (float(slot.get("ty", 0.0)) - float(slot.get("origin_y", 0.0))) * scale_val,
+                (float(slot.get("tx", 0.0)) - float(slot.get("origin_x", 0.0))) * scale_val,
+            )
+            _store_translation(str(sname), tr)
+
     if viewer is not None:
         for lyr in getattr(viewer, "layers", []):
             lname = str(getattr(lyr, "name", "") or "").strip()
             meta = getattr(lyr, "metadata", None)
             ltype = meta.get("layer_type") if isinstance(meta, dict) else None
             if lname.startswith("Bounds - ") or ltype == "bounds":
-                sname = (
-                    str(meta.get("sample_name")).strip()
-                    if isinstance(meta, dict) and meta.get("sample_name")
-                    else lname[len("Bounds - ") :].strip()
-                )
+                sname = ""
+                if isinstance(meta, dict) and meta.get("sample_name"):
+                    sname = str(meta.get("sample_name")).strip()
+                elif lname.startswith("Bounds - "):
+                    sname = lname[len("Bounds - ") :].strip()
                 if sname:
-                    _, tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
-                    _store_translation(sname, tr)
+                    if sname not in translations and normalize_sample_key(sname) not in translations:
+                        _, tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
+                        _store_translation(sname, tr)
+                else:
+                    feat = getattr(lyr, "features", None)
+                    data = getattr(lyr, "data", None)
+                    meta_slots = (
+                        meta.get("mosaic_core_slots")
+                        if isinstance(meta, dict) and isinstance(meta.get("mosaic_core_slots"), dict)
+                        else {}
+                    )
+                    if feat is not None and "name" in feat and data is not None:
+                        (sy, sx), (lty, ltx) = _layer_scale_and_translate(
+                            lyr, default_scale=scale_val
+                        )
+                        for poly_i, raw_sn in zip(data, list(feat["name"])):
+                            sn = str(raw_sn or "").strip()
+                            if not sn or sn in translations or normalize_sample_key(sn) in translations:
+                                continue
+                            m_slot = meta_slots.get(sn)
+                            if isinstance(m_slot, dict):
+                                tr_m = (
+                                    (float(m_slot.get("ty", 0.0)) - float(m_slot.get("origin_y", 0.0))) * sy + lty,
+                                    (float(m_slot.get("tx", 0.0)) - float(m_slot.get("origin_x", 0.0))) * sx + ltx,
+                                )
+                                _store_translation(sn, tr_m)
+                                continue
+                            pts = np.asarray(poly_i, dtype=float)
+                            if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                                _store_translation(
+                                    sn,
+                                    (
+                                        float(np.min(pts[:, -2])) * sy + lty,
+                                        float(np.min(pts[:, -1])) * sx + ltx,
+                                    ),
+                                )
 
     if state is not None and isinstance(getattr(state, "sample_layers_map", None), dict):
         for sname, s_layers in state.sample_layers_map.items():
@@ -1279,7 +1337,10 @@ def resolve_spatial_canvas_context(
                 continue
             for lyr in s_layers or ():
                 meta = getattr(lyr, "metadata", None)
-                if isinstance(meta, dict) and meta.get("layer_type") == SPATIAL_OVERLAY_LAYER_TYPE:
+                if isinstance(meta, dict) and (
+                    meta.get("layer_type") == SPATIAL_OVERLAY_LAYER_TYPE
+                    or meta.get("mosaic")
+                ):
                     continue
                 if hasattr(lyr, "translate"):
                     _, tr = _layer_scale_and_translate(lyr, default_scale=scale_val)
@@ -1405,6 +1466,9 @@ def resolve_spatial_canvas_context(
         if isinstance(smap, dict):
             for sname, s_layers in smap.items():
                 for lyr in s_layers or ():
+                    meta = getattr(lyr, "metadata", None)
+                    if isinstance(meta, dict) and meta.get("mosaic"):
+                        continue
                     if _is_raster_layer(lyr):
                         _store_shape(str(sname), _extract_image_hw(getattr(lyr, "data", None)))
                         break
@@ -1412,6 +1476,9 @@ def resolve_spatial_canvas_context(
     if viewer is not None:
         untagged_hw: Optional[Tuple[int, int]] = None
         for lyr in getattr(viewer, "layers", []):
+            meta = getattr(lyr, "metadata", None)
+            if isinstance(meta, dict) and meta.get("mosaic"):
+                continue
             if not _is_raster_layer(lyr):
                 continue
             hw = _extract_image_hw(getattr(lyr, "data", None))
@@ -2351,49 +2418,128 @@ def clear_canvas_overlays(ctx: Any, tab_key: str) -> int:
 def _collect_viewer_sample_bounds(
     viewer: Any,
     default_scale: float = 1.0,
+    state: Any = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Collect ``Bounds - {sample}`` world bounding boxes and transforms from *viewer*."""
+    """Collect ``Bounds - {sample}`` and mosaic ``Sample Bounds`` world boxes and transforms."""
     bounds: Dict[str, Dict[str, Any]] = {}
-    if viewer is None:
-        return bounds
 
-    for lyr in getattr(viewer, "layers", []):
-        lname = str(getattr(lyr, "name", "") or "").strip()
-        meta = getattr(lyr, "metadata", None)
-        ltype = meta.get("layer_type") if isinstance(meta, dict) else None
-        if not (lname.startswith("Bounds - ") or ltype == "bounds"):
-            continue
-        sample_name = (
-            str(meta.get("sample_name")).strip()
-            if isinstance(meta, dict) and meta.get("sample_name")
-            else lname[len("Bounds - ") :].strip()
-        )
-        if not sample_name:
-            continue
-        (sy, sx), (ty, tx) = _layer_scale_and_translate(lyr, default_scale=default_scale)
-        data = getattr(lyr, "data", None)
-        bbox: Optional[Tuple[float, float, float, float]] = None
-        if data is not None and len(data) > 0:
-            pts = np.asarray(data[0], dtype=float)
-            if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
-                ys = pts[:, -2] * sy + ty
-                xs = pts[:, -1] * sx + tx
-                bbox = (
-                    float(np.min(ys)),
-                    float(np.max(ys)),
-                    float(np.min(xs)),
-                    float(np.max(xs)),
-                )
-        entry = {
-            "sample": sample_name,
-            "scale": (sy, sx),
-            "translate": (ty, tx),
-            "bbox": bbox,
-        }
+    def _register_bound_entry(sample_name: str, entry: Dict[str, Any]) -> None:
         bounds[sample_name] = entry
         norm = normalize_sample_key(sample_name)
         if norm and norm not in bounds:
             bounds[norm] = entry
+
+    state_slots = (
+        getattr(state, "mosaic_core_slots", None)
+        if state is not None and isinstance(getattr(state, "mosaic_core_slots", None), dict)
+        else {}
+    )
+
+    if viewer is not None:
+        for lyr in getattr(viewer, "layers", []):
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            meta = getattr(lyr, "metadata", None)
+            ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+            if not (lname.startswith("Bounds - ") or ltype == "bounds" or lname == "Sample Bounds"):
+                continue
+            sample_name = ""
+            if isinstance(meta, dict) and meta.get("sample_name"):
+                sample_name = str(meta.get("sample_name")).strip()
+            elif lname.startswith("Bounds - "):
+                sample_name = lname[len("Bounds - ") :].strip()
+            (sy, sx), (ty, tx) = _layer_scale_and_translate(lyr, default_scale=default_scale)
+            data = getattr(lyr, "data", None)
+            if sample_name:
+                bbox: Optional[Tuple[float, float, float, float]] = None
+                if data is not None and len(data) > 0:
+                    pts = np.asarray(data[0], dtype=float)
+                    if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                        ys = pts[:, -2] * sy + ty
+                        xs = pts[:, -1] * sx + tx
+                        bbox = (
+                            float(np.min(ys)),
+                            float(np.max(ys)),
+                            float(np.min(xs)),
+                            float(np.max(xs)),
+                        )
+                _register_bound_entry(
+                    sample_name,
+                    {
+                        "sample": sample_name,
+                        "scale": (sy, sx),
+                        "translate": (ty, tx),
+                        "bbox": bbox,
+                    },
+                )
+                continue
+
+            feat = getattr(lyr, "features", None)
+            meta_slots = (
+                meta.get("mosaic_core_slots")
+                if isinstance(meta, dict) and isinstance(meta.get("mosaic_core_slots"), dict)
+                else {}
+            )
+            eff_slots = state_slots or meta_slots
+            if feat is not None and "name" in feat and data is not None:
+                for poly_i, raw_sn in zip(data, list(feat["name"])):
+                    sn = str(raw_sn or "").strip()
+                    if not sn:
+                        continue
+                    pts = np.asarray(poly_i, dtype=float)
+                    bbox_m: Optional[Tuple[float, float, float, float]] = None
+                    tr_y, tr_x = ty, tx
+                    if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                        ys = pts[:, -2] * sy + ty
+                        xs = pts[:, -1] * sx + tx
+                        bbox_m = (
+                            float(np.min(ys)),
+                            float(np.max(ys)),
+                            float(np.min(xs)),
+                            float(np.max(xs)),
+                        )
+                        tr_y = float(np.min(ys))
+                        tr_x = float(np.min(xs))
+                    slot = eff_slots.get(sn)
+                    if isinstance(slot, dict):
+                        tr_y = (
+                            float(slot.get("ty", 0.0)) - float(slot.get("origin_y", 0.0))
+                        ) * sy + ty
+                        tr_x = (
+                            float(slot.get("tx", 0.0)) - float(slot.get("origin_x", 0.0))
+                        ) * sx + tx
+                    _register_bound_entry(
+                        sn,
+                        {
+                            "sample": sn,
+                            "scale": (sy, sx),
+                            "translate": (tr_y, tr_x),
+                            "bbox": bbox_m,
+                        },
+                    )
+
+    if state_slots:
+        sv = float(default_scale) if default_scale > 0 else 1.0
+        for sname, slot in state_slots.items():
+            sn = str(sname).strip()
+            if not sn or sn in bounds or not isinstance(slot, dict):
+                continue
+            s_ty = float(slot.get("ty", 0.0))
+            s_tx = float(slot.get("tx", 0.0))
+            s_oy = float(slot.get("origin_y", 0.0))
+            s_ox = float(slot.get("origin_x", 0.0))
+            s_h = float(slot.get("h", 0.0))
+            s_w = float(slot.get("w", 0.0))
+            _register_bound_entry(
+                sn,
+                {
+                    "sample": sn,
+                    "scale": (sv, sv),
+                    "translate": ((s_ty - s_oy) * sv, (s_tx - s_ox) * sv),
+                    "bbox": (s_ty * sv, (s_ty + s_h) * sv, s_tx * sv, (s_tx + s_w) * sv)
+                    if (s_h > 0 and s_w > 0)
+                    else None,
+                },
+            )
     return bounds
 
 
@@ -4386,7 +4532,9 @@ class CellDensityWidget(QWidget):
             return
         viewer = self.ctx.viewer
         eff = self._effective_scale()
-        bounds_map = _collect_viewer_sample_bounds(viewer, default_scale=eff)
+        bounds_map = _collect_viewer_sample_bounds(
+            viewer, default_scale=eff, state=getattr(self.ctx, "state", None)
+        )
 
         incl_lyr = None
         excl_lyr = None
@@ -4525,7 +4673,9 @@ class CellDensityWidget(QWidget):
         active_scope_list = self._active_scope_samples()
 
         eff_scale = self._effective_scale()
-        bounds_map = _collect_viewer_sample_bounds(viewer, default_scale=eff_scale)
+        bounds_map = _collect_viewer_sample_bounds(
+            viewer, default_scale=eff_scale, state=state
+        )
 
         if viewer is not None:
             for lyr in getattr(viewer, "layers", []):

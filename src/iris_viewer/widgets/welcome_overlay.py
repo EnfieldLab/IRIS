@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from qtpy.QtCore import QEvent, QObject, QSize, Qt
-from qtpy.QtGui import QColor, QMovie, QPainter, QPen, QRadialGradient
+from qtpy.QtGui import QColor, QImageReader, QMovie, QPainter, QPen, QRadialGradient
 from qtpy.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 
@@ -126,7 +126,6 @@ class IrisCanvasLogoOverlay(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.setAlignment(Qt.AlignCenter)
 
         self.lbl_logo = QLabel(self)
         self.lbl_logo.setObjectName("IrisCanvasLogo")
@@ -142,36 +141,40 @@ class IrisCanvasLogoOverlay(QWidget):
         self._orig_size = QSize(1800, 1195)
         self._emblem: Optional[_PaintedEyeEmblem] = None
 
-        gif_path = resolve_iris_welcome_gif_path()
-        if gif_path is not None:
-            movie = QMovie(str(gif_path))
-            movie.setParent(self)
-            if movie.isValid():
-                movie.jumpToFrame(0)
-                orig_size = movie.currentImage().size()
-                if orig_size.isEmpty():
-                    orig_size = movie.frameRect().size()
-                if not orig_size.isEmpty():
-                    self._orig_size = orig_size
-                self._movie = movie
-                self.lbl_logo.setMovie(movie)
-                self._apply_scaled_logo_size()
-                movie.start()
-                outer.addWidget(self.lbl_logo, alignment=Qt.AlignCenter)
-            else:
-                self._emblem = _PaintedEyeEmblem(self)
-                outer.addWidget(self._emblem, alignment=Qt.AlignCenter)
-        else:
-            self._emblem = _PaintedEyeEmblem(self)
-            outer.addWidget(self._emblem, alignment=Qt.AlignCenter)
-
         if target_canvas is not None and target_canvas is not parent:
             target_canvas.installEventFilter(self)
             self.sync_geometry_to_canvas()
         elif parent is not None:
             parent.installEventFilter(self)
             self.sync_geometry_to_canvas()
+
+        gif_path = resolve_iris_welcome_gif_path()
+        if gif_path is not None:
+            movie = QMovie(str(gif_path))
+            movie.setParent(self)
+            if movie.isValid():
+                orig_size = QImageReader(str(gif_path)).size()
+                if orig_size.isEmpty():
+                    movie.jumpToFrame(0)
+                    orig_size = movie.currentImage().size()
+                if orig_size.isEmpty():
+                    orig_size = movie.frameRect().size()
+                if not orig_size.isEmpty():
+                    self._orig_size = orig_size
+                self._movie = movie
+                self.lbl_logo.setMovie(movie)
+                outer.addWidget(self.lbl_logo)
+                self._apply_scaled_logo_size()
+                movie.start()
+            else:
+                self.lbl_logo.hide()
+                self._emblem = _PaintedEyeEmblem(self)
+                outer.addWidget(self._emblem, alignment=Qt.AlignCenter)
+                self._apply_scaled_logo_size()
         else:
+            self.lbl_logo.hide()
+            self._emblem = _PaintedEyeEmblem(self)
+            outer.addWidget(self._emblem, alignment=Qt.AlignCenter)
             self._apply_scaled_logo_size()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
@@ -182,13 +185,18 @@ class IrisCanvasLogoOverlay(QWidget):
 
     def _apply_scaled_logo_size(self) -> None:
         """Rescale ``QMovie`` proportionally so both horizontal ends fit with clean padding."""
-        w = int(self.width())
-        h = int(self.height())
-        if w <= 1 or h <= 1:
-            ref = self._target_canvas or self.parentWidget()
-            if ref is not None:
-                w = max(w, int(ref.width()))
-                h = max(h, int(ref.height()))
+        tc = self._target_canvas
+        if tc is not None and int(tc.width()) > 1 and int(tc.height()) > 1:
+            w = int(tc.width())
+            h = int(tc.height())
+        else:
+            w = int(self.width())
+            h = int(self.height())
+            if w <= 1 or h <= 1:
+                ref = self.parentWidget()
+                if ref is not None:
+                    w = max(w, int(ref.width()))
+                    h = max(h, int(ref.height()))
         if w <= 1 or h <= 1:
             w, h = 640, 480
 
@@ -202,7 +210,8 @@ class IrisCanvasLogoOverlay(QWidget):
         if self._movie.isValid():
             if self._movie.scaledSize() != scaled:
                 self._movie.setScaledSize(scaled)
-                self._movie.jumpToFrame(max(0, self._movie.currentFrameNumber()))
+                if self._movie.state() != QMovie.NotRunning:
+                    self._movie.jumpToNextFrame()
             self.lbl_logo.updateGeometry()
         elif self._emblem is not None:
             self._emblem.setFixedSize(scaled)
