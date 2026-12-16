@@ -150,6 +150,7 @@ class SpatialBatchExportConfig:
     cn_cluster_method: str = "kmeans"
     cn_leiden_resolution: float = 1.0
     cn_coordination_method: str = "cozi"
+    cn_include_self: bool = True
     lda_n_topics: int = 6
     lda_difference_penalty: float = 0.25
     lda_n_iters: Optional[int] = None
@@ -1358,6 +1359,7 @@ def run_spatial_batch_export(
                 window_mode=config.cn_window_mode,
                 k_neighbors=config.cn_k,
                 radius_um=config.cn_radius_um,
+                include_self=bool(config.cn_include_self),
                 n_niches=config.cn_n_niches,
                 cluster_method=config.cn_cluster_method,
                 resolution=config.cn_leiden_resolution,

@@ -482,10 +482,23 @@ def _finalize_cozi_arrays(
     sigma_cond = np.sqrt(var_cond)
 
     is_active_obs = act_obs > 0.0
-    inc_valid = sd_act > 1e-12
+    # When all B Monte Carlo draws saturate at constant c != act_obs (e.g. extreme avoidance
+    # act_obs == 0 while A_b == n_src in all B draws), the (B + 1)-element exchangeable
+    # Phipson-Smyth (2010) reference set {act_obs, A_1, ..., A_B} has exact SD |act_obs - c| / sqrt(B + 1) > 0;
+    # truly invariant pairs (act_obs == c == A_b) have SD == 0 and remain masked to NaN.
+    ps_sd_act = np.where(
+        sd_act > 1e-12,
+        sd_act,
+        np.where(
+            np.abs(act_obs - mu_act) > 1e-12,
+            np.abs(act_obs - mu_act) / np.sqrt(n_p + 1.0),
+            0.0,
+        ),
+    )
+    inc_valid = ps_sd_act > 1e-12
     z_inc = np.divide(
         act_obs - mu_act,
-        sd_act,
+        ps_sd_act,
         out=np.full_like(obs, np.nan, dtype=np.float64),
         where=inc_valid,
     )
@@ -904,6 +917,35 @@ def _stouffer_unit_stack(mats: Sequence[np.ndarray]) -> np.ndarray:
     )
 
 
+def _mid_p_probit_z(
+    ge_cnt: np.ndarray,
+    le_cnt: np.ndarray,
+    n_draws: Union[float, np.ndarray],
+    valid_mask: np.ndarray,
+) -> np.ndarray:
+    """Compute Lancaster (1961) / Whitlock (2005) continuity-corrected mid-p probit Z-scores.
+
+    Maps within-core permutation counts ``ge_c = #{T_b >= T_obs}`` and ``le_c = #{T_b <= T_obs}``
+    over ``B`` draws to ``u_+ = (n_> + 0.5 * (n_= + 1)) / (B + 1)`` and ``z_emp = Phi^{-1}(1 - u_+)``.
+    Satisfies exact antisymmetry ``1 - u_+ = (n_< + 0.5 * (n_= + 1)) / (B + 1)``, zero null mean
+    under exchangeability, and conservative ``Var_H0(z_emp) <= 1`` under discrete ties.
+    """
+    b_arr = np.broadcast_to(np.asarray(n_draws, dtype=np.float64), ge_cnt.shape)
+    active = np.asarray(valid_mask, dtype=bool) & np.isfinite(b_arr) & (b_arr > 0.0)
+    b_safe = np.where(active, b_arr, 1.0)
+    ge_safe = np.where(active, np.asarray(ge_cnt, dtype=np.float64), 0.0)
+    le_safe = np.where(active, np.asarray(le_cnt, dtype=np.float64), 0.0)
+    n_gt = np.maximum(0.0, b_safe - le_safe)
+    n_eq = np.maximum(0.0, ge_safe + le_safe - b_safe)
+    u_plus = (n_gt + 0.5 * (n_eq + 1.0)) / (b_safe + 1.0)
+    min_u = 0.5 / (b_safe + 1.0)
+    cdf_q = np.clip(1.0 - u_plus, min_u, 1.0 - min_u)
+    out = np.full(ge_cnt.shape, np.nan, dtype=np.float64)
+    if np.any(active):
+        out[active] = stats.norm.ppf(cdf_q[active])
+    return out
+
+
 def run_pairwise_interactions(
     df: Union[pd.DataFrame, Any],
     cell_type_col: str = "cell_type",
@@ -1179,6 +1221,13 @@ def run_pairwise_interactions(
             rep_exp_s = exp_s.copy()
             if is_graph_symmetric:
                 rep_exp_s[diag_idx] *= 0.5
+            use_cond = np.isfinite(z_cond_s)
+            z_emp_s = _mid_p_probit_z(
+                np.where(use_cond, s_acc["c_cond_ge"], s_acc["act_ge"]),
+                np.where(use_cond, s_acc["c_cond_le"], s_acc["act_le"]),
+                np.where(use_cond, s_acc["act_perm_count"], float(n_perm)),
+                both_present_mat & np.isfinite(z_s),
+            )
         else:
             exp_s, z_s, log2fc_s, pe_s, pa_s, pt_s = _compute_stats_from_moments(
                 obs_s, s_acc["sum"], s_acc["sum_sq"], s_acc["ge"], s_acc["le"], n_perm
@@ -1190,6 +1239,12 @@ def run_pairwise_interactions(
             if is_symmetric:
                 rep_exp_s[diag_idx] *= 0.5
                 log2fc_s = np.log2((rep_obs_s + 0.5) / (rep_exp_s + 0.5))
+            z_emp_s = _mid_p_probit_z(
+                s_acc["ge"],
+                s_acc["le"],
+                float(n_perm),
+                both_present_mat & np.isfinite(z_s),
+            )
 
         ccr_s = np.divide(
             act_obs_s,
@@ -1233,6 +1288,7 @@ def run_pairwise_interactions(
                 "mean_cnt": mean_cnt_s,
                 "cond_prob": cond_prob_s,
                 "z": np.where(both_present_mat, z_s, np.nan),
+                "z_emp": z_emp_s,
                 "z_inc": np.where(both_present_mat, z_inc_s, np.nan),
                 "z_cond": np.where(both_present_mat, z_cond_s, np.nan),
                 "log2fc": np.where(both_present_mat, log2fc_s, np.nan),
@@ -1352,7 +1408,7 @@ def run_pairwise_interactions(
                 "c_obs",
                 "c_exp",
             )
-            _donor_z_keys = ("z", "z_inc", "z_cond")
+            _donor_z_keys = ("z", "z_emp", "z_inc", "z_cond")
             for d_key in sorted(by_donor.keys()):
                 d_items = by_donor[d_key]
                 if len(d_items) == 1:
@@ -1370,7 +1426,7 @@ def run_pairwise_interactions(
         else:
             agg_units = ordered_eval
 
-        # Balanced per-sample / per-donor aggregation + Stouffer meta-Z (zero raw edge-sum bias).
+        # Balanced per-sample / per-donor aggregation + two-stage mid-p empirical probit Stouffer inference.
         rep_obs_mean = _nanmean_unit_stack([u["rep_obs"] for u in agg_units])
         rep_exp_mean = _nanmean_unit_stack([u["rep_exp"] for u in agg_units])
         rep_total_obs = np.where(np.isfinite(rep_obs_mean), rep_obs_mean, 0.0)
@@ -1379,6 +1435,7 @@ def run_pairwise_interactions(
         cond_prob_mean = _nanmean_unit_stack([u["cond_prob"] for u in agg_units])
         cond_prob_g = np.where(np.isfinite(cond_prob_mean), cond_prob_mean, 0.0)
         z_g = _stouffer_unit_stack([u["z"] for u in agg_units])
+        z_emp_meta = _stouffer_unit_stack([u["z_emp"] for u in agg_units])
         z_inc_g = _stouffer_unit_stack([u["z_inc"] for u in agg_units])
         z_cond_g = _stouffer_unit_stack([u["z_cond"] for u in agg_units])
         log2fc_g = _nanmean_unit_stack([u["log2fc"] for u in agg_units])
@@ -1387,10 +1444,11 @@ def run_pairwise_interactions(
         c_obs_g = np.where(np.isfinite(c_obs_mean), c_obs_mean, 0.0)
         c_expected_g = _nanmean_unit_stack([u["c_exp"] for u in agg_units]) if is_cozi else None
 
-        fin_zg = np.isfinite(z_g)
-        pe_g = np.where(fin_zg, stats.norm.sf(np.where(fin_zg, z_g, 0.0)), np.nan)
-        pa_g = np.where(fin_zg, stats.norm.cdf(np.where(fin_zg, z_g, 0.0)), np.nan)
-        pt_g = np.where(fin_zg, np.minimum(1.0, 2.0 * np.minimum(pe_g, pa_g)), np.nan)
+        fin_zemp = np.isfinite(z_emp_meta)
+        z_emp_safe = np.where(fin_zemp, z_emp_meta, 0.0)
+        pe_g = np.where(fin_zemp, stats.norm.sf(z_emp_safe), np.nan)
+        pa_g = np.where(fin_zemp, stats.norm.cdf(z_emp_safe), np.nan)
+        pt_g = np.where(fin_zemp, np.clip(2.0 * np.minimum(pe_g, pa_g), 0.0, 1.0), np.nan)
 
     # Mask globally never-co-occurring or zero-variance pairs prior to global FDR adjustment.
     pt_g_masked = np.where(any_both_present, pt_g, np.nan)
@@ -2108,13 +2166,17 @@ def compute_spatial_co_occurrence(
         total_m = float(bin_counts[m].sum())
         for j, tgt in enumerate(cell_types):
             obs_p = int(round(bin_counts[m, j]))
-            cond_p = float(bin_counts[m, j] / total_m) if total_m > 0.0 else 0.0
+            cond_p = float(bin_counts[m, j] / total_m) if total_m > 0.0 else float(np.nan)
             base_p = (
                 float(weighted_base_num[m, j] / total_m)
                 if total_m > 0.0
                 else float(fallback_base[j])
             )
-            ratio = float(cond_p / base_p) if (total_m > 0.0 and base_p > 0.0) else 0.0
+            ratio = (
+                float(cond_p / base_p)
+                if (total_m > 0.0 and base_p > 0.0)
+                else float(np.nan)
+            )
             rows.append(
                 {
                     "reference_type": ref_str,

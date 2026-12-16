@@ -19,6 +19,9 @@ from iris_analyzer.density import (
     ROISpec,
     _build_normalized_sample_lookup,
     _compute_group_stats_table,
+    _extract_preserved_categorical_types,
+    _normalize_roi_coord_unit,
+    _resolve_df_pixel_scale,
     _resolve_sample_and_type_columns,
     _resolve_sample_lookup_value,
     compute_polygon_area_and_filter,
@@ -492,6 +495,13 @@ def compute_cell_proportions(
 
     work_input = _coerce_analyzer_df(df)
     coords_in_um = _is_canonical_xy_in_um(df, work_input)
+    preserved_cats = _extract_preserved_categorical_types(
+        df if _is_anndata_obj(df) else work_input, cell_type_col
+    )
+    if not include_unassigned:
+        preserved_cats = [
+            c for c in preserved_cats if c.strip().lower() not in _UNASSIGNED_TOKENS
+        ]
     if work_input.empty:
         return ProportionResult(
             summary_df=pd.DataFrame(),
@@ -499,7 +509,7 @@ def compute_cell_proportions(
             diversity_df=compute_sample_diversity(pd.DataFrame(), include_unassigned=include_unassigned),
             clr_df=pd.DataFrame(),
             stats_df=pd.DataFrame(columns=_STATS_COLUMNS),
-            cell_types=[],
+            cell_types=preserved_cats if parent_subset is None else [],
             denominator_mode=mode,
             metadata={"n_samples": 0, "n_units": 0, "n_cells": 0, "donor_col": donor_col},
         )
@@ -543,7 +553,7 @@ def compute_cell_proportions(
             cell_types = sorted(subset_list)
         else:
             work_eval = work_denom
-            cell_types = sorted(work_eval[ct_col].unique().tolist())
+            cell_types = sorted(set(work_eval[ct_col].unique().tolist()) | set(preserved_cats))
         work_denom_source = work_denom
 
     include_other_residual = bool(subset_list and mode != "parent_lineage")
@@ -562,7 +572,10 @@ def compute_cell_proportions(
 
     units: List[Tuple[str, str, pd.DataFrame, pd.DataFrame]] = []
     if mode == "roi_compartment":
-        scale = 1.0 if coords_in_um else float(scale_factor)
+        raw_scale = float(scale_factor)
+        if not np.isfinite(raw_scale) or raw_scale <= 0.0:
+            raise ValueError(f"scale_factor must be positive and finite, got {scale_factor!r}.")
+        df_px_scale = _resolve_df_pixel_scale(df, raw_scale)
         subset_set = set(subset_list)
         denom_by_sample: Dict[str, pd.DataFrame] = (
             {str(k): v for k, v in dict(tuple(work_denom_source.groupby(s_col, sort=False))).items()}
@@ -570,27 +583,45 @@ def compute_cell_proportions(
             else {}
         )
         for roi in rois or ():
-            roi_scale = float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else scale
+            roi_unit = _normalize_roi_coord_unit(getattr(roi, "coordinate_unit", "px"))
+            roi_in_um = roi_unit == "um"
+            roi_px_scale = (
+                df_px_scale
+                if roi_in_um
+                else (
+                    float(roi.microns_per_pixel)
+                    if roi.microns_per_pixel is not None
+                    else df_px_scale
+                )
+            )
             target_sample = roi.sample
             if target_sample is None and len(all_samples) == 1:
                 target_sample = all_samples[0]
             if target_sample is not None and str(target_sample) in denom_by_sample:
+                cand_frame = denom_by_sample[str(target_sample)].copy()
+                if coords_in_um:
+                    cand_frame.attrs["coordinate_units"] = "um"
                 sub_roi_denom, _, _ = compute_polygon_area_and_filter(
-                    denom_by_sample[str(target_sample)],
+                    cand_frame,
                     roi.inclusion_polygons,
                     roi.exclusion_polygons,
-                    scale_factor=roi_scale,
+                    scale_factor=roi_px_scale,
                     sample_col=s_col,
                     sample_name=None,
+                    polygon_coordinate_unit=roi_unit,
                 )
             else:
+                cand_all = work_denom_source.copy()
+                if coords_in_um:
+                    cand_all.attrs["coordinate_units"] = "um"
                 sub_roi_denom, _, _ = compute_polygon_area_and_filter(
-                    work_denom_source,
+                    cand_all,
                     roi.inclusion_polygons,
                     roi.exclusion_polygons,
-                    scale_factor=roi_scale,
+                    scale_factor=roi_px_scale,
                     sample_col=s_col,
                     sample_name=target_sample,
+                    polygon_coordinate_unit=roi_unit,
                 )
             sub_roi_eval = (
                 sub_roi_denom[sub_roi_denom[ct_col].isin(subset_set)].copy()

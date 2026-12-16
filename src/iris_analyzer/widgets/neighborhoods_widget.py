@@ -1737,9 +1737,12 @@ class CellularNeighborhoodsWidget(QWidget):
         """Update physical scale (µm/px) and rescale neighborhood window radii between px and µm."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
-        prev_eff = self.scale_factor if self.scale_calibrated else 1.0
+        prev_cal = bool(self.scale_calibrated)
+        prev_eff = self.scale_factor if prev_cal else 1.0
         new_eff = sf if is_cal else 1.0
-        ratio = new_eff / prev_eff
+        unit_transition = is_cal != prev_cal
+        scale_changed = abs(new_eff - prev_eff) > 1e-12 or unit_transition
+        ratio = (new_eff / prev_eff) if unit_transition else 1.0
 
         unit = "\u00b5m" if is_cal else "px"
         decimals = 2 if is_cal else 1
@@ -1755,7 +1758,7 @@ class CellularNeighborhoodsWidget(QWidget):
                 val = float(spin.value())
                 spin.setDecimals(decimals)
                 spin.setSuffix(f" {unit}")
-                if val > 0.0:
+                if unit_transition and val > 0.0:
                     new_val = val * ratio
                     if not is_cal:
                         new_val = round(new_val, 1)
@@ -1797,6 +1800,10 @@ class CellularNeighborhoodsWidget(QWidget):
 
         self.scale_factor = sf
         self.scale_calibrated = is_cal
+        if scale_changed and self.last_result is not None:
+            self.last_result = None
+            self.niche_metadata = {}
+            clear_stale_studio_dialog(getattr(self, "popup_dialog", None))
 
     def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
         target = self.df if df is None else df
@@ -1874,6 +1881,7 @@ class CellularNeighborhoodsWidget(QWidget):
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
         )
         fp_changed = self._data_fingerprint is not None and new_fp != self._data_fingerprint
         self._data_fingerprint = new_fp
@@ -3826,10 +3834,25 @@ class CellularNeighborhoodsWidget(QWidget):
                     )
 
                 clip_ctx = canvas_ctx.clip_polygons_for(reg_sample or s_name)
+                excl_ctx = (
+                    canvas_ctx.exclusion_polygons_for(reg_sample or s_name)
+                    if hasattr(canvas_ctx, "exclusion_polygons_for")
+                    else None
+                )
                 roi_mask = None
-                if clip_ctx and int(shape_hw[0]) * int(shape_hw[1]) <= 64_000_000:
-                    incl_list = [np.asarray(p, dtype=np.float64) for p in clip_ctx]
-                    roi_mask = rasterize_roi_polygons_to_mask(shape_hw, incl_list, None) > 0
+                excl_mask = None
+                if (clip_ctx or excl_ctx) and int(shape_hw[0]) * int(shape_hw[1]) <= 64_000_000:
+                    incl_list = [np.asarray(p, dtype=np.float64) for p in (clip_ctx or ())]
+                    excl_list = [np.asarray(p, dtype=np.float64) for p in (excl_ctx or ())]
+                    if incl_list:
+                        roi_mask = (
+                            rasterize_roi_polygons_to_mask(
+                                shape_hw, incl_list, excl_list or None
+                            )
+                            > 0
+                        )
+                    elif excl_list:
+                        excl_mask = rasterize_roi_polygons_to_mask(shape_hw, excl_list, None) > 0
 
                 labels_grid, r_scale_yx, r_trans_yx = raster_fn(
                     coords_yx,
@@ -3837,6 +3860,7 @@ class CellularNeighborhoodsWidget(QWidget):
                     shape_hw,
                     float(radius_px),
                     roi_mask=roi_mask,
+                    exclusion_mask=excl_mask,
                 )
 
                 if mode == OVERLAY_DISCRETE:
@@ -3954,6 +3978,7 @@ class CellularNeighborhoodsWidget(QWidget):
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
         )
 
         niche_colors = self._build_visible_niche_colors()

@@ -490,6 +490,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
         )
 
         mode = self.sample_scope_bar.get_scope_mode()
@@ -834,6 +835,7 @@ class IrisAnalyzerPanelWidget(QWidget):
                     inclusion_polygons=r.inclusion_polygons,
                     exclusion_polygons=r.exclusion_polygons,
                     microns_per_pixel=1.0,
+                    coordinate_unit=getattr(r, "coordinate_unit", "px"),
                 )
                 for r in rois
             ]
@@ -1022,6 +1024,11 @@ class IrisAnalyzerPanelWidget(QWidget):
             if hasattr(self.neighborhoods_widget, "_current_coord_method")
             else "cozi"
         )
+        cn_include_self = (
+            bool(self.neighborhoods_widget.chk_mw_include_self.isChecked())
+            if hasattr(self.neighborhoods_widget, "chk_mw_include_self")
+            else True
+        )
         lda_n_topics = (
             int(self.neighborhoods_widget.spin_lda_topics.value())
             if hasattr(self.neighborhoods_widget, "spin_lda_topics")
@@ -1056,6 +1063,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             data_for_export,
             ctx=self._ctx,
             cell_type_col=self.celltype_col,
+            sample_col=self._sample_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
             rois=rois,
@@ -1084,6 +1092,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             cn_cluster_method=cn_cluster_method,
             cn_leiden_resolution=cn_leiden_resolution,
             cn_coordination_method=cn_coordination_method,
+            cn_include_self=cn_include_self,
             lda_n_topics=lda_n_topics,
             lda_difference_penalty=lda_difference_penalty,
             lda_n_iters=None,

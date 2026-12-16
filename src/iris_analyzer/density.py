@@ -32,6 +32,7 @@ from skimage.draw import polygon as _draw_polygon
 from iris_analyzer.graph import (
     _coerce_analyzer_df,
     _drop_missing_donors,
+    _extract_input_iris_attrs,
     _extract_valid_donor_value,
     _is_anndata_obj,
     _is_canonical_xy_in_um,
@@ -132,15 +133,53 @@ def _normalize_polygon_list(
     return out
 
 
+def _normalize_roi_coord_unit(raw_unit: Any) -> str:
+    """Normalize ROI coordinate unit token to ``'px'`` or ``'um'``."""
+    tok = str(raw_unit or "px").strip().lower().replace("\u03bc", "u").replace("\u00b5", "u")
+    if tok in ("um", "micrometer", "micrometers", "micron", "microns"):
+        return "um"
+    if tok in ("px", "pixel", "pixels"):
+        return "px"
+    raise ValueError(f"coordinate_unit must be 'px' or 'um', got {raw_unit!r}.")
+
+
+def _resolve_df_pixel_scale(raw_data: Any, scale_factor: float) -> float:
+    """Resolve effective ``um/px`` conversion factor for pixel-to-micron coordinate alignment."""
+    sc = float(scale_factor)
+    if abs(sc - 1.0) > 1e-12:
+        return sc
+    attrs = _extract_input_iris_attrs(raw_data)
+    for key in ("microns_per_pixel", "pixel_size_um"):
+        cand = attrs.get(key)
+        if cand is not None:
+            try:
+                val = float(cand)
+                if np.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    if bool(attrs.get("scale_calibrated", False)):
+        cand_sf = attrs.get("scale_factor")
+        if cand_sf is not None:
+            try:
+                val = float(cand_sf)
+                if np.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return sc
+
+
 @dataclass
 class ROISpec:
-    """Polygonal region of interest with optional exclusion holes in ``(Y, X)`` px."""
+    """Polygonal region of interest with optional exclusion holes in ``(Y, X)`` px or um."""
 
     name: str = "ROI"
     sample: Optional[str] = None
     inclusion_polygons: List[np.ndarray] = field(default_factory=list)
     exclusion_polygons: List[np.ndarray] = field(default_factory=list)
     microns_per_pixel: Optional[float] = None
+    coordinate_unit: str = "px"
     roi_id: Optional[str] = field(default=None, repr=False, compare=False)
     inclusion_polygons_xy: Optional[List[np.ndarray]] = field(
         default=None, repr=False, compare=False
@@ -150,6 +189,7 @@ class ROISpec:
         if self.roi_id is not None and self.name == "ROI":
             self.name = str(self.roi_id)
         self.roi_id = self.name
+        self.coordinate_unit = _normalize_roi_coord_unit(self.coordinate_unit)
         if not self.inclusion_polygons and self.inclusion_polygons_xy is not None:
             xy_list = _normalize_polygon_list(self.inclusion_polygons_xy)
             self.inclusion_polygons = [arr[:, [1, 0]] for arr in xy_list]
@@ -256,13 +296,33 @@ def load_boundary_json_rois(
         sample_name = str(payload.get("sample_name") or "").strip()
         if not sample_name:
             sample_name = _BOUNDARY_STEM_RE.sub("", jpath.stem).strip()
-        raw_verts = payload.get("vertices")
-        if raw_verts is None:
-            continue
-        arr_yx = np.asarray(raw_verts, dtype=np.float64)
-        if arr_yx.ndim != 2 or arr_yx.shape[1] < 2 or len(arr_yx) < 3:
-            continue
-        arr_yx = arr_yx[:, :2]
+        raw_incl = payload.get("inclusion_polygons")
+        incl_yx_list: List[np.ndarray] = []
+        if isinstance(raw_incl, Sequence) and not isinstance(raw_incl, (str, bytes)):
+            for poly_cand in raw_incl:
+                if poly_cand is None:
+                    continue
+                arr_c = np.asarray(poly_cand, dtype=np.float64)
+                if arr_c.ndim == 2 and arr_c.shape[1] >= 2 and len(arr_c) >= 3:
+                    incl_yx_list.append(arr_c[:, :2])
+        if not incl_yx_list:
+            raw_verts = payload.get("vertices")
+            if raw_verts is None:
+                continue
+            arr_yx = np.asarray(raw_verts, dtype=np.float64)
+            if arr_yx.ndim != 2 or arr_yx.shape[1] < 2 or len(arr_yx) < 3:
+                continue
+            incl_yx_list = [arr_yx[:, :2]]
+
+        raw_excl = payload.get("exclusion_polygons")
+        excl_yx_list: List[np.ndarray] = []
+        if isinstance(raw_excl, Sequence) and not isinstance(raw_excl, (str, bytes)):
+            for hole_cand in raw_excl:
+                if hole_cand is None:
+                    continue
+                arr_h = np.asarray(hole_cand, dtype=np.float64)
+                if arr_h.ndim == 2 and arr_h.shape[1] >= 2 and len(arr_h) >= 3:
+                    excl_yx_list.append(arr_h[:, :2])
 
         matched_um: Optional[float] = None
         if exact_px:
@@ -290,17 +350,44 @@ def load_boundary_json_rois(
         if matched_um is None and def_val is not None:
             matched_um = def_val
 
-        eff_um = matched_um if matched_um is not None else 1.0
-        roi_mpp: Optional[float] = 1.0 if matched_um is not None else None
-        pts_xy = np.column_stack([arr_yx[:, 1] * eff_um, arr_yx[:, 0] * eff_um])
-        rois_out.append(
-            ROISpec(
-                roi_id="Whole_Core",
-                sample=sample_name,
-                inclusion_polygons_xy=[pts_xy],
-                microns_per_pixel=roi_mpp,
+        if matched_um is not None:
+            rois_out.append(
+                ROISpec(
+                    roi_id="Whole_Core",
+                    sample=sample_name,
+                    inclusion_polygons=[arr * matched_um for arr in incl_yx_list],
+                    exclusion_polygons=[arr * matched_um for arr in excl_yx_list],
+                    microns_per_pixel=1.0,
+                    coordinate_unit="um",
+                )
             )
-        )
+        else:
+            payload_mpp: Optional[float] = None
+            raw_sc = payload.get("scale", payload.get("microns_per_pixel"))
+            if (
+                isinstance(raw_sc, Sequence)
+                and not isinstance(raw_sc, (str, bytes))
+                and len(raw_sc) > 0
+            ):
+                raw_sc = raw_sc[-1]
+            if raw_sc is not None:
+                try:
+                    sc_val = float(raw_sc)
+                    if np.isfinite(sc_val) and sc_val > 0.0:
+                        payload_mpp = sc_val
+                except (TypeError, ValueError):
+                    payload_mpp = None
+            payload_unit = _normalize_roi_coord_unit(payload.get("coordinate_unit", "px"))
+            rois_out.append(
+                ROISpec(
+                    roi_id="Whole_Core",
+                    sample=sample_name,
+                    inclusion_polygons=incl_yx_list,
+                    exclusion_polygons=excl_yx_list,
+                    microns_per_pixel=1.0 if payload_unit == "um" else payload_mpp,
+                    coordinate_unit=payload_unit,
+                )
+            )
     return rois_out
 
 
@@ -412,9 +499,15 @@ def _build_shapely_region_parts(
         excl_union = unary_union(excl_polys)
         if not excl_union.is_valid:
             excl_union = excl_union.buffer(0)
-        ordered = _sort_polygons_by_nesting(incl_arrays, excl_arrays)
-        has_nested_island = any(is_inc and depth > 0 for _, _, is_inc, depth in ordered)
+        has_nested_island = any(
+            g_exc.contains(g_inc)
+            or g_exc.intersection(g_inc).area >= 0.99 * float(g_inc.area)
+            for g_inc in incl_polys
+            for g_exc in excl_polys
+            if float(g_exc.area) > float(g_inc.area) * (1.0 + 1e-9)
+        )
         if has_nested_island:
+            ordered = _sort_polygons_by_nesting(incl_arrays, excl_arrays)
             region: BaseGeometry = Polygon()
             for geom, _, is_inc, _ in ordered:
                 region = region.union(geom) if is_inc else region.difference(geom)
@@ -458,14 +551,17 @@ def compute_polygon_area_and_filter(
     scale_factor: float = 1.0,
     sample_col: Optional[str] = None,
     sample_name: Optional[str] = None,
+    *,
+    polygon_coordinate_unit: str = "px",
 ) -> Tuple[pd.DataFrame, float, float]:
     """Filter cells inside ``(Y, X)`` inclusion polygons (boundary-inclusive) minus holes.
 
     Args:
         df: Single-cell DataFrame or AnnData with ``Pos_Y`` and ``Pos_X`` coordinates.
-        inclusion_polygons: Inclusion polygons in ``(Y, X)`` px.
-        exclusion_polygons: Optional exclusion polygons in ``(Y, X)`` px.
+        inclusion_polygons: Inclusion polygons in ``(Y, X)`` px or um.
+        exclusion_polygons: Optional exclusion polygons in ``(Y, X)`` px or um.
         scale_factor: Micrometers per pixel (``um/px``).
+        polygon_coordinate_unit: Coordinate frame of polygons (``'px'`` or ``'um'``).
 
     Returns:
         Tuple ``(filtered_df, area_um2, area_mm2)``.
@@ -473,17 +569,20 @@ def compute_polygon_area_and_filter(
     scale = float(scale_factor)
     if scale <= 0.0 or not np.isfinite(scale):
         raise ValueError(f"scale_factor must be a positive finite number, got {scale_factor!r}.")
+    poly_in_um = _normalize_roi_coord_unit(polygon_coordinate_unit) == "um"
 
-    geom, _, _, pixel_area = _build_shapely_region_parts(
+    geom, _, _, raw_area = _build_shapely_region_parts(
         inclusion_polygons, exclusion_polygons
     )
-    area_um2 = float(pixel_area) * (scale ** 2)
+    df_px_scale = _resolve_df_pixel_scale(df, scale)
+    area_um2 = float(raw_area) if poly_in_um else float(raw_area) * (scale ** 2)
     area_mm2 = area_um2 / 1_000_000.0
 
     work_input = _coerce_analyzer_df(df)
     if work_input.empty:
         return work_input.iloc[0:0].copy(), area_um2, area_mm2
 
+    coords_in_um = _is_canonical_xy_in_um(df, work_input)
     work = ensure_canonical_dataframe(work_input, require_coordinates=True)
     if sample_name is not None:
         s_col = (
@@ -500,8 +599,18 @@ def compute_polygon_area_and_filter(
                     sample_mask = sample_series.map(normalize_sample_id) == norm_target
             work = work[sample_mask]
 
-    if work.empty or geom.is_empty or pixel_area <= 0.0:
+    if work.empty or geom.is_empty or raw_area <= 0.0:
         return work.iloc[0:0].copy(), area_um2, area_mm2
+
+    if poly_in_um:
+        test_geom = geom
+        pt_scale = 1.0 if coords_in_um else df_px_scale
+    elif coords_in_um:
+        test_geom = _shapely_scale(geom, xfact=scale, yfact=scale, origin=(0.0, 0.0))
+        pt_scale = 1.0
+    else:
+        test_geom = geom
+        pt_scale = 1.0
 
     y_vals = pd.to_numeric(work[COL_Y], errors="coerce").to_numpy(dtype=float)
     x_vals = pd.to_numeric(work[COL_X], errors="coerce").to_numpy(dtype=float)
@@ -509,12 +618,9 @@ def compute_polygon_area_and_filter(
 
     inside = np.zeros(len(work), dtype=bool)
     if finite_mask.any():
-        yv = y_vals[finite_mask]
-        xv = x_vals[finite_mask]
-        # Geometry vertices are built in (Y, X) order; intersects_xy on the
-        # boolean-differenced geom honors exterior/interior boundaries and
-        # excludes shared outer exclusion edges.
-        inside[finite_mask] = intersects_xy(geom, yv, xv)
+        yv = y_vals[finite_mask] * pt_scale
+        xv = x_vals[finite_mask] * pt_scale
+        inside[finite_mask] = intersects_xy(test_geom, yv, xv)
 
     return work.loc[inside].copy(), area_um2, area_mm2
 
@@ -1396,15 +1502,32 @@ def rasterize_roi_polygons_to_mask(
         raise ValueError(f"shape_hw dimensions must be positive, got {shape_hw!r}.")
 
     mask = np.zeros((h, w), dtype=np.uint8)
-    incl_list = _normalize_polygon_list(inclusion_polygons)
-    excl_list = _normalize_polygon_list(exclusion_polygons)
-    ordered = _sort_polygons_by_nesting(incl_list, excl_list)
-    for _, poly_arr, is_incl, _ in ordered:
-        finite = poly_arr[np.all(np.isfinite(poly_arr), axis=1)]
-        if len(finite) < 3:
+    region, _, _, _ = _build_shapely_region_parts(inclusion_polygons, exclusion_polygons)
+    if region.is_empty:
+        return mask
+
+    poly_parts: List[Polygon] = []
+    if region.geom_type == "Polygon":
+        poly_parts.append(region)  # type: ignore[arg-type]
+    elif hasattr(region, "geoms"):
+        for g_part in region.geoms:
+            if g_part.geom_type == "Polygon" and not g_part.is_empty and g_part.area > 0.0:
+                poly_parts.append(g_part)
+    poly_parts.sort(key=lambda p: -float(Polygon(p.exterior).area))
+
+    for poly_part in poly_parts:
+        ext_coords = np.asarray(poly_part.exterior.coords, dtype=float)[:, :2]
+        ext_fin = ext_coords[np.all(np.isfinite(ext_coords), axis=1)]
+        if len(ext_fin) < 3:
             continue
-        rr, cc = _draw_polygon(finite[:, 0], finite[:, 1], shape=(h, w))
-        mask[rr, cc] = 1 if is_incl else 0
+        rr, cc = _draw_polygon(ext_fin[:, 0], ext_fin[:, 1], shape=(h, w))
+        mask[rr, cc] = 1
+        for hole_ring in poly_part.interiors:
+            h_coords = np.asarray(hole_ring.coords, dtype=float)[:, :2]
+            h_fin = h_coords[np.all(np.isfinite(h_coords), axis=1)]
+            if len(h_fin) >= 3:
+                rr_h, cc_h = _draw_polygon(h_fin[:, 0], h_fin[:, 1], shape=(h, w))
+                mask[rr_h, cc_h] = 0
 
     return mask
 
@@ -1949,18 +2072,25 @@ def _auto_sample_area_px(
 
 
 def _extract_preserved_categorical_types(
-    df_raw: pd.DataFrame,
+    df_raw: Any,
     cell_type_col: str,
 ) -> List[str]:
     """Extract unused categorical phenotype levels before stringification drops them."""
+    source_df = (
+        df_raw.obs
+        if (_is_anndata_obj(df_raw) and hasattr(df_raw, "obs") and isinstance(df_raw.obs, pd.DataFrame))
+        else df_raw
+    )
+    if not isinstance(source_df, pd.DataFrame):
+        return []
     col_name = (
         cell_type_col
-        if cell_type_col in df_raw.columns
-        else (COL_CELL_TYPE if COL_CELL_TYPE in df_raw.columns else None)
+        if cell_type_col in source_df.columns
+        else (COL_CELL_TYPE if COL_CELL_TYPE in source_df.columns else None)
     )
     if col_name is None:
         return []
-    series = df_raw[col_name]
+    series = source_df[col_name]
     if not isinstance(series.dtype, pd.CategoricalDtype):
         return []
     cats = [
@@ -2035,9 +2165,12 @@ def compute_cell_density(
 
     work_input = _coerce_analyzer_df(df)
     coords_in_um = _is_canonical_xy_in_um(df, work_input)
+    df_px_scale = _resolve_df_pixel_scale(df, scale)
     eff_scale = 1.0 if coords_in_um else scale
     hull_buffer_px = eff_cell_radius_um / eff_scale
-    preserved_cats = _extract_preserved_categorical_types(work_input, cell_type_col)
+    preserved_cats = _extract_preserved_categorical_types(
+        df if _is_anndata_obj(df) else work_input, cell_type_col
+    )
     if work_input.empty and not rois:
         return DensityResult(
             summary_df=pd.DataFrame(),
@@ -2174,26 +2307,56 @@ def compute_cell_density(
     matched_roi_samples: set[str] = set()
     if rois:
         for roi in rois:
-            roi_scale = (
-                float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else eff_scale
-            )
+            roi_unit = _normalize_roi_coord_unit(getattr(roi, "coordinate_unit", "px"))
+            roi_in_um = roi_unit == "um"
+            if roi_in_um:
+                roi_px_scale = df_px_scale
+                roi_report_scale = 1.0 if coords_in_um else df_px_scale
+            else:
+                roi_px_scale = (
+                    float(roi.microns_per_pixel)
+                    if roi.microns_per_pixel is not None
+                    else df_px_scale
+                )
+                roi_report_scale = roi_px_scale
             target_sample = roi.sample
             if target_sample is None and len(samples) == 1:
                 target_sample = samples[0]
 
             known_sample = _match_known_sample(target_sample)
-            geom_px, _, _, px_geom_area = _build_shapely_region_parts(
+            geom_raw, _, _, raw_geom_area = _build_shapely_region_parts(
                 roi.inclusion_polygons, roi.exclusion_polygons
             )
+            geom_um = (
+                geom_raw
+                if roi_in_um
+                else _shapely_scale(
+                    geom_raw, xfact=roi_px_scale, yfact=roi_px_scale, origin=(0.0, 0.0)
+                )
+            )
+            if roi_in_um:
+                test_geom = geom_raw
+                pt_scale = 1.0 if coords_in_um else df_px_scale
+            elif coords_in_um:
+                test_geom = geom_um
+                pt_scale = 1.0
+            else:
+                test_geom = geom_raw
+                pt_scale = 1.0
+
             if known_sample is not None:
                 matched_roi_samples.add(known_sample)
                 sub_cand = sample_frames[known_sample]
-                area_um2 = float(px_geom_area) * (roi_scale ** 2)
+                area_um2 = (
+                    float(raw_geom_area)
+                    if roi_in_um
+                    else float(raw_geom_area) * (roi_px_scale ** 2)
+                )
                 area_mm2 = area_um2 / 1_000_000.0
                 if (
                     sub_cand.empty
-                    or geom_px.is_empty
-                    or px_geom_area <= 0.0
+                    or test_geom.is_empty
+                    or raw_geom_area <= 0.0
                     or COL_X not in sub_cand.columns
                     or COL_Y not in sub_cand.columns
                 ):
@@ -2204,30 +2367,41 @@ def compute_cell_density(
                     fin = np.isfinite(y_vals) & np.isfinite(x_vals)
                     inside = np.zeros(len(sub_cand), dtype=bool)
                     if fin.any():
-                        inside[fin] = intersects_xy(geom_px, y_vals[fin], x_vals[fin])
+                        inside[fin] = intersects_xy(
+                            test_geom,
+                            y_vals[fin] * pt_scale,
+                            x_vals[fin] * pt_scale,
+                        )
                     filtered = sub_cand.loc[inside].copy()
                 sample_label = known_sample
             elif target_sample is not None:
-                area_um2 = float(px_geom_area) * (roi_scale ** 2)
+                area_um2 = (
+                    float(raw_geom_area)
+                    if roi_in_um
+                    else float(raw_geom_area) * (roi_px_scale ** 2)
+                )
                 area_mm2 = area_um2 / 1_000_000.0
                 filtered = work.iloc[0:0].copy()
                 sample_label = str(target_sample)
             else:
                 filtered, area_um2, area_mm2 = compute_polygon_area_and_filter(
-                    work,
+                    df if coords_in_um else work,
                     roi.inclusion_polygons,
                     roi.exclusion_polygons,
-                    scale_factor=roi_scale,
+                    scale_factor=roi_px_scale,
                     sample_col=s_col,
                     sample_name=None,
+                    polygon_coordinate_unit=roi_unit,
                 )
-                if not filtered.empty and filtered[s_col].nunique() == 1:
+                if not filtered.empty and s_col in filtered.columns and filtered[s_col].nunique() == 1:
                     sample_label = str(filtered[s_col].iloc[0])
                     matched_roi_samples.add(sample_label)
                 else:
                     sample_label = roi.name
 
-            pixel_area = area_um2 / (roi_scale ** 2)
+            pixel_area = (
+                area_um2 / (roi_report_scale ** 2) if roi_in_um else float(raw_geom_area)
+            )
             roi_units.append(
                 (
                     sample_label,
@@ -2236,14 +2410,11 @@ def compute_cell_density(
                     pixel_area,
                     area_um2,
                     area_mm2,
-                    roi_scale,
+                    roi_report_scale,
                     "roi_polygon",
                 )
             )
-            if not geom_px.is_empty and geom_px.area > 0.0:
-                geom_um = _shapely_scale(
-                    geom_px, xfact=roi_scale, yfact=roi_scale, origin=(0.0, 0.0)
-                )
+            if not geom_um.is_empty and geom_um.area > 0.0:
                 sample_union_geoms_um.setdefault(sample_label, []).append(geom_um)
                 sample_union_cell_indices.setdefault(sample_label, set()).update(
                     filtered.index.tolist()

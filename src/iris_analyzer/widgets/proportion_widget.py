@@ -1180,9 +1180,12 @@ class CellProportionWidget(QWidget):
         """Update physical scale calibration (µm/px) and Max Voronoi Radius units."""
         sf = float(scale_factor) if (scale_factor is not None and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
+        prev_cal = bool(self.scale_calibrated)
         prev_eff = self._effective_scale()
         new_eff = sf if is_cal else 1.0
-        ratio = new_eff / prev_eff
+        unit_transition = is_cal != prev_cal
+        scale_changed = abs(new_eff - prev_eff) > 1e-12 or unit_transition
+        ratio = (new_eff / prev_eff) if unit_transition else 1.0
         unit = "\u00b5m" if is_cal else "px"
 
         if hasattr(self, "spin_voronoi_radius"):
@@ -1191,7 +1194,7 @@ class CellProportionWidget(QWidget):
                 v_val = float(self.spin_voronoi_radius.value())
                 self.spin_voronoi_radius.setDecimals(2 if is_cal else 1)
                 self.spin_voronoi_radius.setSuffix(f" {unit}")
-                if v_val > 0.0:
+                if unit_transition and v_val > 0.0:
                     nv = v_val * ratio
                     self.spin_voronoi_radius.setValue(nv if is_cal else round(nv, 1))
             finally:
@@ -1201,6 +1204,9 @@ class CellProportionWidget(QWidget):
 
         self.scale_factor = sf
         self.scale_calibrated = is_cal
+        if scale_changed and self.last_result is not None:
+            self.last_result = None
+            clear_stale_studio_dialog(getattr(self, "popup_dialog", None))
 
     def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
         target = self.df if df is None else df
@@ -1283,6 +1289,7 @@ class CellProportionWidget(QWidget):
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
         )
         if self._data_fingerprint is not None and new_fp != self._data_fingerprint:
             self.last_result = None
@@ -1386,6 +1393,7 @@ class CellProportionWidget(QWidget):
                         np.asarray(p, dtype=float) for p in item.get("exclusion_polygons", [])
                     ],
                     microns_per_pixel=mpp,
+                    coordinate_unit=str(item.get("coordinate_unit", "px") or "px"),
                 )
             )
         self.set_rois(loaded)
@@ -1595,6 +1603,7 @@ class CellProportionWidget(QWidget):
             sample_col=s_col if s_col in work_df.columns else None,
             k_neighbors=15,
             max_radius_px=radius_px,
+            include_unassigned=bool(self.chk_include_unassigned.isChecked()),
         )
         vals_all = pd.to_numeric(shannon, errors="coerce").to_numpy(dtype=np.float64)
         finite_global = np.isfinite(vals_all)
@@ -1635,6 +1644,7 @@ class CellProportionWidget(QWidget):
                 max_cell_radius_um=vor_radius_arg,
                 clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
                 image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
             )
 
         created: List[Any] = []
@@ -1687,6 +1697,13 @@ class CellProportionWidget(QWidget):
                                     "metric": "shannon_nats",
                                     "geometry": GEOMETRY_MASK,
                                     "max_radius_px": float(radius_px),
+                                    "_iris_overlay": True,
+                                    "_iris_colorbar_spec": {
+                                        "title": "Shannon Diversity (nats)",
+                                        "vmin": float(vmin),
+                                        "vmax": float(vmax),
+                                        "cmap": "viridis",
+                                    },
                                 },
                             )
                             created.append(lyr)
@@ -1734,6 +1751,13 @@ class CellProportionWidget(QWidget):
                             "geometry": GEOMETRY_VORONOI,
                             "max_radius_px": float(radius_px),
                             "scalar_values": poly_vals,
+                            "_iris_overlay": True,
+                            "_iris_colorbar_spec": {
+                                "title": "Shannon Diversity (nats)",
+                                "vmin": float(vmin),
+                                "vmax": float(vmax),
+                                "cmap": "viridis",
+                            },
                         },
                     )
                     created.append(lyr)
@@ -1778,6 +1802,13 @@ class CellProportionWidget(QWidget):
                             "geometry": GEOMETRY_CENTROID,
                             "max_radius_px": float(radius_px),
                             "scalar_values": pt_vals.tolist(),
+                            "_iris_overlay": True,
+                            "_iris_colorbar_spec": {
+                                "title": "Shannon Diversity (nats)",
+                                "vmin": float(vmin),
+                                "vmax": float(vmax),
+                                "cmap": "viridis",
+                            },
                         },
                     )
                     created.append(lyr)

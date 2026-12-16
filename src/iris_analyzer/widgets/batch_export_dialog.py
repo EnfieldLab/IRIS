@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -65,12 +66,15 @@ _CN_METHOD_MAP: Dict[str, str] = {
 class SpatialBatchExportDialog(QDialog):
     """Non-blocking dialog configuring and running headless spatial batch export."""
 
+    _progress_signal = Signal(float, str)
+
     def __init__(
         self,
         data: Any = None,
         *,
         ctx: Any = None,
         cell_type_col: str = "cell_type",
+        sample_col: Optional[str] = None,
         scale_factor: float = 1.0,
         scale_calibrated: bool = False,
         rois: Optional[Sequence[Any]] = None,
@@ -103,6 +107,7 @@ class SpatialBatchExportDialog(QDialog):
         cn_cluster_method: str = "kmeans",
         cn_leiden_resolution: float = 1.0,
         cn_coordination_method: str = "cozi",
+        cn_include_self: bool = True,
         lda_n_topics: int = 6,
         lda_difference_penalty: float = 0.25,
         lda_n_iters: Optional[int] = None,
@@ -116,6 +121,11 @@ class SpatialBatchExportDialog(QDialog):
         self.data: Any = data
         self.ctx: Any = ctx
         self.cell_type_col: str = str(cell_type_col or "cell_type")
+        self.sample_col: Optional[str] = (
+            str(sample_col).strip()
+            if (sample_col is not None and str(sample_col).strip())
+            else None
+        )
         self.donor_col: Optional[str] = (
             str(donor_col).strip() if (donor_col is not None and str(donor_col).strip()) else None
         )
@@ -162,6 +172,7 @@ class SpatialBatchExportDialog(QDialog):
         self.cn_cluster_method: str = str(cn_cluster_method or "kmeans")
         self.cn_leiden_resolution: float = float(cn_leiden_resolution)
         self.cn_coordination_method: str = str(cn_coordination_method or "cozi")
+        self.cn_include_self: bool = bool(cn_include_self)
         self.lda_n_topics: int = int(lda_n_topics)
         self.lda_difference_penalty: float = float(lda_difference_penalty)
         self.lda_n_iters: Optional[int] = int(lda_n_iters) if lda_n_iters is not None else None
@@ -169,10 +180,16 @@ class SpatialBatchExportDialog(QDialog):
         self.group_map: Optional[Dict[str, str]] = (
             dict(group_map)
             if group_map is not None
-            else infer_sample_group_map(data, cell_type_col=self.cell_type_col)
+            else infer_sample_group_map(
+                data,
+                sample_col=self.sample_col,
+                cell_type_col=self.cell_type_col,
+            )
         )
         self.last_result: Optional[SpatialBatchExportResult] = None
         self._active_worker: Any = None
+        self._is_closing: bool = False
+        self._progress_signal.connect(self._on_sync_progress)
 
         self.setWindowTitle("Spatial Batch Export")
         configure_independent_window(self)
@@ -400,6 +417,7 @@ class SpatialBatchExportDialog(QDialog):
             export_h5ad=bool(self.chk_h5ad.isChecked()),
             modules=mods,
             cell_type_col=self.cell_type_col,
+            sample_col=self.sample_col,
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
@@ -432,6 +450,7 @@ class SpatialBatchExportDialog(QDialog):
             cn_cluster_method=self.cn_cluster_method,
             cn_leiden_resolution=self.cn_leiden_resolution,
             cn_coordination_method=self.cn_coordination_method,
+            cn_include_self=self.cn_include_self,
             lda_n_topics=self.lda_n_topics,
             lda_difference_penalty=self.lda_difference_penalty,
             lda_n_iters=self.lda_n_iters,
@@ -482,9 +501,16 @@ class SpatialBatchExportDialog(QDialog):
             self.progress_bar.setValue(0)
             self.lbl_status.setText("Running spatial batch export...")
 
+            def _thread_progress(fraction: float, message: str = "") -> None:
+                if not self._is_closing:
+                    try:
+                        self._progress_signal.emit(float(fraction), str(message))
+                    except RuntimeError:
+                        pass
+
             @thread_worker
             def _worker():
-                return self._execute_export(cfg)
+                return self._execute_export(cfg, progress_cb=_thread_progress)
 
             worker = _worker()
             worker.returned.connect(self._on_export_complete)
@@ -512,11 +538,16 @@ class SpatialBatchExportDialog(QDialog):
         return res
 
     def _on_sync_progress(self, fraction: float, message: str) -> None:
+        if self._is_closing:
+            return
         pct = max(0, min(100, int(round(float(fraction) * 100.0))))
         self.progress_bar.setValue(pct)
         self.lbl_status.setText(str(message))
 
     def _on_export_complete(self, result: SpatialBatchExportResult) -> None:
+        self._active_worker = None
+        if self._is_closing:
+            return
         self.btn_run.setEnabled(True)
         self.btn_run.setText("Run Batch Export")
         self.progress_bar.setValue(100)
@@ -533,13 +564,37 @@ class SpatialBatchExportDialog(QDialog):
         iris_log("IRIS-Analyzer", "BatchExport", msg, flush=True)
 
     def _on_export_error(self, exc: Exception) -> None:
+        self._active_worker = None
+        if self._is_closing:
+            return
         self.btn_run.setEnabled(True)
         self.btn_run.setText("Run Batch Export")
         self.lbl_status.setText(f"Batch export error: {exc}")
         iris_log("IRIS-Analyzer", "BatchExport", f"Batch export failed: {exc}", level="ERROR", flush=True)
 
     def closeEvent(self, event: Any) -> None:
-        """Close dialog cleanly."""
+        """Disconnect active worker callbacks cleanly before closing dialog."""
+        self._is_closing = True
+        try:
+            self._progress_signal.disconnect(self._on_sync_progress)
+        except Exception:
+            pass
+        worker = self._active_worker
+        self._active_worker = None
+        if worker is not None:
+            for sig_name, slot in (
+                ("returned", self._on_export_complete),
+                ("errored", self._on_export_error),
+            ):
+                sig = getattr(worker, sig_name, None)
+                if sig is not None and hasattr(sig, "disconnect"):
+                    try:
+                        sig.disconnect(slot)
+                    except Exception:
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
         super().closeEvent(event)
         return None
 

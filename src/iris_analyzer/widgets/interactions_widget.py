@@ -2258,9 +2258,12 @@ class PairwiseInteractionsWidget(QWidget):
         """Update physical scale (µm/px) and rescale spatial graph distances between px and µm."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
-        prev_eff = self.scale_factor if self.scale_calibrated else 1.0
+        prev_cal = bool(self.scale_calibrated)
+        prev_eff = self.scale_factor if prev_cal else 1.0
         new_eff = sf if is_cal else 1.0
-        ratio = new_eff / prev_eff
+        unit_transition = is_cal != prev_cal
+        scale_changed = abs(new_eff - prev_eff) > 1e-12 or unit_transition
+        ratio = (new_eff / prev_eff) if unit_transition else 1.0
 
         unit = "\u00b5m" if is_cal else "px"
         decimals = 2 if is_cal else 1
@@ -2274,7 +2277,7 @@ class PairwiseInteractionsWidget(QWidget):
                 val = float(spin.value())
                 spin.setDecimals(decimals)
                 spin.setSuffix(f" {unit}")
-                if val > 0.0:
+                if unit_transition and val > 0.0:
                     new_val = val * ratio
                     if not is_cal:
                         new_val = round(new_val, 1)
@@ -2288,6 +2291,16 @@ class PairwiseInteractionsWidget(QWidget):
             self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
         self.scale_factor = sf
         self.scale_calibrated = is_cal
+        if scale_changed and (
+            self.last_graph is not None
+            or self.last_result is not None
+            or self.last_nnd_result is not None
+        ):
+            self.last_graph = None
+            self.last_result = None
+            self.last_nnd_result = None
+            self.last_highlighted_edges = None
+            clear_stale_studio_dialog(getattr(self, "popup_dialog", None))
 
     def _effective_sample_col(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
         target = self.df if df is None else df
@@ -2388,6 +2401,7 @@ class PairwiseInteractionsWidget(QWidget):
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
         )
         fp_changed = self._data_fingerprint is not None and new_fp != self._data_fingerprint
         self._data_fingerprint = new_fp
@@ -2680,25 +2694,72 @@ class PairwiseInteractionsWidget(QWidget):
         """Clear Interactions spatial overlay layers and legend entries from Napari."""
         return clear_canvas_overlays(self.ctx, "interactions")
 
+    @staticmethod
+    def _graph_matches_kwargs(
+        g_cand: Optional[SpatialGraphResult],
+        target_kwargs: Dict[str, Any],
+        n_cells: int,
+        eff_sample_col: Optional[str],
+    ) -> bool:
+        if g_cand is None or g_cand.n_cells != n_cells:
+            return False
+        if g_cand.mode != target_kwargs["mode"]:
+            return False
+        p = g_cand.params or {}
+        if bool(p.get("calibrated")) != bool(target_kwargs["calibrated"]):
+            return False
+        if abs(float(p.get("microns_per_pixel", 1.0)) - float(target_kwargs["microns_per_pixel"])) > 1e-9:
+            return False
+        if eff_sample_col is not None and p.get("sample_col") is not None:
+            if str(p.get("sample_col")) != str(eff_sample_col):
+                return False
+        if int(p.get("hop", 1)) != int(target_kwargs["hop"]):
+            return False
+        if bool(p.get("exact_ring", True)) != bool(target_kwargs["exact_ring"]):
+            return False
+        if int(p.get("k", -1)) != int(target_kwargs["k"]):
+            return False
+        if abs(float(p.get("radius_um", -1.0)) - float(target_kwargs["radius_um"])) > 1e-9:
+            return False
+        req_max_e = target_kwargs["max_edge_um"]
+        if target_kwargs["mode"] == "delaunay" and req_max_e is None:
+            req_max_e = 75.0 if bool(target_kwargs["calibrated"]) else 150.0
+        cand_max_e = p.get("max_edge_um")
+        if (cand_max_e is None) != (req_max_e is None):
+            return False
+        if cand_max_e is not None and req_max_e is not None:
+            if abs(float(cand_max_e) - float(req_max_e)) > 1e-9:
+                return False
+        return True
+
     def _get_or_build_graph(self, *, force_1hop_delaunay: bool = False) -> SpatialGraphResult:
         eff_sample_col = self._effective_sample_col(self.df)
-        if self.last_result is not None and self.last_result.graph_result.n_cells == len(self.df):
-            g_res = self.last_result.graph_result
-        elif self.last_graph is not None and self.last_graph.n_cells == len(self.df):
-            g_res = self.last_graph
+        n_cells = len(self.df) if self.df is not None else 0
+        cur_kwargs = self._current_graph_kwargs()
+        if force_1hop_delaunay:
+            target_kwargs = dict(cur_kwargs)
+            target_kwargs["mode"] = "delaunay"
+            target_kwargs["hop"] = 1
+            max_e_val = float(self.spin_max_edge.value())
+            target_kwargs["max_edge_um"] = max_e_val if max_e_val > 0.0 else None
+        else:
+            target_kwargs = cur_kwargs
+
+        res_graph = self.last_result.graph_result if self.last_result is not None else None
+        if self._graph_matches_kwargs(res_graph, target_kwargs, n_cells, eff_sample_col):
+            g_res = res_graph  # type: ignore[assignment]
+        elif self._graph_matches_kwargs(self.last_graph, target_kwargs, n_cells, eff_sample_col):
+            g_res = self.last_graph  # type: ignore[assignment]
         else:
             g_res = build_spatial_graph(
                 self.df,
                 sample_col=eff_sample_col,
-                **self._current_graph_kwargs(),
+                **target_kwargs,
             )
-            self.last_graph = g_res
-
-        if force_1hop_delaunay and (g_res.mode != "delaunay" or int(g_res.params.get("hop", 1)) != 1):
-            kwargs = self._current_graph_kwargs()
-            kwargs["mode"] = "delaunay"
-            kwargs["hop"] = 1
-            return build_spatial_graph(self.df, sample_col=eff_sample_col, **kwargs)
+            if not force_1hop_delaunay or (
+                cur_kwargs["mode"] == "delaunay" and int(cur_kwargs["hop"]) == 1
+            ):
+                self.last_graph = g_res
 
         if g_res.coords_yx is None and self.df is not None and not self.df.empty:
             canon = ensure_canonical_dataframe(self.df, inplace=False, require_coordinates=False)
@@ -2785,6 +2846,7 @@ class PairwiseInteractionsWidget(QWidget):
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
         )
 
         if self.celltype_col in work_df.columns:
@@ -3111,6 +3173,7 @@ class PairwiseInteractionsWidget(QWidget):
                         max_cell_radius_um=vor_radius_arg,
                         clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
                         image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                        exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
                     )
                 for k in range(0, max_layers + 1):
                     layer_cells = s_idx[shell_res.cell_layer[s_idx] == k]
@@ -3339,6 +3402,7 @@ class PairwiseInteractionsWidget(QWidget):
                 max_cell_radius_um=vor_radius_arg,
                 clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
                 image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
             )
 
         def _ensure_voronoi() -> Any:
@@ -3358,6 +3422,7 @@ class PairwiseInteractionsWidget(QWidget):
                     max_cell_radius_um=vor_radius_arg,
                     clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
                     image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+                    exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
                 )
             return vor
 
@@ -3397,6 +3462,13 @@ class PairwiseInteractionsWidget(QWidget):
                     "cmap_name": "viridis",
                     "colorbar_label": colorbar_lbl,
                     "geometry": used_geom,
+                    "_iris_overlay": True,
+                    "_iris_colorbar_spec": {
+                        "title": colorbar_lbl,
+                        "vmin": float(vmin),
+                        "vmax": float(vmax),
+                        "cmap": "viridis",
+                    },
                 }
                 if scalar_vals is not None:
                     meta_d["scalar_values"] = [float(v) for v in scalar_vals]

@@ -575,7 +575,8 @@ def compute_cn_replicates_df(
 
         for cid, cname in zip(ordered_ids, ordered_names):
             cnt = int(vc.get(cid if use_id else cname, 0))
-            prop = float(cnt / total_cells) if total_cells > 0 else 0.0
+            prop = float(cnt / total_cells) if total_cells > 0 else float(np.nan)
+            pct = prop * 100.0 if total_cells > 0 else float(np.nan)
             row_dict: Dict[str, Any] = {
                 COL_SAMPLE: sample_name,
                 "Cellular_Neighborhood": cname,
@@ -583,7 +584,7 @@ def compute_cn_replicates_df(
                 "cell_count": cnt,
                 "total_sample_cells": total_cells,
                 "proportion": prop,
-                "percentage": prop * 100.0,
+                "percentage": pct,
             }
             if resolved_donor is not None:
                 row_dict[resolved_donor] = donor_val
@@ -1769,7 +1770,12 @@ def run_moving_window_cn(
         where=row_sums > 0,
     )
 
-    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_coord_eff) & np.isfinite(y_coord_eff)
+    valid_mask = (
+        (row_sums[:, 0] > 0.0)
+        & (codes >= 0)
+        & np.isfinite(x_coord_eff)
+        & np.isfinite(y_coord_eff)
+    )
     valid_idx = np.flatnonzero(valid_mask)
     cn_ids = np.full(n_cells, -1, dtype=np.int64)
     clustering_fallback: Optional[str] = None
@@ -2083,7 +2089,12 @@ def run_cozi_neighborhood_cn(
         eb_excess = w_eb * np.maximum(0.0, q_s - p_loo)
         cozi_profiles[idx_arr] = z_local * (1.0 + eb_excess)
 
-    valid_mask = (row_sums[:, 0] > 0.0) & np.isfinite(x_coord_eff) & np.isfinite(y_coord_eff)
+    valid_mask = (
+        (row_sums[:, 0] > 0.0)
+        & (codes >= 0)
+        & np.isfinite(x_coord_eff)
+        & np.isfinite(y_coord_eff)
+    )
     valid_idx = np.flatnonzero(valid_mask)
     cn_ids = np.full(n_cells, -1, dtype=np.int64)
     clustering_fallback: Optional[str] = None

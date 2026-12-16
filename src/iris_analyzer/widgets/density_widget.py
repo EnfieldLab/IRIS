@@ -10,9 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import matplotlib.axes
 import matplotlib.colors as mcolors
@@ -68,6 +68,8 @@ from iris_common.schema import (
     COL_SAMPLE,
     COL_X,
     COL_Y,
+    X_COORD_ALIASES,
+    Y_COORD_ALIASES,
     ensure_canonical_dataframe,
     find_sample_column,
     resolve_data_scale_calibration,
@@ -695,6 +697,7 @@ class SpatialCanvasContext:
     calibrated: bool
     clip_polygons_yx_by_sample: Dict[str, List[np.ndarray]]
     image_shapes_by_sample: Dict[str, Tuple[int, int]]
+    exclusion_polygons_yx_by_sample: Dict[str, List[np.ndarray]] = field(default_factory=dict)
 
     def translation_for(self, sample_name: Optional[str]) -> Tuple[float, float]:
         """Return ``(translate_y, translate_x)`` for *sample_name*."""
@@ -711,6 +714,14 @@ class SpatialCanvasContext:
         if sample_name in self.clip_polygons_yx_by_sample:
             return self.clip_polygons_yx_by_sample[sample_name]
         return self.clip_polygons_yx_by_sample.get(normalize_sample_key(sample_name))
+
+    def exclusion_polygons_for(self, sample_name: Optional[str]) -> Optional[List[np.ndarray]]:
+        """Return boundary exclusion hole polygons in ``(Y, X)`` px for *sample_name* if present."""
+        if not sample_name:
+            return None
+        if sample_name in self.exclusion_polygons_yx_by_sample:
+            return self.exclusion_polygons_yx_by_sample[sample_name]
+        return self.exclusion_polygons_yx_by_sample.get(normalize_sample_key(sample_name))
 
     def image_shape_for(self, sample_name: Optional[str]) -> Optional[Tuple[int, int]]:
         """Return ``(H, W)`` image dimensions for *sample_name* if known."""
@@ -1043,18 +1054,30 @@ def resolve_spatial_canvas_context(
                 translations[sname] = translations[nkey]
 
     clip_polygons_yx_by_sample: Dict[str, List[np.ndarray]] = {}
+    exclusion_polygons_yx_by_sample: Dict[str, List[np.ndarray]] = {}
     if viewer is not None:
         for lyr in getattr(viewer, "layers", []):
             lname = str(getattr(lyr, "name", "") or "").strip()
             meta = getattr(lyr, "metadata", None)
             ltype = meta.get("layer_type") if isinstance(meta, dict) else None
-            if not (lname.startswith("Boundary - ") or ltype == "tissue_boundary"):
-                continue
-            sname = (
-                str(meta.get("sample_name")).strip()
-                if isinstance(meta, dict) and meta.get("sample_name")
-                else lname[len("Boundary - ") :].strip()
+            is_boundary = (
+                lname.startswith("Boundary - ")
+                or lname.endswith(" - Tissue Boundary")
+                or lname == "Tissue Boundary"
+                or ltype == "tissue_boundary"
             )
+            if not is_boundary:
+                continue
+            if isinstance(meta, dict) and meta.get("sample_name"):
+                sname = str(meta.get("sample_name")).strip()
+            elif lname.startswith("Boundary - "):
+                sname = lname[len("Boundary - ") :].strip()
+            elif lname.endswith(" - Tissue Boundary"):
+                sname = lname[: -len(" - Tissue Boundary")].strip()
+            elif len(all_known_keys) == 1:
+                sname = all_known_keys[0]
+            else:
+                sname = ""
             if not sname:
                 continue
             data = getattr(lyr, "data", None)
@@ -1068,29 +1091,47 @@ def resolve_spatial_canvas_context(
                 or abs(lyr_sc[0] - scale_val) > 1e-6
                 or abs(lyr_sc[1] - scale_val) > 1e-6
             )
-            polys: List[np.ndarray] = []
-            for p in data:
-                if p is None:
-                    continue
-                arr = np.asarray(p, dtype=float)
-                if arr.ndim != 2 or len(arr) < 3 or arr.shape[1] < 2:
-                    continue
-                arr = arr[:, :2]
-                if needs_align:
-                    aligned = np.empty_like(arr, dtype=float)
-                    aligned[:, 0] = (arr[:, 0] * lyr_sc[0] + lyr_tr[0] - s_tr[0]) / scale_val
-                    aligned[:, 1] = (arr[:, 1] * lyr_sc[1] + lyr_tr[1] - s_tr[1]) / scale_val
-                    polys.append(aligned)
-                else:
-                    polys.append(arr)
+
+            def _align_poly_list(raw_seq: Any) -> List[np.ndarray]:
+                out_list: List[np.ndarray] = []
+                for p_item in raw_seq or ():
+                    if p_item is None:
+                        continue
+                    arr = np.asarray(p_item, dtype=float)
+                    if arr.ndim != 2 or len(arr) < 3 or arr.shape[1] < 2:
+                        continue
+                    arr = arr[:, :2]
+                    if needs_align:
+                        aligned = np.empty_like(arr, dtype=float)
+                        aligned[:, 0] = (arr[:, 0] * lyr_sc[0] + lyr_tr[0] - s_tr[0]) / scale_val
+                        aligned[:, 1] = (arr[:, 1] * lyr_sc[1] + lyr_tr[1] - s_tr[1]) / scale_val
+                        out_list.append(aligned)
+                    else:
+                        out_list.append(arr)
+                return out_list
+
+            polys = _align_poly_list(data)
+            nkey = normalize_sample_key(sname)
             if polys:
                 clip_polygons_yx_by_sample[sname] = polys
-                nkey = normalize_sample_key(sname)
                 if nkey and nkey not in clip_polygons_yx_by_sample:
                     clip_polygons_yx_by_sample[nkey] = polys
                 for k in all_known_keys:
                     if normalize_sample_key(k) == nkey and k not in clip_polygons_yx_by_sample:
                         clip_polygons_yx_by_sample[k] = polys
+
+            raw_excl = meta.get("exclusion_polygons") if isinstance(meta, dict) else None
+            excl_polys = _align_poly_list(raw_excl) if raw_excl else []
+            if excl_polys:
+                exclusion_polygons_yx_by_sample[sname] = excl_polys
+                if nkey and nkey not in exclusion_polygons_yx_by_sample:
+                    exclusion_polygons_yx_by_sample[nkey] = excl_polys
+                for k in all_known_keys:
+                    if (
+                        normalize_sample_key(k) == nkey
+                        and k not in exclusion_polygons_yx_by_sample
+                    ):
+                        exclusion_polygons_yx_by_sample[k] = excl_polys
 
     image_shapes_by_sample: Dict[str, Tuple[int, int]] = {}
 
@@ -1157,6 +1198,7 @@ def resolve_spatial_canvas_context(
         calibrated=calibrated,
         clip_polygons_yx_by_sample=clip_polygons_yx_by_sample,
         image_shapes_by_sample=image_shapes_by_sample,
+        exclusion_polygons_yx_by_sample=exclusion_polygons_yx_by_sample,
     )
 
 
@@ -1783,8 +1825,14 @@ def compute_dataset_fingerprint(
     donor_col: Optional[str] = None,
     scale_factor: float = 1.0,
     scale_calibrated: bool = False,
+    group_map: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Any, ...]:
-    """Return a fast deterministic digest over active coordinates and phenotype labels."""
+    """Return a fast deterministic digest over active coordinates, phenotype labels, and groups."""
+    group_sig: Tuple[Tuple[str, str], ...] = (
+        tuple(sorted((str(k), str(v)) for k, v in group_map.items()))
+        if isinstance(group_map, Mapping) and group_map
+        else ()
+    )
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         return (
             0,
@@ -1793,20 +1841,37 @@ def compute_dataset_fingerprint(
             str(donor_col or ""),
             round(float(scale_factor or 1.0), 6),
             bool(scale_calibrated),
+            group_sig,
         )
     ct_col = celltype_col if celltype_col in df.columns else (
         COL_CELL_TYPE if COL_CELL_TYPE in df.columns else None
     )
+    attrs = getattr(df, "attrs", None)
+    coord_u_attr = str(attrs.get("coordinate_units", "") or "") if isinstance(attrs, Mapping) else ""
     h = hashlib.blake2b(digest_size=16)
-    h.update(f"{len(df)}|{ct_col}|{sample_col or ''}|{donor_col or ''}".encode("utf-8"))
-    for axis_candidates in ((COL_X, "pos_x", "x", "X"), (COL_Y, "pos_y", "y", "Y")):
-        for cand in axis_candidates:
-            if cand in df.columns:
-                arr = pd.to_numeric(df[cand], errors="coerce").to_numpy(
+    h.update(
+        f"{len(df)}|{ct_col}|{sample_col or ''}|{donor_col or ''}|{coord_u_attr}|{group_sig!r}".encode(
+            "utf-8"
+        )
+    )
+    lower_cols: Dict[str, str] = {}
+    for col_name in df.columns:
+        low_key = str(col_name).strip().lower()
+        if low_key not in lower_cols:
+            lower_cols[low_key] = str(col_name)
+    for axis_aliases in (X_COORD_ALIASES, Y_COORD_ALIASES):
+        seen_axis_cols: set[str] = set()
+        for alias in axis_aliases:
+            matched_col = (
+                alias if alias in df.columns else lower_cols.get(alias.strip().lower())
+            )
+            if matched_col is not None and matched_col not in seen_axis_cols:
+                seen_axis_cols.add(matched_col)
+                h.update(f"coord:{matched_col}:".encode("utf-8"))
+                arr = pd.to_numeric(df[matched_col], errors="coerce").to_numpy(
                     dtype=np.float64, copy=False
                 )
                 h.update(np.ascontiguousarray(arr).tobytes())
-                break
     for col in (ct_col, sample_col, donor_col):
         if col and col in df.columns:
             series_str = df[col].astype("string").fillna("<NA>")
@@ -1821,6 +1886,7 @@ def compute_dataset_fingerprint(
         str(donor_col or ""),
         round(float(scale_factor or 1.0), 6),
         bool(scale_calibrated),
+        group_sig,
         h.hexdigest(),
     )
 
@@ -1860,6 +1926,7 @@ def register_spatial_overlay_layer(
     if layer is None:
         return None
     meta: Dict[str, Any] = dict(extra_metadata or {})
+    meta.setdefault("_iris_overlay", True)
     meta.update(
         {
             "sample_name": sample_name,
@@ -1889,7 +1956,7 @@ def register_spatial_overlay_layer(
     existing_meta = getattr(layer, "metadata", None)
     if isinstance(existing_meta, dict):
         for k, v in meta.items():
-            if k in ("legend_color", "shapes_style"):
+            if k in ("legend_color", "shapes_style", "_iris_overlay"):
                 existing_meta.setdefault(k, v)
             else:
                 existing_meta[k] = v
@@ -1939,7 +2006,11 @@ def _remove_legend_entries_for_layer(
         for key in list(dict.fromkeys([base_name, lyr_name])):
             if not key:
                 continue
-            child_row = sg.child_rows.pop(key, None)
+            child_row = (
+                sg.remove_child_entry(key)
+                if hasattr(sg, "remove_child_entry")
+                else sg.child_rows.pop(key, None)
+            )
             if child_row is not None:
                 if hasattr(sg, "body_layout"):
                     sg.body_layout.removeWidget(child_row)
@@ -1947,7 +2018,8 @@ def _remove_legend_entries_for_layer(
                 child_row.setParent(None)
                 child_row.deleteLater()
             sg.child_layers.pop(key, None)
-        if not sg.child_rows:
+        has_remaining = bool(sg.child_rows or getattr(sg, "_pending_specs", None))
+        if not has_remaining:
             legend_w.sample_group_widgets.pop(sample_name, None)
             if hasattr(legend_w, "sample_accordion_layout"):
                 legend_w.sample_accordion_layout.removeWidget(sg)
@@ -1958,6 +2030,8 @@ def _remove_legend_entries_for_layer(
                 legend_w.lbl_samples_header.setText(
                     f"Samples ({len(legend_w.sample_group_widgets)})"
                 )
+        elif hasattr(sg, "refresh_master_state"):
+            sg.refresh_master_state()
             if not legend_w.sample_group_widgets and hasattr(legend_w, "sample_masks_section"):
                 legend_w.sample_masks_section.hide()
         else:
@@ -3502,9 +3576,12 @@ class CellDensityWidget(QWidget):
         """Update physical scale (µm/px), density units, spinboxes, and viewer ROI layer scale."""
         sf = float(scale_factor) if (scale_factor and float(scale_factor) > 0) else 1.0
         is_cal = bool(calibrated and sf > 0)
+        prev_cal = bool(self.scale_calibrated)
         prev_eff = self._effective_scale()
         new_eff = sf if is_cal else 1.0
-        ratio = new_eff / prev_eff
+        unit_transition = is_cal != prev_cal
+        scale_changed = abs(new_eff - prev_eff) > 1e-12 or unit_transition
+        ratio = (new_eff / prev_eff) if unit_transition else 1.0
         area_ratio = ratio ** 2
 
         unit = "\u00b5m" if is_cal else "px"
@@ -3516,7 +3593,7 @@ class CellDensityWidget(QWidget):
                 v_val = float(self.spin_voronoi_radius.value())
                 self.spin_voronoi_radius.setDecimals(2 if is_cal else 1)
                 self.spin_voronoi_radius.setSuffix(f" {unit}")
-                if v_val > 0.0:
+                if unit_transition and v_val > 0.0:
                     nv = v_val * ratio
                     self.spin_voronoi_radius.setValue(nv if is_cal else round(nv, 1))
             finally:
@@ -3530,15 +3607,15 @@ class CellDensityWidget(QWidget):
                 s_val = float(self.spin_tissue_sigma.value())
                 self.spin_tissue_sigma.setDecimals(2 if is_cal else 1)
                 self.spin_tissue_sigma.setSuffix(f" {unit}")
-                if s_val > 0.0:
+                if unit_transition and s_val > 0.0:
                     ns = s_val * ratio
                     self.spin_tissue_sigma.setValue(ns if is_cal else round(ns, 1))
             finally:
                 self.spin_tissue_sigma.blockSignals(False)
 
-        for area_spin in (
-            getattr(self, "spin_min_tissue_area", None),
-            getattr(self, "spin_min_hole_area", None),
+        for area_spin, default_area, flag_attr in (
+            (getattr(self, "spin_min_tissue_area", None), 500.0, "_min_tissue_area_default_um"),
+            (getattr(self, "spin_min_hole_area", None), 200.0, "_min_hole_area_default_um"),
         ):
             if area_spin is None:
                 continue
@@ -3547,14 +3624,29 @@ class CellDensityWidget(QWidget):
                 a_val = float(area_spin.value())
                 area_spin.setDecimals(1 if is_cal else 0)
                 area_spin.setSuffix(f" {area_unit}")
-                if a_val > 0.0:
-                    na = a_val * area_ratio
-                    area_spin.setValue(round(na, 1) if is_cal else round(na, 0))
+                if unit_transition and a_val > 0.0:
+                    if is_cal and abs(a_val - default_area) <= 1e-6:
+                        setattr(self, flag_attr, True)
+                        area_spin.setValue(default_area)
+                    elif (
+                        not is_cal
+                        and bool(getattr(self, flag_attr, False))
+                        and abs(a_val - default_area) <= 1e-6
+                    ):
+                        setattr(self, flag_attr, False)
+                        area_spin.setValue(round(default_area, 0))
+                    else:
+                        setattr(self, flag_attr, False)
+                        na = a_val * area_ratio
+                        area_spin.setValue(round(na, 1) if is_cal else round(na, 0))
             finally:
                 area_spin.blockSignals(False)
 
         self.scale_factor = sf
         self.scale_calibrated = is_cal
+        if scale_changed and self.last_result is not None:
+            self.last_result = None
+            clear_stale_studio_dialog(getattr(self, "popup_dialog", None))
 
         target_choices = CALIBRATED_UNIT_CHOICES if is_cal else UNCALIBRATED_UNIT_CHOICES
         cur_labels = [self.combo_unit.itemText(i) for i in range(self.combo_unit.count())]
@@ -3669,6 +3761,7 @@ class CellDensityWidget(QWidget):
             donor_col=self.donor_col,
             scale_factor=self.scale_factor,
             scale_calibrated=self.scale_calibrated,
+            group_map=self.group_map,
         )
         if self._data_fingerprint is not None and new_fp != self._data_fingerprint:
             self.last_result = None
@@ -4037,22 +4130,35 @@ class CellDensityWidget(QWidget):
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
 
         boundary_map: Dict[str, List[np.ndarray]] = {}
+        boundary_excl_map: Dict[str, List[np.ndarray]] = {}
         boundary_raw_names: Dict[str, str] = {}
         excl_mask_map: Dict[str, np.ndarray] = {}
+        active_scope_list = self._active_scope_samples()
 
         if viewer is not None:
             for lyr in getattr(viewer, "layers", []):
                 lname = str(getattr(lyr, "name", "") or "").strip()
                 meta = getattr(lyr, "metadata", None)
                 ltype = meta.get("layer_type") if isinstance(meta, dict) else None
-                if lname.startswith("Boundary - ") or ltype == "tissue_boundary":
-                    sname = (
-                        str(meta.get("sample_name")).strip()
-                        if isinstance(meta, dict) and meta.get("sample_name")
-                        else lname[len("Boundary - ") :].strip()
-                    )
+                is_boundary = (
+                    lname.startswith("Boundary - ")
+                    or lname.endswith(" - Tissue Boundary")
+                    or lname == "Tissue Boundary"
+                    or ltype == "tissue_boundary"
+                )
+                if is_boundary:
+                    if isinstance(meta, dict) and meta.get("sample_name"):
+                        sname = str(meta.get("sample_name")).strip()
+                    elif lname.startswith("Boundary - "):
+                        sname = lname[len("Boundary - ") :].strip()
+                    elif lname.endswith(" - Tissue Boundary"):
+                        sname = lname[: -len(" - Tissue Boundary")].strip()
+                    elif len(active_scope_list) == 1:
+                        sname = active_scope_list[0]
+                    else:
+                        sname = str(getattr(state, "current_sample_name", "") or "").strip()
                     data = getattr(lyr, "data", None)
-                    if data is not None and len(data) > 0:
+                    if sname and data is not None and len(data) > 0:
                         polys = [
                             np.asarray(p, dtype=float)[:, :2]
                             for p in data
@@ -4062,6 +4168,15 @@ class CellDensityWidget(QWidget):
                             nkey = normalize_sample_key(sname)
                             boundary_map[nkey] = polys
                             boundary_raw_names[nkey] = sname
+                            raw_excl = meta.get("exclusion_polygons") if isinstance(meta, dict) else None
+                            if raw_excl:
+                                holes = [
+                                    np.asarray(h, dtype=float)[:, :2]
+                                    for h in raw_excl
+                                    if h is not None and np.asarray(h).ndim == 2 and len(h) >= 3
+                                ]
+                                if holes:
+                                    boundary_excl_map[nkey] = holes
                 elif lname.startswith("Artifact Exclusion Mask") or ltype == "artifact_exclusion":
                     sname = (
                         str(meta.get("sample_name")).strip()
@@ -4078,7 +4193,7 @@ class CellDensityWidget(QWidget):
                     excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
 
         use_qc = bool(self.chk_subtract_qc.isChecked())
-        active_samples = self._active_scope_samples()
+        active_samples = active_scope_list
         if not active_samples:
             active_samples = list(boundary_raw_names.values())
 
@@ -4093,9 +4208,9 @@ class CellDensityWidget(QWidget):
         for sname in active_samples:
             nkey = normalize_sample_key(sname)
             incl_polys = list(boundary_map.get(nkey, []))
-            excl_polys: List[np.ndarray] = []
+            excl_polys: List[np.ndarray] = list(boundary_excl_map.get(nkey, []))
             if use_qc and nkey in excl_mask_map:
-                excl_polys = _binary_mask_to_polygons(excl_mask_map[nkey])
+                excl_polys.extend(_binary_mask_to_polygons(excl_mask_map[nkey]))
 
             if not incl_polys and excl_polys and self.df is not None and not self.df.empty:
                 if s_col and s_col in self.df.columns:
@@ -4457,14 +4572,18 @@ class CellDensityWidget(QWidget):
             items = payload["rois"]
         elif isinstance(payload, list):
             items = payload
-        elif isinstance(payload, dict) and "vertices" in payload:
+        elif isinstance(payload, dict) and ("vertices" in payload or "inclusion_polygons" in payload):
+            raw_inc = payload.get("inclusion_polygons") or (
+                [payload["vertices"]] if "vertices" in payload else []
+            )
             items = [
                 {
                     "name": f"{payload.get('sample_name', 'ROI')} Boundary",
                     "sample": payload.get("sample_name"),
-                    "inclusion_polygons": [payload["vertices"]],
+                    "inclusion_polygons": raw_inc,
                     "exclusion_polygons": payload.get("exclusion_polygons", []),
                     "microns_per_pixel": payload.get("scale"),
+                    "coordinate_unit": payload.get("coordinate_unit", "px"),
                 }
             ]
         else:
@@ -4474,6 +4593,8 @@ class CellDensityWidget(QWidget):
             if not isinstance(item, dict):
                 continue
             raw_mpp = item.get("microns_per_pixel")
+            if isinstance(raw_mpp, Sequence) and not isinstance(raw_mpp, (str, bytes)) and len(raw_mpp) > 0:
+                raw_mpp = raw_mpp[-1]
             mpp = float(raw_mpp) if raw_mpp is not None else None
             loaded.append(
                 ROISpec(
@@ -4486,6 +4607,7 @@ class CellDensityWidget(QWidget):
                         np.asarray(p, dtype=float) for p in item.get("exclusion_polygons", [])
                     ],
                     microns_per_pixel=mpp,
+                    coordinate_unit=str(item.get("coordinate_unit", "px") or "px"),
                 )
             )
         if loaded:
@@ -4903,6 +5025,9 @@ class CellDensityWidget(QWidget):
                 clip_ctx = canvas_ctx.clip_polygons_for(s_name)
                 if clip_ctx:
                     incl_polys.extend([np.asarray(p, dtype=np.float64) for p in clip_ctx])
+                excl_ctx = canvas_ctx.exclusion_polygons_for(s_name)
+                if excl_ctx:
+                    excl_polys.extend([np.asarray(p, dtype=np.float64) for p in excl_ctx])
                 norm_s = normalize_sample_key(s_name)
                 for roi in active_rois:
                     r_samp = getattr(roi, "sample", None)
@@ -5034,6 +5159,7 @@ class CellDensityWidget(QWidget):
             max_cell_radius_um=vor_radius_arg,
             clip_polygons_yx_by_sample=canvas_ctx.clip_polygons_yx_by_sample or None,
             image_shapes_by_sample=canvas_ctx.image_shapes_by_sample or None,
+            exclusion_polygons_yx_by_sample=canvas_ctx.exclusion_polygons_yx_by_sample or None,
             rois=active_rois or None,
         )
 

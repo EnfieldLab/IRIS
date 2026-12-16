@@ -1720,11 +1720,26 @@ def compute_clipped_voronoi_cells(
     - Jitters coincident coordinates deterministically and handles ``N < 3`` gracefully
     - Returns ``(V_i, 2)`` float64 rings in ``(Y, X)`` order plus calibrated local cell density
     """
-    is_calibrated = bool(
-        calibrated and np.isfinite(pixel_size_um) and float(pixel_size_um) > 0.0
+    _, _, pre_coord_unit = _detect_pre_coercion_coord_unit(df)
+    work_df = _coerce_analyzer_df(df)
+    coords_in_um = pre_coord_unit == "um" and _is_canonical_xy_in_um(df, work_df)
+    if not coords_in_um and isinstance(work_df, pd.DataFrame) and not work_df.empty:
+        if x_col != COL_X or y_col != COL_Y:
+            if x_col in work_df.columns and y_col in work_df.columns:
+                _, _, sub_u = detect_coordinate_columns_and_unit(work_df[[x_col, y_col]])
+                coords_in_um = sub_u == "um"
+
+    raw_mpp = (
+        float(pixel_size_um)
+        if (np.isfinite(pixel_size_um) and float(pixel_size_um) > 0.0)
+        else 1.0
     )
+    is_calibrated = bool(
+        calibrated and (coords_in_um or (np.isfinite(pixel_size_um) and float(pixel_size_um) > 0.0))
+    )
+    eff_mpp = 1.0 if coords_in_um else (raw_mpp if is_calibrated else 1.0)
     unit_label = "cells/mm\u00b2" if is_calibrated else "cells/px\u00b2"
-    unit_factor = ((float(pixel_size_um) ** 2) / 1_000_000.0) if is_calibrated else 1.0
+    unit_factor = ((eff_mpp ** 2) / 1_000_000.0) if is_calibrated else 1.0
 
     r_px: Optional[float] = None
     if (
@@ -1733,12 +1748,11 @@ def compute_clipped_voronoi_cells(
         and float(max_cell_radius_um) > 0.0
     ):
         r_px = (
-            float(max_cell_radius_um) / float(pixel_size_um)
+            float(max_cell_radius_um) / eff_mpp
             if is_calibrated
             else float(max_cell_radius_um)
         )
 
-    work_df = _coerce_analyzer_df(df)
     n_cells = len(work_df)
     if n_cells == 0:
         return VoronoiTessellationResult(
@@ -1806,8 +1820,29 @@ def compute_clipped_voronoi_cells(
                         continue
                 elif str(r_samp) != s_name and _normalize_sample_key(r_samp) != norm_s:
                     continue
-                roi_incl.extend(getattr(roi, "inclusion_polygons", []) or ())
-                roi_excl.extend(getattr(roi, "exclusion_polygons", []) or ())
+                roi_u = (
+                    str(getattr(roi, "coordinate_unit", "px") or "px")
+                    .strip()
+                    .lower()
+                    .replace("\u03bc", "u")
+                    .replace("\u00b5", "u")
+                )
+                roi_in_um = roi_u == "um"
+                roi_mpp_attr = getattr(roi, "microns_per_pixel", None)
+                if coords_in_um and not roi_in_um:
+                    conv = float(roi_mpp_attr) if roi_mpp_attr is not None else raw_mpp
+                elif (not coords_in_um) and roi_in_um:
+                    conv = 1.0 / raw_mpp if raw_mpp > 0.0 else 1.0
+                else:
+                    conv = 1.0
+                for p_inc in getattr(roi, "inclusion_polygons", []) or ():
+                    roi_incl.append(
+                        np.asarray(p_inc, dtype=np.float64) * conv if conv != 1.0 else p_inc
+                    )
+                for p_exc in getattr(roi, "exclusion_polygons", []) or ():
+                    roi_excl.append(
+                        np.asarray(p_exc, dtype=np.float64) * conv if conv != 1.0 else p_exc
+                    )
             if roi_incl:
                 base_incl, base_excl = _unpack_clip_and_exclusion_polys(clip_polys, excl_polys)
                 clip_polys = list(base_incl) + roi_incl
