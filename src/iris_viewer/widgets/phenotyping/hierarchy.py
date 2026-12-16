@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -25,6 +25,7 @@ class GatingHierarchyNode:
         criteria_desc: str = "",
         total_cells_count: int = 0,
         gate_definition: Optional[GateDefinition] = None,
+        scope_mask: Optional[np.ndarray] = None,
     ) -> None:
         """Initialize a population node and attach it to *parent* if given.
 
@@ -37,12 +38,17 @@ class GatingHierarchyNode:
             criteria_desc: Human-readable gating rule description.
             total_cells_count: Fallback cell count when *cell_mask* is omitted.
             gate_definition: Optional headless :class:`GateDefinition` for dynamic re-evaluation.
+            scope_mask: Optional per-sample boolean scope mask preserved on mask recomputation.
         """
         self.name = name
         self.parent = parent
         self.cell_mask = (
             np.asarray(cell_mask, dtype=bool) if cell_mask is not None else None
         )
+        self.scope_mask = (
+            np.asarray(scope_mask, dtype=bool) if scope_mask is not None else None
+        )
+        self._governed_masks_by_col: Dict[str, np.ndarray] = {}
         self.color = color
         self.markers = markers
         self.criteria_desc = criteria_desc
@@ -51,6 +57,19 @@ class GatingHierarchyNode:
         self.children: List["GatingHierarchyNode"] = []
         if parent is not None:
             parent.children.append(self)
+
+    def record_governed_scope(self, target_col: str, mask: np.ndarray) -> None:
+        """Record rows governed by manual gating for *target_col* on the root node."""
+        root = self.get_root()
+        col_key = str(target_col or "").strip()
+        if not col_key:
+            return
+        arr = np.asarray(mask, dtype=bool)
+        existing = root._governed_masks_by_col.get(col_key)
+        if existing is not None and len(existing) == len(arr):
+            root._governed_masks_by_col[col_key] = existing | arr
+        else:
+            root._governed_masks_by_col[col_key] = arr.copy()
 
     @property
     def cell_count(self) -> int:
@@ -100,26 +119,9 @@ class GatingHierarchyNode:
         else:
             p_mask = parent_mask if parent_mask is not None else self.parent.cell_mask
             if self.gate_definition is not None and df is not None:
-                eval_df = df
-                meta = getattr(self.gate_definition, "metadata", None) or {}
-                scale_mode = str(meta.get("scale_mode") or "").strip()
-                if scale_mode and "linear" not in scale_mode.lower():
-                    from iris_phenotyper.gating import _resolve_marker_column
-                    from iris_viewer.widgets.phenotyping.thresholding import transform_values
-
-                    cofactor = float(meta.get("cofactor", 5.0) or 5.0)
-                    eval_df = df.copy()
-                    for m_name in (self.gate_definition.marker, self.gate_definition.marker_y):
-                        if not m_name:
-                            continue
-                        col = _resolve_marker_column(eval_df, m_name)
-                        if col is not None:
-                            eval_df[col] = transform_values(
-                                eval_df[col].to_numpy(dtype=float),
-                                scale_mode,
-                                cofactor=cofactor,
-                            )
-                local_mask = np.asarray(self.gate_definition.evaluate(eval_df), dtype=bool)
+                local_mask = np.asarray(self.gate_definition.evaluate(df), dtype=bool)
+                if self.scope_mask is not None and len(self.scope_mask) == len(local_mask):
+                    local_mask = local_mask & self.scope_mask
                 cur_mask = (
                     (local_mask & np.asarray(p_mask, dtype=bool))
                     if p_mask is not None
@@ -127,6 +129,8 @@ class GatingHierarchyNode:
                 )
             elif self.cell_mask is not None:
                 local_mask = np.asarray(self.cell_mask, dtype=bool)
+                if self.scope_mask is not None and len(self.scope_mask) == len(local_mask):
+                    local_mask = local_mask & self.scope_mask
                 cur_mask = (
                     (local_mask & np.asarray(p_mask, dtype=bool))
                     if (p_mask is not None and len(p_mask) == len(local_mask))
@@ -146,13 +150,18 @@ class GatingHierarchyNode:
         *,
         cell_mask: Optional[np.ndarray] = None,
         gate_definition: Optional[GateDefinition] = None,
+        scope_mask: Optional[np.ndarray] = None,
         df: Optional[Any] = None,
     ) -> None:
         """Update this gate's definition/mask and dynamically recalculate descendants."""
         if gate_definition is not None:
             self.gate_definition = gate_definition
+        if scope_mask is not None:
+            self.scope_mask = np.asarray(scope_mask, dtype=bool)
         if cell_mask is not None:
             mask_arr = np.asarray(cell_mask, dtype=bool)
+            if self.scope_mask is not None and len(self.scope_mask) == len(mask_arr):
+                mask_arr = mask_arr & self.scope_mask
             if self.parent is not None and self.parent.cell_mask is not None:
                 p_mask = np.asarray(self.parent.cell_mask, dtype=bool)
                 if len(p_mask) == len(mask_arr):

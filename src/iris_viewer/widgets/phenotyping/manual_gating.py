@@ -894,6 +894,42 @@ class ManualGatingWidget(QWidget):
         parent_mask, _node = self._parent_row_mask(df)
         return df[row_mask & parent_mask]
 
+    @staticmethod
+    def _compute_col_norm_bounds(raw_df: pd.DataFrame, col: str) -> tuple[float, float]:
+        """Compute finite ``(norm_min, norm_max)`` reference bounds on ``raw_df[col]``."""
+        arr = pd.to_numeric(raw_df[col], errors="coerce").to_numpy(dtype=np.float64)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return (0.0, 0.0)
+        return (float(np.min(finite)), float(np.max(finite)))
+
+    @classmethod
+    def _transform_col_with_ref_bounds(
+        cls,
+        raw_df: pd.DataFrame,
+        col: str,
+        scale_mode: str,
+        cofactor: float,
+        row_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Transform ``raw_df[col]`` (or ``row_mask`` slice) using consistent cohort bounds."""
+        mode_low = str(scale_mode or "").lower()
+        arr_full = pd.to_numeric(raw_df[col], errors="coerce").to_numpy(dtype=np.float64)
+        arr = arr_full[row_mask] if row_mask is not None else arr_full
+        if "min-max" in mode_low or "minmax" in mode_low:
+            finite = arr_full[np.isfinite(arr_full)]
+            if finite.size == 0:
+                return arr.copy()
+            mn = float(np.min(finite))
+            mx = float(np.max(finite))
+            denom = mx - mn
+            if denom <= 0.0:
+                out = np.zeros_like(arr, dtype=np.float64)
+                out[~np.isfinite(arr)] = np.nan
+                return out
+            return (arr - mn) / denom
+        return np.asarray(transform_values(arr, scale_mode, cofactor=cofactor), dtype=np.float64)
+
     def _get_cached_full_vectors(
         self, raw_df: pd.DataFrame, col_x: str, col_y: Optional[str]
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -913,12 +949,12 @@ class ManualGatingWidget(QWidget):
             return cached["vx"], cached["vy"]
 
         vx = np.ascontiguousarray(
-            transform_values(raw_df[col_x].to_numpy(), scale_mode, cofactor=cofactor),
+            self._transform_col_with_ref_bounds(raw_df, col_x, scale_mode, cofactor),
             dtype=np.float64,
         )
         if col_y is not None:
             vy = np.ascontiguousarray(
-                transform_values(raw_df[col_y].to_numpy(), scale_mode, cofactor=cofactor),
+                self._transform_col_with_ref_bounds(raw_df, col_y, scale_mode, cofactor),
                 dtype=np.float64,
             )
         else:
@@ -985,13 +1021,13 @@ class ManualGatingWidget(QWidget):
         if node and node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
             row_mask = row_mask & node.cell_mask
 
-        x_raw = transform_values(
-            raw_df[col_x].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+        x_raw = self._transform_col_with_ref_bounds(
+            raw_df, col_x, scale_mode, cofactor, row_mask=row_mask
         )
         vx_1d = np.ascontiguousarray(x_raw[np.isfinite(x_raw)], dtype=np.float64)
         if col_y is not None:
-            y_raw = transform_values(
-                raw_df[col_y].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            y_raw = self._transform_col_with_ref_bounds(
+                raw_df, col_y, scale_mode, cofactor, row_mask=row_mask
             )
             vy_1d = np.ascontiguousarray(y_raw[np.isfinite(y_raw)], dtype=np.float64)
             valid_mask = np.isfinite(x_raw) & np.isfinite(y_raw)
@@ -1421,10 +1457,8 @@ class ManualGatingWidget(QWidget):
 
         parent_mask, p_node = self._parent_row_mask(raw_df)
         p_name = p_node.get_path_string() if p_node else self.combo_parent_pop.currentText().strip()
-        final_mask = parent_mask & mask
-
-        # Filter by sample scope if Selected or Active
-        final_mask = final_mask & self._scope_row_mask(raw_df)
+        scope_mask = self._scope_row_mask(raw_df)
+        final_mask = parent_mask & mask & scope_mask
 
         match_cnt = int(np.count_nonzero(final_mask))
         if match_cnt == 0:
@@ -1453,6 +1487,25 @@ class ManualGatingWidget(QWidget):
             if (p_node is not None and p_node.parent is not None)
             else None
         )
+        gate_meta: dict = {
+            "gate_type": "1d" if is_1d else "quadrant",
+            "scale_mode": scale_mode,
+            "cofactor": cofactor,
+        }
+        scale_low = str(scale_mode or "").lower()
+        if "min-max" in scale_low or "minmax" in scale_low:
+            mn_x, mx_x = self._compute_col_norm_bounds(raw_df, col_x)
+            norm_bounds_map = {mx: [mn_x, mx_x]}
+            gate_meta["norm_min"] = mn_x
+            gate_meta["norm_max"] = mx_x
+            gate_meta["norm_min_x"] = mn_x
+            gate_meta["norm_max_x"] = mx_x
+            if not is_1d and col_y is not None:
+                mn_y, mx_y = self._compute_col_norm_bounds(raw_df, col_y)
+                norm_bounds_map[my] = [mn_y, mx_y]
+                gate_meta["norm_min_y"] = mn_y
+                gate_meta["norm_max_y"] = mx_y
+            gate_meta["norm_bounds"] = norm_bounds_map
         gate_def = GateDefinition(
             name=label_name,
             marker=mx,
@@ -1463,11 +1516,7 @@ class ManualGatingWidget(QWidget):
             direction_y=dir_y,
             parent_name=resolved_parent_name,
             color=self.selected_color,
-            metadata={
-                "gate_type": "1d" if is_1d else "quadrant",
-                "scale_mode": scale_mode,
-                "cofactor": cofactor,
-            },
+            metadata=gate_meta,
         )
         GatingHierarchyNode(
             name=label_name,
@@ -1478,6 +1527,7 @@ class ManualGatingWidget(QWidget):
             criteria_desc=self._format_dock_criteria(mx, my, tx, ty, target_pop),
             total_cells_count=match_cnt,
             gate_definition=gate_def,
+            scope_mask=scope_mask,
         )
         self._refresh_dock_hierarchy_tree()
 
@@ -1504,6 +1554,7 @@ class ManualGatingWidget(QWidget):
             if label_name not in raw_df[target_col].cat.categories:
                 raw_df[target_col] = raw_df[target_col].cat.add_categories([label_name])
         raw_df.loc[final_mask, target_col] = label_name
+        self.hierarchy_root.record_governed_scope(target_col, scope_mask)
 
         self.on_gate_applied(
             {

@@ -131,7 +131,13 @@ def _extract_persisted_obs_column(df_src: pd.DataFrame, col: str) -> np.ndarray:
 def _sync_df_attrs_to_iris_uns(adata: ad.AnnData, df: pd.DataFrame) -> None:
     """Persist ``df.attrs`` calibration and replicate metadata keys inside ``adata.uns['iris']``."""
     attrs = getattr(df, "attrs", {}) or {}
-    cal_keys = ("coordinate_units", "scale_factor", "scale_calibrated", "block_pixel_size_um")
+    cal_keys = (
+        "coordinate_units",
+        "scale_factor",
+        "scale_calibrated",
+        "block_pixel_size_um",
+        "intensity_scale",
+    )
     has_cal = any(k in attrs and attrs[k] is not None for k in cal_keys)
     rep_cols = attrs.get("replicate_metadata_cols")
     if not has_cal and not rep_cols and "iris" not in adata.uns:
@@ -145,6 +151,8 @@ def _sync_df_attrs_to_iris_uns(adata: ad.AnnData, df: pd.DataFrame) -> None:
         iris_uns["scale_factor"] = float(attrs["scale_factor"])
     if "scale_calibrated" in attrs and attrs["scale_calibrated"] is not None:
         iris_uns["scale_calibrated"] = bool(attrs["scale_calibrated"])
+    if "intensity_scale" in attrs and attrs["intensity_scale"] is not None:
+        iris_uns["intensity_scale"] = str(attrs["intensity_scale"])
     if "block_pixel_size_um" in attrs and isinstance(attrs["block_pixel_size_um"], Mapping):
         iris_uns["block_pixel_size_um"] = {
             str(bk): float(bv) for bk, bv in attrs["block_pixel_size_um"].items()
@@ -211,7 +219,12 @@ def build_initial_cohort_adata(
         )
     )
     eff_cofactor = max(float(raw_cf), 1e-4)
-    is_asinh = _is_already_arcsinh(raw_X, already_arcsinh=already_arcsinh)
+    is_asinh = _is_already_arcsinh(
+        raw_X,
+        already_arcsinh=already_arcsinh,
+        config=config,
+        intensity_scale=(getattr(df_clean, "attrs", None) or {}).get("intensity_scale"),
+    )
     if is_asinh:
         X = raw_X.copy()
         arcsinh_X = raw_X.copy()
@@ -401,6 +414,7 @@ def extract_dataframe_view(
             "cluster_id",
             "cluster_size",
             "final_phenotype",
+            "pre_review_ensemble_label",
             "ensemble_label",
             "candidate_label",
             "confidence_level",
@@ -477,6 +491,7 @@ def extract_dataframe_view(
         "scale_calibrated",
         "block_pixel_size_um",
         "replicate_metadata_cols",
+        "intensity_scale",
     ):
         if cal_k in iris_uns and iris_uns[cal_k] is not None:
             val_k = iris_uns[cal_k]
@@ -647,6 +662,18 @@ def update_adata_stage3(
         "review_status" in adata.obs.columns
         and int((adata.obs["review_status"].astype(str).str.lower() == "reviewed").sum()) > 0
     )
+    if "pre_review_ensemble_label" in df_pred.columns:
+        adata.obs["pre_review_ensemble_label"] = (
+            df_pred["pre_review_ensemble_label"].fillna("").astype(str).to_numpy()
+        )
+    elif (
+        "pre_review_ensemble_label" not in adata.obs.columns
+        and not has_prior_reviews
+        and "ensemble_label" in df_pred.columns
+    ):
+        adata.obs["pre_review_ensemble_label"] = (
+            df_pred["ensemble_label"].fillna("").astype(str).to_numpy()
+        )
     if has_prior_reviews:
         is_reviewed = adata.obs["review_status"].astype(str).str.lower().to_numpy() == "reviewed"
         rev_arr = np.where(
@@ -770,6 +797,7 @@ _INTERNAL_STRIP_EXACT: frozenset[str] = frozenset(
         "area_um2",
         "is_high_confidence",
         "hc_label",
+        "pre_review_ensemble_label",
         "ensemble_label",
         "candidate_label",
         "final_phenotype",
@@ -991,7 +1019,12 @@ def build_condensed_hitl_export_df(
 
     stage3_arr = _clean_string_array(
         df_working,
-        ("ensemble_label", "candidate_label", "HITL_Stage3_PreReview"),
+        (
+            "pre_review_ensemble_label",
+            "HITL_Stage3_PreReview",
+            "ensemble_label",
+            "candidate_label",
+        ),
         fallback="",
     )
     stage3_arr = np.where(stage3_arr != "", stage3_arr, pheno_arr)

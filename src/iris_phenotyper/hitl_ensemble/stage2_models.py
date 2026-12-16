@@ -1018,6 +1018,12 @@ def compute_sample_weights_for_fit(
     sw_tr = np.array([cw_map[int(y)] for y in y_tr_arr], dtype=float)
     if base_sample_weight is not None:
         sw_tr = np.minimum(sw_tr * np.asarray(base_sample_weight, dtype=float), max_weight * 2.5)
+    # Renormalize training weights to unit mean so GBDT leaf Hessians, min_child_weight,
+    # and L2 regularization remain scale-invariant across Stage 2 and Stage 4 decayed weights.
+    if len(sw_tr) > 0:
+        mean_sw = float(np.mean(sw_tr))
+        if mean_sw > 1e-12:
+            sw_tr = sw_tr / mean_sw
 
     sw_val = None
     if y_val is not None:
@@ -2038,6 +2044,7 @@ def _compute_effective_train_priors(
     n_classes: int,
     strategy: str,
     *,
+    base_sample_weight: Optional[np.ndarray] = None,
     power: float = CLASS_WEIGHT_POWER,
     max_weight: float = MAX_CLASS_WEIGHT,
     eps: float = 1e-6,
@@ -2047,10 +2054,18 @@ def _compute_effective_train_priors(
     if len(y_arr) == 0 or n_classes <= 0:
         return np.full(max(n_classes, 1), 1.0 / max(n_classes, 1), dtype=np.float64)
     if strategy == "class_weight":
-        sw_sub, _ = compute_sample_weights_for_fit(y_arr, power=power, max_weight=max_weight)
+        sw_sub, _ = compute_sample_weights_for_fit(
+            y_arr,
+            base_sample_weight=base_sample_weight,
+            power=power,
+            max_weight=max_weight,
+        )
         pri = np.bincount(y_arr, weights=sw_sub, minlength=n_classes).astype(np.float64)
     elif strategy in ("balanced_subsample", "balanced_bagging"):
         pri = np.ones(n_classes, dtype=np.float64)
+    elif base_sample_weight is not None and strategy == "none":
+        sw_arr = np.asarray(base_sample_weight, dtype=np.float64).ravel()
+        pri = np.bincount(y_arr, weights=sw_arr, minlength=n_classes).astype(np.float64)
     else:
         pri = np.bincount(y_arr, minlength=n_classes).astype(np.float64)
     pri = np.maximum(pri, float(eps))
@@ -2060,9 +2075,17 @@ def _compute_effective_train_priors(
 class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
     """Regularized 1-parameter temperature scaling with optional EM prior shift correction."""
 
-    def __init__(self, base_model: Any, smoothing: float = TEMP_CAL_SMOOTHING) -> None:
+    def __init__(
+        self,
+        base_model: Any,
+        smoothing: float = TEMP_CAL_SMOOTHING,
+        min_temperature: float = 0.05,
+        max_temperature: float = 10.0,
+    ) -> None:
         self.base_model = base_model
         self.smoothing = smoothing
+        self.min_temperature = min_temperature
+        self.max_temperature = max_temperature
         self.train_priors_: Optional[np.ndarray] = None
         self.target_priors_: Optional[np.ndarray] = None
 
@@ -2097,7 +2120,7 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
         y_cal: np.ndarray,
         classes: Optional[Sequence[int]] = None,
     ) -> "TemperatureCalibrator":
-        """Optimize ``temperature_`` in ``(0.05, 10.0)`` directly on log-probabilities."""
+        """Optimize ``temperature_`` in ``(min_temperature, max_temperature)`` on log-probs."""
         y_arr = np.asarray(y_cal, dtype=int)
         log_p = np.asarray(log_probs, dtype=float)
         n_classes = int(log_p.shape[1]) if log_p.ndim == 2 else 1
@@ -2111,9 +2134,11 @@ class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
             self.cal_log_loss_ = 0.0 if len(y_arr) > 0 else float("nan")
             return self
 
+        min_t = max(float(getattr(self, "min_temperature", 0.05)), 1e-3)
+        max_t = max(float(getattr(self, "max_temperature", 10.0)), min_t + 1e-3)
         res = minimize_scalar(
             lambda T: log_loss(y_arr, softmax(log_p / T, axis=1), labels=list(self.classes_)),
-            bounds=(0.05, 10.0),
+            bounds=(min_t, max_t),
             method="bounded",
         )
         self.temperature_ = float(res.x)
@@ -2153,10 +2178,21 @@ def calibrate_model(
     X_cal: Any,
     y_cal: np.ndarray,
     method: str = "temperature",
+    *,
+    min_temperature: float = 1.0,
+    max_temperature: float = 5.0,
 ) -> TemperatureCalibrator:
-    """Fit 1-parameter ``TemperatureCalibrator`` strictly on ``(X_cal, y_cal)``."""
+    """Fit 1-parameter ``TemperatureCalibrator`` strictly on ``(X_cal, y_cal)``.
+
+    Lower-bounds ``T >= 1.0`` by default (Guo et al. 2017) during Stage 2 / Stage 4
+    anchor-seed calibration so extreme seeds cannot sharpen ``T -> 0.05``.
+    """
     _ = method
-    cal_model = TemperatureCalibrator(fitted_model)
+    cal_model = TemperatureCalibrator(
+        fitted_model,
+        min_temperature=min_temperature,
+        max_temperature=max_temperature,
+    )
     cal_model.fit(X_cal, y_cal)
     return cal_model
 
@@ -2181,12 +2217,18 @@ def fit_oof_temperature(
     random_state: int = RANDOM_STATE,
     n_jobs: int = N_JOBS,
     strict_deterministic: bool = True,
+    min_temperature: float = 1.0,
+    max_temperature: float = 5.0,
 ) -> TemperatureCalibrator:
     """Fit ``TemperatureCalibrator`` via stratified OOF log-probs on small (<150) seed cohorts."""
     y_arr = np.asarray(y_data, dtype=int)
     min_cnt = min(Counter(y_arr).values()) if len(y_arr) > 0 else 0
     if len(y_arr) < 10 or min_cnt < 2 or n_classes < 2:
-        cal = TemperatureCalibrator(final_raw_model)
+        cal = TemperatureCalibrator(
+            final_raw_model,
+            min_temperature=min_temperature,
+            max_temperature=max_temperature,
+        )
         cal.classes_ = np.arange(max(n_classes, 1), dtype=int)
         cal.temperature_ = 1.0
         cal.cal_log_loss_ = float("nan")
@@ -2238,7 +2280,11 @@ def fit_oof_temperature(
         tmp_cal = TemperatureCalibrator(f_mdl)
         oof_log_p[val_idx] = tmp_cal._smoothed_log_probs(X_data.iloc[val_idx])
 
-    cal_model = TemperatureCalibrator(final_raw_model)
+    cal_model = TemperatureCalibrator(
+        final_raw_model,
+        min_temperature=min_temperature,
+        max_temperature=max_temperature,
+    )
     return cal_model.fit_from_log_probs(oof_log_p, y_arr)
 
 
@@ -2331,6 +2377,7 @@ def run_leakfree_outer_cv(
                     cofactor=cfg.arcsinh_cofactor,
                     spillover_q=cfg.spillover_quantile,
                     random_state=cfg.random_state + fold_idx,
+                    config=cfg,
                 )
                 sp_cal_df = sp_cal_ref["calibration_df"]
         use_prior_feats = (
@@ -2864,8 +2911,13 @@ def train_stage2_models(
 
     use_prior_feats = bool(getattr(cfg, "include_prior_features", True)) and (prior is not None)
     eff_cal_thresh_df = cal_thresh_df
-    should_refit_prior = use_prior_feats and prior is not None and (
-        eff_cal_thresh_df is None or (df_full is not None and len(df_full) > 0)
+    should_refit_prior = (
+        use_prior_feats
+        and prior is not None
+        and (
+            eff_cal_thresh_df is None
+            or (bool(run_outer_cv) and df_full is not None and len(df_full) > 0)
+        )
     )
     if should_refit_prior and prior is not None:
         hint_asinh = extract_cal_is_arcsinh(cal_thresh_df)
@@ -2892,18 +2944,28 @@ def train_stage2_models(
                 )
                 cal_src = df_full[pd.Series(full_groups, index=df_full.index).isin(sub_groups)]
             elif "cell_id" in hc_valid.columns and "cell_id" in df_full.columns:
-                sub_cids = set(hc_valid.iloc[sub_idx]["cell_id"].tolist())
-                cal_src = df_full[df_full["cell_id"].isin(sub_cids)]
-            else:
-                sub_orig_idx = hc_orig_index[sub_idx]
-                matched_idx = df_full.index.intersection(sub_orig_idx)
+                holdout_cids = (
+                    set(hc_valid.iloc[holdout_idx]["cell_id"].tolist())
+                    if len(holdout_idx) > 0
+                    else set()
+                )
                 cal_src = (
-                    df_full.loc[matched_idx]
-                    if len(matched_idx) == len(sub_orig_idx)
-                    else hc_valid.iloc[sub_idx]
+                    df_full[~df_full["cell_id"].isin(holdout_cids)]
+                    if holdout_cids
+                    else df_full
+                )
+            else:
+                holdout_orig_idx = (
+                    hc_orig_index[holdout_idx] if len(holdout_idx) > 0 else pd.Index([])
+                )
+                matched_holdout = df_full.index.intersection(holdout_orig_idx)
+                cal_src = (
+                    df_full.drop(index=matched_holdout)
+                    if len(matched_holdout) > 0
+                    else df_full
                 )
             if len(cal_src) == 0:
-                cal_src = hc_valid.iloc[sub_idx]
+                cal_src = df_full
         else:
             cal_src = hc_valid.iloc[sub_idx] if len(sub_idx) > 0 else hc_valid
 
@@ -2915,6 +2977,7 @@ def train_stage2_models(
                 spillover_q=cfg.spillover_quantile,
                 random_state=cfg.random_state,
                 already_arcsinh=hint_asinh,
+                config=cfg,
             )
             eff_cal_thresh_df = cal_ref["calibration_df"]
 
@@ -2987,8 +3050,14 @@ def train_stage2_models(
         power=cfg.class_weight_power,
         max_weight=cfg.max_class_weight,
     )
+    use_em_prior_shift = bool(getattr(cfg, "enable_em_prior_shift", False))
     X_full_em: Optional[pd.DataFrame] = None
-    if df_full is not None and len(df_full) > 0 and all(m in df_full.columns for m in pheno_markers):
+    if (
+        use_em_prior_shift
+        and df_full is not None
+        and len(df_full) > 0
+        and all(m in df_full.columns for m in pheno_markers)
+    ):
         qc_full = _extract_qc_mask(df_full)
         df_em_src = df_full.loc[~qc_full] if (qc_full is not None and bool((~qc_full).any())) else df_full
         if len(df_em_src) > 0:
@@ -3151,13 +3220,21 @@ def train_stage2_models(
                 "classes": list(class_str_list),
             }
 
-        # Saerens-Latinne-Decaestecker iterative EM target prior estimation on full-cohort uncalibrated probs
-        em_source_X = X_full_em if (X_full_em is not None and len(X_full_em) > 0) else X_all
-        uncal_full_probs = np.asarray(final_raw.predict_proba(em_source_X), dtype=np.float64)
-        target_priors = estimate_target_priors_em(
-            uncal_full_probs, train_priors, max_iter=25, tol=1e-6, eps=1e-6
-        )
-        cal_model.set_prior_adjustment(train_priors, target_priors)
+        if use_em_prior_shift:
+            # Closed-world Saerens-Latinne-Decaestecker EM label-shift estimation on
+            # temperature-calibrated cohort probabilities (sum_k pi_k = 1).
+            em_source_X = X_full_em if (X_full_em is not None and len(X_full_em) > 0) else X_all
+            cal_full_probs = softmax(
+                cal_model._smoothed_log_probs(em_source_X) / cal_model.temperature_,
+                axis=1,
+            )
+            target_priors = estimate_target_priors_em(
+                cal_full_probs, train_priors, max_iter=25, tol=1e-6, eps=1e-6
+            )
+            cal_model.set_prior_adjustment(train_priors, target_priors)
+        else:
+            target_priors = train_priors.copy()
+            cal_model.set_prior_adjustment(None, None)
 
         oof_metrics: Dict[str, Any] = {"model": mname}
         if run_outer_cv and outer_splits:

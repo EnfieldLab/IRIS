@@ -355,6 +355,7 @@ class PhenotyperPanelWidget(QWidget):
 
         # Manual Gating (Index 0)
         self.manual_gating = ManualGatingWidget(parent=self, ctx=self.ctx)
+        self.manual_gating_widget = self.manual_gating
         self.manual_gating.scopeChanged.connect(self._on_manual_gating_scope_changed)
         self.manual_gating.phenotypesUpdated.connect(
             lambda *_a: self.phenotypesUpdated.emit()
@@ -2534,6 +2535,13 @@ class PhenotyperPanelWidget(QWidget):
 
         self.combo_cluster_method.currentIndexChanged.connect(self.stack_cluster_params.setCurrentIndex)
         bl_alg.addWidget(self.stack_cluster_params)
+
+        self.chk_cluster_input_transformed = QCheckBox("Input already transformed")
+        self.chk_cluster_input_transformed.setChecked(False)
+        self.chk_cluster_input_transformed.setToolTip(
+            "Skip intensity transformation when marker columns are already arcsinh, log, or z-score transformed."
+        )
+        bl_alg.addWidget(self.chk_cluster_input_transformed)
 
         self.btn_run_cluster = QPushButton("Run Unsupervised Clustering")
         self.btn_run_cluster.setStyleSheet(BUTTON_CTA)
@@ -6398,8 +6406,11 @@ class PhenotyperPanelWidget(QWidget):
 
     def _run_clustering(self):
         raw_df = None
-        if hasattr(self, "manual_gating"):
-            raw_df = self.manual_gating.get_active_dataframe()
+        mg_source = getattr(self, "manual_gating_widget", None) or getattr(
+            self, "manual_gating", None
+        )
+        if mg_source is not None:
+            raw_df = mg_source.get_active_dataframe()
         if raw_df is None or raw_df.empty:
             self.lbl_cluster_status.setText("No active cell dataframe available.")
             self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
@@ -6458,12 +6469,25 @@ class PhenotyperPanelWidget(QWidget):
         min_size = self.spin_pheno_min_size.value()
         kmeans_k = self.spin_kmeans_k.value()
         kmeans_batch = self.spin_kmeans_batch.value()
-        mg = getattr(self, "manual_gating", None)
+        mg = getattr(self, "manual_gating_widget", None) or getattr(self, "manual_gating", None)
         spin_cf = getattr(mg, "spin_cofactor", None) if mg is not None else None
         cofactor = (
             max(float(spin_cf.value()), 0.1)
             if spin_cf is not None and hasattr(spin_cf, "value")
             else 5.0
+        )
+        combo_sc = getattr(mg, "combo_scale", None) if mg is not None else None
+        ui_scale_mode = (
+            str(combo_sc.currentText()).strip()
+            if combo_sc is not None and hasattr(combo_sc, "currentText")
+            else "Arcsinh"
+        )
+        df_attrs = getattr(raw_df, "attrs", None) or {}
+        attr_scale = str(df_attrs.get("intensity_scale") or "").strip().lower()
+        attr_already = bool(df_attrs.get("input_already_transformed", False))
+        ui_already = bool(
+            hasattr(self, "chk_cluster_input_transformed")
+            and self.chk_cluster_input_transformed.isChecked()
         )
         sub_df = raw_df.loc[mask_cells, marker_cols].copy()
 
@@ -6487,7 +6511,41 @@ class PhenotyperPanelWidget(QWidget):
                 run_phenograph,
             )
 
-            X = arcsinh_transform(sub_df.fillna(0).to_numpy(), cofactor=cofactor)
+            raw_mat = sub_df.to_numpy(dtype=np.float64, copy=True)
+            raw_mat = np.where(np.isfinite(raw_mat), raw_mat, 0.0)
+            has_negatives = bool(raw_mat.size > 0 and float(np.min(raw_mat)) < -1e-6)
+            is_pre_transformed = (
+                ui_already
+                or attr_already
+                or attr_scale
+                in (
+                    "arcsinh",
+                    "asinh",
+                    "log1p",
+                    "log10",
+                    "log",
+                    "zscore",
+                    "z-score",
+                    "standardized",
+                )
+                or has_negatives
+            )
+            if is_pre_transformed:
+                X = raw_mat
+            else:
+                scale_low = ui_scale_mode.lower()
+                if "linear" in scale_low or attr_scale == "linear":
+                    X = raw_mat
+                elif "log10" in scale_low:
+                    X = np.log10(np.maximum(raw_mat, 0.0) + 1.0)
+                elif "min-max" in scale_low or "minmax" in scale_low:
+                    col_min = np.min(raw_mat, axis=0, keepdims=True)
+                    col_max = np.max(raw_mat, axis=0, keepdims=True)
+                    denom = col_max - col_min
+                    safe_denom = np.where(denom > 0.0, denom, 1.0)
+                    X = np.where(denom > 0.0, (raw_mat - col_min) / safe_denom, 0.0)
+                else:
+                    X = arcsinh_transform(raw_mat, cofactor=cofactor)
             fallback_msg = None
 
             if "Leiden" in method:
@@ -6624,37 +6682,6 @@ class PhenotyperPanelWidget(QWidget):
                     raw_df, mask_cells, "Cluster", formatted_labels, default_value="Unassigned"
                 )
 
-                if self.ctx and getattr(self.ctx, "state", None) is not None:
-                    if (
-                        self.ctx.state.master_df is not None
-                        and len(self.ctx.state.master_df) == len(raw_df)
-                    ):
-                        self.ctx.state.master_df["Cluster"] = raw_df["Cluster"].values
-                    if (
-                        getattr(self.ctx.state, "features_df", None) is not None
-                        and self.ctx.state.features_df is not raw_df
-                        and len(self.ctx.state.features_df) == len(raw_df)
-                    ):
-                        self.ctx.state.features_df["Cluster"] = raw_df["Cluster"].values
-                    if hasattr(self.ctx.state, "resolved_dfs") and self.ctx.state.resolved_dfs:
-                        scol_name = find_sample_column(raw_df)
-                        for sname in list(self.ctx.state.resolved_dfs.keys()):
-                            if scol_name:
-                                m_s = (
-                                    raw_df[scol_name].astype(str).str.strip()
-                                    == str(sname).strip()
-                                )
-                                if (
-                                    m_s.any()
-                                    and len(self.ctx.state.resolved_dfs[sname]) == m_s.sum()
-                                ):
-                                    self.ctx.state.resolved_dfs[sname]["Cluster"] = (
-                                        raw_df.loc[m_s, "Cluster"].values
-                                    )
-                    if getattr(self.ctx.state, "current_mapped_df", None) is not None:
-                        if len(self.ctx.state.current_mapped_df) == len(raw_df):
-                            self.ctx.state.current_mapped_df["Cluster"] = raw_df["Cluster"].values
-
                 self.cluster_profiles = profiles
                 self.list_clusters.clear()
                 for c in unique_c:
@@ -6687,16 +6714,13 @@ class PhenotyperPanelWidget(QWidget):
                 if self.list_clusters.count() > 0:
                     self.list_clusters.setCurrentRow(0)
 
-                if self.ctx and hasattr(self.ctx, "marker_widget") and self.ctx.marker_widget:
-                    try:
-                        self.ctx.marker_widget.set_data(
-                            df=raw_df,
-                            markers=display_markers,
-                            celltype_col="Cluster",
-                        )
-                    except Exception:
-                        pass
-                self._sync_reference_columns(raw_df)
+                self._propagate_prediction_columns(
+                    raw_df,
+                    ["Cluster"],
+                    primary_col="Cluster",
+                    unique_types=unique_c,
+                    markers=display_markers,
+                )
             finally:
                 self.btn_run_cluster.setEnabled(True)
 

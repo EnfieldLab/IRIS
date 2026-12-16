@@ -325,11 +325,18 @@ def predict_ensemble_with_triage(
         norm_entropy = np.zeros(n_cells, dtype=np.float64)
         aleatoric_entropy = np.zeros(n_cells, dtype=np.float64)
 
-    if n_models < 2 or n_classes < 2:
+    w_pos = weights[weights > 0.0]
+    if len(w_pos) < 2 or n_classes < 2:
         epistemic_jsd = np.zeros(n_cells, dtype=np.float64)
     else:
+        # Tight information-theoretic upper bound of generalized M-model weighted JSD
+        # JSD_w(P_1..P_M) = I(Model; Class) <= min(H(w), ln K) (Lin 1991).
+        denom_jsd = max(
+            min(float(-np.sum(w_pos * np.log(w_pos))), float(np.log(n_classes))),
+            1e-12,
+        )
         epistemic_jsd = np.clip(
-            np.maximum(0.0, raw_total_ent - raw_aleatoric) / float(np.log(2.0)),
+            np.maximum(0.0, raw_total_ent - raw_aleatoric) / denom_jsd,
             0.0,
             1.0,
         )
@@ -354,7 +361,11 @@ def predict_ensemble_with_triage(
         cal_is_asinh = _extract_cal_is_arcsinh(cal_thresh_df)
         Z_mat = (
             raw_cal
-            if _is_already_arcsinh(raw_cal, already_arcsinh=cal_is_asinh)
+            if _is_already_arcsinh(
+                raw_cal,
+                already_arcsinh=cal_is_asinh,
+                intensity_scale=(getattr(out, "attrs", None) or {}).get("intensity_scale"),
+            )
             else np.arcsinh(np.clip(raw_cal, 0.0, None) / cofactor)
         )
         max_marker_ratio = np.max(Z_mat / np.maximum(tau_vec, 1e-6), axis=1)

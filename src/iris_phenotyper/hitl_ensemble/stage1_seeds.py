@@ -155,13 +155,64 @@ def build_effective_cv_groups(
     return out
 
 
+def _resolve_already_transformed(
+    df_or_values: Any = None,
+    already_arcsinh: Optional[bool] = None,
+    *,
+    config: Optional[HITLEnsembleConfig] = None,
+    intensity_scale: Optional[str] = None,
+) -> Optional[bool]:
+    """Resolve explicit transformation metadata before falling back to intensity heuristics."""
+    if already_arcsinh is not None:
+        return bool(already_arcsinh)
+    if config is not None and bool(getattr(config, "input_already_transformed", False)):
+        return True
+
+    raw_scale = intensity_scale
+    if raw_scale is None and config is not None:
+        raw_scale = getattr(config, "intensity_scale", None)
+    if raw_scale is None and df_or_values is not None:
+        attrs = getattr(df_or_values, "attrs", None) or {}
+        if bool(attrs.get("input_already_transformed", False)):
+            return True
+        raw_scale = attrs.get("intensity_scale")
+
+    if raw_scale is not None:
+        s = str(raw_scale).strip().lower()
+        if s in (
+            "arcsinh",
+            "asinh",
+            "log1p",
+            "log10",
+            "log",
+            "zscore",
+            "z-score",
+            "z_score",
+            "standardized",
+            "transformed",
+        ):
+            return True
+        if s in ("raw_linear", "raw", "linear"):
+            return False
+    return None
+
+
 def _is_already_arcsinh(
     values: Union[pd.DataFrame, np.ndarray],
     already_arcsinh: Optional[bool] = None,
+    *,
+    config: Optional[HITLEnsembleConfig] = None,
+    intensity_scale: Optional[str] = None,
 ) -> bool:
     """Detect whether *values* are already arcsinh/standardized so double-arcsinh is avoided."""
-    if already_arcsinh is not None:
-        return bool(already_arcsinh)
+    explicit = _resolve_already_transformed(
+        values,
+        already_arcsinh=already_arcsinh,
+        config=config,
+        intensity_scale=intensity_scale,
+    )
+    if explicit is not None:
+        return bool(explicit)
     arr = (
         values.to_numpy(dtype=float, copy=False)
         if isinstance(values, pd.DataFrame)
@@ -185,12 +236,21 @@ def _to_arcsinh_frame(
     markers: Sequence[str],
     cofactor: float,
     already_arcsinh: Optional[bool] = None,
+    *,
+    config: Optional[HITLEnsembleConfig] = None,
+    intensity_scale: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, bool]:
     """Convert marker columns to arcsinh scale while guarding against double-arcsinh."""
+    eff_already = _resolve_already_transformed(
+        df,
+        already_arcsinh=already_arcsinh,
+        config=config,
+        intensity_scale=intensity_scale,
+    )
     cols = [str(m) for m in markers if str(m) in df.columns]
     mat = df[cols].copy()
     eff_cf = max(float(cofactor), 1e-4)
-    is_asinh = _is_already_arcsinh(mat, already_arcsinh=already_arcsinh)
+    is_asinh = _is_already_arcsinh(mat, already_arcsinh=eff_already)
     if is_asinh:
         return mat.astype(float), True
     return np.arcsinh(mat.clip(lower=0.0).astype(float) / eff_cf), False
@@ -357,18 +417,22 @@ def fit_prior_calibrator(
     arcsinh_cofactor: Optional[float] = None,
     seed: Optional[int] = None,
     already_arcsinh: Optional[bool] = None,
+    config: Optional[HITLEnsembleConfig] = None,
 ) -> Dict[str, Any]:
     """Fit two-regime marker thresholds strictly on ``df_fit`` (preventing leakage)."""
     markers = [str(m) for m in prior.columns if str(m) in df_fit.columns]
     if not markers:
         raise ValueError("None of prior.columns exist in df_fit.")
 
-    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
+    eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=config)
     eff_seed = int(random_state if seed is None else seed)
+    eff_already = _resolve_already_transformed(
+        df_fit, already_arcsinh=already_arcsinh, config=config
+    )
     qc_mask = _extract_qc_mask(df_fit)
     if qc_mask is not None and bool((~qc_mask).any()):
         df_fit = df_fit.loc[~qc_mask]
-    Z, is_asinh = _to_arcsinh_frame(df_fit, markers, eff_cf, already_arcsinh=already_arcsinh)
+    Z, is_asinh = _to_arcsinh_frame(df_fit, markers, eff_cf, already_arcsinh=eff_already)
     cofactor = eff_cf
     random_state = eff_seed
     n_fit = len(df_fit)
@@ -608,7 +672,10 @@ def assign_unsupervised_core_folds(
         grp_q = group_series
 
     q90_raw = df_q[marker_list].groupby(grp_q).quantile(0.90).reindex(core_names).fillna(0.0)
-    if _is_already_arcsinh(q90_raw, already_arcsinh=already_arcsinh):
+    eff_already = _resolve_already_transformed(
+        df, already_arcsinh=already_arcsinh, config=config
+    )
+    if _is_already_arcsinh(q90_raw, already_arcsinh=eff_already):
         core_q90 = q90_raw.astype(float)
     else:
         core_q90 = np.arcsinh(q90_raw.clip(lower=0.0).astype(float) / eff_cf)
@@ -724,6 +791,9 @@ def fit_eb_core_aligner(
     """Fit Composition-Safe Linear-Photon Empirical-Bayes (EB) Core Aligner on ``df_fit``."""
     cfg = config or HITLEnsembleConfig()
     group_col = _resolve_sample_col(df_fit, group_col=group_col, sample_col=sample_col)
+    eff_already = _resolve_already_transformed(
+        df_fit, already_arcsinh=already_arcsinh, config=cfg
+    )
     qc_mask = _extract_qc_mask(df_fit)
     if qc_mask is not None and bool((~qc_mask).any()):
         df_fit = df_fit.loc[~qc_mask]
@@ -738,7 +808,8 @@ def fit_eb_core_aligner(
         cofactor=eff_cf,
         spillover_q=cfg.spillover_quantile,
         random_state=cfg.random_state,
-        already_arcsinh=already_arcsinh,
+        already_arcsinh=eff_already,
+        config=cfg,
     )
     markers = list(cal_ref["markers"])
     cofactor_val = eff_cf
@@ -760,19 +831,7 @@ def fit_eb_core_aligner(
             m: [p for p in markers if p != m and pos_sets[m] and pos_sets[m] < pos_sets[p]]
             for m in markers
         }
-    host_parents_map: Dict[str, List[str]] = {}
-    for m in markers:
-        if parents_map[m]:
-            host_parents_map[m] = list(parents_map[m])
-        else:
-            host_parents_map[m] = [
-                p
-                for p in markers
-                if p != m
-                and bool(pos_sets[p] & pos_sets[m])
-                and bool(pos_sets[p] & neg_sets[m])
-                and pos_sets[p].issubset(pos_sets[m] | neg_sets[m])
-            ]
+    host_parents_map: Dict[str, List[str]] = {m: list(parents_map[m]) for m in markers}
 
     has_coords = "voron_x" in df_fit.columns and "voron_y" in df_fit.columns
     nn1_dists: List[np.ndarray] = []
@@ -795,7 +854,7 @@ def fit_eb_core_aligner(
         median_1nn_dist = 20.0
     r_iso = float(cfg.eb_neighbor_radius_mult) * median_1nn_dist
 
-    eff_flag = already_arcsinh if already_arcsinh is not None else cal_ref.get("is_arcsinh")
+    eff_flag = eff_already if eff_already is not None else cal_ref.get("is_arcsinh")
     Z_fit, is_asinh = _to_arcsinh_frame(df_fit, markers, cofactor_val, already_arcsinh=eff_flag)
     X_lin_fit = (
         cofactor_val * np.sinh(Z_fit.clip(lower=0.0))
@@ -982,7 +1041,10 @@ def apply_eb_core_aligner(
         )
         return df_eb, empty_diag
 
-    eff_flag = already_arcsinh if already_arcsinh is not None else aligner.get("is_arcsinh")
+    explicit_flag = _resolve_already_transformed(
+        df_target, already_arcsinh=already_arcsinh, config=cfg
+    )
+    eff_flag = explicit_flag if explicit_flag is not None else aligner.get("is_arcsinh")
     Z_all, target_is_asinh = _to_arcsinh_frame(df_eb, markers, eff_cf, already_arcsinh=eff_flag)
 
     raw_to_add: Dict[str, np.ndarray] = {}
@@ -1039,26 +1101,33 @@ def apply_eb_core_aligner(
                 tau_m = max(float(tau_z.get(m, 0.0)), 1e-3)
                 marker_iqr_z[m] = float(max(q75_m - q25_m, 0.15 * tau_m, 1e-3))
 
-        # True linear-photon multiplicative illumination recovery across markers.
+        # Mixture-quantile order-statistic asymmetry: under mixture F = (1 - pi) F_0 + pi F_1,
+        # F^{-1}(0.95) = F_1^{-1}(1 - 0.05 / pi) drops sharply as prevalence pi -> 0.05 under
+        # biological depletion, whereas enrichment pi -> 1 is bounded above by F_1^{-1}(0.95).
+        # Enforce presence identifiability against tau_z so <5% absent populations in background
+        # never vote on technical gain, with strong Empirical-Bayes shrinkage for med_r <= 1.0.
         ratios = []
         for gm in gain_markers:
             q95_lin_c = float(np.quantile(Xc_lin[gm].to_numpy(), 0.95))
             q95_z_c = float(np.quantile(Zc[gm].to_numpy(), 0.95))
             ref_lin = float(core_q95_lin_glob.get(gm, 0.0))
             ref_z = float(core_q95_glob.get(gm, 0.0))
-            unit_gm = max(float(tau_z.get(gm, 0.0)), float(marker_iqr_z.get(gm, 0.0)), 1e-3)
+            tau_gm = float(tau_z.get(gm, 0.0))
             if (
-                ref_z > 0.20 * unit_gm
-                and q95_z_c > 0.08 * unit_gm
+                ref_z >= 0.90 * tau_gm
+                and q95_z_c >= 0.80 * tau_gm
                 and ref_lin > 1e-6
                 and q95_lin_c > 1e-6
             ):
                 ratios.append(q95_lin_c / ref_lin)
         med_r = float(np.median(ratios)) if ratios else 1.0
-        eff_kappa = min(float(cfg.eb_gain_shrinkage_kappa), 10.0 if len(ratios) >= 2 else 40.0)
-        eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
-        min_r = min(float(cfg.eb_min_core_gain_ratio), 0.20)
+        min_r = float(cfg.eb_min_core_gain_ratio)
         max_r = 5.0
+        if med_r <= 1.0:
+            eff_kappa = float(cfg.eb_gain_shrinkage_kappa)
+        else:
+            eff_kappa = min(float(cfg.eb_gain_shrinkage_kappa), 40.0)
+        eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
         gain = 1.0 / float(np.clip(eb_r, min_r, max_r))
 
         X_g_stat = Xc_lin * gain
@@ -1253,7 +1322,8 @@ def compute_prior_similarity_scores(
             conj_valid[ct] = pos_ok
             no_viol_map[ct] = np.ones(len(Z), dtype=bool)
 
-    # Hierarchical wildcard specialization: attenuate parent when child matches diff_m
+    # Hierarchical wildcard and residual complement subtype specificity P(p \ c) = P(p)(1 - P(c | p)):
+    # attenuate parent score and clear conjunctive validity when a more specific child subtype matches.
     base_conj_valid = {ct: arr.copy() for ct, arr in conj_valid.items()}
     ct_list = list(prior.index)
     for ct_parent in ct_list:
@@ -1268,26 +1338,41 @@ def compute_prior_similarity_scores(
             if not (0 < len(pos_p) < len(pos_c) and pos_p < pos_c):
                 continue
             diff_m = pos_c - pos_p
-            if not all(pd.isna(prior.loc[ct_parent, m]) for m in diff_m):
-                continue
-            if not neg_p.isdisjoint(pos_c):
-                continue
-
             diff_list = sorted(diff_m)
-            tau_diff = np.array([tau_z[m] for m in diff_list], dtype=float)
-            pos_ok_diff = (Z[diff_list].to_numpy(dtype=float) >= tau_diff[None, :]).all(axis=1)
-            min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
 
-            atten_mask = no_viol_map[ct_child] & pos_ok_diff
-            if np.any(atten_mask):
-                scores[ct_parent] = np.where(
-                    atten_mask,
-                    scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
-                    scores[ct_parent],
+            if all(pd.isna(prior.loc[ct_parent, m]) for m in diff_m) and neg_p.isdisjoint(pos_c):
+                tau_diff = np.array([tau_z[m] for m in diff_list], dtype=float)
+                pos_ok_diff = (Z[diff_list].to_numpy(dtype=float) >= tau_diff[None, :]).all(axis=1)
+                min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
+
+                atten_mask = no_viol_map[ct_child] & pos_ok_diff
+                if np.any(atten_mask):
+                    scores[ct_parent] = np.where(
+                        atten_mask,
+                        scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
+                        scores[ct_parent],
+                    )
+                clear_mask = pos_ok_diff & base_conj_valid[ct_child]
+                if np.any(clear_mask):
+                    conj_valid[ct_parent] = conj_valid[ct_parent] & (~clear_mask)
+            elif any(prior.loc[ct_parent, m] == 0 for m in diff_m) and neg_sets_ct[
+                ct_child
+            ].isdisjoint(pos_p):
+                strong_diff_thr = np.array(
+                    [tau_z[m] + 0.85 * scale_z[m] for m in diff_list], dtype=float
                 )
-            clear_mask = pos_ok_diff & base_conj_valid[ct_child]
-            if np.any(clear_mask):
-                conj_valid[ct_parent] = conj_valid[ct_parent] & (~clear_mask)
+                strong_diff_ok = (
+                    Z[diff_list].to_numpy(dtype=float) >= strong_diff_thr[None, :]
+                ).all(axis=1)
+                sub_mask = base_conj_valid[ct_child] & strong_diff_ok
+                if np.any(sub_mask):
+                    min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
+                    scores[ct_parent] = np.where(
+                        sub_mask,
+                        scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
+                        scores[ct_parent],
+                    )
+                    conj_valid[ct_parent] = conj_valid[ct_parent] & (~sub_mask)
 
     return pd.DataFrame(scores, index=Z.index), pd.DataFrame(conj_valid, index=Z.index)
 
@@ -1398,6 +1483,10 @@ def select_high_confidence_cells(
 
         pct_n = int(round((top_percentile / 100.0) * len(cand_idx)))
         is_large_rare_boost = len(scores_df) >= 2000 and min_cells > pct_n
+        if is_large_rare_boost and len(cand_idx) < int(2.5 * min_cells):
+            target_n = max(pct_n, min(min_rare_boost, len(cand_idx)))
+            hc_labels.loc[cand.nlargest(target_n).index] = ct
+            continue
         if is_large_rare_boost:
             floor_n = min(min_rare_boost, len(cand_idx))
             score_floor = max(0.35, float(cand.quantile(0.50)))
@@ -1505,6 +1594,7 @@ def build_leakfree_outer_cv_splits(
             cofactor=cfg.arcsinh_cofactor,
             spillover_q=cfg.spillover_quantile,
             random_state=random_state + fold_idx,
+            config=cfg,
         )
         if enable_eb_alignment:
             eb_aligner = fit_eb_core_aligner(
@@ -1763,6 +1853,13 @@ def run_stage1_seed_selection(
             resolved_func = [m for m in func_markers if m in df_clean.columns]
         except ValueError:
             resolved_func = []
+    raw_attrs = getattr(df_raw, "attrs", None) or {}
+    for attr_k in ("intensity_scale", "input_already_transformed"):
+        if attr_k in raw_attrs and raw_attrs[attr_k] is not None:
+            df_clean.attrs.setdefault(attr_k, raw_attrs[attr_k])
+    eff_already = _resolve_already_transformed(
+        df_raw, already_arcsinh=already_arcsinh, config=cfg
+    )
     eff_group_col = _resolve_sample_col(df_clean, group_col=group_col, sample_col=sample_col)
 
     cal_ref = fit_prior_calibrator(
@@ -1771,7 +1868,8 @@ def run_stage1_seed_selection(
         cofactor=eff_cf,
         spillover_q=cfg.spillover_quantile,
         random_state=eff_seed,
-        already_arcsinh=already_arcsinh,
+        already_arcsinh=eff_already,
+        config=cfg,
     )
 
     if enable_eb_alignment and cfg.enable_eb_alignment:
@@ -1781,7 +1879,7 @@ def run_stage1_seed_selection(
             cal_ref=cal_ref,
             group_col=eff_group_col,
             cofactor=eff_cf,
-            already_arcsinh=already_arcsinh,
+            already_arcsinh=eff_already,
             config=cfg,
         )
         df_eb, eb_diag_df = apply_eb_core_aligner(
@@ -1789,12 +1887,13 @@ def run_stage1_seed_selection(
             eb_aligner,
             group_col=eff_group_col,
             cofactor=eff_cf,
-            already_arcsinh=already_arcsinh,
+            already_arcsinh=eff_already,
             config=cfg,
         )
     else:
         eb_aligner = None
         df_eb = df_clean.copy()
+        df_eb.attrs = dict(getattr(df_clean, "attrs", {}) or {})
         eb_diag_df = pd.DataFrame(
             columns=[
                 "file",
@@ -1807,7 +1906,7 @@ def run_stage1_seed_selection(
             ]
         )
 
-    cal_result = apply_prior_calibrator(df_eb, cal_ref, already_arcsinh=already_arcsinh)
+    cal_result = apply_prior_calibrator(df_eb, cal_ref, already_arcsinh=eff_already)
     cal_thresh_df = cal_result["calibration_df"]
 
     scores_df, valid_df = compute_prior_similarity_scores(
@@ -1853,7 +1952,7 @@ def run_stage1_seed_selection(
             conflict_thresh=cfg.conflict_violation_threshold,
             cal_result=cal_result,
             scores_df=scores_df,
-            already_arcsinh=already_arcsinh,
+            already_arcsinh=eff_already,
         )
         if ordered_derived:
             derived_df = pd.DataFrame(

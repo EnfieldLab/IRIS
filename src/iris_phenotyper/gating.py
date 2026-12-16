@@ -361,9 +361,142 @@ def _points_in_polygon(
     return inside
 
 
+def _normalize_gate_scale_key(scale_mode: Any) -> str:
+    """Normalize a display or serialized scale mode string to a canonical transform key."""
+    mode = str(scale_mode or "").strip().lower()
+    if not mode or "linear" in mode or mode in ("raw", "raw_linear"):
+        return "linear"
+    if "arcsinh" in mode or "asinh" in mode:
+        return "arcsinh"
+    if "log10" in mode:
+        return "log10"
+    if "min-max" in mode or "minmax" in mode:
+        return "minmax"
+    return "linear"
+
+
+def _should_transform_gate_frame(
+    df: pd.DataFrame,
+    meta: Mapping[str, Any],
+    scale_key: str,
+    already_transformed: Optional[bool] = None,
+) -> bool:
+    """Return True when *df* is raw and requires *scale_key* transformation before gating."""
+    if scale_key == "linear":
+        return False
+    if already_transformed is not None:
+        return not bool(already_transformed)
+    if bool(meta.get("input_already_transformed", False)):
+        return False
+
+    attrs = getattr(df, "attrs", None) or {}
+    gate_flag = attrs.get("_gate_scale_transformed")
+    if gate_flag is True:
+        return False
+    if isinstance(gate_flag, str) and _normalize_gate_scale_key(gate_flag) == scale_key:
+        return False
+    if bool(attrs.get("input_already_transformed", False)):
+        return False
+    df_scale = attrs.get("intensity_scale")
+    if df_scale is not None and _normalize_gate_scale_key(df_scale) == scale_key:
+        return False
+    return True
+
+
+def _coerce_bounds_pair(raw_bounds: Any) -> Optional[Tuple[float, float]]:
+    """Coerce a 2-element sequence or min/max mapping into finite ``(norm_min, norm_max)``."""
+    if isinstance(raw_bounds, Mapping):
+        lo = raw_bounds.get("norm_min", raw_bounds.get("min"))
+        hi = raw_bounds.get("norm_max", raw_bounds.get("max"))
+    elif isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 2:
+        lo, hi = raw_bounds[0], raw_bounds[1]
+    else:
+        return None
+    if lo is None or hi is None:
+        return None
+    try:
+        lo_f, hi_f = float(lo), float(hi)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
+        return None
+    return (lo_f, hi_f)
+
+
+def _resolve_axis_norm_bounds(
+    meta: Mapping[str, Any],
+    marker: str,
+    col_name: str,
+    axis: str,
+    rule: Optional[Mapping[str, Any]] = None,
+) -> Optional[Tuple[float, float]]:
+    """Resolve persisted ``(norm_min, norm_max)`` affine bounds for *marker* on *axis*."""
+    if rule is not None:
+        from_rule = _coerce_bounds_pair(rule)
+        if from_rule is not None:
+            return from_rule
+
+    nb_map = meta.get("norm_bounds")
+    if isinstance(nb_map, Mapping):
+        for candidate in (marker, col_name):
+            if candidate and candidate in nb_map:
+                pair = _coerce_bounds_pair(nb_map[candidate])
+                if pair is not None:
+                    return pair
+        lower_targets = {s.lower() for s in (marker, col_name) if s}
+        for k, v in nb_map.items():
+            if str(k).lower() in lower_targets:
+                pair = _coerce_bounds_pair(v)
+                if pair is not None:
+                    return pair
+
+    key_pairs: List[Tuple[str, str]] = []
+    if axis == "x":
+        key_pairs.extend([("norm_min_x", "norm_max_x"), ("norm_min", "norm_max")])
+    elif axis == "y":
+        key_pairs.append(("norm_min_y", "norm_max_y"))
+    elif axis == "z":
+        key_pairs.append(("norm_min_z", "norm_max_z"))
+
+    for k_lo, k_hi in key_pairs:
+        if k_lo in meta and k_hi in meta:
+            pair = _coerce_bounds_pair((meta.get(k_lo), meta.get(k_hi)))
+            if pair is not None:
+                return pair
+    return None
+
+
+def _transform_gate_axis(
+    vals: np.ndarray,
+    scale_key: str,
+    cofactor: float = 5.0,
+    norm_bounds: Optional[Tuple[float, float]] = None,
+) -> np.ndarray:
+    """Transform 1D marker values into the gate's evaluation domain."""
+    if scale_key == "arcsinh":
+        return np.arcsinh(np.maximum(vals, 0.0) / max(float(cofactor), 1e-4))
+    if scale_key == "log10":
+        return np.log10(np.maximum(vals, 0.0) + 1.0)
+    if scale_key == "minmax":
+        if norm_bounds is not None:
+            mn, mx = norm_bounds
+        else:
+            finite = vals[np.isfinite(vals)]
+            if finite.size == 0:
+                return vals
+            mn, mx = float(np.min(finite)), float(np.max(finite))
+        denom = mx - mn
+        if denom <= 0.0:
+            out = np.zeros_like(vals, dtype=np.float64)
+            out[~np.isfinite(vals)] = np.nan
+            return out
+        return (vals - mn) / denom
+    return vals
+
+
 @dataclass
 class GateDefinition:
-    """Declarative single-marker, 2D-quadrant, or 2D-polygon boolean gate definition."""
+    """Declarative single-marker, 2D-quadrant, 2D-polygon, or N-D boolean gate definition."""
 
     name: str
     marker: str = ""
@@ -379,7 +512,12 @@ class GateDefinition:
     color: str = "#00E5FF"
     metadata: Dict[str, Any] = field(default_factory=dict)
 
-    def evaluate(self, df: pd.DataFrame) -> np.ndarray:
+    def evaluate(
+        self,
+        df: pd.DataFrame,
+        *,
+        already_transformed: Optional[bool] = None,
+    ) -> np.ndarray:
         """Evaluate this gate's local boolean predicate on *df* (excluding ancestor masks)."""
         n_rows = len(df)
         if n_rows == 0:
@@ -389,10 +527,24 @@ class GateDefinition:
         if op == "root" or (not self.marker and self.polygon is None):
             return np.ones(n_rows, dtype=bool)
 
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        scale_key = _normalize_gate_scale_key(meta.get("scale_mode"))
+        cofactor = float(meta.get("cofactor", 5.0) or 5.0)
+        do_transform = _should_transform_gate_frame(
+            df, meta, scale_key, already_transformed=already_transformed
+        )
+
         col_x = _resolve_marker_column(df, self.marker)
         if col_x is None:
             raise KeyError(f"Marker {self.marker!r} for gate {self.name!r} not found in table.")
         vx = pd.to_numeric(df[col_x], errors="coerce").to_numpy(dtype=np.float64)
+        if do_transform:
+            vx = _transform_gate_axis(
+                vx,
+                scale_key,
+                cofactor=cofactor,
+                norm_bounds=_resolve_axis_norm_bounds(meta, self.marker, col_x, "x"),
+            )
 
         if self.polygon is not None:
             if not self.marker_y:
@@ -401,21 +553,70 @@ class GateDefinition:
             if col_y is None:
                 raise KeyError(f"Marker {self.marker_y!r} for gate {self.name!r} not found.")
             vy = pd.to_numeric(df[col_y], errors="coerce").to_numpy(dtype=np.float64)
-            return _points_in_polygon(vx, vy, self.polygon)
+            if do_transform:
+                vy = _transform_gate_axis(
+                    vy,
+                    scale_key,
+                    cofactor=cofactor,
+                    norm_bounds=_resolve_axis_norm_bounds(meta, self.marker_y, col_y, "y"),
+                )
+            mask = _points_in_polygon(vx, vy, self.polygon)
+        else:
+            mask = _eval_1d_comparison(vx, self.threshold, self.direction, self.upper_threshold)
+            if self.marker_y and self.threshold_y is not None:
+                col_y = _resolve_marker_column(df, self.marker_y)
+                if col_y is None:
+                    raise KeyError(f"Marker {self.marker_y!r} for gate {self.name!r} not found.")
+                vy = pd.to_numeric(df[col_y], errors="coerce").to_numpy(dtype=np.float64)
+                if do_transform:
+                    vy = _transform_gate_axis(
+                        vy,
+                        scale_key,
+                        cofactor=cofactor,
+                        norm_bounds=_resolve_axis_norm_bounds(meta, self.marker_y, col_y, "y"),
+                    )
+                mask = mask & _eval_1d_comparison(
+                    vy, self.threshold_y, self.direction_y, self.upper_threshold_y
+                )
 
-        mask = _eval_1d_comparison(vx, self.threshold, self.direction, self.upper_threshold)
-        if self.marker_y and self.threshold_y is not None:
-            col_y = _resolve_marker_column(df, self.marker_y)
-            if col_y is None:
-                raise KeyError(f"Marker {self.marker_y!r} for gate {self.name!r} not found.")
-            vy = pd.to_numeric(df[col_y], errors="coerce").to_numpy(dtype=np.float64)
-            mask = mask & _eval_1d_comparison(
-                vy, self.threshold_y, self.direction_y, self.upper_threshold_y
-            )
+        extra_rules = meta.get("extra_rules")
+        if isinstance(extra_rules, Sequence) and not isinstance(extra_rules, (str, bytes)):
+            for idx_r, rule in enumerate(extra_rules):
+                if not isinstance(rule, Mapping):
+                    continue
+                m_extra = str(rule.get("marker") or "").strip()
+                thr_extra = rule.get("threshold")
+                dir_extra = str(rule.get("direction") or "above")
+                upper_extra = rule.get("upper_threshold")
+                if not m_extra or thr_extra is None:
+                    continue
+                col_extra = _resolve_marker_column(df, m_extra)
+                if col_extra is None:
+                    raise KeyError(f"Marker {m_extra!r} for gate {self.name!r} not found.")
+                vals_extra = pd.to_numeric(df[col_extra], errors="coerce").to_numpy(
+                    dtype=np.float64
+                )
+                if do_transform:
+                    axis_tag = "z" if idx_r == 0 else f"extra_{idx_r}"
+                    vals_extra = _transform_gate_axis(
+                        vals_extra,
+                        scale_key,
+                        cofactor=cofactor,
+                        norm_bounds=_resolve_axis_norm_bounds(
+                            meta, m_extra, col_extra, axis_tag, rule=rule
+                        ),
+                    )
+                mask = mask & _eval_1d_comparison(
+                    vals_extra,
+                    float(thr_extra),
+                    dir_extra,
+                    None if upper_extra is None else float(upper_extra),
+                )
         return mask
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize this gate definition to a JSON-compatible dictionary."""
+        meta_copy = json.loads(json.dumps(dict(self.metadata))) if self.metadata else {}
         return {
             "name": str(self.name),
             "marker": str(self.marker),
@@ -435,7 +636,7 @@ class GateDefinition:
             ),
             "parent_name": self.parent_name,
             "color": str(self.color),
-            "metadata": dict(self.metadata),
+            "metadata": meta_copy,
         }
 
     @classmethod
@@ -447,6 +648,8 @@ class GateDefinition:
             if raw_poly is not None
             else None
         )
+        raw_meta = data.get("metadata")
+        meta_copy = json.loads(json.dumps(dict(raw_meta))) if raw_meta else {}
         return cls(
             name=str(data["name"]),
             marker=str(data.get("marker", "")),
@@ -468,7 +671,7 @@ class GateDefinition:
             polygon=polygon,
             parent_name=data.get("parent_name"),
             color=str(data.get("color", "#00E5FF")),
-            metadata=dict(data.get("metadata") or {}),
+            metadata=meta_copy,
         )
 
 

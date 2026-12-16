@@ -95,10 +95,12 @@ from iris_common.widgets.theme import (
     style_section_header,
 )
 from iris_phenotyper.hitl_ensemble import (
+    ARCSINH_COFACTOR,
     CONFLICT_VIOLATION_THRESHOLD,
     COSINE_SIM_TOP_PERCENTILE,
     ENSEMBLE_AGREEMENT_THRESHOLD,
     GROUP_COL,
+    MAX_EPISTEMIC_JSD,
     MIN_CELLS_PER_TYPE,
     MIN_PREDICTION_PROBABILITY,
     MIN_SIMILARITY_MARGIN,
@@ -316,6 +318,14 @@ _BLENDING_OPTIONS: Tuple[str, ...] = (
     "opaque",
 )
 _INTERP_OPTIONS: Tuple[str, ...] = ("nearest", "linear", "cubic")
+_CV_GROUP_NONE_LABEL: str = "None (per-file)"
+_CV_GROUP_AUTO_CANDIDATES: Tuple[str, ...] = (
+    "study_id",
+    "patient_id",
+    "donor_id",
+    "subject_id",
+    "core_id",
+)
 
 
 class _QueueModeComboBox(QComboBox):
@@ -542,6 +552,10 @@ class HITLEnsembleStudioDialog(QDialog):
         self._role_combos: Dict[str, QComboBox] = {}
         self._syncing_prior_dialog: bool = False
         self._verified_total_count: int = 0
+        self._closing: bool = False
+        self._active_studio_workers: List[Tuple[Any, Callable[..., Any]]] = []
+        self._user_selected_cv_group: bool = False
+        self._user_toggled_input_transformed: bool = False
         self._stage2_start_time: float = 0.0
         self._stage2_timer = QTimer(self)
         self._stage2_timer.setInterval(500)
@@ -924,7 +938,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_cofactor.setRange(0.01, 1000.0)
         self.spin_cofactor.setDecimals(2)
         self.spin_cofactor.setSingleStep(0.5)
-        self.spin_cofactor.setValue(5.0)
+        self.spin_cofactor.setValue(ARCSINH_COFACTOR)
         adv_cal_form.addRow("Arcsinh Cofactor:", self.spin_cofactor)
 
         self.spin_top_pct = QSpinBox()
@@ -1111,6 +1125,25 @@ class HITLEnsembleStudioDialog(QDialog):
         self.chk_outer_cv = QCheckBox("Run 5-Fold Leak-Free Outer CV")
         self.chk_outer_cv.setChecked(True)
         adv_stage2_form.addRow(self.chk_outer_cv)
+
+        self.combo_cv_group_col = QComboBox()
+        self.combo_cv_group = self.combo_cv_group_col
+        self.combo_cv_group_col.setMinimumHeight(26)
+        self.combo_cv_group_col.addItem(_CV_GROUP_NONE_LABEL, None)
+        self.combo_cv_group_col.setToolTip(
+            "Donor, patient, study, or core column used for leak-free grouped CV splits"
+        )
+        self.combo_cv_group_col.currentIndexChanged.connect(self._on_cv_group_user_changed)
+        adv_stage2_form.addRow("CV Group Column:", self.combo_cv_group_col)
+
+        self.chk_input_transformed = QCheckBox("Input already transformed")
+        self.chk_input_already_transformed = self.chk_input_transformed
+        self.chk_input_transformed.setChecked(False)
+        self.chk_input_transformed.setToolTip(
+            "Enable when marker intensities are already arcsinh-, log-, or z-score-transformed"
+        )
+        self.chk_input_transformed.toggled.connect(self._on_input_transformed_user_toggled)
+        adv_stage2_form.addRow(self.chk_input_transformed)
 
         bundle_row = QHBoxLayout()
         bundle_row.setSpacing(6)
@@ -1493,7 +1526,21 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_agree_thresh.setSingleStep(0.05)
         self.spin_agree_thresh.setValue(ENSEMBLE_AGREEMENT_THRESHOLD)
         self.spin_agree_thresh.setMinimumHeight(26)
+        self.spin_agree_thresh.setToolTip(
+            "Minimum vote agreement fraction across models (paired with epistemic JSD / min(H(w), ln K))"
+        )
         adv_gate_form.addRow("Agreement Threshold:", self.spin_agree_thresh)
+
+        self.spin_max_jsd = QDoubleSpinBox()
+        self.spin_max_jsd.setRange(0.0, 1.0)
+        self.spin_max_jsd.setDecimals(2)
+        self.spin_max_jsd.setSingleStep(0.02)
+        self.spin_max_jsd.setValue(MAX_EPISTEMIC_JSD)
+        self.spin_max_jsd.setMinimumHeight(26)
+        self.spin_max_jsd.setToolTip(
+            "Maximum epistemic JSD normalized by tight upper bound min(H(w), ln K) (Lin 1991)"
+        )
+        adv_gate_form.addRow("Max Epistemic JSD:", self.spin_max_jsd)
 
         self.spin_min_prob = QDoubleSpinBox()
         self.spin_min_prob.setRange(0.0, 1.0)
@@ -2364,6 +2411,103 @@ class HITLEnsembleStudioDialog(QDialog):
         finally:
             self._syncing_sim_margin = False
 
+    def _on_cv_group_user_changed(self, _idx: int = 0) -> None:
+        self._user_selected_cv_group = True
+
+    def _on_input_transformed_user_toggled(self, _checked: bool = False) -> None:
+        self._user_toggled_input_transformed = True
+
+    def _refresh_cv_group_and_scale_controls(
+        self,
+        df: Optional[pd.DataFrame],
+        *,
+        is_new_cohort: bool = False,
+    ) -> None:
+        """Populate CV group column options and sync input scale flag from *df*."""
+        if is_new_cohort:
+            self._user_selected_cv_group = False
+            self._user_toggled_input_transformed = False
+
+        if hasattr(self, "combo_cv_group_col"):
+            prev_txt = (
+                self.combo_cv_group_col.currentText().strip()
+                if self._user_selected_cv_group
+                else ""
+            )
+            self.combo_cv_group_col.blockSignals(True)
+            try:
+                self.combo_cv_group_col.clear()
+                self.combo_cv_group_col.addItem(_CV_GROUP_NONE_LABEL, None)
+                auto_match: Optional[str] = None
+                if df is not None and not df.empty:
+                    for cand in _CV_GROUP_AUTO_CANDIDATES:
+                        if cand in df.columns:
+                            self.combo_cv_group_col.addItem(cand, cand)
+                            if auto_match is None:
+                                non_empty = (
+                                    df[cand]
+                                    .dropna()
+                                    .astype(str)
+                                    .str.strip()
+                                    .str.lower()
+                                )
+                                if bool(
+                                    (~non_empty.isin(("", "nan", "none", "<na>", "null"))).any()
+                                ):
+                                    auto_match = cand
+                    rep_cols = (getattr(df, "attrs", None) or {}).get(
+                        "replicate_metadata_cols", ()
+                    )
+                    for rc in rep_cols or ():
+                        rc_s = str(rc).strip()
+                        if (
+                            rc_s
+                            and rc_s != GROUP_COL
+                            and rc_s in df.columns
+                            and self.combo_cv_group_col.findText(rc_s) == -1
+                        ):
+                            self.combo_cv_group_col.addItem(rc_s, rc_s)
+
+                    if prev_txt == _CV_GROUP_NONE_LABEL:
+                        self.combo_cv_group_col.setCurrentText(_CV_GROUP_NONE_LABEL)
+                    elif prev_txt and prev_txt in df.columns:
+                        if self.combo_cv_group_col.findText(prev_txt) == -1:
+                            self.combo_cv_group_col.addItem(prev_txt, prev_txt)
+                        self.combo_cv_group_col.setCurrentText(prev_txt)
+                    elif auto_match is not None:
+                        self.combo_cv_group_col.setCurrentText(auto_match)
+                    else:
+                        self.combo_cv_group_col.setCurrentText(_CV_GROUP_NONE_LABEL)
+                else:
+                    self.combo_cv_group_col.setCurrentText(_CV_GROUP_NONE_LABEL)
+            finally:
+                self.combo_cv_group_col.blockSignals(False)
+
+        if (
+            hasattr(self, "chk_input_transformed")
+            and not self._user_toggled_input_transformed
+            and df is not None
+        ):
+            attrs = getattr(df, "attrs", None) or {}
+            scale_attr = str(attrs.get("intensity_scale") or "").strip().lower()
+            is_pre = bool(attrs.get("input_already_transformed", False)) or scale_attr in (
+                "arcsinh",
+                "asinh",
+                "log1p",
+                "log10",
+                "log",
+                "zscore",
+                "z-score",
+                "z_score",
+                "standardized",
+                "transformed",
+            )
+            is_raw = scale_attr in ("raw_linear", "raw", "linear")
+            if is_pre or is_raw:
+                self.chk_input_transformed.blockSignals(True)
+                self.chk_input_transformed.setChecked(bool(is_pre))
+                self.chk_input_transformed.blockSignals(False)
+
     def _build_config(self, *, use_stage3_margin: bool = False) -> HITLEnsembleConfig:
         sel_models = tuple(self._selected_model_names() or list(_DEFAULT_MODEL_NAMES))
         sim_margin = (
@@ -2371,21 +2515,42 @@ class HITLEnsembleStudioDialog(QDialog):
             if (use_stage3_margin and hasattr(self, "spin_prior_sim_margin"))
             else float(self.spin_min_margin.value())
         )
+        cv_txt = (
+            self.combo_cv_group_col.currentText().strip()
+            if hasattr(self, "combo_cv_group_col")
+            else ""
+        )
+        cv_group_col = (
+            None if (not cv_txt or cv_txt == _CV_GROUP_NONE_LABEL) else cv_txt
+        )
+        input_transformed = (
+            bool(self.chk_input_transformed.isChecked())
+            if hasattr(self, "chk_input_transformed")
+            else False
+        )
+        max_jsd = (
+            float(self.spin_max_jsd.value())
+            if hasattr(self, "spin_max_jsd")
+            else MAX_EPISTEMIC_JSD
+        )
         return HITLEnsembleConfig(
             include_morphology=bool(self.chk_stage1_morph.isChecked()),
             enable_eb_alignment=bool(self.chk_eb_align.isChecked()),
             model_names=sel_models,
             arcsinh_cofactor=float(self.spin_cofactor.value()),
+            input_already_transformed=input_transformed,
             spillover_quantile=float(self.spin_spillover_q.value()),
             min_similarity_margin=sim_margin,
             cosine_sim_top_percentile=int(self.spin_top_pct.value()),
             min_cells_per_type=int(self.spin_min_seeds.value()),
+            cv_group_col=cv_group_col,
             imbalance_strategy=str(self.combo_imbalance.currentText()),
             random_search_n_iter=int(self.spin_random_iter.value()),
             optuna_n_trials=int(self.spin_optuna_trials.value()),
             ensemble_agreement_threshold=float(self.spin_agree_thresh.value()),
             min_prediction_probability=float(self.spin_min_prob.value()),
             min_top2_prob_margin=float(self.spin_top2_margin.value()),
+            max_epistemic_jsd=max_jsd,
             pan_negative_ratio_threshold=float(self.spin_pan_neg_ratio.value()),
             conflict_violation_threshold=float(self.spin_conflict_thresh.value()),
             unanimous_prior_tie_relief=bool(self.chk_unanimous_relief.isChecked()),
@@ -2501,6 +2666,13 @@ class HITLEnsembleStudioDialog(QDialog):
                     ny = max(avail.top(), min(ny, max(avail.top(), avail.bottom() - restore_h)))
                 self.move(nx, ny)
 
+    def _prune_finished_worker(self, target_worker: Any) -> None:
+        if target_worker is None:
+            return
+        self._active_studio_workers = [
+            (w, cb) for w, cb in self._active_studio_workers if w is not target_worker
+        ]
+
     def _run_background_or_sync(
         self,
         fn: Callable[[], Any],
@@ -2516,20 +2688,41 @@ class HITLEnsembleStudioDialog(QDialog):
             and self.host_panel._should_run_async()
             and hasattr(self.host_panel, "_dispatch_heavy_task")
         ):
+            worker_ref: List[Any] = [None]
+
+            def _safe_done(res: Any) -> None:
+                self._prune_finished_worker(worker_ref[0])
+                if getattr(self, "_closing", False):
+                    return
+                on_done(res)
+
+            def _safe_error(exc: Exception) -> None:
+                self._prune_finished_worker(worker_ref[0])
+                if getattr(self, "_closing", False):
+                    return
+                on_error(exc)
+
+            prev_worker = getattr(self.host_panel, "_active_worker", None)
             self.host_panel._dispatch_heavy_task(
                 fn,
-                on_done=on_done,
-                on_error=on_error,
+                on_done=_safe_done,
+                on_error=_safe_error,
                 error_title=error_title,
                 error_prefix=error_prefix,
             )
+            new_worker = getattr(self.host_panel, "_active_worker", None)
+            if new_worker is not None and new_worker is not prev_worker:
+                worker_ref[0] = new_worker
+                self._active_studio_workers.append((new_worker, _safe_done))
             return
         try:
             res = fn()
         except Exception as exc:
-            on_error(exc)
+            if not getattr(self, "_closing", False):
+                on_error(exc)
             return
-        on_done(res)
+        if not getattr(self, "_closing", False):
+            on_done(res)
 
     def _populate_channel_roles_table(self) -> None:
         self.table_channel_roles.blockSignals(True)
@@ -2701,6 +2894,7 @@ class HITLEnsembleStudioDialog(QDialog):
             self.channel_roles = {}
             self._populate_channel_roles_table()
             self.prior_widget.set_prior(self.prior_df)
+            self._refresh_cv_group_and_scale_controls(None)
             self._sync_patch_provider_counts()
             self._refresh_stage2_gallery_selectors()
             self._update_header_status("No cell table loaded")
@@ -2708,7 +2902,10 @@ class HITLEnsembleStudioDialog(QDialog):
             return
 
         self.raw_df = resolved.copy()
+        self.raw_df.attrs = dict(getattr(resolved, "attrs", {}) or {})
         self._raw_cohort_df = resolved.copy()
+        self._raw_cohort_df.attrs = dict(getattr(resolved, "attrs", {}) or {})
+        self._refresh_cv_group_and_scale_controls(self.raw_df)
         self._available_markers = detect_available_markers(self.raw_df)
         self._patch_provider.set_default_channel_names(self._available_markers)
         self._sync_patch_provider_counts()
@@ -2769,12 +2966,16 @@ class HITLEnsembleStudioDialog(QDialog):
     ) -> None:
         self.adata = adata_loaded
         self.raw_df = df_loaded.copy()
+        self.raw_df.attrs = dict(getattr(df_loaded, "attrs", {}) or {})
         if raw_cohort_df is not None:
             self._raw_cohort_df = raw_cohort_df.copy()
+            self._raw_cohort_df.attrs = dict(getattr(raw_cohort_df, "attrs", {}) or {})
         elif adata_loaded is None:
             self._raw_cohort_df = df_loaded.copy()
+            self._raw_cohort_df.attrs = dict(getattr(df_loaded, "attrs", {}) or {})
         else:
             self._raw_cohort_df = None
+        self._refresh_cv_group_and_scale_controls(self.raw_df, is_new_cohort=True)
         self.stage1_res = None
         self.stage2_res = None
         self.stage3_res = None
@@ -8946,12 +9147,52 @@ class HITLEnsembleStudioDialog(QDialog):
     open_figure_studio = open_publication_studio
 
     def closeEvent(self, event: Any) -> None:
-        """Stop timers, exit canvas patch grid, and close child dialogs cleanly.
+        """Disconnect active workers, stop timers, exit canvas patch grid, and close dialogs.
 
         Args:
             event: Qt close event instance.
         """
+        self._closing = True
         self._stage2_timer.stop()
+        for sig, slot in (
+            (self.stage2Progress, self._on_stage2_progress_update),
+            (self.stage4Progress, self._on_stage4_progress_update),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        for worker, cb_done in list(self._active_studio_workers):
+            if worker is None:
+                continue
+            for sig_name, cb in (("returned", cb_done),):
+                sig_obj = getattr(worker, sig_name, None)
+                if sig_obj is not None:
+                    try:
+                        sig_obj.disconnect(cb)
+                    except Exception:
+                        pass
+            if hasattr(worker, "quit"):
+                try:
+                    worker.quit()
+                except Exception:
+                    pass
+        self._active_studio_workers.clear()
+        own_worker = getattr(self, "_active_worker", None)
+        if own_worker is not None:
+            for sig_name in ("returned", "errored", "finished"):
+                sig_obj = getattr(own_worker, sig_name, None)
+                if sig_obj is not None:
+                    try:
+                        sig_obj.disconnect()
+                    except Exception:
+                        pass
+            if hasattr(own_worker, "quit"):
+                try:
+                    own_worker.quit()
+                except Exception:
+                    pass
+            self._active_worker = None
         if getattr(self, "canvas_grid_ctrl", None) is not None and self.canvas_grid_ctrl.is_active:
             try:
                 self.canvas_grid_ctrl.exit_grid()

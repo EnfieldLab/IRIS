@@ -7,7 +7,6 @@ Full-size interactive pop-up window for flow-cytometry-style gating:
 """
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -77,11 +76,7 @@ from iris_common.widgets.theme import (
     create_section_card,
     style_section_header,
 )
-from iris_phenotyper.gating import (
-    GateDefinition,
-    _eval_1d_comparison,
-    _resolve_marker_column,
-)
+from iris_phenotyper.gating import GateDefinition
 from iris_viewer.widgets.phenotyping.hierarchy import GatingHierarchyNode
 from iris_viewer.widgets.phenotyping.sample_impact_dialog import (
     SampleImpactDialog,
@@ -117,49 +112,7 @@ _PROTECTED_GT_COLS = frozenset({"group", "pathologist_gt"})
 
 
 class _StudioNDGateDefinition(GateDefinition):
-    """GateDefinition subclass supporting N-dimensional (>=3D) boolean threshold rules."""
-
-    def evaluate(self, df: pd.DataFrame) -> np.ndarray:
-        mask = super().evaluate(df)
-        if len(mask) == 0:
-            return mask
-        meta = self.metadata or {}
-        extra_rules = meta.get("extra_rules") or []
-        if not extra_rules:
-            return mask
-        caller = inspect.currentframe()
-        in_recompute = bool(
-            caller is not None
-            and caller.f_back is not None
-            and caller.f_back.f_code.co_name == "recompute_masks"
-        )
-        scale_mode = str(meta.get("scale_mode") or "").strip()
-        cofactor = float(meta.get("cofactor", 5.0) or 5.0)
-        needs_transform = (
-            in_recompute and bool(scale_mode) and ("linear" not in scale_mode.lower())
-        )
-        col_x = _resolve_marker_column(df, self.marker) if self.marker else None
-        col_y = _resolve_marker_column(df, self.marker_y) if self.marker_y else None
-        already_transformed = {c for c in (col_x, col_y) if c is not None}
-
-        for rule in extra_rules:
-            m_extra = str(rule.get("marker") or "").strip()
-            thr_extra = rule.get("threshold")
-            dir_extra = str(rule.get("direction") or "above")
-            upper_extra = rule.get("upper_threshold")
-            if not m_extra or thr_extra is None:
-                continue
-            col_extra = _resolve_marker_column(df, m_extra)
-            if col_extra is None:
-                raise KeyError(f"Marker {m_extra!r} for gate {self.name!r} not found.")
-            vals = pd.to_numeric(df[col_extra], errors="coerce").to_numpy(dtype=np.float64)
-            if needs_transform and col_extra not in already_transformed:
-                vals = np.asarray(
-                    transform_values(vals, scale_mode, cofactor=cofactor),
-                    dtype=np.float64,
-                )
-            mask = mask & _eval_1d_comparison(vals, float(thr_extra), dir_extra, upper_extra)
-        return mask
+    """Compatibility alias for N-dimensional (>=3D) boolean GateDefinition instances."""
 
 
 def _make_swatch_icon(hex_color: str, size: int = 12) -> QIcon:
@@ -1125,6 +1078,42 @@ class GatingStudioDialog(QDialog):
             row_mask = row_mask & node.cell_mask
         return df[row_mask]
 
+    @staticmethod
+    def _compute_col_norm_bounds(raw_df: pd.DataFrame, col: str) -> tuple[float, float]:
+        """Compute finite ``(norm_min, norm_max)`` reference bounds on ``raw_df[col]``."""
+        arr = pd.to_numeric(raw_df[col], errors="coerce").to_numpy(dtype=np.float64)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return (0.0, 0.0)
+        return (float(np.min(finite)), float(np.max(finite)))
+
+    @classmethod
+    def _transform_col_with_ref_bounds(
+        cls,
+        raw_df: pd.DataFrame,
+        col: str,
+        scale_mode: str,
+        cofactor: float,
+        row_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Transform ``raw_df[col]`` (or ``row_mask`` slice) using consistent cohort bounds."""
+        mode_low = str(scale_mode or "").lower()
+        arr_full = pd.to_numeric(raw_df[col], errors="coerce").to_numpy(dtype=np.float64)
+        arr = arr_full[row_mask] if row_mask is not None else arr_full
+        if "min-max" in mode_low or "minmax" in mode_low:
+            finite = arr_full[np.isfinite(arr_full)]
+            if finite.size == 0:
+                return arr.copy()
+            mn = float(np.min(finite))
+            mx = float(np.max(finite))
+            denom = mx - mn
+            if denom <= 0.0:
+                out = np.zeros_like(arr, dtype=np.float64)
+                out[~np.isfinite(arr)] = np.nan
+                return out
+            return (arr - mn) / denom
+        return np.asarray(transform_values(arr, scale_mode, cofactor=cofactor), dtype=np.float64)
+
     def _transform_vector(self, arr: np.ndarray) -> np.ndarray:
         return transform_values(
             arr, self.combo_scale.currentText(), cofactor=self._current_cofactor()
@@ -1170,13 +1159,13 @@ class GatingStudioDialog(QDialog):
         if node and node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
             row_mask = row_mask & node.cell_mask
 
-        x_raw = transform_values(
-            raw_df[col_x].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+        x_raw = self._transform_col_with_ref_bounds(
+            raw_df, col_x, scale_mode, cofactor, row_mask=row_mask
         )
         vx_1d = np.ascontiguousarray(x_raw[np.isfinite(x_raw)], dtype=np.float64)
         if col_y is not None:
-            y_raw = transform_values(
-                raw_df[col_y].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            y_raw = self._transform_col_with_ref_bounds(
+                raw_df, col_y, scale_mode, cofactor, row_mask=row_mask
             )
             vy_1d = np.ascontiguousarray(y_raw[np.isfinite(y_raw)], dtype=np.float64)
             valid_mask = np.isfinite(x_raw) & np.isfinite(y_raw)
@@ -1265,14 +1254,14 @@ class GatingStudioDialog(QDialog):
             row_mask = cache["row_mask"]
             scale_mode = self.combo_scale.currentText()
             cofactor = self._current_cofactor()
-            x_raw = transform_values(
-                raw_df[cache["col_x"]].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            x_raw = self._transform_col_with_ref_bounds(
+                raw_df, cache["col_x"], scale_mode, cofactor, row_mask=row_mask
             )
-            y_raw = transform_values(
-                raw_df[cache["col_y"]].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            y_raw = self._transform_col_with_ref_bounds(
+                raw_df, cache["col_y"], scale_mode, cofactor, row_mask=row_mask
             )
-            z_raw = transform_values(
-                raw_df[col_z].to_numpy()[row_mask], scale_mode, cofactor=cofactor
+            z_raw = self._transform_col_with_ref_bounds(
+                raw_df, col_z, scale_mode, cofactor, row_mask=row_mask
             )
             valid_3d = np.isfinite(x_raw) & np.isfinite(y_raw) & np.isfinite(z_raw)
             vx3 = x_raw[valid_3d]
@@ -1759,6 +1748,7 @@ class GatingStudioDialog(QDialog):
         tz: Optional[float] = None,
         dir_z: str = "above",
         vertices: Optional[np.ndarray] = None,
+        raw_df: Optional[pd.DataFrame] = None,
     ) -> GateDefinition:
         parent_path = (
             parent_node.get_path_string()
@@ -1772,6 +1762,37 @@ class GatingStudioDialog(QDialog):
             "scale_mode": scale_mode,
             "cofactor": cofactor,
         }
+        eff_df = raw_df if raw_df is not None else self._get_raw_data()
+        scale_low = str(scale_mode or "").lower()
+        is_minmax = "min-max" in scale_low or "minmax" in scale_low
+        z_bounds: Optional[tuple[float, float]] = None
+        if is_minmax and eff_df is not None and not eff_df.empty:
+            norm_bounds_map: dict[str, list[float]] = {}
+            col_x = resolve_marker_col(eff_df, mx) if mx else None
+            if col_x is not None:
+                mn_x, mx_x = self._compute_col_norm_bounds(eff_df, col_x)
+                norm_bounds_map[mx] = [mn_x, mx_x]
+                base_meta["norm_min"] = mn_x
+                base_meta["norm_max"] = mx_x
+                base_meta["norm_min_x"] = mn_x
+                base_meta["norm_max_x"] = mx_x
+            if my and gate_type != "1d":
+                col_y = resolve_marker_col(eff_df, my)
+                if col_y is not None:
+                    mn_y, mx_y = self._compute_col_norm_bounds(eff_df, col_y)
+                    norm_bounds_map[my] = [mn_y, mx_y]
+                    base_meta["norm_min_y"] = mn_y
+                    base_meta["norm_max_y"] = mx_y
+            if mz and gate_type == "nd":
+                col_z = resolve_marker_col(eff_df, mz)
+                if col_z is not None:
+                    mn_z, mx_z = self._compute_col_norm_bounds(eff_df, col_z)
+                    norm_bounds_map[mz] = [mn_z, mx_z]
+                    base_meta["norm_min_z"] = mn_z
+                    base_meta["norm_max_z"] = mx_z
+                    z_bounds = (mn_z, mx_z)
+            if norm_bounds_map:
+                base_meta["norm_bounds"] = norm_bounds_map
 
         if gate_type == "box" and vertices is not None and len(vertices) == 4:
             xs = vertices[:, 0]
@@ -1815,17 +1836,25 @@ class GatingStudioDialog(QDialog):
             )
 
         if gate_type == "nd" and mz and tz is not None:
+            rule_z: dict[str, Any] = {
+                "marker": mz,
+                "threshold": float(tz),
+                "direction": dir_z,
+            }
+            if z_bounds is not None:
+                rule_z["norm_min"] = z_bounds[0]
+                rule_z["norm_max"] = z_bounds[1]
             nd_rules = [
                 {"marker": mx, "threshold": float(tx if tx is not None else 0.0), "direction": dir_x},
                 {"marker": my, "threshold": float(ty), "direction": dir_y},
-                {"marker": mz, "threshold": float(tz), "direction": dir_z},
+                rule_z,
             ]
             base_meta["nd_rules"] = nd_rules
-            base_meta["extra_rules"] = [nd_rules[2]]
+            base_meta["extra_rules"] = [rule_z]
             base_meta["marker_z"] = mz
             base_meta["threshold_z"] = float(tz)
             base_meta["direction_z"] = dir_z
-            return _StudioNDGateDefinition(
+            return GateDefinition(
                 name=label_name,
                 marker=mx,
                 threshold=float(tx if tx is not None else 0.0),
@@ -2021,6 +2050,30 @@ class GatingStudioDialog(QDialog):
             dir_y=dir_y,
         )
 
+    def _record_root_gate_metadata(
+        self,
+        raw_df: pd.DataFrame,
+        target_col: str,
+        gate_names: tuple[str, ...] | list[str],
+        scope_mask: Optional[np.ndarray] = None,
+    ) -> None:
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
+            return
+        root = self.host_widget.hierarchy_root
+        eff_scope = (
+            np.asarray(scope_mask, dtype=bool)
+            if (scope_mask is not None and len(scope_mask) == len(raw_df))
+            else np.ones(len(raw_df), dtype=bool)
+        )
+        root.record_governed_scope(target_col, eff_scope)
+        known = getattr(root, "_governed_gate_names", None)
+        if not isinstance(known, set):
+            known = set()
+            root._governed_gate_names = known
+        for name in gate_names:
+            if name:
+                known.add(str(name))
+
     def _commit_single_gate(
         self,
         raw_df: pd.DataFrame,
@@ -2033,6 +2086,7 @@ class GatingStudioDialog(QDialog):
         parent_node: Optional[GatingHierarchyNode],
         *,
         gate_definition: Optional[GateDefinition] = None,
+        scope_mask: Optional[np.ndarray] = None,
         defer_refresh: bool = False,
     ) -> int:
         cnt = int(np.count_nonzero(mask))
@@ -2050,6 +2104,10 @@ class GatingStudioDialog(QDialog):
                 criteria_desc=criteria,
                 total_cells_count=cnt,
                 gate_definition=gate_definition,
+                scope_mask=scope_mask,
+            )
+            self._record_root_gate_metadata(
+                raw_df, target_col, (label_name,), scope_mask=scope_mask
             )
         pct = (cnt / len(raw_df)) * 100.0
         mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
@@ -2079,6 +2137,8 @@ class GatingStudioDialog(QDialog):
         target_col: str,
         markers_tuple: tuple[str, ...],
         parent_node: Optional[GatingHierarchyNode],
+        *,
+        scope_mask: Optional[np.ndarray] = None,
     ) -> int:
         non_empty: list[tuple[str, np.ndarray, str, str, int, Optional[GateDefinition]]] = []
         for entry in subsets:
@@ -2094,8 +2154,10 @@ class GatingStudioDialog(QDialog):
         # Persist all labels and hierarchy nodes before triggering the final canvas refresh.
         total_applied = 0
         payloads: list[dict] = []
+        applied_names: list[str] = []
         for lbl, eff_mask, crit, col_hex, cnt, gate_def in non_empty:
             self._assign_df_label(raw_df, eff_mask, target_col, lbl)
+            applied_names.append(lbl)
             if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
                 p_node = parent_node or self.host_widget.hierarchy_root
                 GatingHierarchyNode(
@@ -2107,6 +2169,7 @@ class GatingStudioDialog(QDialog):
                     criteria_desc=crit,
                     total_cells_count=cnt,
                     gate_definition=gate_def,
+                    scope_mask=scope_mask,
                 )
             pct = (cnt / len(raw_df)) * 100.0
             mx = markers_tuple[0] if len(markers_tuple) > 0 else "X"
@@ -2125,6 +2188,9 @@ class GatingStudioDialog(QDialog):
             )
             total_applied += cnt
 
+        self._record_root_gate_metadata(
+            raw_df, target_col, applied_names, scope_mask=scope_mask
+        )
         last_idx = len(payloads) - 1
         for idx, payload in enumerate(payloads):
             payload["defer_refresh"] = idx < last_idx
@@ -2180,13 +2246,19 @@ class GatingStudioDialog(QDialog):
             )
             return
 
-        vx = self._transform_vector(raw_df[col_x].to_numpy())
+        scale_mode = self._current_scale_mode()
+        cofactor = self._current_cofactor()
+        vx = self._transform_col_with_ref_bounds(raw_df, col_x, scale_mode, cofactor)
         vy = (
-            self._transform_vector(raw_df[col_y].to_numpy())
+            self._transform_col_with_ref_bounds(raw_df, col_y, scale_mode, cofactor)
             if col_y is not None
             else np.zeros_like(vx)
         )
-        vz = self._transform_vector(raw_df[col_z].to_numpy()) if col_z is not None else None
+        vz = (
+            self._transform_col_with_ref_bounds(raw_df, col_z, scale_mode, cofactor)
+            if col_z is not None
+            else None
+        )
 
         tx = self.spin_tx.value()
         ty = self.spin_ty.value()
@@ -2195,7 +2267,8 @@ class GatingStudioDialog(QDialog):
 
         parent_node = self._resolve_parent_node()
 
-        base_mask = self._scope_row_mask(raw_df)
+        scope_row_mask = self._scope_row_mask(raw_df)
+        base_mask = scope_row_mask.copy()
         if (
             parent_node is not None
             and parent_node.cell_mask is not None
@@ -2280,7 +2353,13 @@ class GatingStudioDialog(QDialog):
                 for lbl, s_mask, crit, col_hex, d_x, d_y in quad_specs
             ]
             total_applied = self._apply_subset_batch(
-                raw_df, base_mask, quads, target_col, (mx, my), parent_node
+                raw_df,
+                base_mask,
+                quads,
+                target_col,
+                (mx, my),
+                parent_node,
+                scope_mask=scope_row_mask,
             )
             if total_applied == 0:
                 if hasattr(self, "lbl_apply_feedback"):
@@ -2388,7 +2467,13 @@ class GatingStudioDialog(QDialog):
                 for lbl, s_mask, crit, col_hex, dirs in octant_specs
             ]
             total_applied = self._apply_subset_batch(
-                raw_df, base_mask, octants, target_col, (mx, my, mz), parent_node
+                raw_df,
+                base_mask,
+                octants,
+                target_col,
+                (mx, my, mz),
+                parent_node,
+                scope_mask=scope_row_mask,
             )
             if total_applied == 0:
                 if hasattr(self, "lbl_apply_feedback"):
@@ -2458,6 +2543,7 @@ class GatingStudioDialog(QDialog):
             criteria,
             parent_node,
             gate_definition=gate_def,
+            scope_mask=scope_row_mask,
         )
         if match_count == 0:
             if hasattr(self, "lbl_apply_feedback"):
@@ -2566,6 +2652,40 @@ class GatingStudioDialog(QDialog):
             return
         self._on_tree_item_double_clicked(selected[0], 0)
 
+    def _resolve_target_column_name(self, raw_df: pd.DataFrame) -> str:
+        raw_target_col = self.combo_col.currentText().strip()
+        if raw_target_col and raw_target_col.lower() not in _PROTECTED_GT_COLS:
+            return raw_target_col
+        if "Manual_Gate" in raw_df.columns:
+            return "Manual_Gate"
+        if "Verified_CellType" in raw_df.columns:
+            return "Verified_CellType"
+        return "Manual_Gate"
+
+    def _capture_nodes_governance_before_removal(
+        self, nodes_to_remove: list[GatingHierarchyNode]
+    ) -> None:
+        if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
+            return
+        raw_df = self._get_raw_data()
+        if raw_df is None or raw_df.empty:
+            return
+        target_col = self._resolve_target_column_name(raw_df)
+        root = self.host_widget.hierarchy_root
+        known = getattr(root, "_governed_gate_names", None)
+        if not isinstance(known, set):
+            known = set()
+            root._governed_gate_names = known
+        for n in nodes_to_remove:
+            if n.parent is None:
+                continue
+            if n.name:
+                known.add(str(n.name))
+            if n.scope_mask is not None and len(n.scope_mask) == len(raw_df):
+                root.record_governed_scope(target_col, n.scope_mask)
+            elif n.cell_mask is not None and len(n.cell_mask) == len(raw_df):
+                root.record_governed_scope(target_col, n.cell_mask)
+
     def _sync_hierarchy_to_dataframe(self, *, show_message: bool = False) -> None:
         """Apply all non-root gating hierarchy nodes to the DataFrame and propagate downstream."""
         if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
@@ -2574,30 +2694,69 @@ class GatingStudioDialog(QDialog):
         if raw_df is None or raw_df.empty:
             return
 
-        raw_target_col = self.combo_col.currentText().strip()
-        if raw_target_col and raw_target_col.lower() not in _PROTECTED_GT_COLS:
-            target_col = raw_target_col
-        elif "Manual_Gate" in raw_df.columns:
-            target_col = "Manual_Gate"
-        elif "Verified_CellType" in raw_df.columns:
-            target_col = "Verified_CellType"
-        else:
-            target_col = "Manual_Gate"
+        target_col = self._resolve_target_column_name(raw_df)
         if target_col not in raw_df.columns:
             raw_df[target_col] = "Unassigned"
+
+        root = self.host_widget.hierarchy_root
+        if hasattr(root, "recompute_masks"):
+            root.recompute_masks(raw_df)
+
+        nodes = root.get_all_nodes()
+        non_root_nodes = [n for n in nodes if n.parent is not None]
+
+        known_names = getattr(root, "_governed_gate_names", None)
+        if not isinstance(known_names, set):
+            known_names = set()
+            root._governed_gate_names = known_names
+        for n in non_root_nodes:
+            if n.name:
+                known_names.add(str(n.name))
+
+        governed_map = getattr(root, "_governed_masks_by_col", {})
+        gov = governed_map.get(target_col)
+        if gov is not None and len(gov) == len(raw_df):
+            governed_mask = np.asarray(gov, dtype=bool).copy()
+        else:
+            governed_mask = None
+
+        for node in non_root_nodes:
+            if node.scope_mask is not None and len(node.scope_mask) == len(raw_df):
+                root.record_governed_scope(target_col, node.scope_mask)
+                governed_mask = (
+                    (governed_mask | node.scope_mask)
+                    if governed_mask is not None
+                    else node.scope_mask.copy()
+                )
+            else:
+                full_mask = np.ones(len(raw_df), dtype=bool)
+                root.record_governed_scope(target_col, full_mask)
+                governed_mask = full_mask
+
+        if governed_mask is None:
+            governed_mask = np.ones(len(raw_df), dtype=bool)
+
+        # Reset governed rows to "Unassigned" before re-applying active hierarchy nodes.
+        if bool(np.all(governed_mask)):
+            if raw_df[target_col].dtype.name == "category":
+                if "Unassigned" not in raw_df[target_col].cat.categories:
+                    raw_df[target_col] = raw_df[target_col].cat.add_categories(["Unassigned"])
+                raw_df.loc[:, target_col] = "Unassigned"
+            else:
+                raw_df[target_col] = "Unassigned"
+        else:
+            self._assign_df_label(raw_df, governed_mask, target_col, "Unassigned")
 
         ctx = getattr(self.host_widget, "ctx", None)
         state = getattr(ctx, "state", None) if ctx is not None else None
         color_svc = getattr(ctx, "color_svc", None) if ctx is not None else None
         multi_svc = getattr(ctx, "multi_sample_svc", None) if ctx is not None else None
 
-        if hasattr(self.host_widget.hierarchy_root, "recompute_masks"):
-            self.host_widget.hierarchy_root.recompute_masks(raw_df)
-
-        nodes = self.host_widget.hierarchy_root.get_all_nodes()
-        for node in nodes:
-            if node.parent is not None and node.cell_mask is not None:
+        node_color_by_name: dict[str, str] = {}
+        for node in non_root_nodes:
+            if node.cell_mask is not None and len(node.cell_mask) == len(raw_df):
                 self._assign_df_label(raw_df, node.cell_mask, target_col, node.name)
+                node_color_by_name[node.name] = node.color
                 if (
                     state is not None
                     and hasattr(state, "celltype_colors")
@@ -2612,13 +2771,49 @@ class GatingStudioDialog(QDialog):
                 ):
                     color_svc.celltype_colors[node.name] = node.color
                     color_svc.celltype_colors[node.name.lower()] = node.color
-                if (
-                    multi_svc is None
-                    and ctx is not None
-                    and hasattr(ctx, "legend_widget")
-                    and ctx.legend_widget
-                ):
-                    ctx.legend_widget.add_ref_ct_row(None, node.name, node.color)
+
+        if raw_df[target_col].dtype.name == "category":
+            raw_df[target_col] = raw_df[target_col].cat.remove_unused_categories()
+
+        present_labels = [
+            str(v).strip()
+            for v in pd.unique(raw_df[target_col].dropna())
+            if str(v).strip() and str(v).strip() not in ("Unassigned", "nan", "None")
+        ]
+        present_set = set(present_labels)
+        stale_names = {nm for nm in known_names if nm not in present_set}
+        if stale_names:
+            for color_dict in (
+                getattr(state, "celltype_colors", None) if state is not None else None,
+                getattr(color_svc, "celltype_colors", None) if color_svc is not None else None,
+            ):
+                if isinstance(color_dict, dict):
+                    for nm in stale_names:
+                        color_dict.pop(nm, None)
+                        color_dict.pop(nm.lower(), None)
+
+        if state is not None:
+            col_vals = raw_df[target_col].to_numpy()
+            for attr in ("master_df", "features_df", "current_mapped_df"):
+                t_df = getattr(state, attr, None)
+                if t_df is not None and t_df is not raw_df and len(t_df) == len(raw_df):
+                    t_df[target_col] = col_vals
+            if getattr(state, "resolved_dfs", None):
+                scol_name = find_sample_column(raw_df)
+                for sname, rdf in list(state.resolved_dfs.items()):
+                    if rdf is raw_df:
+                        continue
+                    if scol_name is not None:
+                        m_s = raw_df[scol_name].astype(str).str.strip() == str(sname).strip()
+                        if m_s.any() and len(rdf) == int(m_s.sum()):
+                            rdf[target_col] = raw_df.loc[m_s, target_col].to_numpy()
+                    elif len(state.resolved_dfs) == 1 and len(rdf) == len(raw_df):
+                        rdf[target_col] = col_vals
+
+        if ctx is not None and hasattr(ctx, "control_widget") and ctx.control_widget:
+            cb = getattr(ctx.control_widget, "combo_ref", None)
+            if cb is not None and cb.findText(target_col) == -1:
+                cb.addItem(target_col)
 
         if multi_svc is not None:
             self.host_widget._updating_canvas = True
@@ -2628,6 +2823,45 @@ class GatingStudioDialog(QDialog):
                 pass
             finally:
                 self.host_widget._updating_canvas = False
+        elif ctx is not None and getattr(ctx, "legend_widget", None) is not None:
+            legend_w = ctx.legend_widget
+            state_colors = (
+                state.celltype_colors
+                if state is not None and isinstance(getattr(state, "celltype_colors", None), dict)
+                else {}
+            )
+            svc_colors = (
+                color_svc.celltype_colors
+                if color_svc is not None
+                and isinstance(getattr(color_svc, "celltype_colors", None), dict)
+                else {}
+            )
+            ordered_labels: list[str] = []
+            seen_lbls: set[str] = set()
+            for node in non_root_nodes:
+                if node.name in present_set and node.name not in seen_lbls:
+                    ordered_labels.append(node.name)
+                    seen_lbls.add(node.name)
+            for lbl in present_labels:
+                if lbl not in seen_lbls:
+                    ordered_labels.append(lbl)
+                    seen_lbls.add(lbl)
+            active_legend_colors = {
+                lbl: (
+                    node_color_by_name.get(lbl)
+                    or state_colors.get(lbl)
+                    or state_colors.get(lbl.lower())
+                    or svc_colors.get(lbl)
+                    or svc_colors.get(lbl.lower())
+                    or "#00E5FF"
+                )
+                for lbl in ordered_labels
+            }
+            if hasattr(legend_w, "populate_celltypes"):
+                legend_w.populate_celltypes(active_legend_colors)
+            else:
+                for lbl, col_hex in active_legend_colors.items():
+                    legend_w.add_ref_ct_row(None, lbl, col_hex)
 
         markers_list = (
             getattr(state, "markers", None) if state is not None else None
@@ -2688,6 +2922,7 @@ class GatingStudioDialog(QDialog):
                 else self.host_widget.hierarchy_root.find_node(str(path_or_name or item.text(0)))
             )
             if node and node.parent and node in node.parent.children:
+                self._capture_nodes_governance_before_removal(node.get_all_nodes())
                 node.parent.children.remove(node)
                 node.parent = None
                 self._invalidate_caches()
@@ -2697,6 +2932,7 @@ class GatingStudioDialog(QDialog):
                 if hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
                     self.host_widget._refresh_dock_hierarchy_tree()
                 self._render_plot()
+                self._sync_hierarchy_to_dataframe()
 
     def _export_hierarchy_csv(self):
         if not self.host_widget or not hasattr(self.host_widget, "hierarchy_root"):
@@ -2727,6 +2963,9 @@ class GatingStudioDialog(QDialog):
     def _clear_applied_gates(self):
         self.table_history.setRowCount(0)
         if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
+            self._capture_nodes_governance_before_removal(
+                self.host_widget.hierarchy_root.get_all_nodes()
+            )
             for child in list(self.host_widget.hierarchy_root.children):
                 child.parent = None
             self.host_widget.hierarchy_root.children.clear()
@@ -2737,6 +2976,7 @@ class GatingStudioDialog(QDialog):
             if hasattr(self.host_widget, "_refresh_dock_hierarchy_tree"):
                 self.host_widget._refresh_dock_hierarchy_tree()
             self._render_plot()
+            self._sync_hierarchy_to_dataframe()
         self.lbl_status.setText("Gating hierarchy reset to Root.")
 
     def _export_gates_csv(self):
@@ -2796,13 +3036,19 @@ class GatingStudioDialog(QDialog):
         if col_x is None:
             return
 
-        vx = self._transform_vector(raw_df[col_x].to_numpy())
+        scale_mode = self._current_scale_mode()
+        cofactor = self._current_cofactor()
+        vx = self._transform_col_with_ref_bounds(raw_df, col_x, scale_mode, cofactor)
         vy = (
-            self._transform_vector(raw_df[col_y].to_numpy())
+            self._transform_col_with_ref_bounds(raw_df, col_y, scale_mode, cofactor)
             if col_y is not None
             else np.zeros_like(vx)
         )
-        vz = self._transform_vector(raw_df[col_z].to_numpy()) if col_z is not None else None
+        vz = (
+            self._transform_col_with_ref_bounds(raw_df, col_z, scale_mode, cofactor)
+            if col_z is not None
+            else None
+        )
         tx = self.spin_tx.value()
         ty = self.spin_ty.value()
         tz = self.spin_tz.value() if hasattr(self, "spin_tz") else 0.0

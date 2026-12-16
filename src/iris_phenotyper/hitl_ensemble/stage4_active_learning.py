@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial import cKDTree
+from scipy.special import softmax
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import ShuffleSplit, StratifiedGroupKFold, StratifiedShuffleSplit
@@ -58,9 +59,12 @@ from .stage2_models import (
     Stage2Result,
     TemperatureCalibrator,
     _as_1d_int,
+    _compute_effective_train_priors,
     build_model,
     calibrate_model,
     encode_labels,
+    ensure_derived_features,
+    estimate_target_priors_em,
     extract_feature_importances,
     fit_oof_temperature,
     fit_with_strategy,
@@ -358,6 +362,127 @@ def apply_pan_negative_auto_unassign(
     return out
 
 
+def _resolve_pre_review_series(df: pd.DataFrame) -> pd.Series:
+    """Resolve initial Stage 3 pre-review phenotype labels on *df*."""
+    n_rows = len(df)
+    if n_rows == 0:
+        return pd.Series(dtype=object, index=df.index)
+    out = pd.Series("", index=df.index, dtype=object)
+    for col in (
+        "pre_review_ensemble_label",
+        "HITL_Stage3_PreReview",
+        "ensemble_label",
+        "candidate_label",
+    ):
+        if col not in df.columns:
+            continue
+        s = df[col]
+        vals = s.where(s.notna(), "").astype(str).str.strip()
+        vals = vals.where(~vals.str.lower().isin(("nan", "none")), "")
+        need = out == ""
+        if not bool(need.any()):
+            break
+        out = out.where(~need, vals)
+    return out.where(out != "", "Unassigned")
+
+
+def _carry_over_pre_review_labels(out: pd.DataFrame, prev_working: pd.DataFrame) -> None:
+    """Preserve true pre-Stage-4 Stage 3 predictions from *prev_working* onto *out*."""
+    if prev_working is None or prev_working.empty or len(out) == 0:
+        return
+    src_col: Optional[str] = None
+    for cand in ("pre_review_ensemble_label", "HITL_Stage3_PreReview", "ensemble_label"):
+        if cand in prev_working.columns:
+            src_col = cand
+            break
+    if src_col is None:
+        return
+
+    src_vals = (
+        prev_working[src_col]
+        .where(prev_working[src_col].notna(), "")
+        .astype(str)
+        .str.strip()
+    )
+    src_vals = src_vals.where(~src_vals.str.lower().isin(("nan", "none")), "")
+    if src_col == "ensemble_label" and "candidate_label_before" in prev_working.columns:
+        cb = (
+            prev_working["candidate_label_before"]
+            .where(prev_working["candidate_label_before"].notna(), "")
+            .astype(str)
+            .str.strip()
+        )
+        cb = cb.where(~cb.str.lower().isin(("nan", "none")), "")
+        has_cb = cb != ""
+        if bool(has_cb.any()):
+            src_vals = src_vals.where(~has_cb, cb)
+
+    if len(prev_working) == len(out):
+        same_order = False
+        if "cell_uid" in out.columns and "cell_uid" in prev_working.columns:
+            same_order = bool(
+                np.array_equal(
+                    out["cell_uid"].fillna("").astype(str).to_numpy(),
+                    prev_working["cell_uid"].fillna("").astype(str).to_numpy(),
+                )
+            )
+        elif "cell_id" in out.columns and "cell_id" in prev_working.columns:
+            same_order = bool(
+                np.array_equal(out["cell_id"].to_numpy(), prev_working["cell_id"].to_numpy())
+            )
+        else:
+            same_order = bool(out.index.equals(prev_working.index))
+        if same_order:
+            valid_src = src_vals.to_numpy(dtype=object)
+            cur_vals = out["pre_review_ensemble_label"].to_numpy(dtype=object)
+            out["pre_review_ensemble_label"] = np.where(valid_src != "", valid_src, cur_vals)
+            return
+
+    uid_map: Dict[str, str] = {}
+    if "cell_uid" in out.columns and "cell_uid" in prev_working.columns:
+        for u_v, lbl_v in zip(
+            prev_working["cell_uid"].fillna("").astype(str).tolist(),
+            src_vals.tolist(),
+        ):
+            u_s = u_v.strip()
+            if u_s and lbl_v:
+                uid_map[u_s] = lbl_v
+
+    cid_map: Dict[Any, str] = {}
+    if "cell_id" in out.columns and "cell_id" in prev_working.columns:
+        for c_v, lbl_v in zip(prev_working["cell_id"].tolist(), src_vals.tolist()):
+            if pd.notna(c_v) and lbl_v:
+                cid_map[c_v] = lbl_v
+                try:
+                    cid_map[int(c_v)] = lbl_v
+                except (TypeError, ValueError):
+                    pass
+
+    if not uid_map and not cid_map:
+        return
+
+    cur_list = out["pre_review_ensemble_label"].tolist()
+    uids_out = (
+        out["cell_uid"].fillna("").astype(str).tolist()
+        if "cell_uid" in out.columns
+        else [""] * len(out)
+    )
+    cids_out = out["cell_id"].tolist() if "cell_id" in out.columns else [None] * len(out)
+    for pos, (u_v, c_v) in enumerate(zip(uids_out, cids_out)):
+        u_s = u_v.strip()
+        hit = uid_map.get(u_s) if u_s else None
+        if not hit and c_v is not None and pd.notna(c_v):
+            hit = cid_map.get(c_v)
+            if not hit:
+                try:
+                    hit = cid_map.get(int(c_v))
+                except (TypeError, ValueError):
+                    hit = None
+        if hit:
+            cur_list[pos] = hit
+    out["pre_review_ensemble_label"] = pd.Series(cur_list, index=out.index, dtype=object)
+
+
 def initialize_review_table(
     df_pred: pd.DataFrame,
     prev_working: Optional[pd.DataFrame] = None,
@@ -384,6 +509,9 @@ def initialize_review_table(
         )
 
     out = df_pred.copy()
+    out["pre_review_ensemble_label"] = _resolve_pre_review_series(out)
+    if prev_working is not None and not prev_working.empty:
+        _carry_over_pre_review_labels(out, prev_working)
     out["triage_category"] = _compute_triage_category_series(out)
 
     is_low = (
@@ -614,7 +742,10 @@ def _compute_marker_z_matrix(
     )
     arc_vals = (
         raw_vals
-        if _is_already_arcsinh(raw_vals)
+        if _is_already_arcsinh(
+            raw_vals,
+            intensity_scale=(getattr(df_working, "attrs", None) or {}).get("intensity_scale"),
+        )
         else np.arcsinh(np.clip(raw_vals, 0.0, None) / eff_cofactor)
     )
 
@@ -2528,7 +2659,13 @@ def _prepare_al_corpus(
             )
             ref_arc = (
                 ref_mat
-                if _is_already_arcsinh(ref_mat)
+                if _is_already_arcsinh(
+                    ref_mat,
+                    config=cfg,
+                    intensity_scale=(getattr(full_eb_df, "attrs", None) or {}).get(
+                        "intensity_scale"
+                    ),
+                )
                 else np.arcsinh(np.clip(ref_mat, 0.0, None) / eff_cofactor)
             )
             # Standardize marker axes so dim subtype markers (e.g. PD-1) carry equal kNN weight.
@@ -2540,7 +2677,13 @@ def _prepare_al_corpus(
             seed_raw = seed_sub[resolved_markers].to_numpy(dtype=float)
             seed_arc = (
                 seed_raw
-                if _is_already_arcsinh(seed_raw)
+                if _is_already_arcsinh(
+                    seed_raw,
+                    config=cfg,
+                    intensity_scale=(getattr(base_corpus_df, "attrs", None) or {}).get(
+                        "intensity_scale"
+                    ),
+                )
                 else np.arcsinh(np.clip(seed_raw, 0.0, None) / eff_cofactor)
             )
             seed_scaled = seed_arc / ref_scale
@@ -2840,6 +2983,42 @@ def run_active_learning_round(
     present_sub = sub_counts[sub_counts > 0]
     min_sub_cnt = int(present_sub.min()) if len(present_sub) > 0 else len(y_fit_sub)
 
+    use_em_prior_shift = bool(getattr(cfg, "enable_em_prior_shift", False))
+    X_full_em: Optional[pd.DataFrame] = None
+    if (
+        use_em_prior_shift
+        and full_eb_df is not None
+        and len(full_eb_df) > 0
+        and all(m in full_eb_df.columns for m in stage2_template.phenotyping_markers)
+    ):
+        qc_full_em = _extract_qc_mask(full_eb_df)
+        df_em_src = (
+            full_eb_df.loc[~qc_full_em]
+            if (qc_full_em is not None and bool((~qc_full_em).any()))
+            else full_eb_df
+        )
+        if len(df_em_src) > 0:
+            try:
+                X_full_em, full_em_cols = prepare_features(
+                    df_em_src,
+                    include_morphology=stage2_template.include_morphology,
+                    markers=stage2_template.phenotyping_markers,
+                    prior=eff_prior,
+                    cal_thresh_df=eff_cal_thresh,
+                    include_prior_features=use_prior_feats,
+                    cofactor=cfg.arcsinh_cofactor,
+                )
+                if list(full_em_cols) != list(feat_names):
+                    X_full_em = ensure_derived_features(
+                        df_em_src,
+                        feat_names,
+                        prior=eff_prior,
+                        cal_thresh_df=eff_cal_thresh,
+                        cofactor=cfg.arcsinh_cofactor,
+                    )[feat_names]
+            except Exception:
+                X_full_em = None
+
     total_models = max(len(selected), 1)
     for m_idx, mname in enumerate(selected):
         base_prog = (m_idx / total_models) * 0.85
@@ -2937,10 +3116,32 @@ def run_active_learning_round(
                 "classes": [str(c) for c in cls_new],
             }
         else:
-            cal_mdl = TemperatureCalibrator(mdl)
+            cal_mdl = TemperatureCalibrator(mdl, min_temperature=1.0, max_temperature=5.0)
             cal_mdl.classes_ = np.arange(len(cls_new), dtype=int)
             cal_mdl.temperature_ = 1.0
             cal_mdl.cal_log_loss_ = float("nan")
+
+        train_priors = _compute_effective_train_priors(
+            y_fit_sub,
+            len(cls_new),
+            strat,
+            base_sample_weight=sw_fit_sub,
+            power=cfg.class_weight_power,
+            max_weight=cfg.max_class_weight,
+        )
+        if use_em_prior_shift:
+            em_source_X = X_full_em if (X_full_em is not None and len(X_full_em) > 0) else X_exp
+            cal_full_probs = softmax(
+                cal_mdl._smoothed_log_probs(em_source_X) / cal_mdl.temperature_,
+                axis=1,
+            )
+            target_priors = estimate_target_priors_em(
+                cal_full_probs, train_priors, max_iter=25, tol=1e-6, eps=1e-6
+            )
+            cal_mdl.set_prior_adjustment(train_priors, target_priors)
+        else:
+            target_priors = train_priors.copy()
+            cal_mdl.set_prior_adjustment(None, None)
 
         temp_val = float(getattr(cal_mdl, "temperature_", 1.0))
         sub_pred = _as_1d_int(mdl.predict(X_sub))
@@ -2973,6 +3174,8 @@ def run_active_learning_round(
                 "train_ba": train_ba,
                 "cal_ba": cal_ba,
                 "train_cal_gap": train_ba - cal_ba,
+                "train_priors": [float(x) for x in train_priors],
+                "target_priors": [float(x) for x in target_priors],
             }
         )
         train_summary[mname] = prev_summary
@@ -3039,6 +3242,20 @@ def run_active_learning_round(
         reviewed_df,
         config=cfg,
     )
+    if (
+        (reviewed_df is None or "pre_review_ensemble_label" not in reviewed_df.columns)
+        and full_eb_df is not None
+        and "pre_review_ensemble_label" in full_eb_df.columns
+    ):
+        _carry_over_pre_review_labels(df_out, full_eb_df)
+    elif (
+        (reviewed_df is None or "pre_review_ensemble_label" not in reviewed_df.columns)
+        and adata is not None
+        and hasattr(adata, "obs")
+        and "pre_review_ensemble_label" in adata.obs.columns
+        and len(adata.obs) == len(df_out)
+    ):
+        _carry_over_pre_review_labels(df_out, adata.obs)
     df_out.attrs["sub_idx"] = sub_idx
     df_out.attrs["cal_idx"] = cal_idx
     df_out.attrs["temperatures"] = temps
@@ -3056,7 +3273,7 @@ def run_active_learning_round(
         if has_conv_round:
             eff_round = int(convergence_df["round"].max() + 1)
         elif convergence_csv_path is not None and Path(convergence_csv_path).exists():
-            prev_conv = pd.read_csv(convergence_csv_path)
+            prev_conv = pd.read_csv(convergence_csv_path, encoding="utf-8")
             eff_round = int(prev_conv["round"].max() + 1) if not prev_conv.empty else 1
         else:
             eff_round = 1 if (len(ver_human_map) + len(ver_unass_ids)) > 0 else 0
@@ -3078,7 +3295,7 @@ def run_active_learning_round(
     if convergence_df is not None and not convergence_df.empty:
         base_conv = convergence_df.copy()
     elif convergence_csv_path is not None and Path(convergence_csv_path).exists() and eff_round > 0:
-        base_conv = pd.read_csv(convergence_csv_path)
+        base_conv = pd.read_csv(convergence_csv_path, encoding="utf-8")
     else:
         base_conv = pd.DataFrame()
 
@@ -3113,7 +3330,12 @@ def run_active_learning_round(
                 al_state=al_state,
             )
             if len(adata) == len(df_out):
-                for obs_col in ("triage_category", "review_status", "final_phenotype"):
+                for obs_col in (
+                    "triage_category",
+                    "review_status",
+                    "final_phenotype",
+                    "pre_review_ensemble_label",
+                ):
                     if obs_col in df_out.columns:
                         adata.obs[obs_col] = df_out[obs_col].to_numpy()
             if adata_save_path is not None:
@@ -3121,7 +3343,7 @@ def run_active_learning_round(
         if convergence_csv_path is not None:
             csv_p = Path(convergence_csv_path)
             csv_p.parent.mkdir(parents=True, exist_ok=True)
-            updated_conv_df.to_csv(csv_p, index=False)
+            updated_conv_df.to_csv(csv_p, index=False, encoding="utf-8")
 
     if progress_callback is not None:
         progress_callback("Active Learning", "Done", 1.0)
@@ -3591,10 +3813,6 @@ def replay_hitl_session(
         build_adata=False,
     )
     hc_df = stage1_res.df_eb[stage1_res.df_eb["is_high_confidence"].fillna(False)].copy()
-    eff_groups = build_effective_cv_groups(
-        stage1_res.df_clean, group_col=GROUP_COL, cv_group_col=cfg.cv_group_col
-    )
-    n_groups = int(len(pd.unique(eff_groups))) if len(eff_groups) > 0 else 1
 
     stage2_res = train_stage2_models(
         hc_df,
@@ -3605,7 +3823,7 @@ def replay_hitl_session(
         mode=mode,
         run_outer_cv=False,
         config=cfg,
-        cal_thresh_df=(None if n_groups >= 3 else stage1_res.cal_thresh_df),
+        cal_thresh_df=stage1_res.cal_thresh_df,
     )
 
     eff_cal_thresh = (

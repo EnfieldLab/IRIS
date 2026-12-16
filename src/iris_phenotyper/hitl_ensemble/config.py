@@ -244,7 +244,11 @@ class HITLEnsembleConfig:
     model_names: Tuple[str, ...] = DEFAULT_MODEL_NAMES
 
     # Stage 1: Calibration & Seed Selection
-    arcsinh_cofactor: float = 5.0
+    # Huber et al. (2002) variance-stabilizing crossover for segmented mean intensities
+    # so moderate positive modes separate cleanly from background in 2-component GMMs.
+    arcsinh_cofactor: float = ARCSINH_COFACTOR
+    input_already_transformed: bool = False
+    intensity_scale: Optional[str] = None
     soft_exclusion_weight: float = SOFT_EXCLUSION_WEIGHT
     spillover_quantile: float = SPILLOVER_QUANTILE
     min_similarity_margin: float = MIN_SIMILARITY_MARGIN
@@ -277,6 +281,9 @@ class HITLEnsembleConfig:
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS
     overfit_gap_threshold: float = OVERFIT_GAP_THRESHOLD
     temp_cal_smoothing: float = TEMP_CAL_SMOOTHING
+    # Saerens, Latinne & Decaestecker (2002) closed-world label-shift EM requires sum_k pi_k = 1;
+    # opt-in only for closed-world cohorts without unmodeled Unassigned stromal/background cells.
+    enable_em_prior_shift: bool = False
 
     # Stage 3 & 4: Ensemble Consensus, Conflict Gate & Active Learning
     ensemble_agreement_threshold: float = ENSEMBLE_AGREEMENT_THRESHOLD
@@ -318,9 +325,13 @@ class HITLEnsembleConfig:
                 "unanimous_prior_tie_relief",
                 "auto_assign_pan_negative",
                 "strict_deterministic",
+                "enable_em_prior_shift",
+                "input_already_transformed",
             ):
                 if v is not None:
                     kwargs[k] = bool(v)
+            elif k == "intensity_scale":
+                kwargs[k] = None if v is None or str(v).strip() == "" else str(v).strip().lower()
             elif k == "cv_group_col":
                 kwargs[k] = None if v is None or str(v).strip() == "" else str(v).strip()
             elif k == "max_epistemic_jsd":
