@@ -6,8 +6,9 @@
 """
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -1130,3 +1131,37 @@ def extract_cell_features(
 
 
 extract_features = extract_cell_features
+
+
+def build_extract_ring_kwargs(
+    fp: Any,
+    scale_calibrated: bool,
+    extract_fn: Any = None,
+) -> Dict[str, Any]:
+    """Read optional ring_width_um / ring_width_px from *fp* when supported by *extract_fn*."""
+    if fp is None:
+        return {}
+    target_fn = extract_cell_features if extract_fn is None else extract_fn
+    try:
+        sig_params = inspect.signature(target_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    kwargs: Dict[str, Any] = {}
+    get_um = getattr(fp, "get_ring_width_um", None)
+    if callable(get_um) and "ring_width_um" in sig_params:
+        try:
+            val_um = get_um()
+            if val_um is not None:
+                kwargs["ring_width_um"] = float(val_um)
+        except (TypeError, ValueError):
+            pass
+    if not scale_calibrated:
+        get_px = getattr(fp, "get_ring_width_px", None)
+        if callable(get_px) and "ring_width_px" in sig_params:
+            try:
+                val_px = get_px()
+                if val_px is not None:
+                    kwargs["ring_width_px"] = val_px
+            except (TypeError, ValueError):
+                pass
+    return kwargs

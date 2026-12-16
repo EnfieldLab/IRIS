@@ -89,6 +89,7 @@ from iris_common.widgets.theme import (
     DIALOG_DARK_THEME,
     POPOUT_BUTTON_STYLE,
     SECTION_TITLE_STYLE,
+    DataComboBox,
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
@@ -339,29 +340,6 @@ class _QueueModeComboBox(QComboBox):
         """
         mapped = "Expression Clusters" if str(text) == "Micro-Cluster Batches" else str(text)
         super().setCurrentText(mapped)
-
-
-class _DataComboBox(QComboBox):
-    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
-
-    def setCurrentText(self, text: str) -> None:
-        raw = str(text or "").strip()
-        idx = self.findText(raw)
-        if idx < 0:
-            idx = self.findData(raw)
-        if idx < 0:
-            low = raw.lower()
-            for i in range(self.count()):
-                if (
-                    self.itemText(i).strip().lower() == low
-                    or str(self.itemData(i) or "").strip().lower() == low
-                ):
-                    idx = i
-                    break
-        if idx >= 0:
-            self.setCurrentIndex(idx)
-        else:
-            super().setCurrentText(text)
 
 
 def _make_step_guide_banner(text: str) -> QLabel:
@@ -1134,7 +1112,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_random_iter.setMinimumHeight(26)
         adv_stage2_form.addRow("Random Iter:", self.spin_random_iter)
 
-        self.combo_imbalance = _DataComboBox()
+        self.combo_imbalance = DataComboBox()
         self.combo_imbalance.setMinimumHeight(26)
         for disp_lbl, raw_key in (
             ("Class Weights", "class_weight"),
@@ -1475,7 +1453,7 @@ class HITLEnsembleStudioDialog(QDialog):
         ctrl.addWidget(self.combo_stage2_plot, 1)
 
         ctrl.addWidget(QLabel("Model:"))
-        self.combo_stage2_model = _DataComboBox()
+        self.combo_stage2_model = DataComboBox()
         self.combo_stage2_model.setMinimumHeight(26)
         self.combo_stage2_model.addItem("All Models", "All Models")
         for mname in MODEL_NAMES:

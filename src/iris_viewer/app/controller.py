@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import gc
-import inspect
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +32,7 @@ from qtpy.QtWidgets import (
 
 from iris_analyzer.widgets import IrisAnalyzerPanelWidget
 from iris_common.logging import iris_log, log_error, log_warn
+from iris_common.schema import merge_scoped_columns
 from iris_common.widgets import theme as theme_mod
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
 from iris_viewer.app.services import (
@@ -88,7 +88,10 @@ from iris_viewer.engine.artifact_qc import (
 )
 from iris_viewer.engine.curation import FINAL_CURATED_MASK_NAME
 from iris_viewer.engine.disagreement import compute_model_disagreement
-from iris_viewer.engine.feature_extraction import extract_cell_features
+from iris_viewer.engine.feature_extraction import (
+    build_extract_ring_kwargs,
+    extract_cell_features,
+)
 from iris_viewer.engine.pipeline import (
     _DILATION_RULES,
     PipelineService,
@@ -183,35 +186,6 @@ def _resolve_state_active_adata(state: Any) -> Any:
         if cand is not None:
             return cand
     return None
-
-
-def _build_extract_ring_kwargs(fp: Any, scale_calibrated: bool) -> Dict[str, Any]:
-    """Forward ring_width_um / ring_width_px from *fp* when supported by ``extract_cell_features``."""
-    if fp is None:
-        return {}
-    try:
-        sig_params = inspect.signature(extract_cell_features).parameters
-    except (TypeError, ValueError):
-        return {}
-    kwargs: Dict[str, Any] = {}
-    get_um = getattr(fp, "get_ring_width_um", None)
-    if callable(get_um) and "ring_width_um" in sig_params:
-        try:
-            val_um = get_um()
-            if val_um is not None:
-                kwargs["ring_width_um"] = float(val_um)
-        except (TypeError, ValueError):
-            pass
-    if not scale_calibrated:
-        get_px = getattr(fp, "get_ring_width_px", None)
-        if callable(get_px) and "ring_width_px" in sig_params:
-            try:
-                val_px = get_px()
-                if val_px is not None:
-                    kwargs["ring_width_px"] = val_px
-            except (TypeError, ValueError):
-                pass
-    return kwargs
 
 
 def _is_mask_pipeline_entry(val: Any) -> bool:
@@ -1011,42 +985,6 @@ class ViewerController:
                         update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
         self._refresh_canvas_legend()
 
-    @staticmethod
-    def _merge_columns_into_state_df(
-        target_df: Optional[pd.DataFrame],
-        updated_df: pd.DataFrame,
-        cols: Sequence[str],
-    ) -> Optional[pd.DataFrame]:
-        """Merge *cols* from *updated_df* into *target_df* preserving row alignment."""
-        if (
-            target_df is None
-            or not isinstance(target_df, pd.DataFrame)
-            or target_df.empty
-            or not cols
-        ):
-            return target_df
-        out = target_df.copy()
-        if len(out) == len(updated_df) and out.index.equals(updated_df.index):
-            for col in cols:
-                out[col] = updated_df[col].to_numpy()
-            return out
-        if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
-            for col in cols:
-                if col not in out.columns:
-                    out[col] = pd.NA
-                out.loc[updated_df.index, col] = updated_df[col].to_numpy()
-            return out
-        if "Image" in out.columns and "Image" in updated_df.columns:
-            for sname in updated_df["Image"].astype(str).unique():
-                sub_new = updated_df[updated_df["Image"].astype(str) == str(sname)]
-                mask = out["Image"].astype(str) == str(sname)
-                if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
-                    for col in cols:
-                        if col not in out.columns:
-                            out[col] = pd.NA
-                        out.loc[mask, col] = sub_new[col].to_numpy()
-        return out
-
     def _on_neighborhoods_updated(self, result: Any) -> None:
         """Persist CN / Spatial-LDA columns into state DataFrames and AnnData."""
         updated_df = getattr(result, "updated_df", None)
@@ -1063,27 +1001,27 @@ class ViewerController:
             return
 
         if getattr(self.state, "master_df", None) is not None:
-            self.state.master_df = self._merge_columns_into_state_df(
+            self.state.master_df = merge_scoped_columns(
                 self.state.master_df, updated_df, new_cols
             )
             if hasattr(self.state, "sync_master_anndata"):
                 self.state.sync_master_anndata()
         if getattr(self.state, "features_df", None) is not None:
-            self.state.features_df = self._merge_columns_into_state_df(
+            self.state.features_df = merge_scoped_columns(
                 self.state.features_df, updated_df, new_cols
             )
             if hasattr(self.state, "sync_features_anndata"):
                 self.state.sync_features_anndata()
         if getattr(self.state, "current_mapped_df", None) is not None:
-            self.state.current_mapped_df = self._merge_columns_into_state_df(
+            self.state.current_mapped_df = merge_scoped_columns(
                 self.state.current_mapped_df, updated_df, new_cols
             )
         resolved_map = getattr(self.state, "resolved_dfs", None)
         if isinstance(resolved_map, dict):
             for r_sn, r_df in list(resolved_map.items()):
                 if isinstance(r_df, pd.DataFrame) and not r_df.empty:
-                    resolved_map[r_sn] = self._merge_columns_into_state_df(
-                        r_df, updated_df, new_cols
+                    resolved_map[r_sn] = merge_scoped_columns(
+                        r_df, updated_df, new_cols, target_sample=str(r_sn)
                     )
 
         active_df = _resolve_state_active_df(self.state)
@@ -5577,7 +5515,9 @@ class ViewerController:
         compartments = fp.get_selected_compartments()
         scale_val = float(self.control_widget.spin_scale.value())
         scale_calibrated = bool(getattr(self.state, "scale_calibrated", False))
-        extract_ring_kwargs = _build_extract_ring_kwargs(fp, scale_calibrated)
+        extract_ring_kwargs = build_extract_ring_kwargs(
+            fp, scale_calibrated, extract_cell_features
+        )
         markers = list(self.state.markers)
         region_id_to_name: Dict[int, str] = {
             int(s.class_id): str(s.name)

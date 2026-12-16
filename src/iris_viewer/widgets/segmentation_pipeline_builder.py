@@ -49,7 +49,7 @@ from iris_common.widgets.sample_scope import (
     SCOPE_SELECTED,
     SampleScopeBar,
 )
-from iris_common.widgets.theme import configure_dark_comboboxes
+from iris_common.widgets.theme import DataComboBox, configure_dark_comboboxes
 from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
@@ -142,29 +142,6 @@ def get_supported_cellpose_models() -> List[str]:
         return out
 
     return ["cyto3", "nuclei"]
-
-
-class _DataComboBox(QComboBox):
-    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
-
-    def setCurrentText(self, text: str) -> None:
-        raw = str(text or "").strip()
-        idx = self.findText(raw)
-        if idx < 0:
-            idx = self.findData(raw)
-        if idx < 0:
-            low = raw.lower()
-            for i in range(self.count()):
-                if (
-                    self.itemText(i).strip().lower() == low
-                    or str(self.itemData(i) or "").strip().lower() == low
-                ):
-                    idx = i
-                    break
-        if idx >= 0:
-            self.setCurrentIndex(idx)
-        else:
-            super().setCurrentText(text)
 
 
 def _set_combo_value(combo: QComboBox, value: str) -> None:
@@ -735,7 +712,7 @@ class StepWidget(QFrame):
         self.spin_dilate.setSingleStep(1.0)
         self.spin_dilate.setValue(5.0)
         self.lbl_dilate_mode = QLabel("Mode:")
-        self.combo_dilate_mode = _DataComboBox()
+        self.combo_dilate_mode = DataComboBox()
         self.combo_dilate_mode.addItem("Distance", "distance")
         self.combo_dilate_mode.addItem("Watershed", "watershed")
         self.combo_dilate_mode.currentTextChanged.connect(self._on_dilate_mode_changed)
@@ -896,7 +873,7 @@ class StepWidget(QFrame):
         self.spin_expand_radius.setRange(0.0, 200.0)
         self.spin_expand_radius.setSingleStep(1.0)
         self.spin_expand_radius.setValue(0.0)
-        self.combo_expansion_mode = _DataComboBox()
+        self.combo_expansion_mode = DataComboBox()
         self.combo_expansion_mode.addItem("Distance", "distance")
         self.combo_expansion_mode.addItem("Watershed", "watershed")
         row_expand.addWidget(self.spin_expand_radius)
@@ -1210,7 +1187,7 @@ class StepWidget(QFrame):
         form.setContentsMargins(0, 2, 0, 2)
         form.setSpacing(4)
 
-        self.combo_is_target = _DataComboBox()
+        self.combo_is_target = DataComboBox()
         for disp_t, raw_t in (
             ("Auto", "auto"),
             ("All Outputs (Nuclei + Cells)", "all_outputs"),
@@ -1371,7 +1348,7 @@ class StepWidget(QFrame):
         form.addRow("Model Path:", self.txt_cs_model_path)
 
         row_wsi = QHBoxLayout()
-        self.combo_cs_use_wsi = _DataComboBox()
+        self.combo_cs_use_wsi = DataComboBox()
         for disp_w, raw_w in (
             ("Auto", "auto"),
             ("Enabled", "true"),

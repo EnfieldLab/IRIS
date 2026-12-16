@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import gc
-import inspect
 import os
 import threading
 import types
@@ -21,7 +20,10 @@ from qtpy.QtWidgets import QMessageBox
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.engine.artifact_qc import coerce_region_classes
 from iris_viewer.engine.disagreement import compute_model_disagreement
-from iris_viewer.engine.feature_extraction import extract_cell_features
+from iris_viewer.engine.feature_extraction import (
+    build_extract_ring_kwargs,
+    extract_cell_features,
+)
 from iris_viewer.engine.pipeline import (
     SegmentationSequence,
     _has_positive_labels,
@@ -174,35 +176,6 @@ def _save_annotated_regions_mask_safe(
         )
     except ImportError:
         return None
-
-
-def _build_extract_ring_kwargs(fp: Any, scale_calibrated: bool) -> Dict[str, Any]:
-    """Read optional ring_width_um / ring_width_px from *fp* when supported by extract_cell_features."""
-    if fp is None:
-        return {}
-    try:
-        sig_params = inspect.signature(extract_cell_features).parameters
-    except (TypeError, ValueError):
-        return {}
-    kwargs: Dict[str, Any] = {}
-    get_um = getattr(fp, "get_ring_width_um", None)
-    if callable(get_um) and "ring_width_um" in sig_params:
-        try:
-            val_um = get_um()
-            if val_um is not None:
-                kwargs["ring_width_um"] = float(val_um)
-        except (TypeError, ValueError):
-            pass
-    if not scale_calibrated:
-        get_px = getattr(fp, "get_ring_width_px", None)
-        if callable(get_px) and "ring_width_px" in sig_params:
-            try:
-                val_px = get_px()
-                if val_px is not None:
-                    kwargs["ring_width_px"] = val_px
-            except (TypeError, ValueError):
-                pass
-    return kwargs
 
 
 try:
@@ -396,7 +369,9 @@ class BatchService:
             if fp is not None and hasattr(fp, "intensity_checkboxes")
             else None
         )
-        extract_ring_kwargs = _build_extract_ring_kwargs(fp, scale_calibrated)
+        extract_ring_kwargs = build_extract_ring_kwargs(
+            fp, scale_calibrated, extract_cell_features
+        )
 
         apply_artifact_exclusion: bool = bool(
             getattr(ctx.state, "apply_artifact_exclusion", True)

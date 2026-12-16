@@ -86,6 +86,10 @@ _SAMPLE_SCOPE_EXPORTS = {
 
 
 def __getattr__(name: str) -> Any:
+    if name == "DataComboBox":
+        from . import theme
+
+        return getattr(theme, name)
     if name in _PUBLICATION_STUDIO_EXPORTS:
         from . import publication_studio
 
@@ -141,6 +145,7 @@ __all__ = [
     "configure_tab_widget",
     "style_section_header",
     "create_section_card",
+    "DataComboBox",
     *sorted(_PUBLICATION_STUDIO_EXPORTS),
     *sorted(_SAMPLE_SCOPE_EXPORTS),
 ]

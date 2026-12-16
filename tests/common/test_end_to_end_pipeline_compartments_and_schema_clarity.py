@@ -14,6 +14,7 @@ from qtpy.QtCore import Qt
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QMessageBox
 
+import iris_viewer.app.services.image_service as image_service_mod
 import iris_viewer.engine.feature_extraction as feature_extraction_mod
 from iris_analyzer.widgets import IrisAnalyzerPanelWidget
 from iris_common.anndata_io import dataframe_to_anndata
@@ -22,9 +23,11 @@ from iris_common.schema import (
     list_biological_markers,
     list_phenotype_columns,
     list_sample_level_metadata_columns,
+    merge_scoped_columns,
     resolve_marker_column,
 )
 from iris_common.widgets.sample_scope import SCOPE_ALL, SCOPE_SELECTED
+from iris_common.widgets.theme import DataComboBox
 from iris_phenotyper.gating import resolve_marker_col as gating_resolve_marker_col
 from iris_phenotyper.hitl_ensemble.schema_bridge import detect_available_markers
 from iris_viewer.app.controller import ViewerController
@@ -36,6 +39,7 @@ from iris_viewer.engine.artifact_qc import coerce_region_classes
 from iris_viewer.engine.curation import FINAL_CURATED_MASK_NAME
 from iris_viewer.engine.feature_extraction import (
     MORPHOLOGY_FEATURES,
+    build_extract_ring_kwargs,
     extract_cell_features,
 )
 from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
@@ -47,7 +51,10 @@ from iris_viewer.io.mask_store import (
     save_exclusion_mask_for_sample,
 )
 from iris_viewer.widgets.feature_panel import FeaturePanelWidget
-from iris_viewer.widgets.marker_expression import IrisMarkerExpressionWidget
+from iris_viewer.widgets.marker_expression import (
+    IrisMarkerExpressionWidget,
+    MarkerExpressionDialog,
+)
 from iris_viewer.widgets.marker_expression.dialog import (
     _discover_categorical_phenotype_columns,
 )
@@ -522,7 +529,8 @@ def test_end_to_end_multisample_raw_image_to_spatial_and_session_journey(
         assert ctrl.state.features_adata is not None
         assert "nuclear" in ctrl.state.features_adata.layers
 
-        # Loading a second uncalibrated folder/file resets stale 0.377 um/px calibration from Dataset A
+        # Loading a second uncalibrated folder/file resets stale 0.377 um/px calibration from Dataset A,
+        # while cancelling ViewerPanelConfigDialog preserves the active cohort's tables, masks, and calibration
         ctrl.state.set_scale_calibration(0.377, True)
         ctrl.control_widget.set_scale_calibration(0.377, True, emit=True)
         assert ctrl.state.scale_calibrated is True
@@ -535,6 +543,29 @@ def test_end_to_end_multisample_raw_image_to_spatial_and_session_journey(
             shape=(48, 48),
             pixel_size_um=None,
         )
+        ctrl.state.areas_map["SampleA"] = 1234.0
+        ctrl.state.exclusion_masks["SampleA"] = np.ones((8, 8), dtype=bool)
+        orig_panel_exec = image_service_mod.ViewerPanelConfigDialog.exec
+        monkeypatch.setattr(
+            image_service_mod.ViewerPanelConfigDialog,
+            "exec",
+            lambda _self: 0,
+        )
+        ctrl.image_svc.on_load_directory(str(uncal_dir))
+        ctrl.image_svc.on_load_file(str(uncal_dir / "UncalSample1.tif"))
+        monkeypatch.setattr(
+            image_service_mod.ViewerPanelConfigDialog,
+            "exec",
+            orig_panel_exec,
+        )
+        assert ctrl.state.image_dir == dataset_a_dir
+        assert ctrl.state.features_df is not None and len(ctrl.state.features_df) == 12
+        assert set(ctrl.state.batch_results.keys()) == {"SampleA", "SampleB"}
+        assert ctrl.state.areas_map.get("SampleA") == pytest.approx(1234.0)
+        assert "SampleA" in ctrl.state.exclusion_masks
+        assert ctrl.state.scale_calibrated is True
+        assert ctrl.state.scale_factor == pytest.approx(0.377)
+
         ctrl.image_svc.on_load_directory(
             str(uncal_dir),
             markers_override=("DAPI", "CD3"),
@@ -846,6 +877,50 @@ def test_features_pruned_morphometrics_mask_aware_compartments_and_flat_marker_r
     finally:
         _close_controller(qapp, ctrl)
 
+    # 7. Pop-out MarkerExpressionDialog protects int64 Cluster -> Cluster_Phenotype without TypeError, plus shared helpers
+    df_int_cluster = pd.DataFrame(
+        {
+            "Image": ["S1", "S1", "S1", "S1"],
+            "ObjectNumber": [1, 2, 3, 4],
+            "Pos_X": [10.0, 20.0, 30.0, 40.0],
+            "Pos_Y": [10.0, 20.0, 30.0, 40.0],
+            "CD3_mean": [5.0, 6.0, 90.0, 95.0],
+            "PanCK_mean": [100.0, 110.0, 8.0, 9.0],
+            "Cluster": np.array([0, 0, 1, 1], dtype=np.int64),
+        }
+    )
+    expr_dlg = MarkerExpressionDialog(
+        df_int_cluster,
+        markers=["CD3", "PanCK"],
+        celltype_col="Cluster",
+        current_dataset=SCOPE_ALL,
+    )
+    try:
+        expr_dlg._active_row = "0"
+        expr_dlg.txt_dialog_pheno.setText("CD3_T_Cluster")
+        expr_dlg._apply_phenotype_from_dialog()
+        assert pd.api.types.is_integer_dtype(df_int_cluster["Cluster"])
+        assert df_int_cluster["Cluster"].tolist() == [0, 0, 1, 1]
+        assert df_int_cluster["Cluster_Phenotype"].tolist() == [
+            "CD3_T_Cluster",
+            "CD3_T_Cluster",
+            "Unassigned",
+            "Unassigned",
+        ]
+    finally:
+        expr_dlg.close()
+
+    combo_data = DataComboBox()
+    combo_data.addItem("Human Label", "raw_key")
+    combo_data.setCurrentText("RAW_KEY")
+    assert combo_data.currentIndex() == 0
+    fp_check = FeaturePanelWidget()
+    try:
+        assert "ring_width_px" in build_extract_ring_kwargs(fp_check, False)
+        assert "ring_width_px" not in build_extract_ring_kwargs(fp_check, True)
+    finally:
+        fp_check.close()
+
 
 def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
     qapp: Any,
@@ -900,10 +975,12 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
             "voron_y": rng.uniform(5.0, 95.0, size=n_cells),
             "Donor_ID": np.where(sample_arr == "SampleA", "Donor_01", "Donor_02"),
             "Group": np.where(sample_arr == "SampleA", "Control", "Treated"),
+            "cohort_case_int": np.where(sample_arr == "SampleA", 101, 202).astype(np.int64),
             "Annotated_Region": np.where(obj_arr % 2 == 0, "Tumor", "Stroma"),
             "cell_type": np.where(obj_arr % 3 == 0, "CD8_T", "Tumor"),
             "Cluster": (np.arange(n_cells, dtype=np.int64) % 3),
             "leiden": ((np.arange(n_cells, dtype=np.int64) + 1) % 3),
+            "spatial_niche": (np.arange(n_cells, dtype=np.int64) % 4),
             "HITL_Top2_Candidates": [f"Tumor:{0.6 + (i % 30) * 0.01:.2f}|CD8_T:{i % 17}" for i in range(n_cells)],
             "HITL_Model_Agreement": rng.uniform(0.5, 1.0, size=n_cells),
             "qc_artifact_mask": (np.arange(n_cells) % 11 == 0),
@@ -937,10 +1014,16 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
         large_df, ["CD3", "CD8", "PanCK"]
     )
     for col_list in (schema_pheno_cols, ann_pheno_cols, expr_group_cols):
-        assert {"cell_type", "Cluster", "leiden"}.issubset(set(col_list))
+        assert {"cell_type", "Cluster", "leiden", "spatial_niche"}.issubset(set(col_list))
         assert forbidden_leaks.isdisjoint(set(col_list))
         assert "Donor_ID" not in col_list
         assert "Group" not in col_list
+        assert "cohort_case_int" not in col_list
+    assert set(list_sample_level_metadata_columns(large_df)) == {
+        "Donor_ID",
+        "Group",
+        "cohort_case_int",
+    }
 
     expr_widget = IrisMarkerExpressionWidget()
     pheno_widget = PhenotyperPanelWidget()
@@ -969,9 +1052,11 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
             for i in range(analyzer_for_leaks.combo_donor_col.count())
             if analyzer_for_leaks.combo_donor_col.itemData(i) is not None
         }
-        assert replicate_items == {"Donor_ID", "Group"}
+        assert replicate_items == {"Donor_ID", "Group", "cohort_case_int"}
         assert forbidden_leaks.isdisjoint(replicate_items)
-        assert {"cell_type", "Cluster", "leiden", "Image"}.isdisjoint(replicate_items)
+        assert {"cell_type", "Cluster", "leiden", "spatial_niche", "Image"}.isdisjoint(
+            replicate_items
+        )
     finally:
         expr_widget.close()
         pheno_widget.close()
@@ -1099,7 +1184,19 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
         assert "Tumor" in roi_names_joined
         assert "Stroma" in roi_names_joined
 
-        # Scoped Neighborhoods on SampleA merges back into state.features_df without shadowing SampleB or creating master_df
+        # Scoped Neighborhoods on SampleA merges back into state.features_df without shadowing SampleB,
+        # polluting SampleB's RangeIndex(0, N_B) current_mapped_df / resolved_dfs, or creating master_df
+        sb_canvas_df = (
+            spatial_df.loc[spatial_df["Image"] == "SampleB"].reset_index(drop=True).copy()
+        )
+        sa_canvas_df = (
+            spatial_df.loc[spatial_df["Image"] == "SampleA"].reset_index(drop=True).copy()
+        )
+        ctrl.state.current_mapped_df = sb_canvas_df.copy()
+        ctrl.state.resolved_dfs = {
+            "SampleA": sa_canvas_df.copy(),
+            "SampleB": sb_canvas_df.copy(),
+        }
         ap.sample_scope_bar.set_checked_samples(["SampleA"], emit=False)
         ap.sample_scope_bar.set_scope_mode(SCOPE_SELECTED, emit=True)
         qapp.processEvents()
@@ -1123,6 +1220,19 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
         ]
         assert sa_cn.notna().all() and (sa_cn != "Unassigned").all()
         assert (sb_cn.isna() | (sb_cn == "Unassigned")).all()
+        assert "Cellular_Neighborhood" not in ctrl.state.current_mapped_df.columns
+        assert "Cellular_Neighborhood" not in ctrl.state.resolved_dfs["SampleB"].columns
+        assert (
+            ctrl.state.resolved_dfs["SampleA"]["Cellular_Neighborhood"].tolist()
+            == sa_cn.tolist()
+        )
+        unchanged_sb = merge_scoped_columns(
+            sb_canvas_df,
+            cn_res.updated_df,
+            ["Cellular_Neighborhood"],
+        )
+        assert unchanged_sb is not None
+        assert "Cellular_Neighborhood" not in unchanged_sb.columns
 
         # Interactions -> Graph Mode dynamically switches between (px) and (um)
         iw = ap.interactions_widget

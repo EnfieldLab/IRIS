@@ -50,6 +50,7 @@ from iris_common.schema import (
     X_COORD_ALIASES,
     Y_COORD_ALIASES,
     find_sample_column,
+    merge_scoped_columns,
     resolve_data_scale_calibration,
 )
 from iris_common.widgets import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED, SampleScopeBar
@@ -457,7 +458,6 @@ class IrisAnalyzerPanelWidget(QWidget):
                 | {a.lower() for a in Y_COORD_ALIASES}
                 | {a.lower() for a in CELL_ID_ALIASES}
                 | known_pheno_low
-                | markers_low
             )
 
             list_meta_fn = getattr(_schema_mod, "list_sample_level_metadata_columns", None)
@@ -481,13 +481,16 @@ class IrisAnalyzerPanelWidget(QWidget):
                     or c_clean.startswith("_")
                     or c_clean == "GROUP"
                     or c_low in skip_low
-                    or c in self.markers
                     or c_low.startswith(("hitl_", "qc_artifact_", "spatiallda_"))
                     or (c_low.startswith("topic_") and c_low.endswith("_prob"))
                 ):
                     continue
                 ser = df[c]
                 if pd.api.types.is_bool_dtype(ser) or not bool(ser.notna().any()):
+                    continue
+                if (c_low in markers_low or c in self.markers) and not pd.api.types.is_integer_dtype(
+                    ser
+                ):
                     continue
                 if not callable(list_meta_fn):
                     if c_low in detected_pheno_low and not has_sample_col:
@@ -638,37 +641,6 @@ class IrisAnalyzerPanelWidget(QWidget):
         if hasattr(self.proportion_widget, "sync_rois_from_context"):
             self.proportion_widget.sync_rois_from_context()
 
-    @staticmethod
-    def _merge_neighborhood_columns(
-        target_df: Optional[pd.DataFrame],
-        updated_df: Optional[pd.DataFrame],
-        new_cols: Sequence[str],
-    ) -> Optional[pd.DataFrame]:
-        if target_df is None or updated_df is None or target_df.empty or updated_df.empty or not new_cols:
-            return target_df
-        out = target_df.copy()
-        if len(out) == len(updated_df) and out.index.equals(updated_df.index):
-            for col in new_cols:
-                out[col] = updated_df[col].to_numpy()
-            return out
-        if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
-            for col in new_cols:
-                if col not in out.columns:
-                    out[col] = pd.NA
-                out.loc[updated_df.index, col] = updated_df[col].to_numpy()
-            return out
-        s_col = find_sample_column(updated_df)
-        if s_col and s_col in out.columns and s_col in updated_df.columns:
-            for sname in updated_df[s_col].astype(str).unique():
-                sub_new = updated_df[updated_df[s_col].astype(str) == str(sname)]
-                mask = out[s_col].astype(str) == str(sname)
-                if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
-                    for col in new_cols:
-                        if col not in out.columns:
-                            out[col] = pd.NA
-                        out.loc[mask, col] = sub_new[col].to_numpy()
-        return out
-
     def _on_neighborhoods_updated(
         self,
         updated_df: Any,
@@ -688,42 +660,45 @@ class IrisAnalyzerPanelWidget(QWidget):
         if not new_cols:
             return
 
-        self._full_df = self._merge_neighborhood_columns(self._full_df, coerced, new_cols)
-        self._scoped_df = self._merge_neighborhood_columns(self._scoped_df, coerced, new_cols)
+        s_col = find_sample_column(coerced)
+        self._full_df = merge_scoped_columns(self._full_df, coerced, new_cols, sample_col=s_col)
+        self._scoped_df = merge_scoped_columns(self._scoped_df, coerced, new_cols, sample_col=s_col)
         self.df = self._scoped_df
         for child in (self.density_widget, self.proportion_widget, self.interactions_widget):
             child_df = getattr(child, "df", None)
             if child_df is not None and not child_df.empty:
-                child.df = self._merge_neighborhood_columns(child_df, coerced, new_cols)
+                child.df = merge_scoped_columns(child_df, coerced, new_cols, sample_col=s_col)
 
         ctx = self._ctx
         state = getattr(ctx, "state", None) if ctx is not None else None
-        s_col = find_sample_column(coerced)
         if state is not None:
             if getattr(state, "master_df", None) is not None:
-                state.master_df = self._merge_neighborhood_columns(
-                    state.master_df, coerced, new_cols
+                state.master_df = merge_scoped_columns(
+                    state.master_df, coerced, new_cols, sample_col=s_col
                 )
                 if callable(getattr(state, "sync_master_anndata", None)):
                     state.sync_master_anndata()
             if getattr(state, "current_mapped_df", None) is not None:
-                state.current_mapped_df = self._merge_neighborhood_columns(
-                    state.current_mapped_df, coerced, new_cols
+                state.current_mapped_df = merge_scoped_columns(
+                    state.current_mapped_df, coerced, new_cols, sample_col=s_col
                 )
             if getattr(state, "features_df", None) is not None:
-                state.features_df = self._merge_neighborhood_columns(
-                    state.features_df, coerced, new_cols
+                state.features_df = merge_scoped_columns(
+                    state.features_df, coerced, new_cols, sample_col=s_col
                 )
                 if callable(getattr(state, "sync_features_anndata", None)):
                     state.sync_features_anndata()
             resolved_dfs = getattr(state, "resolved_dfs", None)
-            if isinstance(resolved_dfs, dict) and s_col and s_col in coerced.columns:
+            if isinstance(resolved_dfs, dict):
                 for sname, sdf in list(resolved_dfs.items()):
                     if isinstance(sdf, pd.DataFrame) and not sdf.empty:
-                        sub_new = coerced[coerced[s_col].astype(str) == str(sname)]
-                        if len(sub_new) == len(sdf):
-                            for col in new_cols:
-                                sdf[col] = sub_new[col].to_numpy()
+                        resolved_dfs[sname] = merge_scoped_columns(
+                            sdf,
+                            coerced,
+                            new_cols,
+                            sample_col=s_col,
+                            target_sample=str(sname),
+                        )
 
         last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
         seen_adatas: set[int] = set()
@@ -736,20 +711,31 @@ class IrisAnalyzerPanelWidget(QWidget):
             if ad_cand is None or id(ad_cand) in seen_adatas or not hasattr(ad_cand, "obs"):
                 continue
             seen_adatas.add(id(ad_cand))
-            if len(ad_cand) == len(coerced):
-                for col in new_cols:
-                    ad_cand.obs[col] = coerced[col].to_numpy()
-                if last_cn_res is not None and callable(getattr(last_cn_res, "write_to_anndata", None)):
-                    try:
-                        last_cn_res.write_to_anndata(ad_cand)
-                    except Exception:
-                        pass
-            elif isinstance(ad_cand.obs, pd.DataFrame) and not ad_cand.obs.empty:
-                merged_obs = self._merge_neighborhood_columns(ad_cand.obs, coerced, new_cols)
+            obs_df = getattr(ad_cand, "obs", None)
+            if isinstance(obs_df, pd.DataFrame) and not obs_df.empty:
+                merged_obs = merge_scoped_columns(obs_df, coerced, new_cols, sample_col=s_col)
                 if merged_obs is not None:
                     for col in new_cols:
                         if col in merged_obs.columns:
                             ad_cand.obs[col] = merged_obs[col].to_numpy()
+                if (
+                    len(ad_cand) == len(coerced)
+                    and last_cn_res is not None
+                    and callable(getattr(last_cn_res, "write_to_anndata", None))
+                    and (
+                        not (s_col and s_col in obs_df.columns and s_col in coerced.columns)
+                        or bool(
+                            (
+                                obs_df[s_col].astype(str).to_numpy()
+                                == coerced[s_col].astype(str).to_numpy()
+                            ).all()
+                        )
+                    )
+                ):
+                    try:
+                        last_cn_res.write_to_anndata(ad_cand)
+                    except Exception:
+                        pass
 
         meta_map = niche_metadata
         if meta_map is None and hasattr(self.neighborhoods_widget, "niche_metadata"):

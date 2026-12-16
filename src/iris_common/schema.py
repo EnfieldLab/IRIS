@@ -1129,6 +1129,35 @@ def _is_schema_non_marker_name(name: str, *, exclude_counterstains: bool = False
     return False
 
 
+def _is_sample_constant_series(
+    series: pd.Series,
+    s_codes: Optional[np.ndarray],
+    n_samples: int,
+) -> Tuple[bool, int]:
+    """Return ``(is_constant_within_each_sample, n_unique_non_null)``."""
+    try:
+        v_codes_raw, v_uniques = pd.factorize(series, use_na_sentinel=True)
+    except TypeError:
+        v_codes_raw, v_uniques = pd.factorize(series.astype(str), use_na_sentinel=True)
+    n_u = len(v_uniques)
+    if n_u == 0:
+        return False, 0
+    if s_codes is not None and n_samples > 0:
+        v_codes = np.asarray(v_codes_raw, dtype=np.int64)
+        valid_pair = (s_codes >= 0) & (v_codes >= 0)
+        if np.any(valid_pair):
+            min_vc = np.full(n_samples, n_u + 1, dtype=np.int64)
+            max_vc = np.full(n_samples, -1, dtype=np.int64)
+            sc_v = s_codes[valid_pair]
+            vc_v = v_codes[valid_pair]
+            np.minimum.at(min_vc, sc_v, vc_v)
+            np.maximum.at(max_vc, sc_v, vc_v)
+            seen_s = max_vc >= 0
+            if np.any(min_vc[seen_s] != max_vc[seen_s]):
+                return False, n_u
+    return True, n_u
+
+
 def list_biological_markers(
     df: pd.DataFrame,
     *,
@@ -1158,6 +1187,9 @@ def list_biological_markers(
     stat_rank = {stat: idx for idx, stat in enumerate(INTENSITY_STAT_PRIORITY)}
     candidates: Dict[str, Tuple[int, int, str]] = {}
     order_counter = 0
+    n_rows_bm = len(df)
+    s_codes_bm: Optional[np.ndarray] = None
+    n_samples_bm = -1
 
     for col in df.columns:
         col_str = str(col).strip()
@@ -1186,6 +1218,27 @@ def list_biological_markers(
                 base = m_stat.group("marker").strip()
                 rank = stat_rank.get(m_stat.group("stat").lower(), 99) + 1
             else:
+                if pd.api.types.is_integer_dtype(series):
+                    col_low_bare = col_str.lower()
+                    if any(
+                        tok in col_low_bare
+                        for tok in ("cluster", "niche", "leiden", "louvain")
+                    ):
+                        continue
+                    if n_samples_bm < 0:
+                        s_col_bm = find_sample_column(df)
+                        if s_col_bm is not None and s_col_bm in df.columns:
+                            sc_raw, sc_uniq = pd.factorize(df[s_col_bm], use_na_sentinel=True)
+                            s_codes_bm = np.asarray(sc_raw, dtype=np.int64)
+                            n_samples_bm = len(sc_uniq)
+                        else:
+                            n_samples_bm = 0
+                    if n_samples_bm > 0 and n_rows_bm > n_samples_bm:
+                        is_const, n_u_bm = _is_sample_constant_series(
+                            series, s_codes_bm, n_samples_bm
+                        )
+                        if is_const and 1 <= n_u_bm < max(2, int(0.5 * n_rows_bm)):
+                            continue
                 base = col_str
                 rank = 0
 
@@ -1338,9 +1391,14 @@ def list_phenotype_columns(
         col_low = col_clean.lower()
         is_exact_group = col_clean == "GROUP"
 
+        series = df[col]
+        is_int_cluster_like = pd.api.types.is_integer_dtype(series) and any(
+            tok in col_low for tok in ("cluster", "niche", "leiden", "louvain")
+        )
+
         if not is_exact_group and (
             col_low in _EXCLUDED_PHENOTYPE_LOWER
-            or col_low in markers_lower
+            or (col_low in markers_lower and not is_int_cluster_like)
             or col_low.startswith(("unnamed", "raw::", "prior_", "prob_", "sim_", "qc_artifact_"))
         ):
             continue
@@ -1351,7 +1409,6 @@ def list_phenotype_columns(
         if _QUPATH_COMPARTMENT_RE.match(col_clean) or _SCHEMA_QUPATH_MORPH_RE.match(col_low):
             continue
 
-        series = df[col]
         if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
             continue
 
@@ -1365,12 +1422,7 @@ def list_phenotype_columns(
         )
 
         if pd.api.types.is_integer_dtype(series):
-            if not (
-                is_priority
-                or "cluster" in col_low
-                or "celltype" in col_low
-                or "niche" in col_low
-            ):
+            if not (is_priority or is_int_cluster_like or "celltype" in col_low):
                 continue
         elif not (
             isinstance(series.dtype, (pd.CategoricalDtype, pd.StringDtype))
@@ -1424,7 +1476,6 @@ def list_sample_level_metadata_columns(
         | _SCHEMA_MORPH_LOWER
         | _SCHEMA_AUDIT_QC_LOWER
         | _SCHEMA_ALWAYS_TECH_LOWER
-        | markers_lower
     )
     if s_col_low:
         excluded_low = excluded_low | {s_col_low}
@@ -1463,34 +1514,22 @@ def list_sample_level_metadata_columns(
         series = df[col]
         if pd.api.types.is_bool_dtype(series):
             continue
+        is_int = pd.api.types.is_integer_dtype(series)
+        if is_int and any(tok in col_low for tok in ("cluster", "niche", "leiden", "louvain")):
+            continue
+        if col_low in markers_lower and not is_int:
+            continue
         is_donor_alias = col_low in donor_rank_map
         if pd.api.types.is_float_dtype(series) and not is_donor_alias:
             continue
-        if pd.api.types.is_integer_dtype(series) and not is_donor_alias:
+        if is_int and not is_donor_alias:
             n_u = _count_series_unique_non_null(series)
             if not (1 <= n_u < max(2, int(0.5 * n_rows))):
                 continue
 
-        try:
-            v_codes_raw, v_uniques = pd.factorize(series, use_na_sentinel=True)
-        except TypeError:
-            v_codes_raw, v_uniques = pd.factorize(series.astype(str), use_na_sentinel=True)
-        if len(v_uniques) == 0:
+        is_const, n_u_val = _is_sample_constant_series(series, s_codes, n_samples)
+        if not is_const or n_u_val == 0:
             continue
-
-        if s_codes is not None and n_samples > 0:
-            v_codes = np.asarray(v_codes_raw, dtype=np.int64)
-            valid_pair = (s_codes >= 0) & (v_codes >= 0)
-            if np.any(valid_pair):
-                min_vc = np.full(n_samples, len(v_uniques) + 1, dtype=np.int64)
-                max_vc = np.full(n_samples, -1, dtype=np.int64)
-                sc_v = s_codes[valid_pair]
-                vc_v = v_codes[valid_pair]
-                np.minimum.at(min_vc, sc_v, vc_v)
-                np.maximum.at(max_vc, sc_v, vc_v)
-                seen_s = max_vc >= 0
-                if np.any(min_vc[seen_s] != max_vc[seen_s]):
-                    continue
 
         if is_donor_alias:
             rank_key = (0, donor_rank_map[col_low])
@@ -1500,6 +1539,81 @@ def list_sample_level_metadata_columns(
 
     valid_cols.sort(key=lambda item: item[0])
     return [col_name for _, col_name in valid_cols]
+
+
+def merge_scoped_columns(
+    target_df: Optional[pd.DataFrame],
+    updated_df: Optional[pd.DataFrame],
+    cols: Sequence[str],
+    *,
+    sample_col: Optional[str] = None,
+    target_sample: Optional[str] = None,
+) -> Optional[pd.DataFrame]:
+    """Merge *cols* from a (possibly sample-scoped) *updated_df* into *target_df* without RangeIndex collisions."""
+    if (
+        not isinstance(target_df, pd.DataFrame)
+        or target_df.empty
+        or not isinstance(updated_df, pd.DataFrame)
+        or updated_df.empty
+        or not cols
+    ):
+        return target_df
+
+    upd_scol = (
+        sample_col
+        if (sample_col and sample_col in updated_df.columns)
+        else find_sample_column(updated_df)
+    )
+    if target_sample is not None and upd_scol in updated_df.columns:
+        sub = updated_df[updated_df[upd_scol].astype(str) == str(target_sample)]
+        return (
+            target_df.assign(**{c: sub[c].to_numpy() for c in cols})
+            if len(sub) == len(target_df)
+            else target_df
+        )
+
+    s_col = upd_scol if (upd_scol and upd_scol in target_df.columns) else None
+    if len(target_df) == len(updated_df) and target_df.index.equals(updated_df.index):
+        if s_col is None or bool(
+            (target_df[s_col].astype(str).to_numpy() == updated_df[s_col].astype(str).to_numpy()).all()
+        ):
+            return target_df.assign(**{c: updated_df[c].to_numpy() for c in cols})
+
+    out = target_df.copy()
+
+    def _put(loc_key: Any, src: pd.DataFrame) -> None:
+        for c in cols:
+            if c not in out.columns:
+                out[c] = pd.NA
+            elif isinstance(out[c].dtype, pd.CategoricalDtype):
+                out[c] = out[c].astype(object)
+            out.loc[loc_key, c] = src[c].to_numpy()
+
+    if (
+        len(updated_df) <= len(out)
+        and out.index.is_unique
+        and updated_df.index.is_unique
+        and bool(updated_df.index.isin(out.index).all())
+        and (
+            s_col is None
+            or bool(
+                (
+                    out.loc[updated_df.index, s_col].astype(str).to_numpy()
+                    == updated_df[s_col].astype(str).to_numpy()
+                ).all()
+            )
+        )
+    ):
+        _put(updated_df.index, updated_df)
+        return out
+
+    if s_col is not None:
+        out_s, upd_s = out[s_col].astype(str), updated_df[s_col].astype(str)
+        for sname in upd_s.unique():
+            sub_new, mask = updated_df[upd_s == str(sname)], (out_s == str(sname))
+            if len(sub_new) > 0 and int(mask.sum()) == len(sub_new):
+                _put(mask, sub_new)
+    return out
 
 
 __all__ = [
@@ -1526,6 +1640,7 @@ __all__ = [
     "list_biological_markers",
     "list_phenotype_columns",
     "list_sample_level_metadata_columns",
+    "merge_scoped_columns",
     "normalize_sample_id",
     "normalize_tma_core_id",
     "resolve_data_scale_calibration",

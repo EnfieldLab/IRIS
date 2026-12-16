@@ -6,7 +6,10 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+
+if TYPE_CHECKING:
+    DataComboBox: Any
 
 _DARK_THEME_BODY = """
     QWidget {
@@ -862,6 +865,43 @@ def create_section_card(
     return card, layout
 
 
+_DATA_COMBO_CLS: Optional[Any] = None
+
+
+def __getattr__(name: str) -> Any:
+    global _DATA_COMBO_CLS
+    if name == "DataComboBox":
+        if _DATA_COMBO_CLS is None:
+            from qtpy.QtWidgets import QComboBox
+
+            class DataComboBox(QComboBox):
+                """QComboBox displaying human-readable labels backed by raw key ``userData``."""
+
+                def setCurrentText(self, text: str) -> None:
+                    raw = str(text or "").strip()
+                    idx = self.findText(raw)
+                    if idx < 0:
+                        idx = self.findData(raw)
+                    if idx < 0:
+                        low = raw.lower()
+                        for i in range(self.count()):
+                            if (
+                                self.itemText(i).strip().lower() == low
+                                or str(self.itemData(i) or "").strip().lower() == low
+                            ):
+                                idx = i
+                                break
+                    if idx >= 0:
+                        self.setCurrentIndex(idx)
+                    else:
+                        super().setCurrentText(text)
+
+            DataComboBox.__module__ = __name__
+            _DATA_COMBO_CLS = DataComboBox
+        return _DATA_COMBO_CLS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "SHARED_DARK_THEME",
     "DIALOG_DARK_THEME",
@@ -909,4 +949,5 @@ __all__ = [
     "configure_dark_comboboxes",
     "style_section_header",
     "create_section_card",
+    "DataComboBox",
 ]

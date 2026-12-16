@@ -89,6 +89,7 @@ from iris_common.schema import (
     COL_X,
     COL_Y,
     find_sample_column,
+    merge_scoped_columns,
     resolve_data_scale_calibration,
 )
 from iris_common.widgets.publication_studio import (
@@ -2493,68 +2494,78 @@ class CellularNeighborhoodsWidget(QWidget):
             or (c.startswith("Topic_") and c.endswith("_Prob"))
         ]
 
-        def _merge_into_table(target_df: pd.DataFrame) -> pd.DataFrame:
-            out = target_df.copy()
-            if len(out) == len(updated_df) and out.index.equals(updated_df.index):
-                for col in new_cols:
-                    out[col] = updated_df[col].to_numpy()
-                return out
-            if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
-                for col in new_cols:
-                    if col not in out.columns:
-                        out[col] = pd.NA
-                    out.loc[updated_df.index, col] = updated_df[col].to_numpy()
-                return out
-            if sample_col and sample_col in out.columns and sample_col in updated_df.columns:
-                for sname in updated_df[sample_col].astype(str).unique():
-                    sub_new = updated_df[updated_df[sample_col].astype(str) == str(sname)]
-                    mask = out[sample_col].astype(str) == str(sname)
-                    if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
-                        for col in new_cols:
-                            if col not in out.columns:
-                                out[col] = pd.NA
-                            out.loc[mask, col] = sub_new[col].to_numpy()
-            return out
-
         master = getattr(state, "master_df", None)
         if isinstance(master, pd.DataFrame) and not master.empty:
-            state.master_df = _merge_into_table(master)
+            state.master_df = merge_scoped_columns(
+                master, updated_df, new_cols, sample_col=sample_col
+            )
             if callable(getattr(state, "sync_master_anndata", None)):
                 state.sync_master_anndata()
 
         features = getattr(state, "features_df", None)
         if isinstance(features, pd.DataFrame) and not features.empty:
-            state.features_df = _merge_into_table(features)
+            state.features_df = merge_scoped_columns(
+                features, updated_df, new_cols, sample_col=sample_col
+            )
             if callable(getattr(state, "sync_features_anndata", None)):
                 state.sync_features_anndata()
 
         mapped = getattr(state, "current_mapped_df", None)
         if isinstance(mapped, pd.DataFrame) and not mapped.empty:
-            state.current_mapped_df = _merge_into_table(mapped)
+            state.current_mapped_df = merge_scoped_columns(
+                mapped, updated_df, new_cols, sample_col=sample_col
+            )
 
         resolved_dfs = getattr(state, "resolved_dfs", None)
-        if isinstance(resolved_dfs, dict) and sample_col is not None:
+        if isinstance(resolved_dfs, dict):
             for sname, sdf in list(resolved_dfs.items()):
-                sub = updated_df[updated_df[sample_col].astype(str) == str(sname)]
-                if len(sub) == len(sdf) and len(sub) > 0:
-                    for col in new_cols:
-                        sdf[col] = sub[col].to_numpy()
+                if isinstance(sdf, pd.DataFrame) and not sdf.empty:
+                    resolved_dfs[sname] = merge_scoped_columns(
+                        sdf,
+                        updated_df,
+                        new_cols,
+                        sample_col=sample_col,
+                        target_sample=str(sname),
+                    )
 
         write_fn = getattr(result, "write_to_anndata", None)
         for adata_attr in ("master_adata", "features_adata", "adata"):
             ad_obj = getattr(state, adata_attr, None)
             if ad_obj is None or not hasattr(ad_obj, "obs"):
                 continue
-            if callable(write_fn) and hasattr(ad_obj, "n_obs") and int(ad_obj.n_obs) == len(updated_df):
+            obs_df = getattr(ad_obj, "obs", None)
+            if (
+                callable(write_fn)
+                and hasattr(ad_obj, "n_obs")
+                and int(ad_obj.n_obs) == len(updated_df)
+                and (
+                    not (
+                        sample_col
+                        and isinstance(obs_df, pd.DataFrame)
+                        and len(obs_df) == len(updated_df)
+                        and sample_col in obs_df.columns
+                        and sample_col in updated_df.columns
+                    )
+                    or bool(
+                        (
+                            obs_df[sample_col].astype(str).to_numpy()
+                            == updated_df[sample_col].astype(str).to_numpy()
+                        ).all()
+                    )
+                )
+            ):
                 try:
                     write_fn(ad_obj)
                 except Exception:
                     pass
-            elif isinstance(ad_obj.obs, pd.DataFrame) and not ad_obj.obs.empty:
-                merged_obs = _merge_into_table(ad_obj.obs)
-                for col in new_cols:
-                    if col in merged_obs.columns:
-                        ad_obj.obs[col] = merged_obs[col].to_numpy()
+            elif isinstance(obs_df, pd.DataFrame) and not obs_df.empty:
+                merged_obs = merge_scoped_columns(
+                    obs_df, updated_df, new_cols, sample_col=sample_col
+                )
+                if merged_obs is not None:
+                    for col in new_cols:
+                        if col in merged_obs.columns:
+                            ad_obj.obs[col] = merged_obs[col].to_numpy()
         src_ad = getattr(self, "_source_adata", None)
         if callable(write_fn) and src_ad is not None and hasattr(src_ad, "n_obs") and int(src_ad.n_obs) == len(updated_df):
             try:

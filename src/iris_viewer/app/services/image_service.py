@@ -560,14 +560,12 @@ class ImageService:
             and bool(getattr(ctx.state, "markers", None))
             and not bool(getattr(ctx.state, "scale_placeholder_from_table", False))
         )
-        self._reset_cohort_dataset_state(
-            target_dir,
-            preserve_cli_scale=preserve_cli_scale,
-        )
 
         probed_meta: Optional[Dict[str, Any]] = None
-        is_real_cal = bool(getattr(ctx.state, "scale_calibrated", False)) and not bool(
-            getattr(ctx.state, "scale_placeholder_from_table", False)
+        is_real_cal = (
+            preserve_cli_scale
+            and bool(getattr(ctx.state, "scale_calibrated", False))
+            and not bool(getattr(ctx.state, "scale_placeholder_from_table", False))
         )
         if not skip_dialog or not is_real_cal:
             probed_meta = probe_panel_metadata(
@@ -597,9 +595,6 @@ class ImageService:
             sel_indices = list(dialog.selected_channel_indices)
         else:
             resolved_markers = list(ctx.state.markers)
-
-        if probed_meta and probed_meta.get("pixel_size_um") is not None:
-            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
 
         post_conflict = validate_directory_sample_sources(sources, sel_indices)
         if post_conflict is not None:
@@ -671,9 +666,17 @@ class ImageService:
             QMessageBox.warning(
                 _resolve_qt_parent(ctx),
                 "Image Standardization Error",
-                f"Unable to standardize the selected image folder:\n{std_error}",
+                "Unable to standardize the selected image folder:\n"
+                f"{std_error}",
             )
             return
+
+        self._reset_cohort_dataset_state(
+            target_dir,
+            preserve_cli_scale=preserve_cli_scale,
+        )
+        if probed_meta and probed_meta.get("pixel_size_um") is not None:
+            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
 
         ctx.state.image_dir = target_dir
         ctx.state.markers = resolved_markers
@@ -801,7 +804,6 @@ class ImageService:
 
         sample_name = str(src.sample_name)
         sources: Dict[str, SampleImageSource] = {sample_name: src}
-        self._reset_cohort_dataset_state(target_file.parent, preserve_cli_scale=False)
         probed_meta = probe_panel_metadata(
             src, directory=None, scan_directory=False
         )
@@ -834,9 +836,6 @@ class ImageService:
             resolved_markers = list(dialog.marker_panel)
             sel_indices = list(dialog.selected_channel_indices)
 
-        if probed_meta and probed_meta.get("pixel_size_um") is not None:
-            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
-
         sel_list = [int(i) for i in sel_indices] if sel_indices is not None else None
         try:
             file_map = standardize_directory_samples(
@@ -851,6 +850,10 @@ class ImageService:
                 f"Unable to prepare image '{target_file.name}':\n{exc}",
             )
             return
+
+        self._reset_cohort_dataset_state(target_file.parent, preserve_cli_scale=False)
+        if probed_meta and probed_meta.get("pixel_size_um") is not None:
+            self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
 
         ctx.state.image_dir = target_file.parent
         ctx.state.markers = resolved_markers

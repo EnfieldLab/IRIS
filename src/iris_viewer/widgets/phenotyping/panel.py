@@ -65,6 +65,7 @@ from iris_common.widgets.theme import (
     COLOR_TEXT_HEADER,
     COLOR_WELL_BG,
     CONFIDENCE_HIGH_COLOR,
+    DataComboBox,
     segmented_nav_button_style,
 )
 from iris_viewer.widgets.marker_expression.dialog import (
@@ -77,29 +78,6 @@ from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
 )
 from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 from iris_viewer.widgets.phenotyping.sample_impact_dialog import _ScopeComboBox
-
-
-class _DataComboBox(QComboBox):
-    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
-
-    def setCurrentText(self, text: str) -> None:
-        raw = str(text or "").strip()
-        idx = self.findText(raw)
-        if idx < 0:
-            idx = self.findData(raw)
-        if idx < 0:
-            low = raw.lower()
-            for i in range(self.count()):
-                if (
-                    self.itemText(i).strip().lower() == low
-                    or str(self.itemData(i) or "").strip().lower() == low
-                ):
-                    idx = i
-                    break
-        if idx >= 0:
-            self.setCurrentIndex(idx)
-        else:
-            super().setCurrentText(text)
 from iris_viewer.widgets.phenotyping.thresholding import (
     arcsinh_transform,
     find_sample_column,
@@ -906,7 +884,7 @@ class PhenotyperPanelWidget(QWidget):
 
         row_norm = QHBoxLayout()
         row_norm.addWidget(QLabel("Normalization:"))
-        self.combo_cs_norm = _DataComboBox()
+        self.combo_cs_norm = DataComboBox()
         self.combo_cs_norm.addItem("Quantile", "quantile")
         self.combo_cs_norm.addItem("Anscombe", "anscombe")
         row_norm.addWidget(self.combo_cs_norm)

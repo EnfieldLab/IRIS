@@ -1136,7 +1136,23 @@ class MarkerExpressionDialog(QDialog):
                 ct_col = self.celltype_col
                 if "CellType" in self.df.columns:
                     target_col = "CellType"
-                elif ct_col == "GROUP":
+                elif (
+                    ct_col == "GROUP"
+                    or str(ct_col or "").strip().lower()
+                    in {
+                        "group",
+                        "pathologist_gt",
+                        "cluster",
+                        "clusters",
+                        "leiden",
+                        "louvain",
+                        "seurat_clusters",
+                    }
+                    or (
+                        ct_col in self.df.columns
+                        and pd.api.types.is_integer_dtype(self.df[ct_col])
+                    )
+                ):
                     target_col = "Cluster_Phenotype"
                 else:
                     target_col = ct_col
