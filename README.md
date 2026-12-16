@@ -172,16 +172,22 @@ iris info --json
 iris analyze path/to/cells.h5ad -o outputs/spatial_batch \
   --export-mode both --interaction-method cozi --cn-method moving_window \
   --coordinate-units auto --scale 0.325
+
+# 5. Install or uninstall native desktop/application launcher shortcuts (macOS IRIS.app / Windows .lnk)
+iris install-shortcut --desktop
+iris install-shortcut --dry-run --json
+iris install-shortcut --uninstall
 ```
 
 ```powershell
-# Windows PowerShell activation & Desktop Viewer launch
+# Windows PowerShell activation, Desktop/Start-Menu shortcut install, & Desktop Viewer launch
 conda activate iris
 # or for venv: .\.venv\Scripts\Activate.ps1
+iris install-shortcut
 iris
 ```
 
-Common `iris` GUI startup flags include `--sample NAME[,NAME2]`, `--mask FILE`, `--mask-dir DIR`, `--marker-colors FILE`, `--celltype-colors FILE`, `--scale UM_PER_PX`, `--device {auto,mps,cuda,cpu}`, and logging flags (`--verbosity {detailed,concise,warn,error,silent}`, `-q`/`--quiet`, `--concise`, `--silent`, `--log-file PATH`). IRIS detects `PyQt6` cleanly by default or respects `QT_API=pyqt6` (`$env:QT_API = "pyqt6"` in Windows PowerShell). Run `iris --help`, `iris info --help`, `iris inspect --help`, `iris analyze --help`, or `iris setup-segmentation --help` for full option lists.
+Common `iris` GUI startup flags include `--sample NAME[,NAME2]`, `--mask FILE`, `--mask-dir DIR`, `--marker-colors FILE`, `--celltype-colors FILE`, `--scale UM_PER_PX`, `--device {auto,mps,cuda,cpu}`, and logging flags (`--verbosity {detailed,concise,warn,error,silent}`, `-q`/`--quiet`, `--concise`, `--silent`, `--log-file PATH`). IRIS detects `PyQt6` cleanly by default or respects `QT_API=pyqt6` (`$env:QT_API = "pyqt6"` in Windows PowerShell). Run `iris --help`, `iris info --help`, `iris inspect --help`, `iris analyze --help`, `iris setup-segmentation --help`, or `iris install-shortcut --help` for full option lists. Use `iris install-shortcut` (or `Help -> Install Desktop / App Shortcut...` in the viewer menu bar) to create a native macOS `~/Applications/IRIS.app` bundle (with optional `--desktop` symlink) or Windows Start Menu / Desktop `.lnk` shortcuts (`--no-desktop` to omit Desktop).
 
 ### 3. End-to-End Interactive Workflow
 1. **Load Image Data**: In **Control**, load pyramidal OME-TIFF, QPTIFF, SVS/BTF, multi-page TIFF, or 1-channel-per-TIFF folders; embedded pixel size (`µm/px`) is normalized automatically (`PixelSizeXUnit` `"px"`/`"pixel"` stays uncalibrated; read-only raw folders transparently route `.iris_*` and `iris_masks` sidecars under `IRIS_DATA_DIR/workspaces/`), and external tables/AnnData (`.csv`, `.xlsx`, `.parquet`, `.h5ad`) support `Auto (px / µm)` coordinate normalization.
@@ -237,7 +243,7 @@ IRIS/
 │   ├── iris_analyzer/         # Downstream spatial analytics engines, batch export & dockable studio panels
 │   │   └── widgets/           # Density, Proportion, Pairwise Interactions, Neighborhoods & SpatialBatchExportDialog
 │   └── iris_viewer/           # Interactive napari desktop viewer, services, I/O & curation studio
-│       ├── main.py            # CLI entrypoint (`iris` / `iris-viewer`, `info`, `inspect`, `analyze`, `setup-segmentation`)
+│       ├── main.py            # CLI entrypoint (`iris` / `iris-viewer`, `info`, `inspect`, `analyze`, `setup-segmentation`, `install-shortcut`)
 │       ├── app/               # ViewerController & domain services (Image, MultiSample, Review, Batch, Curation)
 │       ├── core/              # AppContext, ViewerAppState, layer conventions, property sync & session persistence
 │       ├── engine/            # Segmentation backends, Artifact QC, Disagreement, Curation & Feature Extraction

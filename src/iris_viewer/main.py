@@ -2,8 +2,8 @@
 
 - Configures cross-platform OpenMP, TensorFlow/Keras, UTF-8 streams, Qt binding, and caches
 - Provides headless ``iris info``, ``iris inspect``, ``iris analyze``,
-  ``iris setup-segmentation``, and ``iris verify-ground-truth`` commands without
-  importing Qt or napari
+  ``iris setup-segmentation``, ``iris verify-ground-truth``, and
+  ``iris install-shortcut`` commands without importing Qt or napari
 - Launches the napari desktop viewer and applies CLI workspace/logging startup flags
 """
 from __future__ import annotations
@@ -1135,7 +1135,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
             "  iris inspect <target>     Inspect an image directory, TIFF/SVS/QPTIFF, CSV/TSV/XLSX/Parquet, or .h5ad\n"
             "  iris analyze <input>      Run headless spatial batch analysis and export tables/figures\n"
             "  iris setup-segmentation   Check, pre-cache weights, and verify Cellpose/InstanSeg/StarDist\n"
-            "  iris verify-ground-truth  Run the 8 deterministic analytical ground-truth verification phantoms"
+            "  iris verify-ground-truth  Run the 8 deterministic analytical ground-truth verification phantoms\n"
+            "  iris install-shortcut     Install or remove native macOS IRIS.app / Windows Start Menu shortcuts"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1768,6 +1769,13 @@ def _extract_verify_ground_truth_subcommand_argv(
     return _extract_subcommand_argv(raw_argv, "verify-ground-truth")
 
 
+def _extract_install_shortcut_subcommand_argv(
+    raw_argv: Sequence[str],
+) -> Optional[List[str]]:
+    """Return remaining arguments when the first CLI command token is ``install-shortcut``."""
+    return _extract_subcommand_argv(raw_argv, "install-shortcut")
+
+
 def build_setup_segmentation_parser() -> argparse.ArgumentParser:
     """Create the argument parser for headless ``iris setup-segmentation``."""
     parser = argparse.ArgumentParser(
@@ -2346,6 +2354,91 @@ def _run_iris_verify_ground_truth(args: Any) -> int:
     return 0 if all_passed else 1
 
 
+def build_install_shortcut_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for headless ``iris install-shortcut``."""
+    parser = argparse.ArgumentParser(
+        prog="iris install-shortcut",
+        description=(
+            "Install or uninstall the native macOS IRIS.app launcher or "
+            "Windows Start Menu / Desktop shortcuts bound to this Python environment."
+        ),
+    )
+    desk_group = parser.add_mutually_exclusive_group()
+    desk_group.add_argument(
+        "--desktop",
+        dest="desktop",
+        action="store_true",
+        default=None,
+        help="Create a Desktop shortcut/symlink in addition to Applications / Start Menu.",
+    )
+    desk_group.add_argument(
+        "--no-desktop",
+        dest="desktop",
+        action="store_false",
+        help="Do not create a Desktop shortcut/symlink.",
+    )
+    parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove installed IRIS desktop/application shortcuts and icon files.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned shortcut paths and actions without writing to disk.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured shortcut installation results as JSON.",
+    )
+    _add_cli_logging_arguments(parser)
+    return parser
+
+
+def _run_iris_install_shortcut(args: Any) -> int:
+    """Execute headless ``iris install-shortcut`` without importing Qt or napari."""
+    from iris_viewer.shortcut_installer import install_desktop_shortcut
+
+    use_json = bool(getattr(args, "json", False))
+    real_stdout = sys.stdout
+    try:
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if use_json
+            else contextlib.nullcontext()
+        ):
+            result = install_desktop_shortcut(
+                desktop=getattr(args, "desktop", None),
+                uninstall=bool(getattr(args, "uninstall", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+    except Exception as exc:
+        _cli_write(f"Error: Shortcut installation failed: {exc}", stream=sys.stderr)
+        return 1
+
+    if use_json:
+        _cli_write(json.dumps(result, indent=2, default=str), stream=real_stdout)
+        return 0
+
+    action_txt = str(result.get("action", "install"))
+    dry_suffix = " (dry-run)" if result.get("dry_run") else ""
+    _cli_write(
+        f"IRIS Shortcut {action_txt.title()}{dry_suffix} [{result.get('platform')}]:"
+    )
+    if action_txt == "uninstall":
+        removed = result.get("removed_paths") or []
+        if removed:
+            for item in removed:
+                _cli_write(f"  - removed: {item}")
+        else:
+            _cli_write("  - no existing IRIS shortcut artifacts found")
+    else:
+        for item in result.get("installed_paths") or []:
+            _cli_write(f"  - {item}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse CLI arguments, handle headless commands, or launch the IRIS viewer."""
     multiprocessing.freeze_support()
@@ -2390,6 +2483,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _apply_cli_logging_options(verify_gt_args)
         return _run_iris_verify_ground_truth(verify_gt_args)
 
+    install_shortcut_argv = _extract_install_shortcut_subcommand_argv(raw_argv)
+    if install_shortcut_argv is not None:
+        install_shortcut_parser = build_install_shortcut_parser()
+        install_shortcut_args = install_shortcut_parser.parse_args(install_shortcut_argv)
+        _apply_cli_logging_options(install_shortcut_args)
+        return _run_iris_install_shortcut(install_shortcut_args)
+
     parser = build_cli_parser()
     args = parser.parse_args(_normalize_cli_argv(raw_argv))
 
@@ -2405,11 +2505,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     _configure_runtime_env()
 
+    from iris_viewer.app.menubar import (
+        apply_iris_runtime_branding,
+        install_iris_menubar_and_docks,
+    )
+
+    apply_iris_runtime_branding()
     import napari
 
     from iris_viewer.app.controller import ViewerController
 
     controller = ViewerController()
+    install_iris_menubar_and_docks(controller)
     apply_cli_launch_options(controller, args)
 
     napari.run()
