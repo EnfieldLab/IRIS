@@ -9,17 +9,25 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+import numpy as np
 import pytest
 from PIL import Image
 from qtpy.QtCore import Qt
-from qtpy.QtGui import QAction
+from qtpy.QtGui import QAction, QKeySequence
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QApplication, QDockWidget, QFileDialog, QMenu, QMessageBox
+from qtpy.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+)
 
 from iris_viewer import __version__
 from iris_viewer.app.controller import ViewerController
 from iris_viewer.app.menubar import (
     IRIS_DOCK_SPECS,
+    NAPARI_DEFAULT_MENU_ATTRS,
     IrisMenuBar,
     apply_iris_runtime_branding,
     install_iris_menubar_and_docks,
@@ -34,10 +42,14 @@ from iris_viewer.shortcut_installer import (
 )
 
 
+def _normalize_menu_text(text: str) -> str:
+    return " ".join(text.replace("&", "").split()).lower()
+
+
 def _find_action(menu: QMenu, text: str) -> QAction:
-    target = text.replace("&", "").strip().lower()
+    target = _normalize_menu_text(text)
     for act in menu.actions():
-        clean = act.text().replace("&", "").strip().lower()
+        clean = _normalize_menu_text(act.text())
         if clean == target:
             return act
         sub = act.menu()
@@ -47,14 +59,43 @@ def _find_action(menu: QMenu, text: str) -> QAction:
 
 
 def _find_submenu(menu: QMenu, title: str) -> QMenu:
-    target = title.replace("&", "").strip().lower()
+    target = _normalize_menu_text(title)
     for act in menu.actions():
         sub = act.menu()
         if sub is not None:
-            clean = act.text().replace("&", "").strip().lower()
+            clean = _normalize_menu_text(act.text())
             if clean == target:
                 return sub
     raise AssertionError(f"Submenu {title!r} not found in menu {menu.title()!r}")
+
+
+def _iter_menu_actions_recursive(menu: QMenu) -> List[QAction]:
+    out: List[QAction] = []
+    seen: set[int] = set()
+
+    def _walk(m: QMenu) -> None:
+        if id(m) in seen:
+            return
+        seen.add(id(m))
+        for act in m.actions():
+            if not act.isSeparator():
+                out.append(act)
+            sub = act.menu()
+            if sub is not None:
+                _walk(sub)
+
+    _walk(menu)
+    return out
+
+
+def _collect_class_keymap_entries(cls: Any) -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+    for base in reversed(cls.__mro__):
+        km = base.__dict__.get("class_keymap")
+        if isinstance(km, dict):
+            for k, fn in km.items():
+                merged[str(k)] = str(getattr(fn, "__name__", fn))
+    return merged
 
 
 def _close_controller(ctrl: ViewerController, qapp: Any) -> None:
@@ -85,7 +126,11 @@ def test_icon_generation_gif_fallback_icns_and_ico(tmp_path: Path, monkeypatch) 
     assert img_fallback_arg.getpixel((128, 1)) == (56, 189, 248, 255)
     assert img_fallback_arg.getpixel((128, 128)) == (2, 6, 23, 255)
 
-    px_set = {img_fallback_arg.getpixel((x, y))[:3] for x in range(60, 196, 2) for y in range(60, 196, 2)}
+    px_set = {
+        img_fallback_arg.getpixel((x, y))[:3]
+        for x in range(60, 196, 2)
+        for y in range(60, 196, 2)
+    }
     assert (14, 165, 233) in px_set
     assert (224, 242, 254) in px_set
 
@@ -382,7 +427,7 @@ def test_runtime_branding_safe_when_qapp_exists(qapp, repo_root: Path) -> None:
 def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Verify pure-Qt menu bar persistence, dock close/recovery, File/Analysis/Help actions."""
+    """Verify 5-menu IRIS hierarchy, 7-menu Napari silencing, workspace guards, and actions."""
     ctrl = ViewerController()
     try:
         menubar = install_iris_menubar_and_docks(ctrl)
@@ -392,21 +437,108 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
 
         qt = ctrl.viewer.window._qt_window
         win = ctrl.viewer.window
+        qv = win._qt_viewer
         assert not qt.windowIcon().isNull()
         assert not qapp.windowIcon().isNull()
 
-        # Hidden Napari default menus and pure-Qt menu persistence across QModelMenu.rebuild()
-        for hidden_attr in ("file_menu", "plugins_menu", "window_menu", "help_menu"):
-            assert not getattr(win, hidden_attr).menuAction().isVisible()
-        assert win.view_menu.menuAction().isVisible()
+        # Ensure _debug_menu is also tested among all 7 Napari menus even when perf_config is off
+        if getattr(win, "_debug_menu", None) is None:
+            dbg_menu = QMenu("&Debug", qt)
+            dbg_sub = QMenu("Trace", dbg_menu)
+            dbg_act = QAction("Preferences...", dbg_sub)
+            dbg_act.setShortcut(QKeySequence("Alt+T"))
+            dbg_sub.addAction(dbg_act)
+            dbg_menu.addMenu(dbg_sub)
+            qt.menuBar().addMenu(dbg_menu)
+            win._debug_menu = dbg_menu
+            menubar._hide_napari_default_menus()
 
-        win.view_menu.rebuild()
-        win.file_menu.rebuild()
+        assert NAPARI_DEFAULT_MENU_ATTRS == (
+            "file_menu",
+            "view_menu",
+            "layers_menu",
+            "plugins_menu",
+            "window_menu",
+            "help_menu",
+            "_debug_menu",
+        )
+        role_enum = getattr(QAction, "MenuRole", None)
+        no_role = role_enum.NoRole if role_enum is not None else QAction.NoRole
 
-        visible_menus = [a.menu() for a in qt.menuBar().actions() if a.isVisible() and a.menu() is not None]
-        for custom_menu in (menubar.file_menu, menubar.panels_menu, menubar.analysis_menu, menubar.help_menu):
-            assert custom_menu in visible_menus
-        assert visible_menus.index(win.view_menu) < visible_menus.index(menubar.help_menu)
+        for attr in NAPARI_DEFAULT_MENU_ATTRS:
+            n_menu = getattr(win, attr, None)
+            assert n_menu is not None, f"Expected Napari menu {attr}"
+            if hasattr(n_menu, "rebuild"):
+                n_menu.rebuild()
+            n_menu.aboutToShow.emit()
+
+        menubar_actions = list(qt.menuBar().actions())
+        for attr in NAPARI_DEFAULT_MENU_ATTRS:
+            n_menu = getattr(win, attr)
+            m_act = n_menu.menuAction()
+            assert not m_act.isVisible()
+            assert m_act not in menubar_actions
+            for act in _iter_menu_actions_recursive(n_menu):
+                assert act.menuRole() == no_role
+                assert act.shortcut().isEmpty()
+                assert not act.isEnabled()
+                assert not act.isVisible()
+
+        # Windows/Linux Ctrl+M hide-menubar shortcut disabled
+        main_sc = getattr(win, "_main_menu_shortcut", None)
+        if main_sc is not None:
+            assert not main_sc.isEnabled()
+            assert main_sc.key().isEmpty()
+
+        # Strictly 5 visible top-level pure-Qt IRIS menus in exact order
+        visible_menus = [
+            a.menu() for a in qt.menuBar().actions() if a.isVisible() and a.menu() is not None
+        ]
+        assert visible_menus == [
+            menubar.file_menu,
+            menubar.view_menu,
+            menubar.panels_menu,
+            menubar.analysis_menu,
+            menubar.help_menu,
+        ]
+        assert [m.title().replace("&", "") for m in visible_menus] == [
+            "File",
+            "View",
+            "Panels",
+            "Analysis",
+            "Help",
+        ]
+
+        # Startup workspace hygiene: raw Napari docks, status clutter, and destructive buttons hidden
+        def _assert_workspace_chrome_hidden() -> None:
+            for dock_attr in ("_dockLayerControls", "_dockLayerList", "_dockConsole"):
+                d_obj = getattr(qv, dock_attr, None)
+                assert d_obj is not None and d_obj.isHidden(), f"{dock_attr} should be hidden"
+            sb = qt.statusBar()
+            for sb_attr in ("_activity_item", "_help"):
+                sb_item = getattr(sb, sb_attr, None)
+                assert sb_item is not None and sb_item.isHidden(), f"{sb_attr} should be hidden"
+            if getattr(sb, "_status", None) is not None:
+                assert not sb._status.isHidden()
+            for btn_attr in (
+                "ndisplayButton",
+                "rollDimsButton",
+                "transposeDimsButton",
+                "gridViewButton",
+                "consoleButton",
+            ):
+                btn = getattr(qv.viewerButtons, btn_attr)
+                assert btn.isHidden() and not btn.isEnabled()
+            for btn_attr in (
+                "deleteButton",
+                "newLabelsButton",
+                "newPointsButton",
+                "newShapesButton",
+            ):
+                btn = getattr(qv.layerButtons, btn_attr)
+                assert btn.isHidden() and not btn.isEnabled()
+
+        _assert_workspace_chrome_hidden()
 
         # All 7 IRIS docks bind non-destructive destroyOnClose = dock.close
         docks = menubar.bind_all_docks()
@@ -436,22 +568,36 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             assert not docks[name].isHidden()
             assert menubar.panel_actions[name].isChecked()
 
-        # Advanced Napari Docks submenu sync
-        adv_sub = _find_submenu(menubar.panels_menu, "Advanced Napari Docks")
-        adv_sub.aboutToShow.emit()
-        assert _find_action(adv_sub, "Layer List").isChecked()
-        assert not _find_action(adv_sub, "Console").isChecked()
+        # Inspector Docks submenu (Console omitted; Layer Controls opens cleanly on demand)
+        insp_sub = _find_submenu(menubar.panels_menu, "Inspector Docks")
+        insp_titles = [
+            _normalize_menu_text(a.text()) for a in insp_sub.actions() if not a.isSeparator()
+        ]
+        assert insp_titles == ["layer controls", "layer list"]
+        insp_sub.aboutToShow.emit()
+        lc_act = _find_action(insp_sub, "Layer Controls")
+        ll_act = _find_action(insp_sub, "Layer List")
+        assert not lc_act.isChecked()
+        assert not ll_act.isChecked()
 
-        # Float + programmatic remove_dock_widget + Restore Default IRIS Layout
+        lc_act.trigger()
+        qapp.processEvents()
+        assert not qv.dockLayerControls.isHidden()
+        assert lc_act.isChecked()
+
+        # Float + programmatic remove_dock_widget + Restore Default IRIS Layout re-hides Napari docks
         docks["Phenotyper"].setFloating(True)
         docks["Expression"].close()
         win.remove_dock_widget(docks["Control"])
         win.remove_dock_widget(docks["Legend"])
         qapp.processEvents()
 
-        recovered = _find_action(menubar.panels_menu, "Restore Default IRIS Layout")
-        recovered.trigger()
+        _find_action(menubar.panels_menu, "Restore Default IRIS Layout").trigger()
         qapp.processEvents()
+
+        _assert_workspace_chrome_hidden()
+        assert not lc_act.isChecked()
+        assert not ll_act.isChecked()
 
         restored_docks = menubar.bind_all_docks()
         assert set(restored_docks.keys()) == {spec[0] for spec in IRIS_DOCK_SPECS}
@@ -468,19 +614,129 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         for name in ("Canvas", "Segmentation", "Phenotyper", "Expression", "Analyzer"):
             assert restored_docks[name] in right_tabbed
 
-        layer_list_docks = [
-            d for d in qt.findChildren(QDockWidget) if d.windowTitle().lower() == "layer list"
-        ]
-        assert layer_list_docks
-        assert restored_docks["Legend"] in qt.tabifiedDockWidgets(layer_list_docks[0])
-
-        # Reset Canvas View inside pure Panels QMenu
+        # Reset Canvas View inside Panels and View menus
         reset_calls: List[bool] = []
         monkeypatch.setattr(type(ctrl.viewer), "reset_view", lambda _self: reset_calls.append(True))
         _find_action(menubar.panels_menu, "Reset Canvas View").trigger()
-        assert reset_calls == [True]
+        _find_action(menubar.view_menu, "Fit / Reset Canvas View").trigger()
+        assert reset_calls == [True, True]
 
-        # File menu wiring
+        # Pure-Qt View menu bidirectional toggles & camera-lock-aware zoom
+        ctrl.viewer.camera.zoom = 2.0
+        _find_action(menubar.view_menu, "Zoom In").trigger()
+        assert pytest.approx(ctrl.viewer.camera.zoom) == 3.0
+        _find_action(menubar.view_menu, "Zoom Out").trigger()
+        assert pytest.approx(ctrl.viewer.camera.zoom) == 2.0
+
+        lock_act = _find_action(menubar.view_menu, "Lock Camera View")
+        assert not lock_act.isChecked()
+        lock_act.trigger()
+        qapp.processEvents()
+        assert lock_act.isChecked()
+        assert ctrl.legend_widget.chk_lock_camera.isChecked()
+        assert not ctrl.viewer.camera.mouse_zoom
+        _find_action(menubar.view_menu, "Zoom In").trigger()
+        _find_action(menubar.view_menu, "Zoom Out").trigger()
+        assert pytest.approx(ctrl.viewer.camera.zoom) == 2.0
+
+        ctrl.legend_widget.chk_lock_camera.setChecked(False)
+        menubar.view_menu.aboutToShow.emit()
+        assert not lock_act.isChecked()
+        assert ctrl.viewer.camera.mouse_zoom
+
+        for menu_label, chk_widget in (
+            ("Show On-Canvas Legend", ctrl.control_widget.chk_canvas_legend),
+            ("Show Scale Bar", ctrl.control_widget.chk_show_scalebar),
+            ("Show Scale Bar Label", ctrl.control_widget.chk_show_scalebar_text),
+            ("Show Cell Outer Contours", ctrl.legend_widget.chk_outer_contour),
+        ):
+            v_act = _find_action(menubar.view_menu, menu_label)
+            menubar.view_menu.aboutToShow.emit()
+            initial_state = chk_widget.isChecked()
+            assert v_act.isChecked() is initial_state
+            v_act.trigger()
+            qapp.processEvents()
+            assert chk_widget.isChecked() is (not initial_state)
+            chk_widget.setChecked(initial_state)
+            menubar.view_menu.aboutToShow.emit()
+            assert v_act.isChecked() is initial_state
+
+        sb_pos_sub = _find_submenu(menubar.view_menu, "Scale Bar Position")
+        assert [
+            _normalize_menu_text(a.text()) for a in sb_pos_sub.actions() if not a.isSeparator()
+        ] == ["bottom-right", "bottom-left", "top-right", "top-left"]
+        _find_action(sb_pos_sub, "Top-Right").trigger()
+        assert ctrl.control_widget.combo_sb_pos.currentData() == "top_right"
+        sb_pos_sub.aboutToShow.emit()
+        assert _find_action(sb_pos_sub, "Top-Right").isChecked()
+        assert not _find_action(sb_pos_sub, "Bottom-Left").isChecked()
+        ctrl.control_widget.combo_sb_pos.setCurrentText("Bottom-Right")
+        sb_pos_sub.aboutToShow.emit()
+        assert _find_action(sb_pos_sub, "Bottom-Right").isChecked()
+        assert not _find_action(sb_pos_sub, "Top-Right").isChecked()
+
+        mask_sub = _find_submenu(menubar.view_menu, "Mask Display")
+        mask_sub.aboutToShow.emit()
+        assert _find_action(mask_sub, "Filled").isChecked()
+        assert not _find_action(mask_sub, "Outline").isChecked()
+        _find_action(mask_sub, "Outline").trigger()
+        assert ctrl.legend_widget._mask_render_mode == "outline"
+        assert _find_action(mask_sub, "Outline").isChecked()
+        assert not _find_action(mask_sub, "Filled").isChecked()
+        ctrl.legend_widget.set_mask_render_mode("filled")
+        mask_sub.aboutToShow.emit()
+        assert _find_action(mask_sub, "Filled").isChecked()
+        assert not _find_action(mask_sub, "Outline").isChecked()
+
+        view_action_calls: List[str] = []
+        monkeypatch.setattr(
+            ctrl.multi_sample_svc,
+            "clear_canvas",
+            lambda: view_action_calls.append("clear_canvas"),
+        )
+        monkeypatch.setattr(
+            ctrl.boundary_svc,
+            "auto_segment_boundary",
+            lambda: view_action_calls.append("auto_boundary"),
+        )
+        monkeypatch.setattr(
+            ctrl.boundary_svc,
+            "save_sample_boundaries",
+            lambda: view_action_calls.append("save_boundary"),
+        )
+        monkeypatch.setattr(
+            win,
+            "_toggle_fullscreen",
+            lambda: view_action_calls.append("fullscreen"),
+        )
+        for v_label in (
+            "Clear Canvas",
+            "Auto-Detect Tissue Boundary",
+            "Save Tissue Boundary",
+            "Toggle Full Screen",
+        ):
+            _find_action(menubar.view_menu, v_label).trigger()
+        assert view_action_calls == [
+            "clear_canvas",
+            "auto_boundary",
+            "save_boundary",
+            "fullscreen",
+        ]
+        expected_fs_key = {"darwin": "Meta+Ctrl+F", "win32": "F11"}.get(sys.platform, "F11")
+        assert _find_action(menubar.view_menu, "Toggle Full Screen").shortcut() == QKeySequence(
+            expected_fs_key
+        )
+
+        # File menu wiring including Alt+C, Ctrl+Shift+S + Alt+S, and Save Full Viewer Screenshot...
+        save_canvas_act = _find_action(menubar.file_menu, "Save Canvas Screenshot...")
+        assert save_canvas_act.shortcuts() == [
+            QKeySequence("Ctrl+Shift+S"),
+            QKeySequence("Alt+S"),
+        ]
+        assert _find_action(menubar.file_menu, "Copy Canvas to Clipboard").shortcut() == QKeySequence(
+            "Alt+C"
+        )
+
         file_calls: List[str] = []
         for slot_name in (
             "_on_load_dir_clicked",
@@ -494,6 +750,8 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             "_on_export_features_clicked",
             "_on_export_confidence_clicked",
             "_on_export_phenotypes_clicked",
+            "_on_copy_canvas_clicked",
+            "_on_save_viewer_clicked",
         ):
             monkeypatch.setattr(
                 ctrl.control_widget,
@@ -516,7 +774,9 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             lambda _self, **kw: screenshot_calls.append(dict(kw)),
         )
         quit_calls: List[str] = []
-        monkeypatch.setattr(qt, "close", lambda quit_app=False: quit_calls.append(f"close:{quit_app}") or True)
+        monkeypatch.setattr(
+            qt, "close", lambda quit_app=False: quit_calls.append(f"close:{quit_app}") or True
+        )
         monkeypatch.setattr(qapp, "quit", lambda: quit_calls.append("quit"))
 
         for label in (
@@ -533,12 +793,16 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             "Export Features...",
             "Export Disagreement...",
             "Export Phenotypes...",
+            "Copy Canvas to Clipboard",
             "Save Canvas Screenshot...",
+            "Save Full Viewer Screenshot...",
             "Quit IRIS",
         ):
             _find_action(menubar.file_menu, label).trigger()
 
-        assert len(file_calls) == 13
+        assert len(file_calls) == 15
+        assert "_on_copy_canvas_clicked" in file_calls
+        assert "_on_save_viewer_clicked" in file_calls
         assert screenshot_calls == [{"path": str(shot_out), "canvas_only": True}]
         assert "close:True" in quit_calls and "quit" in quit_calls
 
@@ -546,6 +810,7 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         if hasattr(win, "file_menu") and hasattr(win.file_menu, "rebuild"):
             win.file_menu.rebuild()
         file_calls.clear()
+        screenshot_calls.clear()
         qt.show()
         QApplication.setActiveWindow(qt)
         qt.activateWindow()
@@ -553,8 +818,12 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         qapp.processEvents()
         QTest.keyClick(ctrl.control_widget, Qt.Key_O, Qt.ControlModifier)
         QTest.keyClick(ctrl.control_widget, Qt.Key_S, Qt.ControlModifier)
+        QTest.keyClick(ctrl.control_widget, Qt.Key_C, Qt.AltModifier)
+        QTest.keyClick(ctrl.control_widget, Qt.Key_S, Qt.AltModifier)
         assert "_on_load_file_clicked" in file_calls
         assert "_save_session" in file_calls
+        assert "_on_copy_canvas_clicked" in file_calls
+        assert screenshot_calls == [{"path": str(shot_out), "canvas_only": True}]
 
         # Deleted C++ qt_window guard in _quit_iris must never raise RuntimeError
         class _DeletedQtWindow:
@@ -577,7 +846,7 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         monkeypatch.setattr(sys, "stdout", None)
         _cli_write("pythonw_safe")
 
-        # Analysis menu wiring
+        # Analysis menu wiring including new actions and Publication Figure Studio...
         studio_calls: List[str] = []
         monkeypatch.setattr(
             ctrl.segmentation_panel,
@@ -585,9 +854,24 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             lambda: studio_calls.append("seg_studio"),
         )
         monkeypatch.setattr(
+            ctrl,
+            "_compute_disagreement",
+            lambda: studio_calls.append("compute_disagreement"),
+        )
+        monkeypatch.setattr(
+            ctrl.feature_panel,
+            "_emit_extract_signal",
+            lambda: studio_calls.append("extract_features"),
+        )
+        monkeypatch.setattr(
             ctrl.phenotyper_panel.manual_gating,
             "open_popup_window",
             lambda: studio_calls.append("gating_studio"),
+        )
+        monkeypatch.setattr(
+            ctrl.phenotyper_panel.manual_gating,
+            "open_impact_window",
+            lambda: studio_calls.append("gating_impact"),
         )
         monkeypatch.setattr(
             ctrl.phenotyper_panel,
@@ -605,6 +889,11 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             lambda: studio_calls.append("expr_studio"),
         )
         monkeypatch.setattr(
+            ctrl.marker_widget,
+            "_open_subset_dialog",
+            lambda: studio_calls.append("expr_subsets"),
+        )
+        monkeypatch.setattr(
             ctrl.analyzer_panel,
             "open_popup_window",
             lambda: studio_calls.append("analyzer_studio"),
@@ -614,39 +903,60 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             "open_batch_export_dialog",
             lambda: studio_calls.append("batch_export"),
         )
+        monkeypatch.setattr(
+            ctrl.batch_svc,
+            "run_batch_processing",
+            lambda: studio_calls.append("batch_process_all"),
+        )
 
         seg_sub = _find_submenu(menubar.analysis_menu, "Segmentation")
         _find_action(seg_sub, "Review").trigger()
         assert ctrl.segmentation_panel.stack.currentIndex() == 2
         _find_action(seg_sub, "Segmentation Disagreement QC...").trigger()
+        _find_action(seg_sub, "Compute Model Disagreement").trigger()
+        _find_action(seg_sub, "Extract Cell Features").trigger()
+        assert ctrl.segmentation_panel.stack.currentIndex() == 3
 
         pheno_sub = _find_submenu(menubar.analysis_menu, "Phenotyper")
         _find_action(pheno_sub, "Clustering").trigger()
         assert ctrl.phenotyper_panel.stack.currentIndex() == 1
         _find_action(pheno_sub, "Manual Gating Studio...").trigger()
+        _find_action(pheno_sub, "Cohort Gating Impact...").trigger()
         _find_action(pheno_sub, "HITL Ensemble Studio...").trigger()
         _find_action(pheno_sub, "Phenotyping Diagnostics...").trigger()
 
         expr_sub = _find_submenu(menubar.analysis_menu, "Expression")
+        _find_action(expr_sub, "Show Expression Panel").trigger()
         _find_action(expr_sub, "Marker Expression Studio...").trigger()
+        _find_action(expr_sub, "Choose Sample Subsets...").trigger()
 
         ana_sub = _find_submenu(menubar.analysis_menu, "Spatial Analyzer")
         _find_action(ana_sub, "Interactions").trigger()
         assert ctrl.analyzer_panel.stack.currentIndex() == 2
-        _find_action(ana_sub, "Figure Studio...").trigger()
+        _find_action(ana_sub, "Publication Figure Studio...").trigger()
         _find_action(ana_sub, "Spatial Batch Export...").trigger()
+
+        _find_action(menubar.analysis_menu, "Batch Process All Samples...").trigger()
 
         assert studio_calls == [
             "seg_studio",
+            "compute_disagreement",
+            "extract_features",
             "gating_studio",
+            "gating_impact",
             "hitl_studio",
             "pheno_diag",
             "expr_studio",
+            "expr_subsets",
             "analyzer_studio",
             "batch_export",
+            "batch_process_all",
         ]
 
-        # Help menu wiring
+        # Help menu wiring including literal "&&" and Verify Analytical Ground Truth...
+        diag_act = _find_action(menubar.help_menu, "System & Runtime Diagnostics...")
+        assert diag_act.text() == "System && Runtime Diagnostics..."
+
         _find_action(menubar.help_menu, "About IRIS").trigger()
         assert menubar.about_dialog is not None and menubar.about_dialog.isVisible()
         menubar.about_dialog.close()
@@ -671,12 +981,10 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
                 "log_file": None,
             },
         )
-        _find_action(menubar.help_menu, "System & Runtime Diagnostics...").trigger()
+        diag_act.trigger()
         assert menubar.diagnostics_dialog is not None and menubar.diagnostics_dialog.isVisible()
         diag_text = menubar.diagnostics_dialog._diag_editor.toPlainText()
         assert "IRIS" in diag_text and "napari: installed (0.7.1)" in diag_text
-        from qtpy.QtWidgets import QPushButton
-
         copy_btns = [
             b for b in menubar.diagnostics_dialog.findChildren(QPushButton) if b.text() == "Copy"
         ]
@@ -684,6 +992,21 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         copy_btns[0].click()
         assert QApplication.clipboard().text() == diag_text
         menubar.diagnostics_dialog.close()
+
+        _find_action(menubar.help_menu, "Verify Analytical Ground Truth...").trigger()
+        assert menubar.ground_truth_dialog is not None and menubar.ground_truth_dialog.isVisible()
+        gt_report = menubar.ground_truth_dialog._gt_report
+        assert gt_report["all_passed"] is True
+        assert gt_report["passed_count"] == 50 and gt_report["total_count"] == 50
+        gt_text = menubar.ground_truth_dialog._gt_editor.toPlainText()
+        assert "[PASS] 50/50 checks passed" in gt_text
+        gt_copy_btns = [
+            b for b in menubar.ground_truth_dialog.findChildren(QPushButton) if b.text() == "Copy"
+        ]
+        assert len(gt_copy_btns) == 1
+        gt_copy_btns[0].click()
+        assert QApplication.clipboard().text() == gt_text
+        menubar.ground_truth_dialog.close()
 
         info_msgs: List[str] = []
         monkeypatch.setattr(
@@ -702,5 +1025,117 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         )
         _find_action(menubar.help_menu, "Install Desktop / App Shortcut...").trigger()
         assert len(info_msgs) == 1 and "IRIS.app" in info_msgs[0]
+
+        # Destructive 2D-breaking viewer/layer shortcuts unbound while Space, C, and Shapes ROI keys preserved
+        from napari._app_model import get_app_model
+        from napari.layers import Image as NapariImage
+        from napari.layers import Labels as NapariLabels
+        from napari.layers import Points as NapariPoints
+        from napari.layers import Shapes as NapariShapes
+        from napari.utils.action_manager import action_manager
+
+        for unbound_act in (
+            "napari:toggle_ndisplay",
+            "napari:roll_axes",
+            "napari:transpose_axes",
+            "napari:rotate_layers",
+            "napari:toggle_grid",
+            "napari:toggle_theme",
+            "napari:toggle_console_visibility",
+            "napari:show_shortcuts",
+            "napari:delete_selected_layers",
+            "napari:toggle_unselected_visibility",
+            "napari:show_only_layer_above",
+            "napari:show_only_layer_below",
+            "napari:activate_image_transform_mode",
+            "napari:activate_labels_erase_mode",
+            "napari:activate_labels_paint_mode",
+            "napari:activate_labels_polygon_mode",
+            "napari:activate_labels_fill_mode",
+            "napari:activate_labels_transform_mode",
+            "napari:new_label",
+            "napari:activate_points_add_mode",
+            "napari:activate_points_transform_mode",
+            "napari:delete_selected_points",
+            "napari:activate_shapes_transform_mode",
+        ):
+            assert not action_manager._shortcuts.get(unbound_act)
+
+        app_model = get_app_model()
+        for cmd_id in (
+            "napari.window.view.toggle_command_palette",
+            "napari.window.debug.start_trace_dialog",
+            "napari.window.debug.stop_trace",
+            "napari.window.file.show_preferences_dialog",
+        ):
+            assert app_model.keybindings.get_keybinding(cmd_id) is None
+
+        viewer_km = _collect_class_keymap_entries(type(ctrl.viewer))
+        assert viewer_km.get("Space") == "hold_for_pan_zoom"
+        for banned_fn in (
+            "toggle_ndisplay",
+            "roll_axes",
+            "transpose_axes",
+            "rotate_layers",
+            "toggle_grid",
+            "toggle_theme",
+            "toggle_console_visibility",
+            "show_shortcuts",
+            "delete_selected_layers",
+            "toggle_unselected_visibility",
+            "show_only_layer_above",
+            "show_only_layer_below",
+        ):
+            assert banned_fn not in viewer_km.values()
+
+        img_km = _collect_class_keymap_entries(NapariImage)
+        assert img_km.get("C") == "auto_contrast_once"
+        for k in ("2", "X", "Y", "Z", "O"):
+            assert k not in img_km
+
+        lbl_km = _collect_class_keymap_entries(NapariLabels)
+        for k in ("1", "2", "3", "4", "7", "E", "P", "F", "M"):
+            assert k not in lbl_km
+
+        pts_km = _collect_class_keymap_entries(NapariPoints)
+        for k in ("1", "2", "5", "P", "Delete", "Backspace"):
+            assert k not in pts_km
+
+        shp_km = _collect_class_keymap_entries(NapariShapes)
+        assert "7" not in shp_km
+        for preserved_shape_key in (
+            "R",
+            "E",
+            "P",
+            "Shift+P",
+            "L",
+            "Shift+L",
+            "4",
+            "D",
+            "5",
+            "S",
+            "Delete",
+            "Backspace",
+            "Enter",
+            "Escape",
+        ):
+            assert preserved_shape_key in shp_km
+
+        # Newly inserted layers also have instance keymap traps scrubbed via viewer.layers.events.inserted
+        class _CustomTrapLabels(NapariLabels):
+            def __init__(self, data: Any, **kwargs: Any) -> None:
+                super().__init__(data, **kwargs)
+                self.keymap["2"] = lambda *_a: None
+
+        lbl_layer = _CustomTrapLabels(np.zeros((16, 16), dtype=np.int32), name="test_lbl")
+        assert "2" in lbl_layer.keymap
+        ctrl.viewer.layers.append(lbl_layer)
+        assert "2" not in lbl_layer.keymap
+
+        # Double-clicking / requesting Layer Controls from Legend still opens dockLayerControls on demand
+        assert qv.dockLayerControls.isHidden()
+        ctrl.legend_widget.layerControlsRequested.emit({"layer": lbl_layer, "name": "test_lbl"})
+        qapp.processEvents()
+        assert not qv.dockLayerControls.isHidden()
     finally:
         _close_controller(ctrl, qapp)
