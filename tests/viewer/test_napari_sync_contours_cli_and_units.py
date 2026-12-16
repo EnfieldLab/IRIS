@@ -18,7 +18,7 @@ import pytest
 import tifffile
 from qtpy.QtCore import Qt, qInstallMessageHandler
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QHBoxLayout, QLabel
+from qtpy.QtWidgets import QHBoxLayout, QLabel, QWidget
 from skimage.segmentation import find_boundaries
 
 from iris_analyzer.widgets.analyzer_panel import IrisAnalyzerPanelWidget
@@ -234,14 +234,25 @@ def _bind_directory_to_controller(
 
 
 def _extract_canvas_legend_entries(canvas_legend) -> Dict[str, str]:
-    """Extract ``{label_text: hex_color}`` rows currently rendered in Active Legend."""
+    """Extract ``{label_text: hex_color}`` rows and colorbar cards rendered in Active Legend."""
+    if hasattr(canvas_legend, "flush_pending_refresh"):
+        canvas_legend.flush_pending_refresh()
     entries: Dict[str, str] = {}
     root_layout = getattr(canvas_legend, "layout", None)
     if root_layout is None:
         return entries
     for idx in range(root_layout.count()):
         item = root_layout.itemAt(idx)
-        sub = item.layout() if item is not None else None
+        if item is None:
+            continue
+        card = item.widget()
+        if card is not None and card.objectName() == "CanvasLegendColorbarCard":
+            card_labels = card.findChildren(QLabel)
+            grad_widgets = [w for w in card.findChildren(QWidget) if hasattr(w, "_stops")]
+            if card_labels and grad_widgets and getattr(grad_widgets[0], "_stops", None):
+                entries[card_labels[0].text()] = str(grad_widgets[0]._stops[-1]).lower()
+            continue
+        sub = item.layout()
         if not isinstance(sub, QHBoxLayout):
             continue
         labels = [
@@ -256,6 +267,26 @@ def _extract_canvas_legend_entries(canvas_legend) -> Dict[str, str]:
         if m:
             entries[name_lbl.text()] = m.group(1).lower()
     return entries
+
+
+def _extract_canvas_legend_colorbars(canvas_legend) -> Dict[str, List[str]]:
+    """Extract ``{title: gradient_stops}`` from ``CanvasLegendColorbarCard`` widgets."""
+    if hasattr(canvas_legend, "flush_pending_refresh"):
+        canvas_legend.flush_pending_refresh()
+    cards: Dict[str, List[str]] = {}
+    root_layout = getattr(canvas_legend, "layout", None)
+    if root_layout is None:
+        return cards
+    for idx in range(root_layout.count()):
+        item = root_layout.itemAt(idx)
+        card = item.widget() if item is not None else None
+        if card is None or card.objectName() != "CanvasLegendColorbarCard":
+            continue
+        card_labels = card.findChildren(QLabel)
+        grad_widgets = [w for w in card.findChildren(QWidget) if hasattr(w, "_stops")]
+        if card_labels and grad_widgets:
+            cards[card_labels[0].text()] = [str(s).lower() for s in grad_widgets[0]._stops]
+    return cards
 
 
 def _iter_direct_returns(fn_node: ast.FunctionDef) -> List[ast.Return]:
@@ -510,7 +541,9 @@ def test_napari_two_way_shapes_and_points_sync_e2e(qapp, tmp_path: Path) -> None
         pink_rgb = np.array(mcolors.to_rgb("#FF00AA"))
         assert np.allclose(del_lyr.edge_color[:, :3], pink_rgb, atol=0.03)
         assert del_lyr.metadata.get("legend_color") == "#ff00aa"
-        del_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Delaunay Triangulation")
+        del_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Delaunay Triangulation"
+        )
         assert del_row.hex_color.lower() == "#ff00aa"
         active_entries = _extract_canvas_legend_entries(ctrl.control_widget.canvas_legend)
         assert active_entries.get("Delaunay Triangulation") == "#ff00aa"
@@ -526,7 +559,9 @@ def test_napari_two_way_shapes_and_points_sync_e2e(qapp, tmp_path: Path) -> None
         assert np.all(vor_lyr.face_color[:, 3] >= 0.2)
         assert float(np.mean(vor_lyr.face_color[:, 3])) < 0.95
         assert vor_lyr.metadata.get("legend_color") == "#00dd88"
-        vor_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Voronoi Cells")
+        vor_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Voronoi Cells"
+        )
         assert vor_row.hex_color.lower() == "#00dd88"
         active_entries = _extract_canvas_legend_entries(ctrl.control_widget.canvas_legend)
         assert active_entries.get("Voronoi Cells") == "#00dd88"
@@ -637,8 +672,12 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         assert all(lyr.metadata.get("geometry") == GEOMETRY_MASK for lyr in shell_mask_layers)
 
         # Item 7 (Mask mode): recolor Anchor and Layer 1 via Legend and check Active Legend
-        anchor_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Anchor (Layer 0)")
-        layer1_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Layer 1 (1-Hop)")
+        anchor_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Anchor (Layer 0)"
+        )
+        layer1_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Layer 1 (1-Hop)"
+        )
         anchor_row.update_swatch_display("#33FF66")
         anchor_row.colorChanged.emit("Anchor (Layer 0)", "#33FF66")
         layer1_row.update_swatch_display("#33AAFF")
@@ -712,7 +751,7 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         cn1_row.checkbox.setChecked(True)
         qapp.processEvents()
 
-        # Spatial-LDA continuous overlays use non-black accent/white in Active Legend
+        # Spatial-LDA continuous overlays render CanvasLegendColorbarCard gradient colorbars
         nw.set_method(METHOD_SPATIAL_LDA)
         nw.spin_lda_topics.setValue(3)
         nw.extract_neighborhoods(sync=True)
@@ -720,17 +759,17 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
 
         nw.combo_overlay_mode.setCurrentText(OVERLAY_TOPIC_PROB)
         qapp.processEvents()
-        active_entries = _extract_canvas_legend_entries(ctrl.control_widget.canvas_legend)
-        topic_keys = [k for k in active_entries if "Topic" in k]
+        topic_cbars = _extract_canvas_legend_colorbars(ctrl.control_widget.canvas_legend)
+        topic_keys = [k for k in topic_cbars if "Topic" in k]
         assert topic_keys
-        assert all(active_entries[k] != "#000000" for k in topic_keys)
+        assert all(len(topic_cbars[k]) >= 2 and topic_cbars[k][-1] != "#000000" for k in topic_keys)
 
         nw.combo_overlay_mode.setCurrentText(OVERLAY_ENTROPY)
         qapp.processEvents()
-        active_entries = _extract_canvas_legend_entries(ctrl.control_widget.canvas_legend)
-        ent_keys = [k for k in active_entries if "Entropy" in k]
+        ent_cbars = _extract_canvas_legend_colorbars(ctrl.control_widget.canvas_legend)
+        ent_keys = [k for k in ent_cbars if "Entropy" in k]
         assert ent_keys
-        assert all(active_entries[k] != "#000000" for k in ent_keys)
+        assert all(len(ent_cbars[k]) >= 2 and ent_cbars[k][-1] != "#000000" for k in ent_keys)
 
         # Also validate render_scalar_values_on_mask helper directly produces transparent bin 0
         scalar_lyr = render_scalar_values_on_mask(
@@ -797,8 +836,12 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
         assert all(lyr.metadata.get("shapes_style") == "filled_polygon" for lyr in shell_vor_layers)
 
         # Item 7 (Voronoi mode): recolor Anchor & Layer 1 -> retains filled alpha >= 0.2 (never 0.08)
-        anchor_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Anchor (Layer 0)")
-        layer1_row = next(r for r in ctrl.legend_widget.seg_rows if r.name == "Layer 1 (1-Hop)")
+        anchor_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Anchor (Layer 0)"
+        )
+        layer1_row = next(
+            r for r in ctrl.legend_widget.spatial_overlay_rows if r.name == "Layer 1 (1-Hop)"
+        )
         anchor_row.update_swatch_display("#22FF88")
         anchor_row.colorChanged.emit("Anchor (Layer 0)", "#22FF88")
         layer1_row.update_swatch_display("#4488FF")
