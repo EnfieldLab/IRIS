@@ -110,20 +110,25 @@ class ColorService:
         state = getattr(self.ctx, "state", None)
         if state is None:
             return []
-        cand_dfs: list[pd.DataFrame] = []
-        for attr in ("master_df", "current_mapped_df", "features_df"):
-            df = getattr(state, attr, None)
-            if isinstance(df, pd.DataFrame) and not df.empty:
-                cand_dfs.append(df)
-        if not cand_dfs:
+        active_fn = getattr(state, "get_active_df", None)
+        df = active_fn() if callable(active_fn) else None
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            for attr in ("master_df", "features_df", "current_mapped_df"):
+                cand = getattr(state, attr, None)
+                if isinstance(cand, pd.DataFrame) and not cand.empty:
+                    df = cand
+                    break
+        if not isinstance(df, pd.DataFrame) or df.empty:
             for rdf in (getattr(state, "resolved_dfs", None) or {}).values():
                 if isinstance(rdf, pd.DataFrame) and not rdf.empty:
-                    cand_dfs.append(rdf)
-        if not cand_dfs:
+                    df = rdf
+                    break
+        if not isinstance(df, pd.DataFrame) or df.empty:
             return []
 
-        df = cand_dfs[0]
         pref_col = str(getattr(state, "selected_phenotype_col", "") or "").strip()
+        if pref_col == "(No Phenotype Column)":
+            pref_col = ""
         target_col = next(
             (
                 c

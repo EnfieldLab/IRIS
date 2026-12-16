@@ -461,6 +461,58 @@ class ImageService:
 
     # Directory & Sample Loading
 
+    def _reset_cohort_dataset_state(
+        self,
+        dir_path: Path,
+        *,
+        preserve_cli_scale: bool = False,
+    ) -> None:
+        """Reset stale scale calibration, cohort tables, batch results, and QC state before loading a new dataset."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if state is None:
+            return
+        if not preserve_cli_scale:
+            if hasattr(state, "scale_placeholder_from_table"):
+                state.scale_placeholder_from_table = False
+            if hasattr(state, "set_scale_calibration"):
+                state.set_scale_calibration(1.0, False)
+            else:
+                state.scale_factor = 1.0
+                state.scale_calibrated = False
+            cw = getattr(ctx, "control_widget", None)
+            if cw is not None and hasattr(cw, "set_scale_calibration"):
+                cw.set_scale_calibration(1.0, False, emit=True)
+            comp = getattr(ctx, "comparison_widget", None)
+            if comp is not None and hasattr(comp, "set_scale_calibration"):
+                comp.set_scale_calibration(1.0, False)
+
+        batch_res = getattr(state, "batch_results", None)
+        if isinstance(batch_res, dict):
+            batch_res.clear()
+        state.features_df = None
+        if hasattr(state, "features_adata"):
+            state.features_adata = None
+        areas = getattr(state, "areas_map", None)
+        if isinstance(areas, dict):
+            areas.clear()
+        fp = getattr(ctx, "feature_panel", None)
+        if fp is not None and hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
+            fp.clear_sample_state()
+
+        for qc_attr in (
+            "exclusion_masks",
+            "artifact_class_maps",
+            "annotated_region_masks",
+            "artifact_annotations",
+        ):
+            qc_map = getattr(state, qc_attr, None)
+            if isinstance(qc_map, dict):
+                qc_map.clear()
+        qc_hook = getattr(ctx, "on_directory_loaded_artifact_qc", None)
+        if callable(qc_hook):
+            qc_hook(str(dir_path))
+
     def on_load_directory(
         self,
         dir_path: str,
@@ -474,6 +526,9 @@ class ImageService:
         sources = discover_sample_sources(target_dir)
 
         if not sources:
+            qc_hook = getattr(ctx, "on_directory_loaded_artifact_qc", None)
+            if callable(qc_hook):
+                qc_hook(str(target_dir))
             ctx.state.image_dir = target_dir
             ctx.state.sample_sources = sources
             ctx.state.file_map = {}
@@ -497,6 +552,17 @@ class ImageService:
         already_loaded = bool(getattr(ctx.state, "_directory_loaded_once", False))
         skip_dialog = (markers_override is not None) or (
             bool(ctx.state.markers) and not already_loaded
+        )
+        preserve_cli_scale = bool(
+            not already_loaded
+            and not bool(getattr(ctx.state, "file_map", None))
+            and getattr(ctx.state, "image_dir", None) is None
+            and bool(getattr(ctx.state, "markers", None))
+            and not bool(getattr(ctx.state, "scale_placeholder_from_table", False))
+        )
+        self._reset_cohort_dataset_state(
+            target_dir,
+            preserve_cli_scale=preserve_cli_scale,
         )
 
         probed_meta: Optional[Dict[str, Any]] = None
@@ -735,6 +801,7 @@ class ImageService:
 
         sample_name = str(src.sample_name)
         sources: Dict[str, SampleImageSource] = {sample_name: src}
+        self._reset_cohort_dataset_state(target_file.parent, preserve_cli_scale=False)
         probed_meta = probe_panel_metadata(
             src, directory=None, scan_directory=False
         )
@@ -752,23 +819,20 @@ class ImageService:
         elif probed_meta and probed_meta.get("is_rgb"):
             resolved_markers = ["Red", "Green", "Blue"][:num_channels]
         else:
-            cw = getattr(ctx, "control_widget", None)
-            is_interactive = bool(cw is not None and callable(getattr(cw, "isVisible", None)) and cw.isVisible())
-            if is_interactive and not bool(getattr(ctx.state, "markers", None)):
-                dialog = ViewerPanelConfigDialog(
-                    num_channels,
-                    parent=_resolve_qt_parent(ctx),
-                    initial_markers=probed_names,
+            dialog = ViewerPanelConfigDialog(
+                num_channels,
+                parent=_resolve_qt_parent(ctx),
+                initial_markers=probed_names,
+            )
+            if not dialog.exec():
+                QMessageBox.warning(
+                    _resolve_qt_parent(ctx),
+                    "Cancelled",
+                    "Channel assignment was cancelled.  No images loaded.",
                 )
-                if dialog.exec():
-                    resolved_markers = list(dialog.marker_panel)
-                    sel_indices = list(dialog.selected_channel_indices)
-                else:
-                    return
-            elif getattr(ctx.state, "markers", None) and len(ctx.state.markers) == num_channels:
-                resolved_markers = list(ctx.state.markers)
-            else:
-                resolved_markers = [f"Ch_{i + 1}" for i in range(num_channels)]
+                return
+            resolved_markers = list(dialog.marker_panel)
+            sel_indices = list(dialog.selected_channel_indices)
 
         if probed_meta and probed_meta.get("pixel_size_um") is not None:
             self._apply_detected_pixel_size_um(probed_meta.get("pixel_size_um"))
@@ -879,7 +943,10 @@ class ImageService:
                     if hasattr(ctx.multi_sample_svc, "_added_master_legends"):
                         ctx.multi_sample_svc._added_master_legends.clear()
                     ctx.state.sample_layers_map.clear()
-                    ctx.state.reset_sample_state()
+                    try:
+                        ctx.state.reset_sample_state(preserve_cohort_tables=True)
+                    except TypeError:
+                        ctx.state.reset_sample_state()
                     setattr(ctx.state, "raw_image_pyramid", [])
                     ctx.state.current_sample_name = sample_name
                     ctx.multi_sample_svc.update_phenotypes_on_canvas()
@@ -894,7 +961,10 @@ class ImageService:
         if hasattr(ctx, "multi_sample_svc") and hasattr(ctx.multi_sample_svc, "_added_master_legends"):
             ctx.multi_sample_svc._added_master_legends.clear()
         ctx.state.sample_layers_map.clear()
-        ctx.state.reset_sample_state()
+        try:
+            ctx.state.reset_sample_state(preserve_cohort_tables=True)
+        except TypeError:
+            ctx.state.reset_sample_state()
         setattr(ctx.state, "raw_image_pyramid", [])
         ctx.state.current_sample_name = sample_name
         img_path = ctx.state.file_map[sample_name]
@@ -1303,19 +1373,22 @@ class ImageService:
         if callable(reconcile_fn) and getattr(ctx.state, "master_df", None) is not None:
             reconcile_fn()
 
-        if (
-            ctx.state.master_df is not None
-            or getattr(ctx.state, "features_df", None) is not None
-        ) and hasattr(ctx, "multi_sample_svc"):
+        active_fn = getattr(ctx.state, "get_active_df", None)
+        active_df = active_fn() if callable(active_fn) else None
+        if active_df is None:
+            for attr in ("master_df", "features_df", "current_mapped_df"):
+                cand = getattr(ctx.state, attr, None)
+                if cand is not None and not cand.empty:
+                    active_df = cand
+                    break
+
+        if active_df is not None and hasattr(ctx, "multi_sample_svc"):
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
-        elif hasattr(ctx, "expression_widget"):
+        if hasattr(ctx, "expression_widget") and ctx.expression_widget is not None:
             cw = getattr(ctx, "control_widget", None)
             ref_col = cw.combo_ref.currentText() if cw and hasattr(cw, "combo_ref") else "cell_type"
-            active_df = (
-                ctx.state.master_df
-                if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
-                else ctx.state.current_mapped_df
-            )
+            if ref_col == "(No Phenotype Column)" or not str(ref_col).strip():
+                ref_col = "cell_type"
             ctx.expression_widget.set_data(
                 df=active_df,
                 markers=ctx.state.markers,

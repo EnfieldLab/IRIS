@@ -209,6 +209,9 @@ class ViewerAppState:
         # Workspace Session & Centroid Representation Settings
         self.writable_workspace_dir: Optional[Path] = None
         self.annotation_path: Optional[Path] = None
+        self.session_table_path: Optional[Path] = None
+        self.session_table_source: Optional[str] = None
+        self.session_table_coord_unit: str = "px"
         self.active_canvas_samples: List[str] = []
         self.canvas_grid_cols: int = 4
         self.canvas_grid_gap: int = 10
@@ -286,6 +289,22 @@ class ViewerAppState:
     def area_unit(self) -> str:
         """Return active areal spatial unit ('µm²' if calibrated, else 'px²')."""
         return "µm²" if self.scale_calibrated else "px²"
+
+    def get_active_df(self) -> Optional[pd.DataFrame]:
+        """Return active cohort DataFrame in priority order: master_df -> features_df -> current_mapped_df."""
+        for attr in ("master_df", "features_df", "current_mapped_df"):
+            cand = getattr(self, attr, None)
+            if isinstance(cand, pd.DataFrame) and not cand.empty:
+                return cand
+        return None
+
+    def get_active_adata(self) -> Any:
+        """Return active AnnData object in priority order: master_adata -> features_adata."""
+        for attr in ("master_adata", "features_adata"):
+            cand = getattr(self, attr, None)
+            if cand is not None:
+                return cand
+        return None
 
     # Active Mask Selection
 
@@ -413,7 +432,12 @@ class ViewerAppState:
                     else:
                         sample_entry[key] = None
 
-    def reset_sample_state(self, *, drop_batch_arrays: bool = False) -> None:
+    def reset_sample_state(
+        self,
+        *,
+        drop_batch_arrays: bool = False,
+        preserve_cohort_tables: bool = False,
+    ) -> None:
         """Reset per-sample volatile data, close open pyramids, and clear QC mask caches."""
         self.close_open_pyramids()
         self.raw_image = None
@@ -427,8 +451,9 @@ class ViewerAppState:
         self.disagreement_report = None
         self.disagreement_heatmap = None
         self.preview_roi_bbox = None
-        self.features_df = None
-        self.features_adata = None
+        if not preserve_cohort_tables:
+            self.features_df = None
+            self.features_adata = None
         self.current_mask = None
         self.cytoplasm_mask = None
         self.multi_sample_images.clear()
@@ -436,7 +461,8 @@ class ViewerAppState:
         self.active_canvas_samples.clear()
         self.masks_map.clear()
         self.resolved_dfs.clear()
-        self.areas_map.clear()
+        if not preserve_cohort_tables:
+            self.areas_map.clear()
         self.current_mapped_df = None
         self.clear_cohort_memory_caches(drop_batch_arrays=drop_batch_arrays)
 
@@ -513,6 +539,7 @@ class ViewerAppState:
             "image_dir": self.image_dir,
             "saved_masks_dir": self.saved_masks_dir,
             "annotation_path": self.annotation_path,
+            "session_table_path": self.session_table_path,
             "writable_workspace_dir": resolved_workspace,
         }
         portable_paths = {
@@ -527,14 +554,28 @@ class ViewerAppState:
             for cfg in (self.pipeline_configs or [])
             if isinstance(cfg, dict)
         ]
+        serialized_areas: Dict[str, float] = {}
+        for s_key, a_val in (self.areas_map or {}).items():
+            try:
+                fv = float(a_val)
+                if np.isfinite(fv):
+                    serialized_areas[str(s_key)] = fv
+            except (TypeError, ValueError):
+                pass
         is_calibrated = bool(self.scale_calibrated)
         return {
             "version": 2,
             "image_dir": str(self.image_dir) if self.image_dir else None,
             "saved_masks_dir": str(self.saved_masks_dir) if self.saved_masks_dir else None,
             "annotation_path": str(self.annotation_path) if self.annotation_path else None,
+            "session_table_path": (
+                str(self.session_table_path) if self.session_table_path else None
+            ),
+            "session_table_source": self.session_table_source,
+            "session_table_coord_unit": str(self.session_table_coord_unit or "px"),
             "writable_workspace_dir": str(resolved_workspace) if resolved_workspace else None,
             "paths": portable_paths,
+            "areas_map": serialized_areas,
             "markers": list(self.markers),
             "current_sample_name": self.current_sample_name,
             "active_canvas_samples": [str(s) for s in (self.active_canvas_samples or [])],
@@ -593,9 +634,27 @@ class ViewerAppState:
         state.annotation_path = _resolve_session_path(
             data, "annotation_path", session_dir=session_dir
         )
+        state.session_table_path = _resolve_session_path(
+            data, "session_table_path", session_dir=session_dir
+        )
+        raw_table_src = data.get("session_table_source")
+        state.session_table_source = (
+            str(raw_table_src).strip() if raw_table_src else None
+        )
+        raw_table_cu = str(data.get("session_table_coord_unit") or "px").strip().lower()
+        state.session_table_coord_unit = "um" if raw_table_cu == "um" else "px"
         state.writable_workspace_dir = _resolve_session_path(
             data, "writable_workspace_dir", session_dir=session_dir
         )
+        raw_areas = data.get("areas_map")
+        if isinstance(raw_areas, dict):
+            for s_key, a_val in raw_areas.items():
+                try:
+                    fv = float(a_val)
+                    if np.isfinite(fv):
+                        state.areas_map[str(s_key)] = fv
+                except (TypeError, ValueError):
+                    pass
         state.markers = list(data.get("markers", []))
         state.current_sample_name = data.get("current_sample_name")
         raw_active = data.get("active_canvas_samples") or []

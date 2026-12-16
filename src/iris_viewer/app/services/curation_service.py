@@ -38,6 +38,16 @@ from iris_viewer.engine.geometry import ensure_spatial_coordinates
 from iris_viewer.engine.pipeline import _has_positive_labels
 from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE, SHARED_DARK_THEME
 
+_NO_PHENOTYPE_PLACEHOLDER = "(No Phenotype Column)"
+
+
+def _normalize_curation_ref_col(raw_col: Optional[str]) -> str:
+    """Return a usable phenotype column name, mapping empty/placeholder values to 'cell_type'."""
+    clean = str(raw_col or "").strip()
+    if not clean or clean == _NO_PHENOTYPE_PLACEHOLDER:
+        return "cell_type"
+    return clean
+
 
 class CurationService:
     """Interactive phenotype curation handlers for the napari canvas."""
@@ -88,12 +98,17 @@ class CurationService:
                 (cw.combo_quick_type.currentText().strip() if cw and hasattr(cw, "combo_quick_type") else None)
                 or (msw.combo_quick_type.currentText().strip() if msw and hasattr(msw, "combo_quick_type") else None)
             )
+        if ref_col == _NO_PHENOTYPE_PLACEHOLDER:
+            ref_col = None
         if not ref_col:
-            ref_col = (
-                (cw.combo_ref.currentText().strip() if cw and hasattr(cw, "combo_ref") else None)
-                or (msw.combo_ref.currentText().strip() if msw and hasattr(msw, "combo_ref") else None)
-                or "cell_type"
+            cand_cw = cw.combo_ref.currentText().strip() if cw and hasattr(cw, "combo_ref") else ""
+            cand_msw = msw.combo_ref.currentText().strip() if msw and hasattr(msw, "combo_ref") else ""
+            ref_col = _normalize_curation_ref_col(
+                (cand_cw if cand_cw != _NO_PHENOTYPE_PLACEHOLDER else "")
+                or (cand_msw if cand_msw != _NO_PHENOTYPE_PLACEHOLDER else "")
             )
+        else:
+            ref_col = _normalize_curation_ref_col(ref_col)
 
         obj_id, sample_name = self.get_cell_at_position(event.position)
 
@@ -417,10 +432,11 @@ class CurationService:
         cw = getattr(self.ctx, "control_widget", None)
         msw = getattr(self.ctx, "comparison_widget", None)
 
-        ref_col = (
-            (cw.combo_ref.currentText().strip() if cw and hasattr(cw, "combo_ref") else None)
-            or (msw.combo_ref.currentText().strip() if msw and hasattr(msw, "combo_ref") else None)
-            or "cell_type"
+        cand_cw = cw.combo_ref.currentText().strip() if cw and hasattr(cw, "combo_ref") else ""
+        cand_msw = msw.combo_ref.currentText().strip() if msw and hasattr(msw, "combo_ref") else ""
+        ref_col = _normalize_curation_ref_col(
+            (cand_cw if cand_cw != _NO_PHENOTYPE_PLACEHOLDER else "")
+            or (cand_msw if cand_msw != _NO_PHENOTYPE_PLACEHOLDER else "")
         )
 
         current_type = self._get_cell_phenotype(obj_id, sample_name, ref_col)
@@ -623,15 +639,14 @@ class CurationService:
         if target_indices is None or len(target_indices) == 0:
             return None
 
+        ref_col = _normalize_curation_ref_col(ref_col)
         old_val = None
-        if ref_col in df.columns:
+        if ref_col not in df.columns:
+            df[ref_col] = "Unassigned"
+        else:
             val = df.loc[target_indices[0], ref_col]
             if pd.notna(val) and str(val).strip():
                 old_val = str(val).strip()
-
-            if df[ref_col].dtype.name == 'category' and new_type not in df[ref_col].cat.categories:
-                df[ref_col] = df[ref_col].cat.add_categories([new_type])
-            df.loc[target_indices, ref_col] = new_type
 
         state = getattr(self.ctx, "state", None)
         replaced_cols = (
@@ -655,7 +670,7 @@ class CurationService:
         )
         if needs_refork:
             df["Verified_CellType"] = (
-                df[ref_col].copy() if ref_col in df.columns else new_type
+                df[ref_col].copy() if ref_col in df.columns else "Unassigned"
             )
             if state is not None and hasattr(state, "verified_celltype_source_col"):
                 state.verified_celltype_source_col = (
@@ -663,6 +678,14 @@ class CurationService:
                 )
             if isinstance(replaced_cols, set) and ref_col:
                 replaced_cols.discard(ref_col)
+
+        if (
+            df[ref_col].dtype.name == "category"
+            and new_type not in df[ref_col].cat.categories
+        ):
+            df[ref_col] = df[ref_col].cat.add_categories([new_type])
+        df.loc[target_indices, ref_col] = new_type
+
         if (
             df["Verified_CellType"].dtype.name == "category"
             and new_type not in df["Verified_CellType"].cat.categories
@@ -679,13 +702,36 @@ class CurationService:
         new_type = str(new_type).strip()
         if not new_type:
             return
+        ref_col = _normalize_curation_ref_col(ref_col)
 
-        # 1. Update UI dropdowns
+        # 1. Update UI dropdowns (sync both combo_ref and combo_quick_type)
         for w in (getattr(self.ctx, "control_widget", None), getattr(self.ctx, "comparison_widget", None)):
+            if w and hasattr(w, "combo_ref"):
+                combo_r = w.combo_ref
+                if hasattr(combo_r, "blockSignals"):
+                    combo_r.blockSignals(True)
+                if hasattr(combo_r, "findText"):
+                    p_idx = combo_r.findText(_NO_PHENOTYPE_PLACEHOLDER)
+                    if isinstance(p_idx, int) and p_idx >= 0 and hasattr(combo_r, "removeItem"):
+                        combo_r.removeItem(p_idx)
+                    r_idx = combo_r.findText(ref_col)
+                    if isinstance(r_idx, int):
+                        if r_idx < 0 and hasattr(combo_r, "addItem"):
+                            combo_r.addItem(ref_col)
+                            if hasattr(combo_r, "setCurrentText"):
+                                combo_r.setCurrentText(ref_col)
+                        elif r_idx >= 0 and hasattr(combo_r, "setCurrentIndex"):
+                            combo_r.setCurrentIndex(r_idx)
+                if hasattr(combo_r, "setEnabled"):
+                    combo_r.setEnabled(True)
+                if hasattr(combo_r, "blockSignals"):
+                    combo_r.blockSignals(False)
             if w and hasattr(w, "combo_quick_type"):
                 items = [w.combo_quick_type.itemText(i).strip() for i in range(w.combo_quick_type.count())]
                 if new_type not in items:
                     w.combo_quick_type.addItem(new_type)
+        if hasattr(self.ctx.state, "selected_phenotype_col"):
+            self.ctx.state.selected_phenotype_col = ref_col
 
         old_type = self._get_cell_phenotype(obj_id, sample_name, ref_col)
         if old_type == "Unassigned":
@@ -885,12 +931,15 @@ class CurationService:
             self.ctx._update_dashboard_metrics()
         if hasattr(self.ctx, "expression_widget") and hasattr(self.ctx.expression_widget, "refresh"):
             self.ctx.expression_widget.refresh()
-        src_df = self._resolve_active_source_df()
-        active_df = (
-            src_df
-            if (src_df is not None and not src_df.empty)
-            else getattr(self.ctx.state, "current_mapped_df", None)
-        )
+        active_fn = getattr(self.ctx.state, "get_active_df", None)
+        active_df = active_fn() if callable(active_fn) else None
+        if active_df is None or active_df.empty:
+            src_df = self._resolve_active_source_df()
+            active_df = (
+                src_df
+                if (src_df is not None and not src_df.empty)
+                else getattr(self.ctx.state, "current_mapped_df", None)
+            )
         sync_fn = getattr(self.ctx, "sync_downstream_panels", None)
         if callable(sync_fn):
             sync_fn(df=active_df, col=ref_col)

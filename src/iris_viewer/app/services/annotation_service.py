@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from qtpy.QtWidgets import QApplication, QMessageBox
 
+import iris_common.schema as schema_mod
 from iris_common.anndata_io import _clean_sample_series as _clean_categorical_sample_series
 from iris_common.anndata_io import (
     _has_multiblock_pixel_metadata,
@@ -31,6 +32,8 @@ from iris_viewer.io.data_adapter import (
     IrisDataAdapter,
 )
 
+NO_PHENOTYPE_COLUMN_PLACEHOLDER = "(No Phenotype Column)"
+
 _PRIORITY_PHENOTYPE_COLS = (
     "cell_type",
     "Verified_CellType",
@@ -41,15 +44,51 @@ _PRIORITY_PHENOTYPE_COLS = (
     "HITLEnsemble",
     "HITLEnsemble_OpenWorld",
     "HITLEnsemble_PriorOnly",
+    "HITL_Ensemble_CellType",
+    "HITL_CellType",
+    "Cluster_Phenotype",
     "MAPS",
     "STELLAR",
     "ASTIR",
     "Nimbus",
+    "CellSighter",
     "Manual_Gate",
     "Cellular_Neighborhood",
+    "Cluster",
     "leiden",
     "louvain",
     "cluster",
+)
+
+_DONOR_ID_ALIASES = frozenset(
+    {
+        "donor",
+        "donor_id",
+        "donorid",
+        "patient",
+        "patient_id",
+        "patientid",
+        "subject",
+        "subject_id",
+        "subjectid",
+        "case",
+        "case_id",
+        "caseid",
+        "individual",
+        "individual_id",
+        "replicate",
+        "replicate_id",
+        "biopsy",
+        "biopsy_id",
+        "specimen",
+        "specimen_id",
+        "slide_id",
+        "block",
+        "block_id",
+        "tma_block",
+        "batch",
+        "batch_id",
+    }
 )
 
 _EXCLUDED_PHENOTYPE_EXACT = (
@@ -58,7 +97,25 @@ _EXCLUDED_PHENOTYPE_EXACT = (
     | _ID_ALIASES
     | _SAMPLE_ALIASES
     | _MORPH_COLS
-    | {"dna_amount", "integrated_dna", "unnamed: 0", "index", "annotated_region"}
+    | _DONOR_ID_ALIASES
+    | {
+        "dna_amount",
+        "integrated_dna",
+        "unnamed: 0",
+        "index",
+        "annotated_region",
+        "cell_uid",
+        "hitl_top2_candidates",
+        "hitl_review_status",
+        "hitl_triage_category",
+        "hitl_confidence",
+        "hitl_margin",
+        "hitl_entropy",
+        "qc_artifact_reason",
+        "review_notes",
+        "reviewed_round",
+        "is_control_core",
+    }
 )
 
 _EXCLUDED_PHENOTYPE_TOKENS = (
@@ -72,11 +129,36 @@ _EXCLUDED_PHENOTYPE_TOKENS = (
     "_min",
     "_max",
     "_sum",
+    "_std",
     "_nuc_",
     "_cyto_",
     "_mem_",
     "_nc_ratio",
+    "_nuclear_fraction",
+    "qc_artifact_",
 )
+
+_PRIORITY_PHENOTYPE_LOWER = frozenset(p.lower() for p in _PRIORITY_PHENOTYPE_COLS) | {
+    "clusters",
+}
+
+
+def _is_priority_phenotype_col(cl: str) -> bool:
+    """Return True when lowercase column *cl* matches an explicit phenotype/cluster schema name."""
+    if cl in _EXCLUDED_PHENOTYPE_EXACT or any(
+        tok in cl for tok in _EXCLUDED_PHENOTYPE_TOKENS
+    ):
+        return False
+    if cl in _PRIORITY_PHENOTYPE_LOWER or cl in _CELLTYPE_ALIASES:
+        return True
+    if cl.startswith(("hitlensemble", "hitl_ensemble")):
+        return True
+    if any(
+        cl.startswith(p)
+        for p in ("maps_", "stellar_", "astir_", "nimbus_", "cellsighter_")
+    ):
+        return True
+    return "celltype" in cl or "cell_type" in cl or "phenotype" in cl
 
 
 def _is_phenotype_candidate_column(
@@ -84,44 +166,63 @@ def _is_phenotype_candidate_column(
 ) -> bool:
     """Return True when *col* holds categorical phenotype/clustering labels."""
     cl = str(col).strip().lower()
-    if cl in _EXCLUDED_PHENOTYPE_EXACT or cl in marker_set_lower or cl.startswith("unnamed"):
+    if (
+        not cl
+        or cl in _EXCLUDED_PHENOTYPE_EXACT
+        or cl in marker_set_lower
+        or cl.startswith("unnamed")
+    ):
         return False
-    if cl in {
-        "cellular_neighborhood",
-        "manual_gate",
-        "verified_celltype",
-        "cell_type",
-        "group",
-        "leiden",
-        "louvain",
-        "cluster",
-        "clusters",
-    }:
-        return True
     if any(tok in cl for tok in _EXCLUDED_PHENOTYPE_TOKENS):
+        return False
+    if cl.endswith(("_donor_id", "_patient_id", "_subject_id", "_case_id", "_sample_id")):
         return False
     series = df[col]
     if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
         return False
+    is_prio = _is_priority_phenotype_col(cl)
     if pd.api.types.is_integer_dtype(series):
         return (
-            cl in _CELLTYPE_ALIASES
+            is_prio
             or cl in {"leiden", "louvain", "cluster", "clusters"}
-            or "celltype" in cl
             or "cluster" in cl
             or "niche" in cl
         )
-    return True
+    if is_prio:
+        return True
+    n_unique = int(series.dropna().nunique())
+    max_unique = max(200, int(0.05 * max(len(df), 1)))
+    return 1 <= n_unique <= max_unique
 
 
-def _select_phenotype_columns(df: pd.DataFrame, adapter: IrisDataAdapter) -> List[str]:
-    """Select and prioritize categorical phenotype columns for ``combo_ref``."""
-    marker_set_lower = {str(m).strip().lower() for m in getattr(adapter, "markers", []) or []}
-    eligible = [
-        str(c) for c in df.columns if _is_phenotype_candidate_column(df, c, marker_set_lower)
-    ]
+def _discover_phenotype_columns(
+    df: pd.DataFrame, adapter: Optional[IrisDataAdapter] = None
+) -> List[str]:
+    """Select and prioritize categorical phenotype columns for ``combo_ref`` without raw-column fallback."""
+    if df is None or not isinstance(df, pd.DataFrame) or len(df.columns) == 0:
+        return []
+    markers = list(getattr(adapter, "markers", []) or [])
+    marker_set_lower = {str(m).strip().lower() for m in markers if str(m).strip()}
+    schema_fn = getattr(schema_mod, "list_phenotype_columns", None)
+    if callable(schema_fn):
+        try:
+            discovered = list(schema_fn(df, markers=markers))
+        except TypeError:
+            discovered = list(schema_fn(df))
+        eligible = [
+            str(c)
+            for c in discovered
+            if c in df.columns
+            and _is_phenotype_candidate_column(df, str(c), marker_set_lower)
+        ]
+    else:
+        eligible = [
+            str(c)
+            for c in df.columns
+            if _is_phenotype_candidate_column(df, str(c), marker_set_lower)
+        ]
     if not eligible:
-        return [str(c) for c in df.columns]
+        return []
 
     rank: dict[str, tuple[int, int]] = {}
     for idx, col in enumerate(eligible):
@@ -134,13 +235,19 @@ def _select_phenotype_columns(df: pd.DataFrame, adapter: IrisDataAdapter) -> Lis
             rank[col] = (0, prio_idx)
         elif cl.startswith("hitlensemble") or cl.startswith("hitl_ensemble"):
             rank[col] = (1, idx)
-        elif any(cl.startswith(p) for p in ("maps", "stellar", "astir", "nimbus")):
+        elif any(
+            cl.startswith(p)
+            for p in ("maps", "stellar", "astir", "nimbus", "cellsighter")
+        ):
             rank[col] = (2, idx)
         elif cl in _CELLTYPE_ALIASES or "celltype" in cl or "phenotype" in cl:
             rank[col] = (3, idx)
         else:
             rank[col] = (4, idx)
     return sorted(eligible, key=lambda c: rank[c])
+
+
+_select_phenotype_columns = _discover_phenotype_columns
 
 
 class AnnotationService:
@@ -457,19 +564,26 @@ class AnnotationService:
             getattr(ctx.state, "sample_layers_map", None)
             or getattr(ctx.state, "mosaic_core_slots", None)
         )
+        cw = getattr(ctx, "control_widget", None)
+        raw_ref = (
+            cw.combo_ref.currentText().strip()
+            if cw is not None and hasattr(cw, "combo_ref")
+            else ""
+        )
+        has_pheno_col = bool(
+            raw_ref
+            and raw_ref != NO_PHENOTYPE_COLUMN_PLACEHOLDER
+            and raw_ref in adapter.normalised.columns
+        )
         if (
-            has_canvas_samples
+            has_pheno_col
+            and has_canvas_samples
             and hasattr(ctx, "multi_sample_svc")
             and ctx.multi_sample_svc is not None
         ):
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
 
-        cw = getattr(ctx, "control_widget", None)
-        ref_col = (
-            cw.combo_ref.currentText().strip()
-            if cw is not None and hasattr(cw, "combo_ref")
-            else "cell_type"
-        ) or "cell_type"
+        ref_col = raw_ref if has_pheno_col else "cell_type"
         if hasattr(ctx.state, "selected_phenotype_col"):
             ctx.state.selected_phenotype_col = ref_col
         markers = list(getattr(ctx.state, "markers", None) or adapter.markers or [])
@@ -620,9 +734,25 @@ class AnnotationService:
         worker.start()
         return worker
 
-    def _populate_celltype_combos(self, adapter: IrisDataAdapter) -> None:
-        """Fill the Cell Phenotype and Quick Curation dropdowns from *adapter*."""
-        cols = _select_phenotype_columns(adapter.normalised, adapter)
+    def _discover_phenotype_columns(
+        self,
+        df: pd.DataFrame,
+        adapter: Optional[IrisDataAdapter] = None,
+    ) -> List[str]:
+        """Discover eligible phenotype columns on *df* without falling back to raw columns."""
+        return _discover_phenotype_columns(df, adapter)
+
+    def _populate_celltype_combos(self, adapter: Any) -> None:
+        """Fill the Cell Phenotype and Quick Curation dropdowns from *adapter* or DataFrame."""
+        df = (
+            adapter
+            if isinstance(adapter, pd.DataFrame)
+            else getattr(adapter, "normalised", None)
+        )
+        if not isinstance(df, pd.DataFrame):
+            return
+        adapter_obj = None if isinstance(adapter, pd.DataFrame) else adapter
+        cols = self._discover_phenotype_columns(df, adapter_obj)
         default_col = cols[0] if cols else ""
 
         widgets = []
@@ -635,20 +765,38 @@ class AnnotationService:
             if hasattr(w, "combo_ref"):
                 w.combo_ref.blockSignals(True)
                 w.combo_ref.clear()
-                w.combo_ref.addItems(cols)
-                if default_col:
-                    w.combo_ref.setCurrentText(default_col)
+                if cols:
+                    w.combo_ref.addItems(cols)
+                    if default_col:
+                        w.combo_ref.setCurrentText(default_col)
+                    if hasattr(w.combo_ref, "setEnabled"):
+                        w.combo_ref.setEnabled(True)
+                else:
+                    w.combo_ref.addItem(NO_PHENOTYPE_COLUMN_PLACEHOLDER)
+                    w.combo_ref.setCurrentText(NO_PHENOTYPE_COLUMN_PLACEHOLDER)
+                    if hasattr(w.combo_ref, "setEnabled"):
+                        w.combo_ref.setEnabled(False)
                 w.combo_ref.blockSignals(False)
+
+        if not cols:
+            for w in widgets:
+                if hasattr(w, "combo_quick_type"):
+                    w.combo_quick_type.blockSignals(True)
+                    w.combo_quick_type.clear()
+                    w.combo_quick_type.blockSignals(False)
+            return
 
         ref_col = default_col
         if widgets and hasattr(widgets[0], "combo_ref"):
-            ref_col = widgets[0].combo_ref.currentText() or default_col
+            cur_txt = str(widgets[0].combo_ref.currentText() or "").strip()
+            if cur_txt and cur_txt != NO_PHENOTYPE_COLUMN_PLACEHOLDER:
+                ref_col = cur_txt
 
-        if ref_col in adapter.normalised.columns:
+        if ref_col in df.columns:
             unique_types = sorted(
                 s
                 for s in (
-                    str(t).strip() for t in adapter.normalised[ref_col].dropna().unique()
+                    str(t).strip() for t in df[ref_col].dropna().unique()
                 )
                 if s and s.lower() not in _NULL_STRINGS
             )

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -43,6 +45,7 @@ from iris_viewer.app.services import (
     MultiSampleService,
     ReviewService,
 )
+from iris_viewer.app.services.annotation_service import NO_PHENOTYPE_COLUMN_PLACEHOLDER
 from iris_viewer.app.services.image_service import (
     _discover_masks_safe,
     _labels_layer_args,
@@ -123,6 +126,7 @@ from iris_viewer.io.mask_store import (
     load_region_annotations_for_sample,
     load_saved_pipeline_mask,
     load_saved_sample_masks,
+    resolve_sidecar_read_path,
     resolve_writable_mask_root,
     save_annotated_regions_mask_for_sample,
     save_companion_sample_mask,
@@ -151,6 +155,258 @@ def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
     if isinstance(entry, dict):
         return entry.get("nuclear"), entry.get("cytoplasm")
     return entry, None
+
+
+def _resolve_state_active_df(state: Any) -> Optional[pd.DataFrame]:
+    """Resolve active cohort DataFrame via ``state.get_active_df()`` or canonical fallback."""
+    if state is None:
+        return None
+    getter = getattr(state, "get_active_df", None)
+    if callable(getter):
+        return getter()
+    for attr in ("master_df", "features_df", "current_mapped_df"):
+        cand = getattr(state, attr, None)
+        if isinstance(cand, pd.DataFrame) and not cand.empty:
+            return cand
+    return None
+
+
+def _resolve_state_active_adata(state: Any) -> Any:
+    """Resolve active AnnData via ``state.get_active_adata()`` or canonical fallback."""
+    if state is None:
+        return None
+    getter = getattr(state, "get_active_adata", None)
+    if callable(getter):
+        return getter()
+    for attr in ("master_adata", "features_adata"):
+        cand = getattr(state, attr, None)
+        if cand is not None:
+            return cand
+    return None
+
+
+def _build_extract_ring_kwargs(fp: Any, scale_calibrated: bool) -> Dict[str, Any]:
+    """Forward ring_width_um / ring_width_px from *fp* when supported by ``extract_cell_features``."""
+    if fp is None:
+        return {}
+    try:
+        sig_params = inspect.signature(extract_cell_features).parameters
+    except (TypeError, ValueError):
+        return {}
+    kwargs: Dict[str, Any] = {}
+    get_um = getattr(fp, "get_ring_width_um", None)
+    if callable(get_um) and "ring_width_um" in sig_params:
+        try:
+            val_um = get_um()
+            if val_um is not None:
+                kwargs["ring_width_um"] = float(val_um)
+        except (TypeError, ValueError):
+            pass
+    if not scale_calibrated:
+        get_px = getattr(fp, "get_ring_width_px", None)
+        if callable(get_px) and "ring_width_px" in sig_params:
+            try:
+                val_px = get_px()
+                if val_px is not None:
+                    kwargs["ring_width_px"] = val_px
+            except (TypeError, ValueError):
+                pass
+    return kwargs
+
+
+def _is_mask_pipeline_entry(val: Any) -> bool:
+    """Return True when *val* is a batch/segmentation pipeline mask entry rather than scalar stats."""
+    if isinstance(val, dict):
+        return any(k in val for k in ("nuclear", "cytoplasm", "saved_path"))
+    return hasattr(val, "shape") and hasattr(val, "dtype")
+
+
+def _update_feature_panel_cytoplasm_awareness(
+    ctrl: Any, active_method: Optional[str] = None
+) -> None:
+    """Notify ``feature_panel.set_has_cytoplasm_mask`` whenever mask source or sample changes."""
+    fp = getattr(ctrl, "feature_panel", None)
+    set_fn = getattr(fp, "set_has_cytoplasm_mask", None) if fp is not None else None
+    if not callable(set_fn):
+        return
+    state = getattr(ctrl, "state", None)
+    if state is None:
+        set_fn(False)
+        return
+    method = (
+        str(active_method or "").strip()
+        or (
+            str(fp.get_selected_mask_source() or "").strip()
+            if hasattr(fp, "get_selected_mask_source")
+            else ""
+        )
+        or str(getattr(state, "active_segmentation_method", "") or "").strip()
+    )
+    has_cyto = False
+    seg_res = getattr(state, "segmentation_results", None) or {}
+    if method and method in seg_res:
+        _n, c_arr = _unpack_mask_entry(seg_res[method])
+        has_cyto = _has_positive_labels(c_arr)
+    elif not method and _has_positive_labels(getattr(state, "cytoplasm_mask", None)):
+        has_cyto = True
+    else:
+        for b_entry in (getattr(state, "batch_results", None) or {}).values():
+            if isinstance(b_entry, dict) and method and method in b_entry:
+                _bn, bc = _unpack_mask_entry(b_entry[method])
+                if _has_positive_labels(bc):
+                    has_cyto = True
+                    break
+        if not has_cyto and method:
+            m_root = getattr(state, "saved_masks_dir", None)
+            if m_root is not None and Path(m_root).is_dir():
+                cur_s = getattr(state, "current_sample_name", None)
+                saved_idx = getattr(state, "saved_mask_index", None) or {}
+                cand_samples = [cur_s] if cur_s else []
+                cand_samples.extend(s for s in saved_idx.keys() if s != cur_s)
+                for s_name in cand_samples:
+                    if not s_name:
+                        continue
+                    mf_path = Path(m_root) / str(s_name) / "manifest.json"
+                    if mf_path.is_file():
+                        try:
+                            with open(mf_path, "r", encoding="utf-8") as fh:
+                                mf = json.load(fh)
+                            p_meta = (mf.get("pipelines") or {}).get(method)
+                            if isinstance(p_meta, dict) and "has_cytoplasm" in p_meta:
+                                has_cyto = bool(p_meta["has_cytoplasm"])
+                                break
+                        except Exception:
+                            pass
+    set_fn(bool(has_cyto))
+
+
+def _restore_session_cohort_table(
+    ctrl: Any,
+    restored: Any,
+    raw_data: dict,
+    restored_pheno_col: str,
+    restored_units: str,
+    missing_paths: List[str],
+    *,
+    refresh_canvas: bool,
+) -> None:
+    """Restore companion ``session_table_path`` (or legacy ``annotation_path``) into state."""
+    state = getattr(ctrl, "state", None)
+    if state is None:
+        return
+    sess_tbl_path = getattr(restored, "session_table_path", None)
+    sess_tbl_src = (
+        getattr(restored, "session_table_source", None)
+        or raw_data.get("session_table_source")
+    )
+    sess_tbl_cu = str(
+        getattr(restored, "session_table_coord_unit", None)
+        or raw_data.get("session_table_coord_unit")
+        or "px"
+    )
+    restored_ann_path = getattr(restored, "annotation_path", None)
+    has_sess_tbl = sess_tbl_path is not None and Path(sess_tbl_path).is_file()
+
+    if sess_tbl_path is not None and not has_sess_tbl:
+        missing_paths.append(str(sess_tbl_path))
+
+    if has_sess_tbl:
+        tbl_p = Path(sess_tbl_path)
+        if hasattr(state, "session_table_path"):
+            state.session_table_path = tbl_p
+        if hasattr(state, "session_table_source"):
+            state.session_table_source = sess_tbl_src
+        if hasattr(state, "session_table_coord_unit"):
+            state.session_table_coord_unit = sess_tbl_cu
+
+        is_features_source = sess_tbl_src == "features_df" or (
+            sess_tbl_src != "master_df" and restored_ann_path is None
+        )
+        if is_features_source:
+            if tbl_p.suffix.lower() == ".h5ad":
+                from iris_common.anndata_io import (
+                    anndata_to_dataframe,
+                    read_spatial_anndata,
+                )
+
+                ad = read_spatial_anndata(tbl_p)
+                df_feat = anndata_to_dataframe(ad)
+                state.features_df = df_feat
+                if hasattr(state, "features_adata"):
+                    state.features_adata = ad
+            else:
+                df_feat = pd.read_parquet(tbl_p)
+                state.features_df = df_feat
+                if hasattr(state, "features_adata"):
+                    state.features_adata = None
+                if hasattr(state, "sync_features_anndata"):
+                    state.sync_features_anndata()
+            is_cal = bool(getattr(state, "scale_calibrated", False))
+            sf = float(getattr(state, "scale_factor", 1.0) or 1.0) if is_cal else 1.0
+            df_feat.attrs["scale_factor"] = sf
+            df_feat.attrs["scale_calibrated"] = is_cal
+            df_feat.attrs["coordinate_units"] = sess_tbl_cu
+
+            fp = getattr(ctrl, "feature_panel", None)
+            if fp is not None and hasattr(fp, "populate_preview"):
+                fp.populate_preview(df_feat)
+            ann_svc = getattr(ctrl, "annotation_svc", None)
+            if ann_svc is not None and hasattr(ann_svc, "_populate_celltype_combos"):
+                ann_svc._populate_celltype_combos(df_feat)
+            ViewerController._apply_restored_phenotype_col(
+                ctrl, restored_pheno_col, refresh_canvas=refresh_canvas
+            )
+            ViewerController._sync_downstream_panels(ctrl, df=df_feat)
+            return
+
+        ann_svc = getattr(ctrl, "annotation_svc", None)
+        if ann_svc is not None and hasattr(ann_svc, "load_annotation_file"):
+            cw = getattr(ctrl, "control_widget", None)
+            comp = getattr(ctrl, "comparison_widget", None)
+            for w in (cw, comp):
+                if w is not None and hasattr(w, "set_coordinate_units"):
+                    w.set_coordinate_units(sess_tbl_cu, emit=False)
+            if hasattr(state, "set_coordinate_units"):
+                state.set_coordinate_units(sess_tbl_cu)
+            try:
+                ann_svc.load_annotation_file(str(tbl_p), show_dialog=False)
+            finally:
+                if hasattr(state, "set_coordinate_units"):
+                    state.set_coordinate_units(restored_units)
+                for w in (cw, comp):
+                    if w is not None and hasattr(w, "set_coordinate_units"):
+                        w.set_coordinate_units(restored_units, emit=False)
+            if restored_ann_path is not None:
+                state.annotation_path = restored_ann_path
+                ann_label = Path(restored_ann_path).name
+                if cw is not None and hasattr(cw, "lbl_annotation"):
+                    cw.lbl_annotation.setText(ann_label)
+                if comp is not None and hasattr(comp, "lbl_annotation"):
+                    comp.lbl_annotation.setText(ann_label)
+            ViewerController._apply_restored_phenotype_col(
+                ctrl, restored_pheno_col, refresh_canvas=refresh_canvas
+            )
+            return
+
+    has_ann_file = (
+        restored_ann_path is not None
+        and Path(restored_ann_path).is_file()
+        and hasattr(ctrl, "annotation_svc")
+    )
+    if has_ann_file:
+        ctrl.annotation_svc.load_annotation_file(
+            str(restored_ann_path), show_dialog=False
+        )
+        ViewerController._apply_restored_phenotype_col(
+            ctrl, restored_pheno_col, refresh_canvas=refresh_canvas
+        )
+    elif restored_pheno_col:
+        has_df = _resolve_state_active_df(state) is not None
+        ViewerController._apply_restored_phenotype_col(
+            ctrl,
+            restored_pheno_col,
+            refresh_canvas=bool(refresh_canvas and has_df),
+        )
 
 
 class ViewerController:
@@ -371,6 +627,7 @@ class ViewerController:
         )
         self._ctx.refresh_outer_contours = self._refresh_outer_contour_layers
         self._ctx.on_napari_layer_style_changed = self._on_napari_layer_style_changed
+        self._ctx.on_directory_loaded_artifact_qc = self._on_directory_loaded_artifact_qc
         self._ctx.artifact_qc_panel = self.artifact_qc_panel
         self._ctx._has_controller_artifact_qc_sync = True
         self.legend_widget.ctx = self._ctx
@@ -381,17 +638,6 @@ class ViewerController:
         self.phenotyper_panel.ctx = self._ctx
         self.analyzer_panel.ctx = self._ctx
 
-        orig_load_dir = getattr(self.image_svc, "on_load_directory", None)
-        if callable(orig_load_dir):
-
-            def _wrapped_on_load_directory(
-                dir_path: str, *args: Any, **kwargs: Any
-            ) -> None:
-                self._on_directory_loaded_artifact_qc(dir_path)
-                orig_load_dir(dir_path, *args, **kwargs)
-
-            self.image_svc.on_load_directory = _wrapped_on_load_directory
-
         orig_on_image_loaded = getattr(self.image_svc, "_on_image_loaded", None)
         if callable(orig_on_image_loaded):
 
@@ -401,6 +647,7 @@ class ViewerController:
                 orig_on_image_loaded(result, sample_name, *args, **kwargs)
                 if getattr(self.state, "current_sample_name", None) == sample_name:
                     self._sync_artifact_qc_canvas_for_sample(sample_name)
+                    _update_feature_panel_cytoplasm_awareness(self)
 
             self.image_svc._on_image_loaded = _wrapped_on_image_loaded
 
@@ -414,6 +661,22 @@ class ViewerController:
                 self._sync_artifact_qc_canvas_multi()
 
             self.multi_sample_svc._finalize_canvas = _wrapped_finalize_canvas
+
+        orig_clear_canvas = getattr(self.multi_sample_svc, "clear_canvas", None)
+        if callable(orig_clear_canvas):
+
+            def _wrapped_clear_canvas(*args: Any, **kwargs: Any) -> None:
+                saved_fdf = getattr(self.state, "features_df", None)
+                saved_fad = getattr(self.state, "features_adata", None)
+                saved_areas = dict(getattr(self.state, "areas_map", {}) or {})
+                orig_clear_canvas(*args, **kwargs)
+                self.state.features_df = saved_fdf
+                if hasattr(self.state, "features_adata"):
+                    self.state.features_adata = saved_fad
+                if isinstance(getattr(self.state, "areas_map", None), dict):
+                    self.state.areas_map.update(saved_areas)
+
+            self.multi_sample_svc.clear_canvas = _wrapped_clear_canvas
 
         # Suppress default napari welcome widgets
         try:
@@ -685,6 +948,21 @@ class ViewerController:
     def _on_phenotyper_output_updated(self) -> None:
         """Record newly computed phenotyping/clustering/gating column and sync panels."""
         state = getattr(self, "state", None)
+        for widget in (
+            getattr(self, "control_widget", None),
+            getattr(self, "comparison_widget", None),
+        ):
+            combo = getattr(widget, "combo_ref", None) if widget is not None else None
+            if combo is not None and hasattr(combo, "findText"):
+                if combo.count() > 1:
+                    p_idx = combo.findText(NO_PHENOTYPE_COLUMN_PLACEHOLDER)
+                    if isinstance(p_idx, int) and p_idx >= 0:
+                        combo.blockSignals(True)
+                        combo.removeItem(p_idx)
+                        combo.blockSignals(False)
+                cur_txt = str(combo.currentText() or "").strip()
+                if cur_txt and cur_txt != NO_PHENOTYPE_COLUMN_PLACEHOLDER and hasattr(combo, "setEnabled"):
+                    combo.setEnabled(True)
         if state is not None and hasattr(state, "_replaced_phenotype_cols"):
             active_col = self._resolve_active_phenotype_col()
             if active_col:
@@ -796,18 +1074,38 @@ class ViewerController:
             )
             if hasattr(self.state, "sync_features_anndata"):
                 self.state.sync_features_anndata()
+        if getattr(self.state, "current_mapped_df", None) is not None:
+            self.state.current_mapped_df = self._merge_columns_into_state_df(
+                self.state.current_mapped_df, updated_df, new_cols
+            )
+        resolved_map = getattr(self.state, "resolved_dfs", None)
+        if isinstance(resolved_map, dict):
+            for r_sn, r_df in list(resolved_map.items()):
+                if isinstance(r_df, pd.DataFrame) and not r_df.empty:
+                    resolved_map[r_sn] = self._merge_columns_into_state_df(
+                        r_df, updated_df, new_cols
+                    )
 
+        active_df = _resolve_state_active_df(self.state)
         if (
-            getattr(self.state, "master_df", None) is not None
-            and "Cellular_Neighborhood" in self.state.master_df.columns
+            active_df is not None
+            and "Cellular_Neighborhood" in active_df.columns
         ):
             for widget in (
                 getattr(self, "control_widget", None),
                 getattr(self, "comparison_widget", None),
             ):
                 combo = getattr(widget, "combo_ref", None) if widget is not None else None
-                if combo is not None and combo.findText("Cellular_Neighborhood") == -1:
-                    combo.addItem("Cellular_Neighborhood")
+                if combo is not None:
+                    combo.blockSignals(True)
+                    p_idx = combo.findText(NO_PHENOTYPE_COLUMN_PLACEHOLDER)
+                    if isinstance(p_idx, int) and p_idx >= 0:
+                        combo.removeItem(p_idx)
+                    if combo.findText("Cellular_Neighborhood") == -1:
+                        combo.addItem("Cellular_Neighborhood")
+                    if hasattr(combo, "setEnabled"):
+                        combo.setEnabled(True)
+                    combo.blockSignals(False)
 
     def _on_compute_device_changed(self, device: str) -> None:
         """Persist compute device selection into state and environment."""
@@ -827,17 +1125,21 @@ class ViewerController:
         os.environ["IRIS_COMPUTE_DEVICE"] = norm
 
     def _resolve_active_phenotype_col(self, col: Optional[str] = None) -> str:
-        if col and isinstance(col, str):
+        if col and isinstance(col, str) and col.strip() != NO_PHENOTYPE_COLUMN_PLACEHOLDER:
             return col
         resolved = ""
         if hasattr(self, "control_widget") and hasattr(self.control_widget, "combo_ref"):
             resolved = self.control_widget.combo_ref.currentText().strip()
+            if resolved == NO_PHENOTYPE_COLUMN_PLACEHOLDER:
+                resolved = ""
         if (
             not resolved
             and hasattr(self, "comparison_widget")
             and hasattr(self.comparison_widget, "combo_ref")
         ):
             resolved = self.comparison_widget.combo_ref.currentText().strip()
+            if resolved == NO_PHENOTYPE_COLUMN_PLACEHOLDER:
+                resolved = ""
         return resolved or "cell_type"
 
     def _sync_downstream_panels(
@@ -846,14 +1148,10 @@ class ViewerController:
         col: Optional[str] = None,
     ) -> None:
         """Propagate active DataFrame, markers, phenotype col, and scale to downstream tabs."""
-        resolved_col = self._resolve_active_phenotype_col(col)
+        resolved_col = ViewerController._resolve_active_phenotype_col(self, col)
         active_df = df
         if active_df is None and hasattr(self, "state"):
-            for attr in ("master_df", "current_mapped_df", "features_df"):
-                cand = getattr(self.state, attr, None)
-                if cand is not None and not cand.empty:
-                    active_df = cand
-                    break
+            active_df = _resolve_state_active_df(self.state)
 
         if hasattr(self, "state") and self.state is not None:
             if (
@@ -917,15 +1215,10 @@ class ViewerController:
             )
 
     def _on_phenotype_column_changed(self, col: Optional[str] = None) -> None:
-        resolved_col = self._resolve_active_phenotype_col(col)
+        resolved_col = ViewerController._resolve_active_phenotype_col(self, col)
         if hasattr(self, "state") and hasattr(self.state, "selected_phenotype_col"):
             self.state.selected_phenotype_col = resolved_col
-        active_df = None
-        for attr in ("master_df", "current_mapped_df", "features_df"):
-            cand = getattr(self.state, attr, None)
-            if cand is not None and not cand.empty:
-                active_df = cand
-                break
+        active_df = _resolve_state_active_df(getattr(self, "state", None))
 
         if (
             active_df is not None
@@ -945,11 +1238,15 @@ class ViewerController:
                     w.combo_quick_type.addItems(unique_types)
                     w.combo_quick_type.blockSignals(False)
 
-        self._sync_downstream_panels(df=active_df, col=resolved_col)
+        ViewerController._sync_downstream_panels(self, df=active_df, col=resolved_col)
         if hasattr(self.state, "sync_master_anndata") and getattr(
             self.state, "master_adata", None
         ) is not None:
             self.state.sync_master_anndata()
+        if hasattr(self.state, "sync_features_anndata") and getattr(
+            self.state, "features_adata", None
+        ) is not None:
+            self.state.sync_features_anndata()
 
     def _reconcile_annotation_coordinates_and_refresh(self) -> bool:
         """Re-normalize ``master_df`` coordinates from ``_data_adapter`` and refresh canvas/panels."""
@@ -1033,7 +1330,7 @@ class ViewerController:
             else:
                 msvc.update_phenotypes_on_canvas()
 
-        self._sync_downstream_panels(df=state.master_df)
+        self._sync_downstream_panels(df=_resolve_state_active_df(state))
         return bool(coords_changed)
 
     def _on_coordinate_units_changed(self, units: str) -> None:
@@ -3759,11 +4056,13 @@ class ViewerController:
                 self.state.set_active_segmentation_method(None)
             self.segmentation_panel.sync_available_results([], active_method=None)
             fp = getattr(self, "feature_panel", None)
+            cur_active: Optional[str] = None
             if fp is not None and hasattr(fp, "update_mask_sources") and feature_methods:
                 cur_active = self.state.active_segmentation_method
                 if not cur_active or cur_active not in feature_methods:
                     cur_active = feature_methods[0]
                 fp.update_mask_sources(feature_methods, active=cur_active)
+            _update_feature_panel_cytoplasm_awareness(self, cur_active)
             if hasattr(self, "_refresh_outer_contour_layers"):
                 self._refresh_outer_contour_layers()
             return
@@ -3792,6 +4091,7 @@ class ViewerController:
         fp = getattr(self, "feature_panel", None)
         if fp is not None and hasattr(fp, "update_mask_sources") and saved_methods:
             fp.update_mask_sources(feature_methods, active=active)
+        _update_feature_panel_cytoplasm_awareness(self, active)
 
     def _run_segmentation_pipeline(self, groups: dict) -> None:
         pb = getattr(self.segmentation_panel, "pipeline_builder", None)
@@ -4724,8 +5024,10 @@ class ViewerController:
 
     # Active Mask & Disagreement QC
 
-    def _clear_sample_dependent_qc_and_feature_state(self) -> None:
-        """Clear stale disagreement hotspots, QC overlays, and feature export state."""
+    def _clear_sample_dependent_qc_and_feature_state(
+        self, *, preserve_cohort_tables: bool = False
+    ) -> None:
+        """Clear stale disagreement hotspots, QC overlays, and optionally feature export state."""
         self.state.disagreement_report = None
         self.state.disagreement_heatmap = None
         if hasattr(self, "_ctx") and self._ctx is not None:
@@ -4760,15 +5062,16 @@ class ViewerController:
                 if hasattr(dp, "lbl_issue_count"):
                     dp.lbl_issue_count.setText("0 hotspots")
 
-        self.state.features_df = None
-        if hasattr(self.state, "features_adata"):
-            self.state.features_adata = None
-        fp = getattr(self, "feature_panel", None)
-        if fp is not None:
-            if hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
-                fp.clear_sample_state()
-            elif hasattr(fp, "populate_preview"):
-                fp.populate_preview(pd.DataFrame())
+        if not preserve_cohort_tables:
+            self.state.features_df = None
+            if hasattr(self.state, "features_adata"):
+                self.state.features_adata = None
+            fp = getattr(self, "feature_panel", None)
+            if fp is not None:
+                if hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
+                    fp.clear_sample_state()
+                elif hasattr(fp, "populate_preview"):
+                    fp.populate_preview(pd.DataFrame())
 
     def _stash_current_sample_in_batch_results(self) -> None:
         """Preserve outgoing sample's in-memory segmentation pipelines in batch_results."""
@@ -4798,7 +5101,9 @@ class ViewerController:
         self._syncing_sample_switch = True
         try:
             self._stash_current_sample_in_batch_results()
-            self._clear_sample_dependent_qc_and_feature_state()
+            self._clear_sample_dependent_qc_and_feature_state(
+                preserve_cohort_tables=True
+            )
             self.image_svc.on_sample_selected(sample_name)
 
             cached_entry = self.state.batch_results.get(sample_name)
@@ -4884,7 +5189,9 @@ class ViewerController:
 
             if not sample_seg:
                 if not is_multi_canvas and sample_name in file_map and hasattr(self, "image_svc"):
-                    ViewerController._clear_sample_dependent_qc_and_feature_state(self)
+                    ViewerController._clear_sample_dependent_qc_and_feature_state(
+                        self, preserve_cohort_tables=True
+                    )
                     self.image_svc.on_sample_selected(sample_name)
                     self._sync_segmentation_sources()
                     if hasattr(self, "_sync_sample_scope_bars"):
@@ -4919,7 +5226,10 @@ class ViewerController:
                     if msvc is not None and hasattr(msvc, "_added_master_legends"):
                         msvc._added_master_legends.clear()
                     self.state.sample_layers_map.clear()
-                    self.state.reset_sample_state()
+                    try:
+                        self.state.reset_sample_state(preserve_cohort_tables=True)
+                    except TypeError:
+                        self.state.reset_sample_state()
                     self.state.current_sample_name = sample_name
                     sel_map = getattr(self.state, "selected_channel_indices_map", None) or {}
                     pyr, _ = load_multichannel_tiff_pyramid(
@@ -4941,7 +5251,9 @@ class ViewerController:
             self.state.current_sample_name = sample_name
             self.state.segmentation_results.clear()
             self.state.segmentation_results.update(sample_seg)
-            ViewerController._clear_sample_dependent_qc_and_feature_state(self)
+            ViewerController._clear_sample_dependent_qc_and_feature_state(
+                self, preserve_cohort_tables=True
+            )
 
             if not is_multi_canvas and hasattr(self, "_upsert_labels_layer"):
                 viewer = getattr(self, "viewer", None)
@@ -5023,7 +5335,11 @@ class ViewerController:
 
     def _on_active_segmentation_method_changed(self, method: str) -> None:
         method = str(method).strip()
-        if not method or method not in self.state.segmentation_results:
+        if not method:
+            _update_feature_panel_cytoplasm_awareness(self)
+            return
+        if method not in self.state.segmentation_results:
+            _update_feature_panel_cytoplasm_awareness(self, method)
             return
         if hasattr(self, "review_svc") and hasattr(self.review_svc, "set_active_mask_layers"):
             nuc, cyto = self.review_svc.set_active_mask_layers(method)
@@ -5063,6 +5379,7 @@ class ViewerController:
         ]
         if hasattr(self, "feature_panel") and self.feature_panel is not None:
             self.feature_panel.update_mask_sources(methods, active=method)
+        _update_feature_panel_cytoplasm_awareness(self, method)
         if hasattr(self, "disagreement_panel") and self.disagreement_panel is not None:
             if self.disagreement_panel.get_active_method() != method:
                 self.disagreement_panel.update_available_methods(methods, active_method=method)
@@ -5260,6 +5577,7 @@ class ViewerController:
         compartments = fp.get_selected_compartments()
         scale_val = float(self.control_widget.spin_scale.value())
         scale_calibrated = bool(getattr(self.state, "scale_calibrated", False))
+        extract_ring_kwargs = _build_extract_ring_kwargs(fp, scale_calibrated)
         markers = list(self.state.markers)
         region_id_to_name: Dict[int, str] = {
             int(s.class_id): str(s.name)
@@ -5358,6 +5676,7 @@ class ViewerController:
                     calibrated=scale_calibrated,
                     annotated_region_mask=ann_mask_arg,
                     region_id_to_name=local_id_map,
+                    **extract_ring_kwargs,
                 )
                 if df is not None and not df.empty and "Image" not in df.columns:
                     df["Image"] = sample_tag
@@ -5393,6 +5712,21 @@ class ViewerController:
             )
             return
 
+        curated_base_method: Optional[str] = None
+        if active_method == FINAL_CURATED_MASK_NAME:
+            cur_states_map = (
+                getattr(getattr(self, "review_svc", None), "_curated_states", None) or {}
+            )
+            cur_obj = getattr(self.state, "curated_mask_state", None)
+            if cur_obj is not None and getattr(cur_obj, "base_method", None):
+                curated_base_method = str(cur_obj.base_method)
+            if not curated_base_method and isinstance(cur_states_map, dict):
+                for cs in cur_states_map.values():
+                    bm = getattr(cs, "base_method", None)
+                    if bm:
+                        curated_base_method = str(bm)
+                        break
+
         jobs: List[Tuple[str, Any, Any, Any]] = []
         any_image = False
         for sn in target_samples:
@@ -5407,44 +5741,142 @@ class ViewerController:
 
             nuc_src: Any = None
             cyto_src: Any = None
-            # (a) batch_results (in-memory or lightweight saved_path)
             b_entry = self.state.batch_results.get(sn)
-            if isinstance(b_entry, dict) and active_method and active_method in b_entry:
-                b_pipe = b_entry[active_method]
-                nuc_src, cyto_src = _unpack_mask_entry(b_pipe)
+            sn_saved = getattr(self.state, "saved_mask_index", {}).get(sn)
+            if not sn_saved:
+                base_dir = (
+                    getattr(self.state, "image_dir", None)
+                    or (
+                        Path(self.state.file_map[sn]).parent
+                        if sn in self.state.file_map
+                        else None
+                    )
+                )
+                if base_dir is not None:
+                    m_root = getattr(
+                        self.state, "saved_masks_dir", None
+                    ) or get_default_mask_root(Path(base_dir))
+                    if Path(m_root).is_dir():
+                        disc_sn = discover_saved_masks_in_directory(
+                            Path(base_dir),
+                            mask_root=Path(m_root),
+                            sample_names=[sn],
+                        ).get(sn, {})
+                        if disc_sn:
+                            self.state.saved_mask_index[sn] = dict(disc_sn)
+                            sn_saved = disc_sn
+
+            img_dir_for_sn = (
+                getattr(self.state, "image_dir", None)
+                or (
+                    Path(self.state.file_map[sn]).parent
+                    if sn in self.state.file_map
+                    else None
+                )
+            )
+
+            def _resolve_exact_method(method_name: Optional[str]) -> Tuple[Any, Any]:
+                if not method_name:
+                    return None, None
                 if (
-                    nuc_src is None
-                    and cyto_src is None
-                    and isinstance(b_pipe, dict)
-                    and b_pipe.get("saved_path")
+                    isinstance(b_entry, dict)
+                    and method_name in b_entry
+                    and _is_mask_pipeline_entry(b_entry[method_name])
                 ):
-                    img_dir = (
-                        getattr(self.state, "image_dir", None)
-                        or (
-                            Path(self.state.file_map[sn]).parent
-                            if sn in self.state.file_map
-                            else None
+                    b_pipe = b_entry[method_name]
+                    n_val, c_val = _unpack_mask_entry(b_pipe)
+                    if (
+                        n_val is None
+                        and c_val is None
+                        and isinstance(b_pipe, dict)
+                        and b_pipe.get("saved_path")
+                    ):
+                        return (
+                            (
+                                "__saved_pipeline__",
+                                Path(b_pipe["saved_path"]),
+                                method_name,
+                                img_dir_for_sn,
+                                getattr(self.state, "saved_masks_dir", None),
+                            ),
+                            None,
                         )
+                    if n_val is not None or c_val is not None:
+                        return n_val, c_val
+                if (
+                    sn == self.state.current_sample_name
+                    and method_name in self.state.segmentation_results
+                ):
+                    n_val, c_val = _unpack_mask_entry(
+                        self.state.segmentation_results[method_name]
                     )
-                    nuc_src = (
-                        "__saved_pipeline__",
-                        Path(b_pipe["saved_path"]),
-                        active_method,
-                        img_dir,
-                        getattr(self.state, "saved_masks_dir", None),
+                    if n_val is not None or c_val is not None:
+                        return n_val, c_val
+                if isinstance(sn_saved, dict) and method_name in sn_saved:
+                    return (
+                        (
+                            "__saved_pipeline__",
+                            Path(sn_saved[method_name]),
+                            method_name,
+                            img_dir_for_sn,
+                            getattr(self.state, "saved_masks_dir", None),
+                        ),
+                        None,
                     )
-            # (b) segmentation_results (current active sample)
+                return None, None
+
+            # Pass 1: exact active_method across batch_results, segmentation_results, and saved_mask_index
+            if active_method:
+                nuc_src, cyto_src = _resolve_exact_method(active_method)
+
+            # Pass 2: uncurated sample fallback when active_method == FINAL_CURATED_MASK_NAME (never creating Final Curated Mask)
             if (
                 nuc_src is None
                 and cyto_src is None
-                and sn == self.state.current_sample_name
-                and active_method
-                and active_method in self.state.segmentation_results
+                and active_method == FINAL_CURATED_MASK_NAME
             ):
-                nuc_src, cyto_src = _unpack_mask_entry(
-                    self.state.segmentation_results[active_method]
-                )
-            # (c) masks_map
+                if curated_base_method:
+                    nuc_src, cyto_src = _resolve_exact_method(curated_base_method)
+                if nuc_src is None and cyto_src is None and isinstance(b_entry, dict):
+                    fb_b = next(
+                        (
+                            k
+                            for k, v in b_entry.items()
+                            if k != FINAL_CURATED_MASK_NAME and _is_mask_pipeline_entry(v)
+                        ),
+                        None,
+                    )
+                    if fb_b:
+                        nuc_src, cyto_src = _resolve_exact_method(fb_b)
+                if (
+                    nuc_src is None
+                    and cyto_src is None
+                    and sn == self.state.current_sample_name
+                ):
+                    fb_s = next(
+                        (
+                            k
+                            for k in self.state.segmentation_results.keys()
+                            if k != FINAL_CURATED_MASK_NAME
+                        ),
+                        None,
+                    )
+                    if fb_s:
+                        nuc_src, cyto_src = _resolve_exact_method(fb_s)
+                if (
+                    nuc_src is None
+                    and cyto_src is None
+                    and isinstance(sn_saved, dict)
+                    and sn_saved
+                ):
+                    fb_d = next(
+                        (k for k in sn_saved.keys() if k != FINAL_CURATED_MASK_NAME),
+                        next(iter(sn_saved)),
+                    )
+                    if fb_d:
+                        nuc_src, cyto_src = _resolve_exact_method(fb_d)
+
+            # Pass 3: masks_map, first saved pipeline (when no active_method), or companion mask sidecar
             if nuc_src is None and cyto_src is None and sn in self.state.masks_map:
                 m_entry = self.state.masks_map[sn]
                 if isinstance(m_entry, dict):
@@ -5454,54 +5886,15 @@ class ViewerController:
                     nuc_src = m_entry
                     if sn == self.state.current_sample_name:
                         cyto_src = self.state.cytoplasm_mask
-            # (d) saved_mask_index or saved_masks_dir on disk
-            if nuc_src is None and cyto_src is None:
-                sn_saved = getattr(self.state, "saved_mask_index", {}).get(sn)
-                if not sn_saved:
-                    base_dir = (
-                        getattr(self.state, "image_dir", None)
-                        or (
-                            Path(self.state.file_map[sn]).parent
-                            if sn in self.state.file_map
-                            else None
-                        )
-                    )
-                    if base_dir is not None:
-                        m_root = getattr(
-                            self.state, "saved_masks_dir", None
-                        ) or get_default_mask_root(Path(base_dir))
-                        if Path(m_root).is_dir():
-                            disc_sn = discover_saved_masks_in_directory(
-                                Path(base_dir),
-                                mask_root=Path(m_root),
-                                sample_names=[sn],
-                            ).get(sn, {})
-                            if disc_sn:
-                                self.state.saved_mask_index[sn] = dict(disc_sn)
-                                sn_saved = disc_sn
-                if isinstance(sn_saved, dict) and sn_saved:
-                    target_pipe = (
-                        active_method
-                        if active_method and active_method in sn_saved
-                        else (None if active_method else next(iter(sn_saved)))
-                    )
-                    if target_pipe and target_pipe in sn_saved:
-                        img_dir = (
-                            getattr(self.state, "image_dir", None)
-                            or (
-                                Path(self.state.file_map[sn]).parent
-                                if sn in self.state.file_map
-                                else None
-                            )
-                        )
-                        nuc_src = (
-                            "__saved_pipeline__",
-                            Path(sn_saved[target_pipe]),
-                            target_pipe,
-                            img_dir,
-                            getattr(self.state, "saved_masks_dir", None),
-                        )
-            # (e) companion <sn>_mask.tiff / <sn>_segmentation_mask.tiff
+            if (
+                nuc_src is None
+                and cyto_src is None
+                and not active_method
+                and isinstance(sn_saved, dict)
+                and sn_saved
+            ):
+                nuc_src, cyto_src = _resolve_exact_method(next(iter(sn_saved)))
+            # (e) companion <sn>_mask.tiff / <sn>_segmentation_mask.tiff (including workspace sidecar)
             if nuc_src is None and cyto_src is None and sn in self.state.file_map:
                 img_p = Path(self.state.file_map[sn])
                 for cand_name in (
@@ -5513,6 +5906,10 @@ class ViewerController:
                     cand_p = img_p.with_name(cand_name)
                     if cand_p.exists():
                         nuc_src = cand_p
+                        break
+                    ws_cand = resolve_sidecar_read_path(img_p.parent, cand_name)
+                    if ws_cand is not None and ws_cand.exists():
+                        nuc_src = ws_cand
                         break
 
             if nuc_src is not None or cyto_src is not None:
@@ -5647,6 +6044,7 @@ class ViewerController:
                         calibrated=scale_calibrated,
                         annotated_region_mask=sn_ann_mask,
                         region_id_to_name=sn_id_to_name,
+                        **extract_ring_kwargs,
                     )
                     if sub_df is not None and not sub_df.empty:
                         sub_df["Image"] = sn
@@ -5672,7 +6070,10 @@ class ViewerController:
             dfs = [d for d in raw_dfs if d is not None and not d.empty]
             if not dfs:
                 return pd.DataFrame()
-            return pd.concat(dfs, ignore_index=True)
+            combined = pd.concat(dfs, ignore_index=True)
+            if getattr(dfs[0], "attrs", None):
+                combined.attrs.update(dfs[0].attrs)
+            return combined
 
         worker = _extract_multi()
         self._feature_worker = worker
@@ -5738,6 +6139,14 @@ class ViewerController:
                 self.state._replaced_phenotype_cols, set
             ):
                 self.state._replaced_phenotype_cols.clear()
+            ann_svc = getattr(self, "annotation_svc", None)
+            if (
+                ann_svc is not None
+                and df is not None
+                and not df.empty
+                and hasattr(ann_svc, "_populate_celltype_combos")
+            ):
+                ann_svc._populate_celltype_combos(df)
         if hasattr(self.state, "features_adata"):
             self.state.features_adata = None
         if hasattr(self.state, "sync_features_anndata"):
@@ -6146,8 +6555,10 @@ class ViewerController:
     ) -> None:
         """Restore active phenotype column on control/canvas combos and refresh if requested."""
         clean_col = str(sel_col or "").strip()
-        if not clean_col:
+        if not clean_col or clean_col == NO_PHENOTYPE_COLUMN_PLACEHOLDER:
             return
+        active_df = _resolve_state_active_df(getattr(self, "state", None))
+        col_in_df = isinstance(active_df, pd.DataFrame) and clean_col in active_df.columns
         if hasattr(self.state, "selected_phenotype_col"):
             self.state.selected_phenotype_col = clean_col
         for widget in (
@@ -6158,15 +6569,29 @@ class ViewerController:
             if combo is None:
                 continue
             idx = combo.findText(clean_col)
+            if idx < 0 and col_in_df:
+                combo.blockSignals(True)
+                p_idx = combo.findText(NO_PHENOTYPE_COLUMN_PLACEHOLDER)
+                if isinstance(p_idx, int) and p_idx >= 0:
+                    combo.removeItem(p_idx)
+                combo.addItem(clean_col)
+                idx = combo.findText(clean_col)
+                if hasattr(combo, "setEnabled"):
+                    combo.setEnabled(True)
+                combo.blockSignals(False)
             if idx >= 0:
                 combo.blockSignals(True)
                 combo.setCurrentIndex(idx)
+                if hasattr(combo, "setEnabled"):
+                    combo.setEnabled(True)
                 combo.blockSignals(False)
         if refresh_canvas:
             if hasattr(self, "multi_sample_svc") and self.multi_sample_svc is not None:
                 self.multi_sample_svc.update_phenotypes_on_canvas()
             if hasattr(self, "_on_phenotype_column_changed"):
                 self._on_phenotype_column_changed(clean_col)
+            else:
+                ViewerController._on_phenotype_column_changed(self, clean_col)
 
     def _save_session(self, filepath: Optional[Union[str, Path]] = None) -> None:
         interactive = not filepath or isinstance(filepath, bool)
@@ -6302,9 +6727,68 @@ class ViewerController:
             self.state.persistent_settings = ViewerController._sanitize_value_for_json(
                 orig_persistent
             )
+        session_file = Path(filepath)
+        active_df = _resolve_state_active_df(self.state)
+        if isinstance(active_df, pd.DataFrame) and not active_df.empty:
+            is_master = (
+                isinstance(getattr(self.state, "master_df", None), pd.DataFrame)
+                and not self.state.master_df.empty
+            )
+            table_source = "master_df" if is_master else "features_df"
+            if is_master and hasattr(self.state, "sync_master_anndata"):
+                self.state.sync_master_anndata()
+            elif not is_master and hasattr(self.state, "sync_features_anndata"):
+                self.state.sync_features_anndata()
+            active_adata = (
+                getattr(
+                    self.state,
+                    "master_adata" if is_master else "features_adata",
+                    None,
+                )
+                or _resolve_state_active_adata(self.state)
+            )
+            has_multi_layers = (
+                active_adata is not None
+                and bool(getattr(active_adata, "layers", None))
+                and len(active_adata.layers) > 0
+            )
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            df_attrs = getattr(active_df, "attrs", {}) or {}
+            table_cu = (
+                "um"
+                if (
+                    df_attrs.get("coordinate_units") == "um"
+                    and not df_attrs.get("coordinates_converted_from_um", False)
+                )
+                else "px"
+            )
+            if has_multi_layers:
+                companion_path = session_file.with_name(
+                    f"{session_file.stem}.iris_cells.h5ad"
+                )
+                ViewerController._write_h5ad_export(
+                    companion_path, active_df, base_adata=active_adata
+                )
+            else:
+                companion_path = session_file.with_name(
+                    f"{session_file.stem}.iris_cells.parquet"
+                )
+                active_df.to_parquet(str(companion_path), index=False)
+            if hasattr(self.state, "session_table_path"):
+                self.state.session_table_path = companion_path
+            if hasattr(self.state, "session_table_source"):
+                self.state.session_table_source = table_source
+            if hasattr(self.state, "session_table_coord_unit"):
+                self.state.session_table_coord_unit = table_cu
+        else:
+            if hasattr(self.state, "session_table_path"):
+                self.state.session_table_path = None
+            if hasattr(self.state, "session_table_source"):
+                self.state.session_table_source = None
+
         try:
             threshold = self.disagreement_panel.get_threshold()
-            self.state.save_session(Path(filepath), disagreement_threshold=threshold)
+            self.state.save_session(session_file, disagreement_threshold=threshold)
         finally:
             if isinstance(orig_persistent, dict):
                 self.state.persistent_settings = orig_persistent
@@ -6564,6 +7048,11 @@ class ViewerController:
             target_current_sample = getattr(restored, "current_sample_name", None)
             restored_mask_dir = getattr(restored, "saved_masks_dir", None)
             restored_ann_path = getattr(restored, "annotation_path", None)
+            restored_sess_tbl = getattr(restored, "session_table_path", None)
+            restored_areas_map = dict(getattr(restored, "areas_map", None) or {})
+            if isinstance(getattr(self.state, "areas_map", None), dict):
+                self.state.areas_map.clear()
+                self.state.areas_map.update(restored_areas_map)
             restored_file_map = {
                 str(sn): Path(p)
                 for sn, p in (getattr(restored, "file_map", None) or {}).items()
@@ -6729,12 +7218,11 @@ class ViewerController:
             if restored_mask_dir is not None and not Path(restored_mask_dir).is_dir():
                 missing_paths.append(str(restored_mask_dir))
 
-            has_ann_file = (
+            if (
                 restored_ann_path is not None
-                and Path(restored_ann_path).is_file()
-                and hasattr(self, "annotation_svc")
-            )
-            if restored_ann_path is not None and not Path(restored_ann_path).is_file():
+                and not Path(restored_ann_path).is_file()
+                and not (restored_sess_tbl is not None and Path(restored_sess_tbl).is_file())
+            ):
                 missing_paths.append(str(restored_ann_path))
 
             if len(samples_to_load) > 1 and hasattr(self, "multi_sample_svc"):
@@ -6748,6 +7236,8 @@ class ViewerController:
                     self.multi_sample_svc._added_master_legends.clear()
                 self.state.sample_layers_map.clear()
                 self.state.reset_sample_state()
+                if isinstance(getattr(self.state, "areas_map", None), dict):
+                    self.state.areas_map.update(restored_areas_map)
                 self.state.active_canvas_samples = list(samples_to_load)
                 self.state.persistent_settings = copy.deepcopy(saved_persistent)
 
@@ -6761,14 +7251,20 @@ class ViewerController:
                         )
                     comp.list_samples.blockSignals(False)
 
-                if has_ann_file:
-                    self.annotation_svc.load_annotation_file(
-                        str(restored_ann_path), show_dialog=False
-                    )
-                    self._apply_restored_phenotype_col(
-                        restored_pheno_col, refresh_canvas=False
-                    )
+                _restore_session_cohort_table(
+                    self,
+                    restored,
+                    raw_data,
+                    restored_pheno_col,
+                    restored_units,
+                    missing_paths,
+                    refresh_canvas=False,
+                )
+
                 def _on_multi_session_loaded() -> None:
+                    if isinstance(getattr(self.state, "areas_map", None), dict):
+                        for a_k, a_v in restored_areas_map.items():
+                            self.state.areas_map.setdefault(a_k, a_v)
                     self.state.persistent_settings.update(
                         copy.deepcopy(saved_persistent)
                     )
@@ -6801,6 +7297,8 @@ class ViewerController:
                     self.multi_sample_svc._added_master_legends.clear()
                 self.state.sample_layers_map.clear()
                 self.state.reset_sample_state()
+                if isinstance(getattr(self.state, "areas_map", None), dict):
+                    self.state.areas_map.update(restored_areas_map)
                 self.state.current_sample_name = single_s
                 self.state.active_canvas_samples = [single_s]
 
@@ -6818,38 +7316,36 @@ class ViewerController:
                     self.image_svc._on_image_loaded(res, single_s)
                 else:
                     missing_paths.append(str(single_img_path))
+                if isinstance(getattr(self.state, "areas_map", None), dict):
+                    for a_k, a_v in restored_areas_map.items():
+                        self.state.areas_map.setdefault(a_k, a_v)
                 if hasattr(self, "_sync_segmentation_sources"):
                     self._sync_segmentation_sources()
 
-                if has_ann_file:
-                    self.annotation_svc.load_annotation_file(
-                        str(restored_ann_path), show_dialog=False
-                    )
-                    self._apply_restored_phenotype_col(
-                        restored_pheno_col, refresh_canvas=True
-                    )
-                elif restored_pheno_col:
-                    has_df = getattr(self.state, "master_df", None) is not None
-                    self._apply_restored_phenotype_col(
-                        restored_pheno_col, refresh_canvas=has_df
-                    )
+                _restore_session_cohort_table(
+                    self,
+                    restored,
+                    raw_data,
+                    restored_pheno_col,
+                    restored_units,
+                    missing_paths,
+                    refresh_canvas=True,
+                )
 
                 self.state.persistent_settings.update(copy.deepcopy(saved_persistent))
                 self._apply_persistent_settings_to_layers(saved_persistent)
                 if lw is not None and hasattr(lw, "set_channel_groups"):
                     lw.set_channel_groups(self.state.channel_groups, emit=False)
             else:
-                if has_ann_file:
-                    self.annotation_svc.load_annotation_file(
-                        str(restored_ann_path), show_dialog=False
-                    )
-                    self._apply_restored_phenotype_col(
-                        restored_pheno_col, refresh_canvas=True
-                    )
-                elif restored_pheno_col:
-                    self._apply_restored_phenotype_col(
-                        restored_pheno_col, refresh_canvas=False
-                    )
+                _restore_session_cohort_table(
+                    self,
+                    restored,
+                    raw_data,
+                    restored_pheno_col,
+                    restored_units,
+                    missing_paths,
+                    refresh_canvas=True,
+                )
                 self._apply_persistent_settings_to_layers(saved_persistent)
 
             if hasattr(self, "_sync_iris_welcome_overlay"):

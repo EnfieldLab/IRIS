@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import os
 import threading
 import types
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -140,15 +141,68 @@ def _save_exclusion_mask_safe(
     sample_name: str,
     exclusion_mask,
     class_map=None,
+    region_classes=None,
 ) -> Optional[Path]:
     try:
         from iris_viewer.io.mask_store import save_exclusion_mask_for_sample
 
         return save_exclusion_mask_for_sample(
-            mask_root, sample_name, exclusion_mask, class_map=class_map
+            mask_root,
+            sample_name,
+            exclusion_mask,
+            class_map=class_map,
+            region_classes=region_classes,
         )
     except ImportError:
         return None
+
+
+def _save_annotated_regions_mask_safe(
+    mask_root: Path,
+    sample_name: str,
+    annotated_mask,
+    region_classes=None,
+) -> Optional[Path]:
+    try:
+        from iris_viewer.io.mask_store import save_annotated_regions_mask_for_sample
+
+        return save_annotated_regions_mask_for_sample(
+            mask_root,
+            sample_name,
+            annotated_mask,
+            region_classes=region_classes,
+        )
+    except ImportError:
+        return None
+
+
+def _build_extract_ring_kwargs(fp: Any, scale_calibrated: bool) -> Dict[str, Any]:
+    """Read optional ring_width_um / ring_width_px from *fp* when supported by extract_cell_features."""
+    if fp is None:
+        return {}
+    try:
+        sig_params = inspect.signature(extract_cell_features).parameters
+    except (TypeError, ValueError):
+        return {}
+    kwargs: Dict[str, Any] = {}
+    get_um = getattr(fp, "get_ring_width_um", None)
+    if callable(get_um) and "ring_width_um" in sig_params:
+        try:
+            val_um = get_um()
+            if val_um is not None:
+                kwargs["ring_width_um"] = float(val_um)
+        except (TypeError, ValueError):
+            pass
+    if not scale_calibrated:
+        get_px = getattr(fp, "get_ring_width_px", None)
+        if callable(get_px) and "ring_width_px" in sig_params:
+            try:
+                val_px = get_px()
+                if val_px is not None:
+                    kwargs["ring_width_px"] = val_px
+            except (TypeError, ValueError):
+                pass
+    return kwargs
 
 
 try:
@@ -207,6 +261,7 @@ class BatchService:
     def __init__(self, ctx: types.SimpleNamespace) -> None:
         self.ctx = ctx
         self._gpu_lock = threading.Lock()
+        self._batch_feature_frames: List[pd.DataFrame] = []
 
     # Public API
 
@@ -235,6 +290,7 @@ class BatchService:
         sample_names = sorted(ctx.state.file_map.keys())
         ctx.state.batch_queue = sample_names.copy()
         ctx.state.batch_results.clear()
+        self._batch_feature_frames = []
 
         n = len(sample_names)
         iris_log("IRIS-Viewer", "Batch", f"Starting batch processing across {n} sample(s)...")
@@ -276,6 +332,9 @@ class BatchService:
             snap_region_classes = coerce_region_classes(
                 getattr(ctx.state, "region_classes", None)
             )
+            snapshot_region_specs_raw: Optional[List[Dict[str, Any]]] = [
+                spec.to_dict() for spec in snap_region_classes
+            ]
             snapshot_region_id_to_name: Optional[Dict[int, str]] = (
                 {
                     int(spec.class_id): str(spec.name)
@@ -290,6 +349,7 @@ class BatchService:
                 "Batch",
                 f"Failed to resolve region classes for '{sample_name}': {exc}",
             )
+            snapshot_region_specs_raw = None
             snapshot_region_id_to_name = None
         markers: list = list(ctx.state.markers)
         preferred = (
@@ -336,6 +396,7 @@ class BatchService:
             if fp is not None and hasattr(fp, "intensity_checkboxes")
             else None
         )
+        extract_ring_kwargs = _build_extract_ring_kwargs(fp, scale_calibrated)
 
         apply_artifact_exclusion: bool = bool(
             getattr(ctx.state, "apply_artifact_exclusion", True)
@@ -365,10 +426,61 @@ class BatchService:
         def _process_sample():
             raw_image = None
             excl_mask = None
+            predicted_ann_mask: Optional[np.ndarray] = None
             batch_seg: Dict[str, Dict[str, Optional[object]]] = {}
             saved_paths: Dict[str, str] = {}
             try:
                 raw_image, _ = load_multichannel_tiff(img_path)
+
+                clf_specs = coerce_region_classes(
+                    getattr(artifact_classifier, "region_classes", None)
+                    if artifact_classifier is not None
+                    else snapshot_region_specs_raw
+                )
+                eff_region_specs: List[Dict[str, Any]] = list(
+                    snapshot_region_specs_raw or [s.to_dict() for s in clf_specs]
+                )
+                existing_spec_ids = {
+                    int(s["class_id"]) for s in eff_region_specs if "class_id" in s
+                }
+                for c_spec in clf_specs:
+                    if int(c_spec.class_id) not in existing_spec_ids:
+                        eff_region_specs.append(c_spec.to_dict())
+                        existing_spec_ids.add(int(c_spec.class_id))
+
+                def _run_qc_prediction():
+                    from iris_viewer.engine.artifact_qc import predict_artifact_regions
+
+                    meta_probe = probe_panel_metadata(img_path)
+                    probed_names = meta_probe.get("channel_names")
+                    if not probed_names and (
+                        getattr(raw_image, "ndim", 0) == 3
+                        and len(markers) == int(raw_image.shape[0])
+                    ):
+                        probed_names = markers
+                    p_res = predict_artifact_regions(
+                        raw_image,
+                        artifact_classifier,
+                        prob_threshold=prob_threshold,
+                        min_area_px=min_area_px,
+                        channel_names=probed_names,
+                    )
+                    m_root = (
+                        Path(saved_masks_dir)
+                        if saved_masks_dir is not None
+                        else _resolve_writable_mask_root_safe(
+                            image_dir or img_path.parent, create=True
+                        )
+                    )
+                    p_ann = getattr(p_res, "annotated_mask", None)
+                    if p_ann is not None and np.any(np.asarray(p_ann) > 0):
+                        _save_annotated_regions_mask_safe(
+                            m_root,
+                            sample_name,
+                            np.asarray(p_ann, dtype=np.uint8),
+                            region_classes=eff_region_specs,
+                        )
+                    return p_res, m_root
 
                 if apply_artifact_exclusion:
                     if snapshot_exclusion_mask is not None:
@@ -382,35 +494,17 @@ class BatchService:
                         if loaded_excl is not None:
                             excl_mask = loaded_excl
                         elif artifact_classifier is not None:
-                            from iris_viewer.engine.artifact_qc import predict_artifact_regions
-
-                            meta_probe = probe_panel_metadata(img_path)
-                            probed_names = meta_probe.get("channel_names")
-                            if not probed_names and (
-                                getattr(raw_image, "ndim", 0) == 3
-                                and len(markers) == int(raw_image.shape[0])
-                            ):
-                                probed_names = markers
-                            pred_res = predict_artifact_regions(
-                                raw_image,
-                                artifact_classifier,
-                                prob_threshold=prob_threshold,
-                                min_area_px=min_area_px,
-                                channel_names=probed_names,
-                            )
+                            pred_res, mask_root = _run_qc_prediction()
                             excl_mask = pred_res.exclusion_mask
-                            mask_root = (
-                                Path(saved_masks_dir)
-                                if saved_masks_dir is not None
-                                else _resolve_writable_mask_root_safe(
-                                    image_dir or img_path.parent, create=True
-                                )
-                            )
+                            p_ann = getattr(pred_res, "annotated_mask", None)
+                            if p_ann is not None and np.any(np.asarray(p_ann) > 0):
+                                predicted_ann_mask = np.asarray(p_ann, dtype=np.uint8)
                             _save_exclusion_mask_safe(
                                 mask_root,
                                 sample_name,
                                 pred_res.exclusion_mask,
                                 pred_res.class_map,
+                                region_classes=eff_region_specs,
                             )
 
                 sample_mask_root = (
@@ -460,7 +554,14 @@ class BatchService:
                 cyto_arg = cyto if (has_nuc and has_cyto) else None
 
                 ann_mask = snapshot_annotated_region_mask
-                local_region_id_to_name = snapshot_region_id_to_name
+                local_region_id_to_name: Dict[int, str] = dict(
+                    snapshot_region_id_to_name or {}
+                )
+                for spec_d in eff_region_specs:
+                    cid = spec_d.get("class_id")
+                    cname = spec_d.get("name")
+                    if cid is not None and cname and int(cid) > 0:
+                        local_region_id_to_name.setdefault(int(cid), str(cname))
                 if ann_mask is None:
                     try:
                         loaded_ann, loaded_ann_cls = load_annotated_regions_mask_for_sample(
@@ -470,8 +571,7 @@ class BatchService:
                         )
                         if loaded_ann is not None:
                             ann_mask = loaded_ann
-                        if loaded_ann_cls and not local_region_id_to_name:
-                            parsed_id_map: Dict[int, str] = {}
+                        if loaded_ann_cls:
                             for rc in loaded_ann_cls:
                                 if isinstance(rc, dict):
                                     raw_cid = rc.get("class_id", rc.get("id"))
@@ -486,14 +586,26 @@ class BatchService:
                                     and raw_name
                                     and int(raw_cid) > 0
                                 ):
-                                    parsed_id_map[int(raw_cid)] = str(raw_name)
-                            local_region_id_to_name = parsed_id_map or None
+                                    local_region_id_to_name.setdefault(
+                                        int(raw_cid), str(raw_name)
+                                    )
                     except Exception as exc:
                         log_warn(
                             "IRIS-Viewer",
                             "Batch",
                             f"Failed to load annotated regions mask for '{sample_name}': {exc}",
                         )
+                if ann_mask is None and predicted_ann_mask is not None:
+                    ann_mask = predicted_ann_mask
+                elif (
+                    ann_mask is None
+                    and predicted_ann_mask is None
+                    and artifact_classifier is not None
+                ):
+                    pred_res_ann, _ = _run_qc_prediction()
+                    p_ann = getattr(pred_res_ann, "annotated_mask", None)
+                    if p_ann is not None and np.any(np.asarray(p_ann) > 0):
+                        ann_mask = np.asarray(p_ann, dtype=np.uint8)
 
                 features_df = extract_cell_features(
                     mask=primary_mask,
@@ -506,8 +618,21 @@ class BatchService:
                     cytoplasm_mask=cyto_arg,
                     compartments=compartments,
                     annotated_region_mask=ann_mask,
-                    region_id_to_name=local_region_id_to_name,
+                    region_id_to_name=local_region_id_to_name or None,
+                    **extract_ring_kwargs,
                 )
+                sample_df = (
+                    features_df.copy()
+                    if isinstance(features_df, pd.DataFrame)
+                    else pd.DataFrame()
+                )
+                if not sample_df.empty:
+                    if "Image" in sample_df.columns:
+                        sample_df["Image"] = sample_name
+                    else:
+                        sample_df.insert(0, "Image", sample_name)
+                    if getattr(features_df, "attrs", None):
+                        sample_df.attrs.update(features_df.attrs)
 
                 out_dir = img_path.parent
                 companion_mask_root = (
@@ -582,6 +707,7 @@ class BatchService:
                             "mean_confidence": float(report.mean_iou),
                             "methods": methods_used,
                             "saved_paths": saved_paths,
+                            "features_df": sample_df,
                         }
 
                 return sample_name, {
@@ -600,6 +726,7 @@ class BatchService:
                     "mean_confidence": 1.0,
                     "methods": methods_used,
                     "saved_paths": saved_paths,
+                    "features_df": sample_df,
                 }
             finally:
                 raw_image = None
@@ -656,6 +783,10 @@ class BatchService:
         saved_paths = {}
         if isinstance(stats, dict) and "saved_paths" in stats:
             saved_paths = stats.pop("saved_paths") or {}
+        if isinstance(stats, dict) and "features_df" in stats:
+            sample_df = stats.pop("features_df")
+            if isinstance(sample_df, pd.DataFrame) and not sample_df.empty:
+                self._batch_feature_frames.append(sample_df)
 
         if saved_paths:
             idx_map = getattr(ctx.state, "saved_mask_index", None)
@@ -769,6 +900,7 @@ class BatchService:
             for s in ctx.state.batch_results.values()
             if s and int(s.get("total_cells", 0) or 0) > 0 and not s.get("error")
         )
+        self._finalize_live_cohort_state()
         iris_log(
             "IRIS-Viewer",
             "Batch",
@@ -782,6 +914,257 @@ class BatchService:
             "Results saved to writable workspace/image folder."
             + (f"\nSummary: {summary_path}" if summary_path is not None else ""),
         )
+
+    def _finalize_live_cohort_state(self) -> None:
+        """Assemble cohort features_df, sync AnnData, load active canvas mask, and update downstream panels."""
+        ctx = self.ctx
+        frames = [
+            f
+            for f in self._batch_feature_frames
+            if isinstance(f, pd.DataFrame) and not f.empty
+        ]
+        self._batch_feature_frames = []
+
+        if frames:
+            first_attrs = dict(getattr(frames[0], "attrs", {}) or {})
+            combined_df = pd.concat(frames, ignore_index=True)
+            if first_attrs:
+                combined_df.attrs.update(first_attrs)
+            ctx.state.features_df = combined_df
+            if getattr(ctx.state, "master_df", None) is None:
+                if hasattr(ctx.state, "verified_celltype_source_col"):
+                    ctx.state.verified_celltype_source_col = None
+                replaced = getattr(ctx.state, "_replaced_phenotype_cols", None)
+                if isinstance(replaced, set):
+                    replaced.clear()
+            if hasattr(ctx.state, "features_adata"):
+                ctx.state.features_adata = None
+            if hasattr(ctx.state, "sync_features_anndata") and callable(
+                ctx.state.sync_features_anndata
+            ):
+                ctx.state.sync_features_anndata()
+
+            base_out_dir = getattr(ctx.state, "image_dir", None) or getattr(
+                ctx.state, "saved_masks_dir", None
+            )
+            if base_out_dir is not None:
+                cohort_csv_path = _resolve_sidecar_write_path_safe(
+                    Path(base_out_dir), "batch_cohort_features.csv"
+                )
+                cohort_csv_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cohort = cohort_csv_path.with_name(
+                    f".{cohort_csv_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                try:
+                    combined_df.to_csv(
+                        str(tmp_cohort), index=False, encoding="utf-8"
+                    )
+                    os.replace(tmp_cohort, cohort_csv_path)
+                except Exception as exc:
+                    if tmp_cohort.exists():
+                        try:
+                            tmp_cohort.unlink()
+                        except OSError:
+                            pass
+                    log_warn(
+                        "IRIS-Viewer",
+                        "Batch",
+                        f"Could not write batch_cohort_features.csv: {exc}",
+                    )
+
+        dp = getattr(ctx, "disagreement_panel", None)
+        if dp is not None and hasattr(dp, "update_available_samples"):
+            qc_samples = sorted(
+                set((getattr(ctx.state, "saved_mask_index", None) or {}).keys())
+                | set((getattr(ctx.state, "batch_results", None) or {}).keys())
+            )
+            cur_s = getattr(ctx.state, "current_sample_name", None)
+            active_qc = (
+                cur_s
+                if cur_s and cur_s in qc_samples
+                else (qc_samples[0] if qc_samples else None)
+            )
+            dp.update_available_samples(qc_samples, active_sample=active_qc)
+
+        self._load_active_canvas_mask_after_batch()
+
+        fp = getattr(ctx, "feature_panel", None)
+        if fp is not None:
+            if hasattr(fp, "update_mask_sources"):
+                all_methods: List[str] = []
+                seen_m: set[str] = set()
+                for m_name in (getattr(ctx.state, "segmentation_results", None) or {}).keys():
+                    if m_name and m_name not in seen_m:
+                        seen_m.add(m_name)
+                        all_methods.append(m_name)
+                for p_map in (getattr(ctx.state, "saved_mask_index", None) or {}).values():
+                    if isinstance(p_map, dict):
+                        for p_name in p_map.keys():
+                            if p_name and p_name not in seen_m:
+                                seen_m.add(p_name)
+                                all_methods.append(p_name)
+                if all_methods:
+                    active_m = getattr(ctx.state, "active_segmentation_method", None)
+                    if not active_m or active_m not in all_methods:
+                        active_m = all_methods[0]
+                    fp.update_mask_sources(all_methods, active=active_m)
+            set_cyto_fn = getattr(fp, "set_has_cytoplasm_mask", None)
+            if callable(set_cyto_fn):
+                active_m = getattr(ctx.state, "active_segmentation_method", None)
+                seg_res = getattr(ctx.state, "segmentation_results", None) or {}
+                entry = seg_res.get(active_m) if active_m else None
+                has_cyto = _has_positive_labels(
+                    entry.get("cytoplasm")
+                    if isinstance(entry, dict)
+                    else getattr(ctx.state, "cytoplasm_mask", None)
+                )
+                set_cyto_fn(bool(has_cyto))
+            if (
+                getattr(ctx.state, "features_df", None) is not None
+                and hasattr(fp, "populate_preview")
+            ):
+                fp.populate_preview(ctx.state.features_df)
+
+        sp = getattr(ctx, "segmentation_panel", None)
+        if (
+            sp is not None
+            and hasattr(sp, "lbl_studio_summary")
+            and getattr(ctx.state, "features_df", None) is not None
+        ):
+            sp.lbl_studio_summary.setText(
+                f"Pipelines: Ready | Disagreements: Ready | Features: {len(ctx.state.features_df):,} cells"
+            )
+
+        ann_svc = getattr(ctx, "annotation_svc", None)
+        if (
+            ann_svc is not None
+            and getattr(ctx.state, "master_df", None) is None
+            and getattr(ctx.state, "features_df", None) is not None
+            and hasattr(ann_svc, "_populate_celltype_combos")
+        ):
+            ann_svc._populate_celltype_combos(ctx.state.features_df)
+
+        sync_panels = getattr(ctx, "sync_downstream_panels", None)
+        if callable(sync_panels) and getattr(ctx.state, "features_df", None) is not None:
+            sync_panels(df=ctx.state.features_df)
+
+    def _load_active_canvas_mask_after_batch(self) -> None:
+        """Load newly segmented pipeline masks onto the active single- or multi-sample canvas."""
+        ctx = self.ctx
+        file_map = getattr(ctx.state, "file_map", None) or {}
+        if not file_map:
+            return
+        try:
+            from iris_viewer.io.mask_store import load_saved_sample_masks
+        except ImportError:
+            return
+
+        image_dir = getattr(ctx.state, "image_dir", None)
+        mask_root = getattr(ctx.state, "saved_masks_dir", None)
+        saved_idx = getattr(ctx.state, "saved_mask_index", None) or {}
+        ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
+
+        if ms_imgs:
+            for sn in list(ms_imgs.keys()):
+                sn_dir = image_dir or (Path(file_map[sn]).parent if sn in file_map else None)
+                loaded = load_saved_sample_masks(
+                    sn_dir,
+                    sn,
+                    mask_root=mask_root,
+                    discovered_entries=saved_idx.get(sn),
+                )
+                if not loaded:
+                    continue
+                res_d = (getattr(ctx.state, "batch_results", None) or {}).get(sn) or {}
+                act = res_d.get("active_method")
+                chosen = loaded.get(act) if (act and act in loaded) else next(iter(loaded.values()))
+                nuc = chosen.get("nuclear")
+                cyto = chosen.get("cytoplasm")
+                primary = nuc if _has_positive_labels(nuc) else cyto
+                if primary is not None:
+                    ctx.state.masks_map[sn] = primary
+            sync_seg = getattr(ctx, "sync_segmentation_sources", None)
+            if callable(sync_seg):
+                sync_seg()
+            return
+
+        cur_sample = getattr(ctx.state, "current_sample_name", None)
+        if not cur_sample or cur_sample not in file_map:
+            return
+        has_canvas = (
+            getattr(ctx.state, "raw_image", None) is not None
+            or cur_sample in (getattr(ctx.state, "sample_layers_map", None) or {})
+        )
+        if not has_canvas:
+            return
+
+        viewer = getattr(ctx, "viewer", None)
+        sample_layers = (getattr(ctx.state, "sample_layers_map", None) or {}).get(cur_sample)
+        if viewer is not None and hasattr(viewer, "layers"):
+            for lyr in list(viewer.layers):
+                meta = getattr(lyr, "metadata", None)
+                if isinstance(meta, dict) and meta.get("layer_type") == "segmentation":
+                    try:
+                        viewer.layers.remove(lyr)
+                    except Exception:
+                        pass
+                    if isinstance(sample_layers, list) and lyr in sample_layers:
+                        sample_layers.remove(lyr)
+                    added = getattr(ctx, "added_legend_entries", None)
+                    if isinstance(added, set):
+                        added.discard(getattr(lyr, "name", ""))
+
+        seg_res = getattr(ctx.state, "segmentation_results", None)
+        if isinstance(seg_res, dict):
+            seg_res.clear()
+
+        res_d = (getattr(ctx.state, "batch_results", None) or {}).get(cur_sample) or {}
+        batch_active = str(res_d.get("active_method") or "").strip() or None
+        if batch_active:
+            ctx.state.active_segmentation_method = batch_active
+
+        img_svc = getattr(ctx, "image_svc", None)
+        img_p = Path(file_map[cur_sample])
+        if (
+            img_svc is not None
+            and viewer is not None
+            and hasattr(img_svc, "_load_saved_pipelines_for_sample")
+        ):
+            scale_v = (
+                float(img_svc._get_effective_scale())
+                if hasattr(img_svc, "_get_effective_scale")
+                else 1.0
+            )
+            mask_p = img_p.with_name(f"{cur_sample}_mask.tiff")
+            img_svc._load_saved_pipelines_for_sample(cur_sample, img_p, mask_p, scale_v)
+        else:
+            sn_dir = image_dir or img_p.parent
+            loaded = load_saved_sample_masks(
+                sn_dir,
+                cur_sample,
+                mask_root=mask_root,
+                discovered_entries=saved_idx.get(cur_sample),
+            )
+            if isinstance(seg_res, dict):
+                seg_res.update(loaded)
+            if loaded:
+                chosen_name = (
+                    batch_active
+                    if (batch_active and batch_active in loaded)
+                    else next(iter(loaded))
+                )
+                ctx.state.active_segmentation_method = chosen_name
+                chosen = loaded[chosen_name]
+                nuc = chosen.get("nuclear")
+                cyto = chosen.get("cytoplasm")
+                primary = nuc if _has_positive_labels(nuc) else cyto
+                ctx.state.current_mask = primary
+                ctx.state.cytoplasm_mask = cyto
+                if primary is not None:
+                    ctx.state.masks_map[cur_sample] = primary
+            sync_seg = getattr(ctx, "sync_segmentation_sources", None)
+            if callable(sync_seg):
+                sync_seg()
 
     # Helpers
 
