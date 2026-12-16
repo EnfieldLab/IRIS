@@ -1101,38 +1101,61 @@ def apply_eb_core_aligner(
                 tau_m = max(float(tau_z.get(m, 0.0)), 1e-3)
                 marker_iqr_z[m] = float(max(q75_m - q25_m, 0.15 * tau_m, 1e-3))
 
-        # Mixture-quantile order-statistic asymmetry: under mixture F = (1 - pi) F_0 + pi F_1,
-        # F^{-1}(0.95) = F_1^{-1}(1 - 0.05 / pi) drops sharply as prevalence pi -> 0.05 under
-        # biological depletion, whereas enrichment pi -> 1 is bounded above by F_1^{-1}(0.95).
-        # Enforce presence identifiability against tau_z so <5% absent populations in background
-        # never vote on technical gain, with strong Empirical-Bayes shrinkage for med_r <= 1.0.
-        ratios = []
+        # Simplex compositional conservation vs global multiplicative illumination shift:
+        # lineage enrichment cannot raise q95_lin_c / ref_lin > 1 across all globally abundant
+        # compartments simultaneously, whereas true camera exposure shifts every channel.
+        unfiltered_lin_ratios: List[float] = []
+        unfiltered_ref_lin: List[float] = []
+        strict_z_ratios: List[float] = []
+        tail_z_ratios: List[float] = []
         for gm in gain_markers:
             q95_lin_c = float(np.quantile(Xc_lin[gm].to_numpy(), 0.95))
-            q95_z_c = float(np.quantile(Zc[gm].to_numpy(), 0.95))
+            z_gm = Zc[gm].to_numpy()
+            q20_z_c, q95_z_c = (float(v) for v in np.quantile(z_gm, [0.20, 0.95]))
             ref_lin = float(core_q95_lin_glob.get(gm, 0.0))
             ref_z = float(core_q95_glob.get(gm, 0.0))
             tau_gm = float(tau_z.get(gm, 0.0))
+            if ref_z >= 0.90 * tau_gm and ref_lin > 1e-6:
+                unfiltered_lin_ratios.append(q95_lin_c / ref_lin)
+                unfiltered_ref_lin.append(ref_lin)
+            if ref_z >= 0.90 * tau_gm and q95_z_c >= 0.80 * tau_gm and ref_z > 0.1:
+                strict_z_ratios.append(q95_z_c / ref_z)
             if (
-                ref_z >= 0.90 * tau_gm
-                and q95_z_c >= 0.80 * tau_gm
-                and ref_lin > 1e-6
-                and q95_lin_c > 1e-6
+                ref_z > 1.0
+                and q95_z_c > 0.35
+                and (q95_z_c > q20_z_c + 0.25 or q95_z_c >= 0.80 * tau_gm)
             ):
-                ratios.append(q95_lin_c / ref_lin)
-        med_r = float(np.median(ratios)) if ratios else 1.0
-        min_r = float(cfg.eb_min_core_gain_ratio)
-        max_r = 5.0
-        if med_r <= 1.0:
-            eff_kappa = float(cfg.eb_gain_shrinkage_kappa)
-        else:
-            eff_kappa = min(float(cfg.eb_gain_shrinkage_kappa), 40.0)
-        eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
-        gain = 1.0 / float(np.clip(eb_r, min_r, max_r))
+                tail_z_ratios.append(q95_z_c / ref_z)
+        present_z_ratios = strict_z_ratios if strict_z_ratios else tail_z_ratios
 
-        X_g_stat = Xc_lin * gain
-        Z_g = np.arcsinh(X_g_stat.clip(lower=0.0) / eff_cf)
-        X_g = Xc_lin_full * gain
+        min_r = float(cfg.eb_min_core_gain_ratio)
+        is_global_overexp = len(unfiltered_lin_ratios) >= 2 and min(unfiltered_lin_ratios) > 1.35
+        is_global_underexp = (
+            len(unfiltered_lin_ratios) >= 2
+            and max(unfiltered_lin_ratios) < 0.75
+            and min(unfiltered_ref_lin) > 100.0 * eff_cf
+        )
+        if is_global_overexp or is_global_underexp:
+            med_r = float(np.median(unfiltered_lin_ratios))
+            eff_kappa = (
+                min(float(cfg.eb_gain_shrinkage_kappa), 40.0)
+                if is_global_overexp
+                else float(cfg.eb_gain_shrinkage_kappa)
+            )
+            max_r = 5.0 if is_global_overexp else 1.0
+            eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
+            gain = 1.0 / float(np.clip(eb_r, min_r, max_r))
+            X_g_stat = Xc_lin * gain
+            Z_g = np.arcsinh(X_g_stat.clip(lower=0.0) / eff_cf)
+            X_g = Xc_lin_full * gain
+        else:
+            med_r = float(np.median(present_z_ratios)) if present_z_ratios else 1.0
+            eff_kappa = float(cfg.eb_gain_shrinkage_kappa)
+            eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
+            gain = 1.0 / float(np.clip(eb_r, min(min_r, 0.74), 1.0))
+            Z_g = Zc * gain
+            Z_full_c = Z_all.iloc[pos_arr] * gain
+            X_g = np.sinh(Z_full_c.clip(lower=0.0)) * eff_cf
         X_eb = X_g.copy()
 
         # Isolated negative-control background subtraction in linear space.
@@ -1146,7 +1169,7 @@ def apply_eb_core_aligner(
             ref_q95_em = max(float(core_q95_glob.get(em, tau_em)), tau_em)
             uni_cap_em = min(tau_em + 1.20 * iqr_em, max(tau_em + 0.35 * iqr_em, 0.85 * ref_q95_em))
             is_uni_high_em = q20_em >= tau_em and q90_em >= uni_cap_em
-            elev_delta = max(0.10 * tau_em, 0.15 * iqr_em)
+            elev_delta = min(0.25, max(0.08 * tau_em, 0.12 * iqr_em))
             if not is_uni_high_em and q20_em > float(core_q20_glob.get(em, 0.0)) + elev_delta:
                 n_elev_ch += 1
 
@@ -1191,50 +1214,59 @@ def apply_eb_core_aligner(
                     bg_shifted_markers.append(m)
 
         parent_cond_bg_raw = 0.0
-        if n_elev_ch >= elev_thresh:
-            for m, hosts in host_parents_map.items():
-                if not hosts or m not in markers:
-                    continue
-                cond_mask = np.logical_and.reduce(
-                    [Z_g[p].to_numpy(dtype=float) > float(tau_z[p]) for p in hosts]
-                )
-                sub_pos = Z_g[m].to_numpy(dtype=float)[cond_mask]
-                if len(sub_pos) < 150:
-                    continue
-                q20_p = float(np.quantile(sub_pos, 0.20))
-                q90_p = float(np.quantile(sub_pos, 0.90))
-                tau_m = max(float(tau_z[m]), 1e-3)
-                iqr_unit = min(max(float(marker_iqr_z.get(m, 0.0)), 0.20 * tau_m), 0.75 * tau_m)
-                ref_q95_m = max(float(core_q95_glob.get(m, tau_m)), tau_m)
-                uni_cap_m = min(
-                    tau_m + 1.20 * iqr_unit, max(tau_m + 0.35 * iqr_unit, 0.85 * ref_q95_m)
-                )
-                b0_m = max(0.0, float(parent_bg_q20.get(m, mu_ctrl_global.get(m, 0.0))))
-                deadzone_m = max(0.10 * tau_m, 0.15 * iqr_unit)
-                if (
-                    q20_p > max(0.75 * tau_m, tau_m - 0.50 * iqr_unit)
-                    and q90_p < uni_cap_m
-                    and (q90_p - q20_p) < 1.15 * iqr_unit
-                    and q20_p > b0_m + deadzone_m
-                ):
-                    max_shift_m = max(0.75 * tau_m, iqr_unit)
-                    eff_m_z = min(q20_p, b0_m + max_shift_m)
-                    if eff_m_z > b0_m + deadzone_m:
-                        b_cond = max(
-                            0.0,
-                            float(
-                                (len(sub_pos) / (len(sub_pos) + 150.0))
-                                * (np.sinh(eff_m_z) - np.sinh(b0_m + deadzone_m))
-                                * eff_cf
-                            ),
-                        )
-                        if b_cond > shifted_b_raw.get(m, 0.0):
-                            X_eb[m] = np.clip(X_g[m].to_numpy() - b_cond, 0.0, None)
-                            shifted_b_raw[m] = b_cond
-                            parent_cond_bg_raw = max(parent_cond_bg_raw, b_cond)
-                            tag = f"{m}({'+'.join(hosts)}+)"
-                            if m not in bg_shifted_markers and tag not in bg_shifted_markers:
-                                bg_shifted_markers.append(tag)
+        for m, hosts in host_parents_map.items():
+            if not hosts or m not in markers:
+                continue
+            cond_mask = np.logical_and.reduce(
+                [Z_g[p].to_numpy(dtype=float) > float(tau_z[p]) for p in hosts]
+            )
+            sub_pos = Z_g[m].to_numpy(dtype=float)[cond_mask]
+            if len(sub_pos) < 150:
+                continue
+            q20_p = float(np.quantile(sub_pos, 0.20))
+            q90_p = float(np.quantile(sub_pos, 0.90))
+            sub_raw = Zc[m].to_numpy(dtype=float)[cond_mask]
+            q20_raw_p = float(np.quantile(sub_raw, 0.20))
+            q90_raw_p = float(np.quantile(sub_raw, 0.90))
+            tau_m = max(float(tau_z[m]), 1e-3)
+            iqr_unit = min(max(float(marker_iqr_z.get(m, 0.0)), 0.20 * tau_m), 0.75 * tau_m)
+            ref_q95_m = max(float(core_q95_glob.get(m, tau_m)), tau_m)
+            base_uni_cap = min(
+                tau_m + 1.20 * iqr_unit, max(tau_m + 0.35 * iqr_unit, 0.85 * ref_q95_m)
+            )
+            uni_cap_m = max(base_uni_cap, min(3.55, 1.65 * tau_m))
+            b0_m = max(0.0, float(parent_bg_q20.get(m, mu_ctrl_global.get(m, 0.0))))
+            deadzone_m = min(0.25, max(0.08 * tau_m, 0.12 * iqr_unit))
+            q20_floor_m = min(1.60, max(0.55 * tau_m, tau_m - 0.65 * iqr_unit))
+            span_cap_m = max(min(1.35, 0.65 * tau_m), 1.35 * iqr_unit)
+            host_self_elev = q20_raw_p > b0_m + max(3.0 * deadzone_m, 0.55 * tau_m)
+            if not (n_elev_ch >= elev_thresh or host_self_elev):
+                continue
+            if (
+                q20_p > q20_floor_m
+                and min(q90_p, q90_raw_p) < uni_cap_m
+                and min(q90_p - q20_p, q90_raw_p - q20_raw_p) < span_cap_m
+                and q20_p > b0_m + deadzone_m
+            ):
+                z_unit = min(1.0, max(0.5 * tau_m, iqr_unit))
+                max_shift_m = max(float(cfg.eb_max_bg_shift_z) * z_unit, iqr_unit)
+                eff_m_z = min(q20_p, b0_m + max_shift_m)
+                if eff_m_z > b0_m + deadzone_m:
+                    b_cond = max(
+                        0.0,
+                        float(
+                            (len(sub_pos) / (len(sub_pos) + 150.0))
+                            * (np.sinh(eff_m_z) - np.sinh(b0_m + deadzone_m))
+                            * eff_cf
+                        ),
+                    )
+                    if b_cond > shifted_b_raw.get(m, 0.0):
+                        X_eb[m] = np.clip(X_g[m].to_numpy() - b_cond, 0.0, None)
+                        shifted_b_raw[m] = b_cond
+                        parent_cond_bg_raw = max(parent_cond_bg_raw, b_cond)
+                        tag = f"{m}({'+'.join(hosts)}+)"
+                        if m not in bg_shifted_markers and tag not in bg_shifted_markers:
+                            bg_shifted_markers.append(tag)
 
         out_block = (
             np.arcsinh(X_eb[markers].clip(lower=0.0).to_numpy() / eff_cf)

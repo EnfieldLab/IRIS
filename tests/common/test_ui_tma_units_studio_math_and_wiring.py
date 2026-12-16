@@ -30,7 +30,9 @@ from iris_common.widgets.theme import apply_dark_tooltip_theme, configure_indepe
 from iris_phenotyper.gating import GateDefinition
 from iris_phenotyper.hitl_ensemble import (
     HITLEnsembleConfig,
+    apply_eb_core_aligner,
     compute_sample_weights_for_fit,
+    fit_eb_core_aligner,
     fit_prior_calibrator,
     predict_ensemble_with_triage,
     run_stage1_seed_selection,
@@ -805,6 +807,56 @@ def test_hitl_and_gating_statistical_invariants(qapp: Any) -> None:
         df_pre, prior_2, config=cfg_asinh, enable_eb_alignment=False
     )
     assert bool(s1_res.cal_thresh_df["is_arcsinh"].all()) is True
+
+    # 3b. Simplex compositional invariance vs global 2.0x over-illumination in EB core aligner
+    eb_markers = ["CK", "CD3", "CD8", "CD20"]
+    eb_prior = pd.DataFrame(
+        [
+            [1, 0, 0, 0],
+            [0, 1, 1, 0],
+            [0, 0, 0, 1],
+        ],
+        index=["Tumor", "CD8_T", "B_Cell"],
+        columns=eb_markers,
+    )
+    eb_rows: List[Dict[str, Any]] = []
+    core_specs = (
+        ("Core_Ref", 1.0, (40, 30, 30)),
+        ("Core_Lymphoid", 1.0, (0, 85, 15)),
+        ("Core_2x", 2.0, (40, 30, 30)),
+    )
+    for cname, g_mult, (n_tum, n_t8, n_b) in core_specs:
+        ct_groups = (("Tumor", n_tum), ("CD8_T", n_t8), ("B_Cell", n_b))
+        idx = 0
+        for ct_name, n_ct in ct_groups:
+            for k in range(n_ct):
+                frac = float(k) / float(max(n_ct - 1, 1))
+                vals = np.full(len(eb_markers), 1.5, dtype=float)
+                if ct_name == "Tumor":
+                    vals[0] = 50.0 + 20.0 * frac
+                elif ct_name == "CD8_T":
+                    vals[1] = 48.0 + 20.0 * frac
+                    vals[2] = 44.0 + 18.0 * frac
+                else:
+                    vals[3] = 46.0 + 20.0 * frac
+                vals = np.clip(vals * g_mult + rng.normal(0.0, 0.15, size=len(eb_markers)), 0.1, None)
+                rec = {m: float(v) for m, v in zip(eb_markers, vals)}
+                rec["file"] = cname
+                rec["voron_x"] = float((idx % 10) * 15.0)
+                rec["voron_y"] = float((idx // 10) * 15.0)
+                eb_rows.append(rec)
+                idx += 1
+    df_eb_simplex = pd.DataFrame(eb_rows)
+    eb_aligner = fit_eb_core_aligner(
+        df_eb_simplex[df_eb_simplex["file"] == "Core_Ref"],
+        eb_prior,
+        already_arcsinh=False,
+    )
+    _, eb_diag = apply_eb_core_aligner(df_eb_simplex, eb_aligner, already_arcsinh=False)
+    gain_lymphoid = float(eb_diag.loc[eb_diag["file"] == "Core_Lymphoid", "gain"].iloc[0])
+    gain_2x = float(eb_diag.loc[eb_diag["file"] == "Core_2x", "gain"].iloc[0])
+    assert gain_lymphoid == 1.0
+    assert 0.40 <= gain_2x <= 0.65
 
     # 4. Native GateDefinition.evaluate(raw_df) with Arcsinh and fixed-bounds Min-Max + Delete Gate / Reset Tree
     raw_gate_df = pd.DataFrame(
