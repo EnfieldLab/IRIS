@@ -13,6 +13,7 @@ from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -47,6 +48,74 @@ COMPARTMENT_OPTIONS: Dict[str, str] = {
     "nc_ratio": "N:C Ratio",
 }
 
+_NO_CYTO_TOOLTIP: str = "Requires a segmented cytoplasm/whole-cell mask"
+_RING_WIDTH_TOOLTIP: str = (
+    "Thickness of the inner plasma-membrane sampling band measured inward from "
+    "the cell boundary (excluding nuclear pixels)."
+)
+
+_COMPARTMENT_TOOLTIPS: Dict[str, str] = {
+    "whole_cell": (
+        "Measure marker intensities across the entire segmented cell mask "
+        "(<Marker>_<stat>, stored in AnnData X)."
+    ),
+    "nuclear": (
+        "Measure marker intensities strictly inside the nuclear mask "
+        "(<Marker>_nuc_<stat>, stored in AnnData layers['nuclear'])."
+    ),
+    "cytoplasm": (
+        "Measure marker intensities in the non-nuclear cytoplasmic ring "
+        "(whole-cell minus nucleus, <Marker>_cyto_<stat>)."
+    ),
+    "membrane": (
+        "Measure marker intensities within an inner boundary band of the cell "
+        "membrane outside the nucleus (<Marker>_mem_<stat>)."
+    ),
+    "nc_ratio": (
+        "Compute regularized nuclear-to-cytoplasmic mean ratio (<Marker>_nc_ratio) "
+        "and integrated nuclear signal fraction (<Marker>_nuclear_fraction)."
+    ),
+}
+
+_MORPHOLOGY_TOOLTIPS: Dict[str, str] = {
+    "area": (
+        "Total 2D cross-sectional area of the segmented cell mask "
+        "(px² or µm² when calibrated)."
+    ),
+    "perimeter": (
+        "Boundary contour length around the segmented cell mask "
+        "(px or µm when calibrated)."
+    ),
+    "eccentricity": (
+        "Inertia-ellipse eccentricity from 0 (circle) to 1 (line segment), "
+        "computed from second central moments."
+    ),
+    "solidity": (
+        "Ratio of cell area to its convex hull area (0 to 1); lower values "
+        "indicate concave or irregular borders."
+    ),
+    "major_axis_length": (
+        "Full length of the major axis of the inertia-equivalent ellipse "
+        "(px or µm when calibrated)."
+    ),
+    "minor_axis_length": (
+        "Full length of the minor axis of the inertia-equivalent ellipse "
+        "(px or µm when calibrated)."
+    ),
+    "equivalent_diameter_area": (
+        "Diameter of a circle with the same area as the segmented cell, "
+        "2 * sqrt(Area / pi)."
+    ),
+    "circularity": (
+        "Isoperimetric roundness 4 * pi * Area / Perimeter² clamped to [0, 1], "
+        "where 1.0 represents a circle."
+    ),
+    "elongation": (
+        "Aspect ratio Major Axis / Minor Axis (>= 1.0); 1.0 indicates an "
+        "isotropic cell and larger values indicate elongated morphology."
+    ),
+}
+
 _MORPHOLOGY_UNIT_LABELS: Dict[str, Tuple[str, str]] = {
     "area": ("Area (px²)", "Area (µm²)"),
     "perimeter": ("Perimeter (px)", "Perimeter (µm)"),
@@ -74,6 +143,9 @@ class FeaturePanelWidget(QWidget):
         self.cached_df = None
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
+        self._has_cytoplasm_mask: bool = True
+        self._ring_width_um: float = 1.5
+        self._ring_width_px: int = 3
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
@@ -113,7 +185,7 @@ class FeaturePanelWidget(QWidget):
 
         self.sample_scope_bar = SampleScopeBar(
             default_mode=SCOPE_ACTIVE,
-            label="Scope:",
+            label="Sample Scope:",
             compact=True,
         )
         gl.addWidget(self.sample_scope_bar)
@@ -134,12 +206,35 @@ class FeaturePanelWidget(QWidget):
         gl.addLayout(btn_row)
 
         self.compartment_checkboxes: Dict[str, QCheckBox] = {}
+        self.lbl_ring_width = QLabel("Ring Width:")
+        self.lbl_ring_width.setToolTip(_RING_WIDTH_TOOLTIP)
+        self.spin_ring_width = QDoubleSpinBox()
+        self.spin_ring_width.setDecimals(1)
+        self.spin_ring_width.setRange(1.0, 50.0)
+        self.spin_ring_width.setSingleStep(1.0)
+        self.spin_ring_width.setSuffix(" px")
+        self.spin_ring_width.setValue(float(self._ring_width_px))
+        self.spin_ring_width.setFixedWidth(82)
+        self.spin_ring_width.setToolTip(_RING_WIDTH_TOOLTIP)
+        self.spin_ring_width.valueChanged.connect(self._on_ring_width_changed)
+
         for key, display_name in COMPARTMENT_OPTIONS.items():
             chk = QCheckBox(display_name)
             chk.setChecked(key == "whole_cell")
             chk.setProperty("compartment_key", key)
+            chk.setToolTip(_COMPARTMENT_TOOLTIPS.get(key, ""))
             self.compartment_checkboxes[key] = chk
-            gl.addWidget(chk)
+            if key == "membrane":
+                mem_row = QHBoxLayout()
+                mem_row.setContentsMargins(0, 0, 0, 0)
+                mem_row.setSpacing(6)
+                mem_row.addWidget(chk)
+                mem_row.addStretch()
+                mem_row.addWidget(self.lbl_ring_width)
+                mem_row.addWidget(self.spin_ring_width)
+                gl.addLayout(mem_row)
+            else:
+                gl.addWidget(chk)
 
         self.main_layout.addWidget(group)
 
@@ -176,6 +271,7 @@ class FeaturePanelWidget(QWidget):
             chk = QCheckBox(label)
             chk.setChecked(True)
             chk.setProperty("feature_key", key)
+            chk.setToolTip(_MORPHOLOGY_TOOLTIPS.get(key, ""))
             self.morph_checkboxes[key] = chk
             gl.addWidget(chk)
 
@@ -287,7 +383,58 @@ class FeaturePanelWidget(QWidget):
 
     def _toggle_compartment_checks(self, state: bool) -> None:
         for chk in self.compartment_checkboxes.values():
-            chk.setChecked(state)
+            if state:
+                if chk.isEnabled():
+                    chk.setChecked(True)
+            else:
+                chk.setChecked(False)
+
+    def _on_ring_width_changed(self, value: float) -> None:
+        if self._scale_calibrated:
+            self._ring_width_um = max(0.1, float(value))
+            if self._scale_factor > 0.0:
+                self._ring_width_px = max(1, int(round(self._ring_width_um / self._scale_factor)))
+        else:
+            self._ring_width_px = max(1, int(round(float(value))))
+
+    def get_ring_width_um(self) -> float:
+        """Return physical membrane ring width in micrometers."""
+        if self._scale_calibrated:
+            return max(0.1, float(self.spin_ring_width.value()))
+        return float(self._ring_width_um)
+
+    def get_ring_width_px(self) -> int:
+        """Return uncalibrated membrane ring width in pixels."""
+        if not self._scale_calibrated:
+            return max(1, int(round(float(self.spin_ring_width.value()))))
+        if self._scale_factor > 0.0:
+            return max(1, int(round(float(self.spin_ring_width.value()) / self._scale_factor)))
+        return int(self._ring_width_px)
+
+    def set_has_cytoplasm_mask(self, has_cyto: bool) -> None:
+        """Enable or disable cytoplasm-dependent compartments according to active mask availability."""
+        self._has_cytoplasm_mask = bool(has_cyto)
+        wc_chk = self.compartment_checkboxes.get("whole_cell")
+        if wc_chk is not None:
+            wc_chk.setText(
+                "Whole-Cell" if self._has_cytoplasm_mask else "Whole-Cell (Nuclear mask only)"
+            )
+        for key in ("cytoplasm", "membrane", "nc_ratio"):
+            chk = self.compartment_checkboxes.get(key)
+            if chk is None:
+                continue
+            if not self._has_cytoplasm_mask:
+                chk.setChecked(False)
+                chk.setEnabled(False)
+                chk.setToolTip(_NO_CYTO_TOOLTIP)
+            else:
+                chk.setEnabled(True)
+                chk.setToolTip(_COMPARTMENT_TOOLTIPS.get(key, ""))
+        self.spin_ring_width.setEnabled(self._has_cytoplasm_mask)
+        self.lbl_ring_width.setEnabled(self._has_cytoplasm_mask)
+        ring_tip = _RING_WIDTH_TOOLTIP if self._has_cytoplasm_mask else _NO_CYTO_TOOLTIP
+        self.spin_ring_width.setToolTip(ring_tip)
+        self.lbl_ring_width.setToolTip(ring_tip)
 
     def _toggle_morph_checks(self, state: bool):
         for chk in self.morph_checkboxes.values():
@@ -299,7 +446,10 @@ class FeaturePanelWidget(QWidget):
 
     def _emit_extract_signal(self):
         morph = [k for k, chk in self.morph_checkboxes.items() if chk.isChecked()]
-        intensity = [k for k, chk in self.intensity_checkboxes.items() if chk.isChecked()]
+        if not self.get_selected_compartments():
+            intensity = []
+        else:
+            intensity = [k for k, chk in self.intensity_checkboxes.items() if chk.isChecked()]
         self.extractTriggered.emit(morph, intensity)
 
     def set_scale_calibration(
@@ -333,9 +483,23 @@ class FeaturePanelWidget(QWidget):
                 f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold; "
                 "background-color: transparent;"
             )
+            self.spin_ring_width.blockSignals(True)
+            self.spin_ring_width.setDecimals(2)
+            self.spin_ring_width.setRange(0.1, 25.0)
+            self.spin_ring_width.setSingleStep(0.25)
+            self.spin_ring_width.setSuffix(" µm")
+            self.spin_ring_width.setValue(float(self._ring_width_um))
+            self.spin_ring_width.blockSignals(False)
         else:
             self.lbl_scale_units.setText("Spatial Units: px / px² (uncalibrated)")
             self.lbl_scale_units.setStyleSheet(SECTION_SUBTITLE_STYLE)
+            self.spin_ring_width.blockSignals(True)
+            self.spin_ring_width.setDecimals(1)
+            self.spin_ring_width.setRange(1.0, 50.0)
+            self.spin_ring_width.setSingleStep(1.0)
+            self.spin_ring_width.setSuffix(" px")
+            self.spin_ring_width.setValue(float(self._ring_width_px))
+            self.spin_ring_width.blockSignals(False)
 
     def set_samples(
         self,
@@ -401,7 +565,8 @@ class FeaturePanelWidget(QWidget):
             self.lbl_feature_preview.hide()
             return
 
-        _, n_cols = df.shape
+        visible_cols = [str(c) for c in df.columns if not str(c).startswith("_")]
+        n_cols = len(visible_cols)
         n_samples = int(df["Image"].nunique()) if "Image" in df.columns else 1
         sample_txt = f" across {n_samples} sample(s)" if n_samples > 1 else ""
         summary_txt = f"Extracted {len(df):,} cells{sample_txt} x {n_cols} features"
@@ -410,7 +575,7 @@ class FeaturePanelWidget(QWidget):
             f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px; "
             "background-color: transparent;"
         )
-        preview_cols = [str(c) for c in df.columns[:6]]
+        preview_cols = visible_cols[:6]
         more_txt = f" (+{n_cols - 6} more)" if n_cols > 6 else ""
         self.lbl_feature_preview.setText(
             f"Table Summary: {len(df):,} cells x {n_cols} features | Columns: "

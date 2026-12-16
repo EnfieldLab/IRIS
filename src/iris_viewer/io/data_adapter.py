@@ -34,6 +34,7 @@ from iris_common.schema import (
     detect_coordinate_columns_and_unit,
     find_sample_column,
     normalize_tma_core_id,
+    resolve_marker_column,
 )
 
 # Known column aliases (ordered tuples for deterministic detection + set views)
@@ -109,15 +110,20 @@ _COORD_Y_UM_FIRST_PRIORITY: Tuple[str, ...] = _dedup_aliases(
     _Y_UM_PRIORITY, _COORD_Y_PX_PRIORITY, Y_COORD_ALIASES
 )
 
-_CELLTYPE_PRIORITY: Tuple[str, ...] = (
+_CELLTYPE_PRE_GROUP_PRIORITY: Tuple[str, ...] = (
     "cell_type",
     "verified_celltype",
     "manual_label",
     "celltype",
     "phenotype",
-    "group",
+)
+_CELLTYPE_POST_GROUP_PRIORITY: Tuple[str, ...] = (
     "label",
     "class",
+)
+_CELLTYPE_PRIORITY: Tuple[str, ...] = (
+    *_CELLTYPE_PRE_GROUP_PRIORITY,
+    *_CELLTYPE_POST_GROUP_PRIORITY,
 )
 _ID_PRIORITY: Tuple[str, ...] = (
     "objectnumber",
@@ -283,15 +289,19 @@ _NON_MARKER_COLS = (
         "local_shannon_diversity", "local_cell_density",
         "leiden", "louvain", "cluster", "clusters", "seurat_clusters",
         "annotated_region", "qc_class", "qc_flag",
+        "hitl_model_agreement", "hitl_confidence", "reviewed_round",
+        "round_num", "event_idx", "group",
     }
 )
 _NON_MARKER_LOWER = _NON_MARKER_COLS
 
 _NON_MARKER_TOKENS = (
+    "_nuclear_fraction",
     "_confidence", "_prob", "_probability", "_nimbus_positivity",
     "nimbus_pos_", "is_novel", "isnovel", "is_low_conf",
     "triage", "eval_split", "openworld", "prioronly",
     "_nuc_", "_cyto_", "_mem_", "_nc_ratio", "spatiallda_",
+    "hitl_", "qc_artifact_",
 )
 
 _DNA_BARCODE_RE = re.compile(r"^[ACGTNacgtn]{10,}(?:-\d+)?$")
@@ -399,9 +409,9 @@ def _read_tabular_file(path: Path, sheet_name: Union[int, str] = 0) -> pd.DataFr
     if suffix in (".xlsx", ".xls", ".xlsm"):
         return pd.read_excel(path, sheet_name=sheet_name)
     if suffix == ".csv":
-        return pd.read_csv(path)
+        return pd.read_csv(path, encoding="utf-8")
     if suffix in (".tsv", ".txt"):
-        return pd.read_csv(path, sep="\t")
+        return pd.read_csv(path, sep="\t", encoding="utf-8")
     if suffix == ".parquet":
         return pd.read_parquet(path)
     raise ValueError(f"Unsupported file format: {path.suffix}")
@@ -482,9 +492,7 @@ class IrisDataAdapter:
         self.sample_col_original = self._detect_col(
             sample_col, _SAMPLE_PRIORITY, required=False
         )
-        self.celltype_col_original = self._detect_col(
-            celltype_col, _CELLTYPE_PRIORITY, required=False
-        )
+        self.celltype_col_original = self._detect_celltype_col(celltype_col)
         self._id_col = self._detect_col(None, _ID_PRIORITY, required=False)
         self._refresh_coordinate_column_detection()
 
@@ -562,41 +570,136 @@ class IrisDataAdapter:
             )
         return None
 
+    def _detect_celltype_col(self, override: Optional[str]) -> Optional[str]:
+        """Detect phenotype column while matching legacy ``GROUP`` case-sensitively only."""
+        if override is not None:
+            return override
+        hit = self._detect_col(None, _CELLTYPE_PRE_GROUP_PRIORITY, required=False)
+        if hit is not None:
+            return hit
+        if "GROUP" in self._raw.columns:
+            ser = self._raw["GROUP"]
+            if not pd.api.types.is_numeric_dtype(ser) and not pd.api.types.is_bool_dtype(ser):
+                return "GROUP"
+        return self._detect_col(None, _CELLTYPE_POST_GROUP_PRIORITY, required=False)
+
     def _detect_markers(self) -> List[str]:
-        """Return numeric marker column names, excluding coordinates, IDs, morphology, and QC metadata."""
+        """Return deduplicated biological marker base names, excluding metadata and morphology."""
         skip = {
             self.sample_col_original,
             self.celltype_col_original,
-            self._x_col, self._y_col, self._id_col,
+            self._x_col,
+            self._y_col,
+            self._id_col,
         }
-        skip = {str(s).lower().strip() if s else None for s in skip}
+        skip_low = {str(s).lower().strip() for s in skip if s}
 
         try:
             from iris_phenotyper.hitl_ensemble.schema_bridge import _is_non_marker_column
         except ImportError:
             _is_non_marker_column = None
 
-        markers = []
+        stat_rank = {stat: idx for idx, stat in enumerate(INTENSITY_STAT_PRIORITY)}
+        candidates: Dict[str, Tuple[int, int, str]] = {}
+        order_counter = 0
+
         for col in self._raw.columns:
-            cl = str(col).lower().strip()
-            if cl in skip or cl in _NON_MARKER_COLS:
+            col_str = str(col).strip()
+            cl = col_str.lower()
+            if not cl or cl.startswith(("_", "unnamed", "raw::", "prior_")):
                 continue
-            if cl.startswith("unnamed"):
+            if cl in skip_low or cl in _NON_MARKER_COLS:
                 continue
             if _is_technical_channel_col(
-                str(col), include_counterstains=self.exclude_counterstains
+                col_str, include_counterstains=self.exclude_counterstains
             ):
                 continue
             if any(tok in cl for tok in _NON_MARKER_TOKENS):
                 continue
-            if _is_non_marker_column is not None and _is_non_marker_column(str(col)):
+            if _is_non_marker_column is not None and _is_non_marker_column(col_str):
                 continue
-            if pd.api.types.is_bool_dtype(self._raw[col]):
+            if pd.api.types.is_bool_dtype(self._raw[col]) or not pd.api.types.is_numeric_dtype(
+                self._raw[col]
+            ):
                 continue
-            if not pd.api.types.is_numeric_dtype(self._raw[col]):
+
+            m_qp = _QUPATH_COMPARTMENT_RE.match(col_str)
+            if m_qp is not None:
+                comp = m_qp.group("comp").strip().lower()
+                raw_stat = m_qp.group("stat").strip().lower()
+                norm_stat = "std" if raw_stat.startswith("std") else raw_stat
+                if comp not in ("cell", "cytoplasm") or norm_stat not in stat_rank:
+                    continue
+                base = m_qp.group("marker").strip()
+                rank = (10 if comp == "cell" else 20) + stat_rank[norm_stat]
+            else:
+                m_st = _STAT_SUFFIX_STRIP_RE.match(col_str)
+                if m_st is not None:
+                    base = m_st.group("base").strip()
+                    stat_part = col_str[len(m_st.group("base")) + 1 :].lower()
+                    rank = stat_rank.get(stat_part, 99) + 1
+                else:
+                    base = col_str
+                    rank = 0
+
+            base_low = base.lower()
+            if (
+                not base
+                or base_low in skip_low
+                or base_low in _NON_MARKER_COLS
+                or _is_technical_channel_col(
+                    base, include_counterstains=self.exclude_counterstains
+                )
+                or (_is_non_marker_column is not None and _is_non_marker_column(base))
+            ):
                 continue
-            markers.append(col)
-        return markers
+            if base_low not in candidates:
+                candidates[base_low] = (order_counter, rank, base)
+                order_counter += 1
+            else:
+                prev_ord, prev_rank, prev_name = candidates[base_low]
+                if rank < prev_rank:
+                    candidates[base_low] = (prev_ord, rank, base)
+                else:
+                    candidates[base_low] = (prev_ord, prev_rank, prev_name)
+
+        if not candidates:
+            flat_suffixes = (("_nuc_mean", 0), ("_mem_mean", 1), ("_cyto_mean", 2))
+            for col in self._raw.columns:
+                col_str = str(col).strip()
+                cl = col_str.lower()
+                if not cl or cl in skip_low:
+                    continue
+                if pd.api.types.is_bool_dtype(self._raw[col]) or not pd.api.types.is_numeric_dtype(
+                    self._raw[col]
+                ):
+                    continue
+                for suf, rank in flat_suffixes:
+                    if cl.endswith(suf):
+                        base = col_str[: len(col_str) - len(suf)].strip()
+                        base_low = base.lower()
+                        if (
+                            not base
+                            or base_low in skip_low
+                            or base_low in _NON_MARKER_COLS
+                            or _is_technical_channel_col(
+                                base, include_counterstains=self.exclude_counterstains
+                            )
+                            or (_is_non_marker_column is not None and _is_non_marker_column(base))
+                        ):
+                            break
+                        if base_low not in candidates:
+                            candidates[base_low] = (order_counter, rank, base)
+                            order_counter += 1
+                        else:
+                            prev_ord, prev_rank, prev_name = candidates[base_low]
+                            if rank < prev_rank:
+                                candidates[base_low] = (prev_ord, rank, base)
+                            else:
+                                candidates[base_low] = (prev_ord, prev_rank, prev_name)
+                        break
+
+        return [item[2] for item in sorted(candidates.values(), key=lambda x: x[0])]
 
     def _detect_morph_cols(self) -> List[str]:
         """Return morphology column names present in the DataFrame."""
@@ -881,8 +984,14 @@ class IrisDataAdapter:
             mat = self.normalised[cols].copy(deep=False)
             mat.columns = marker_names
         else:
-            cols = [m for m in self.markers if m in self.normalised.columns]
-            mat = self.normalised[cols].copy(deep=False)
+            pairs = [
+                (str(m), col)
+                for m in self.markers
+                if (col := resolve_marker_column(self.normalised, str(m), preferred_stat=s))
+                is not None
+            ]
+            mat = self.normalised[[col for _, col in pairs]].copy(deep=False)
+            mat.columns = [name for name, _ in pairs]
 
         mat = mat.astype(np.float32, copy=False)
         mat.index = self._build_cell_index()
@@ -937,8 +1046,12 @@ class IrisDataAdapter:
         if marker_cols:
             marker_names = [str(c)[:-len(suffix)] for c in marker_cols]
         else:
-            marker_cols = [m for m in self.markers if m in df.columns]
-            marker_names = [str(m) for m in marker_cols]
+            marker_names = [
+                str(m)
+                for m in self.markers
+                if resolve_marker_column(df, str(m), preferred_stat=self._intensity_stat)
+                is not None
+            ]
 
         extra_iris: Dict[str, Any] = {}
         for k in (
@@ -1112,6 +1225,12 @@ class IrisDataAdapter:
                         f"Could not auto-detect X/Y coordinate columns in {file_path}."
                     )
 
+                had_cal_scale = False
+                if "pixel_size_um" in part.columns:
+                    ex_mpp = pd.to_numeric(part["pixel_size_um"], errors="coerce")
+                    had_cal_scale = bool((np.isfinite(ex_mpp) & (ex_mpp > 0.0)).any())
+                had_area_um2 = any(str(c).strip().lower() == "area_um2" for c in part.columns)
+
                 x_vals = pd.to_numeric(part[x_col], errors="coerce").to_numpy(dtype=np.float64)
                 y_vals = pd.to_numeric(part[y_col], errors="coerce").to_numpy(dtype=np.float64)
                 is_already_um = det_u == "um" or _is_um_coordinate_column(x_col, _X_UM_SET)
@@ -1142,9 +1261,21 @@ class IrisDataAdapter:
                     area_vals = pd.to_numeric(part[area_col], errors="coerce").to_numpy(
                         dtype=np.float64
                     )
-                    if is_already_um:
-                        area_um2 = area_vals
-                        area_px2 = area_vals / (mpp * mpp)
+                    if is_already_um or had_cal_scale or had_area_um2:
+                        area_um2 = (
+                            pd.to_numeric(part["area_um2"], errors="coerce").to_numpy(
+                                dtype=np.float64
+                            )
+                            if had_area_um2 and "area_um2" in part.columns
+                            else area_vals
+                        )
+                        area_px2 = (
+                            pd.to_numeric(part["area_px2"], errors="coerce").to_numpy(
+                                dtype=np.float64
+                            )
+                            if "area_px2" in part.columns
+                            else area_um2 / (mpp * mpp)
+                        )
                     else:
                         area_px2 = area_vals
                         area_um2 = area_vals * (mpp * mpp)

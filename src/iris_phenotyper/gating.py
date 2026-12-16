@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from iris_common.schema import resolve_marker_column
+
 _STRICT_ABOVE_OPS = {">", "gt", "strict_above"}
 _ABOVE_OPS = {"above", ">=", "ge", "pos", "positive", "high", *_STRICT_ABOVE_OPS}
 _STRICT_BELOW_OPS = {"<", "lt", "strict_below"}
@@ -23,22 +25,16 @@ _BELOW_OPS = {"below", "<=", "le", "neg", "negative", "low", *_STRICT_BELOW_OPS}
 _RANGE_OPS = {"range", "between", "band"}
 
 
-def _resolve_marker_column(df: pd.DataFrame, marker: str) -> Optional[str]:
-    """Resolve *marker* in *df* checking exact, common suffixed, and case-insensitive names."""
-    if not marker or df is None:
-        return None
-    if marker in df.columns:
-        return marker
-    for candidate in (f"{marker}_mean", f"raw::{marker}"):
-        if candidate in df.columns:
-            return candidate
-    lower_map = {str(col).lower(): str(col) for col in df.columns}
-    m_low = marker.lower()
-    if m_low in lower_map:
-        return lower_map[m_low]
-    if f"{m_low}_mean" in lower_map:
-        return lower_map[f"{m_low}_mean"]
-    return None
+def resolve_marker_col(
+    df: Optional[pd.DataFrame],
+    marker: str,
+    preferred_stat: str = "mean",
+) -> Optional[str]:
+    """Resolve *marker* in *df* via ``iris_common.schema.resolve_marker_column``."""
+    return resolve_marker_column(df, marker, preferred_stat=preferred_stat)
+
+
+_resolve_marker_column = resolve_marker_col
 
 
 def _compute_otsu_threshold(valid: np.ndarray, bins: int = 256) -> float:
@@ -955,4 +951,5 @@ __all__ = [
     "GateDefinition",
     "GatingHierarchyEngine",
     "compute_auto_threshold",
+    "resolve_marker_col",
 ]

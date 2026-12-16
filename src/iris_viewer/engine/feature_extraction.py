@@ -24,27 +24,23 @@ MORPHOLOGY_FEATURES: Dict[str, str] = {
     "solidity": "Solidity",
     "major_axis_length": "Major Axis Length (px)",
     "minor_axis_length": "Minor Axis Length (px)",
-    "orientation": "Orientation (rad)",
-    "extent": "Extent",
     "equivalent_diameter_area": "Equivalent Diameter (px)",
     "circularity": "Circularity",
-    "compactness": "Compactness",
     "elongation": "Elongation",
 }
 
 _DERIVED_MORPHOLOGY_DEPS: Dict[str, tuple[str, ...]] = {
     "circularity": ("area", "perimeter"),
-    "compactness": ("area", "perimeter"),
     "elongation": ("major_axis_length", "minor_axis_length"),
 }
 
 INTENSITY_FEATURES: List[str] = ["mean", "median", "std", "min", "max", "sum"]
 
-_INTENSITY_STAT_EMIT_ORDER: Tuple[str, ...] = ("mean", "max", "min", "sum", "median", "std")
+_INTENSITY_STAT_EMIT_ORDER: Tuple[str, ...] = tuple(INTENSITY_FEATURES)
 
 _SKIMAGE_ONLY_MORPH_PROPS: frozenset[str] = frozenset({"perimeter", "solidity"})
 _MOMENT_MORPH_PROPS: frozenset[str] = frozenset(
-    {"eccentricity", "major_axis_length", "minor_axis_length", "orientation"}
+    {"eccentricity", "major_axis_length", "minor_axis_length"}
 )
 
 
@@ -79,30 +75,6 @@ def _sanitize_label_mask(mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
             return np.where(arr > 0, arr, 0)
         return arr
     return np.where(arr > 0, arr, 0).astype(np.int64, copy=False)
-
-
-def _label_pixel_counts(mask: np.ndarray, object_ids: pd.Series) -> np.ndarray:
-    """Count pixels per positive instance ID safely for arbitrary sparse IDs."""
-    arr = _sanitize_label_mask(mask)
-    if arr is None or arr.size == 0 or len(object_ids) == 0:
-        return np.zeros(len(object_ids), dtype=np.float64)
-    pos = arr > 0
-    if not np.any(pos):
-        return np.zeros(len(object_ids), dtype=np.float64)
-    nz = np.asarray(arr[pos], dtype=np.int64)
-    uniq_ids, counts = np.unique(nz, return_counts=True)
-    mapping = dict(zip(uniq_ids.tolist(), counts.tolist()))
-    return object_ids.map(mapping).fillna(0.0).to_numpy(dtype=np.float64)
-
-
-def custom_sum_intensity(mask: np.ndarray, intensity: np.ndarray) -> float:
-    """Compute sum of pixel intensities within the segmented cell mask."""
-    return float(np.sum(intensity[mask]))
-
-
-def custom_median_intensity(mask: np.ndarray, intensity: np.ndarray) -> float:
-    """Compute median of pixel intensities within the segmented cell mask."""
-    return float(np.median(intensity[mask])) if np.any(mask) else 0.0
 
 
 def _build_compartment_csr(
@@ -378,13 +350,6 @@ def _compute_csr_morphology(
         props["area"] = counts_f.copy()
     if "equivalent_diameter_area" in key_set:
         props["equivalent_diameter_area"] = 2.0 * np.sqrt(counts_f / np.pi)
-    if "extent" in key_set:
-        min_y = np.minimum.reduceat(ys, starts)
-        max_y = np.maximum.reduceat(ys, starts)
-        min_x = np.minimum.reduceat(xs, starts)
-        max_x = np.maximum.reduceat(xs, starts)
-        box_area = (max_y - min_y + 1.0) * (max_x - min_x + 1.0)
-        props["extent"] = counts_f / box_area
 
     if key_set & _MOMENT_MORPH_PROPS:
         dy = ys - np.repeat(cy, counts)
@@ -405,16 +370,10 @@ def _compute_csr_morphology(
             props["major_axis_length"] = 4.0 * np.sqrt(lam1)
         if "minor_axis_length" in key_set:
             props["minor_axis_length"] = 4.0 * np.sqrt(lam2)
-        if "orientation" in key_set:
-            diff = mu20 - mu02
-            props["orientation"] = np.where(
-                diff == 0.0,
-                np.where(mu11 > 0.0, np.pi / 4.0, -np.pi / 4.0),
-                0.5 * np.arctan2(2.0 * mu11, diff),
-            )
 
     ski_props = [k for k in native_morph_keys if k in _SKIMAGE_ONLY_MORPH_PROPS]
     if ski_props:
+        n_rows = base_csr.unique_ids.size
         try:
             max_id = int(base_csr.unique_ids[-1])
             n_ids = int(base_csr.unique_ids.size)
@@ -434,80 +393,16 @@ def _compute_csr_morphology(
             target_rows, valid_mask, is_exact = _map_ids_to_object_rows(
                 base_csr.unique_ids, ski_ids
             )
-            n_rows = base_csr.unique_ids.size
             for sk in ski_props:
                 vals = np.asarray(ski_table[sk], dtype=np.float64)
                 props[sk] = _align_comp_values(
                     vals, n_rows, target_rows, valid_mask, is_exact, fill_value=np.nan
                 )
         except Exception:
-            pass
+            for sk in ski_props:
+                props.setdefault(sk, np.full(n_rows, np.nan, dtype=np.float64))
 
     return props
-
-
-def _compute_compartment_intensities(
-    comp_mask: np.ndarray,
-    raw_image: np.ndarray,
-    markers: List[str],
-    intensity_stats: List[str],
-    object_ids: pd.Series,
-    infix: str = "",
-) -> Dict[str, np.ndarray]:
-    """Extract intensity stats per marker on a compartment mask aligned to ``object_ids``."""
-    out: Dict[str, np.ndarray] = {}
-    n_channels = min(int(raw_image.shape[0]), len(markers))
-    if n_channels == 0 or not intensity_stats:
-        return out
-
-    stat_order = [s for s in _INTENSITY_STAT_EMIT_ORDER if s in intensity_stats]
-    if not stat_order:
-        return out
-
-    col_prefix = f"_{infix}" if infix else ""
-    n_rows = len(object_ids)
-    obj_ids_arr = object_ids.to_numpy(dtype=np.int64, copy=False)
-    is_sorted = bool(n_rows <= 1 or np.all(obj_ids_arr[:-1] < obj_ids_arr[1:]))
-    csr = _build_compartment_csr(comp_mask, need_seg_codes=("median" in stat_order))
-
-    if csr is None:
-        nan_col = np.full(n_rows, np.nan, dtype=np.float64)
-        for ch_idx in range(n_channels):
-            marker_name = markers[ch_idx]
-            for stat in stat_order:
-                out[f"{marker_name}{col_prefix}_{stat}"] = nan_col.copy()
-        return out
-
-    if is_sorted:
-        target_rows, valid_mask, is_exact = _map_ids_to_object_rows(obj_ids_arr, csr.unique_ids)
-    else:
-        target_rows, valid_mask, is_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
-
-    for ch_idx in range(n_channels):
-        marker_name = markers[ch_idx]
-        plane = raw_image[ch_idx]
-        if hasattr(plane, "compute"):
-            plane = plane.compute()
-        ch_data = np.asarray(plane)
-        if not ch_data.flags.c_contiguous:
-            ch_data = np.ascontiguousarray(ch_data)
-        ch_stats = _compute_csr_stats_for_plane(ch_data.ravel(), csr, stat_order)
-
-        for stat in stat_order:
-            vals = ch_stats[stat]
-            if is_sorted:
-                out[f"{marker_name}{col_prefix}_{stat}"] = _align_comp_values(
-                    vals, n_rows, target_rows, valid_mask, is_exact, fill_value=np.nan
-                )
-            else:
-                mapping = dict(zip(csr.unique_ids.tolist(), vals.tolist()))
-                out[f"{marker_name}{col_prefix}_{stat}"] = (
-                    object_ids.map(mapping).to_numpy(dtype=np.float64)
-                )
-
-        del plane, ch_data
-
-    return out
 
 
 def _assign_annotated_regions(
@@ -576,10 +471,8 @@ def _assign_annotated_regions(
 def _reconcile_feature_masks(
     nuc_mask: np.ndarray,
     cyto_mask: np.ndarray,
-    *,
-    min_unmatched_nuc_px: int = 9,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Reconcile independent nuclear and cytoplasm label IDs by spatial contingency overlap."""
+    """Reconcile independent nuclear and cytoplasm label IDs cleanly."""
     if nuc_mask.shape != cyto_mask.shape:
         raise ValueError(
             f"Mask shape mismatch: nuclear {nuc_mask.shape} vs cytoplasm {cyto_mask.shape}."
@@ -593,66 +486,89 @@ def _reconcile_feature_masks(
     if has_overlap and np.array_equal(nuc_mask[overlap_mask], cyto_mask[overlap_mask]):
         return nuc_mask, cyto_mask
 
-    uniq_all_n, all_n_counts = np.unique(nuc_mask[nuc_pos], return_counts=True)
+    uniq_all_n = np.unique(nuc_mask[nuc_pos])
     uniq_all_c = np.unique(cyto_mask[cyto_pos])
 
     if not has_overlap and bool(np.any(np.isin(uniq_all_c, uniq_all_n))):
-        # Exclusive ring encoding where cytoplasm_mask[nuclear_mask > 0] == 0 and IDs already match
         return nuc_mask, cyto_mask
 
-    cyto_id_set = set(int(x) for x in uniq_all_c.tolist())
-    nid_to_cid: Dict[int, int] = {}
+    from iris_viewer.engine.segmentation.base import reconcile_nuclear_and_cytoplasm_masks
 
-    if has_overlap:
-        ov_n = np.asarray(nuc_mask[overlap_mask], dtype=np.int64)
-        ov_c = np.asarray(cyto_mask[overlap_mask], dtype=np.int64)
-        u_ov_n, n_inv = np.unique(ov_n, return_inverse=True)
-        u_ov_c, c_inv = np.unique(ov_c, return_inverse=True)
-        n_c = int(u_ov_c.size)
-        pair_code = n_inv.astype(np.int64) * n_c + c_inv.astype(np.int64)
-        u_pairs, pair_counts = np.unique(pair_code, return_counts=True)
-        p_ni = u_pairs // n_c
-        p_ci = u_pairs % n_c
-
-        best_per_ni: Dict[int, Tuple[int, int]] = {}
-        for ni_val, ci_val, cnt_val in zip(p_ni.tolist(), p_ci.tolist(), pair_counts.tolist()):
-            cid_val = int(u_ov_c[ci_val])
-            prev = best_per_ni.get(ni_val)
-            if prev is None or cnt_val > prev[0] or (cnt_val == prev[0] and cid_val < prev[1]):
-                best_per_ni[ni_val] = (cnt_val, cid_val)
-        for ni_val, (_, cid_val) in best_per_ni.items():
-            nid_to_cid[int(u_ov_n[ni_val])] = cid_val
+    rec_nuc, rec_cyto_opt = reconcile_nuclear_and_cytoplasm_masks(nuc_mask, cyto_mask)
+    if rec_cyto_opt is None:
+        return rec_nuc, np.zeros_like(rec_nuc)
+    rec_cyto = rec_cyto_opt
 
     out_dtype = np.result_type(nuc_mask.dtype, cyto_mask.dtype, np.int64)
-    reconciled_nuc = np.zeros(nuc_mask.shape, dtype=out_dtype)
+    matched_pos = (rec_cyto > 0) & cyto_pos
+    nid_to_cid: Dict[int, int] = {}
+    if np.any(matched_pos):
+        m_n = np.asarray(rec_cyto[matched_pos], dtype=np.int64)
+        m_c = np.asarray(cyto_mask[matched_pos], dtype=np.int64)
+        u_mn, mn_inv = np.unique(m_n, return_inverse=True)
+        u_mc, mc_inv = np.unique(m_c, return_inverse=True)
+        nc_len = int(u_mc.size)
+        p_codes = mn_inv.astype(np.int64) * nc_len + mc_inv.astype(np.int64)
+        u_pairs, p_counts = np.unique(p_codes, return_counts=True)
+        best_c: Dict[int, Tuple[int, int]] = {}
+        for pair_val, cnt_val in zip(u_pairs.tolist(), p_counts.tolist()):
+            ni = pair_val // nc_len
+            ci = pair_val % nc_len
+            cid_v = int(u_mc[ci])
+            prev = best_c.get(ni)
+            if prev is None or cnt_val > prev[0] or (cnt_val == prev[0] and cid_v < prev[1]):
+                best_c[ni] = (cnt_val, cid_v)
+        for ni, (_, cid_v) in best_c.items():
+            nid_to_cid[int(u_mn[ni])] = cid_v
 
-    if has_overlap and nid_to_cid:
-        ov_lookup = np.asarray([nid_to_cid.get(int(nid), 0) for nid in u_ov_n.tolist()], dtype=out_dtype)
-        mapped_ov = ov_lookup[n_inv]
-        keep_ov = mapped_ov == ov_c
-        ov_out = np.where(keep_ov, mapped_ov, np.asarray(0, dtype=out_dtype))
-        reconciled_nuc[overlap_mask] = ov_out
+    u_rec_n = np.unique(rec_nuc[rec_nuc > 0]).astype(np.int64, copy=False)
+    used_ids = {int(x) for x in uniq_all_c.tolist()}
+    claimed_cids: set[int] = set()
+    next_free_id = (
+        max(
+            int(uniq_all_c.max()) if uniq_all_c.size else 0,
+            int(uniq_all_n.max()) if uniq_all_n.size else 0,
+        )
+        + 1
+    )
+    nid_target: Dict[int, int] = {}
+    for nid_val in sorted(u_rec_n.tolist(), key=lambda x: (0 if x in nid_to_cid else 1, x)):
+        cid_match = nid_to_cid.get(nid_val)
+        if cid_match is not None and cid_match not in claimed_cids:
+            nid_target[nid_val] = cid_match
+            claimed_cids.add(cid_match)
+        elif nid_val not in used_ids:
+            nid_target[nid_val] = nid_val
+            used_ids.add(nid_val)
+        else:
+            nid_target[nid_val] = next_free_id
+            used_ids.add(next_free_id)
+            next_free_id += 1
 
-    bg_nuc_mask = nuc_pos & (~cyto_pos)
-    if np.any(bg_nuc_mask):
-        bg_vals = np.asarray(nuc_mask[bg_nuc_mask], dtype=np.int64)
-        u_bg_n, bg_inv, bg_counts = np.unique(bg_vals, return_inverse=True, return_counts=True)
-        min_px = max(1, int(min_unmatched_nuc_px))
-        next_free_id = (max(int(uniq_all_c.max()) if uniq_all_c.size else 0, int(uniq_all_n.max()) if uniq_all_n.size else 0) + 1)
-        bg_lookup = np.zeros(u_bg_n.size, dtype=out_dtype)
-        for idx_n, (nid_val, overhang_px) in enumerate(zip(u_bg_n.tolist(), bg_counts.tolist())):
-            if nid_val in nid_to_cid:
-                bg_lookup[idx_n] = nid_to_cid[nid_val]
-            elif overhang_px >= min_px:
-                if nid_val not in cyto_id_set:
-                    bg_lookup[idx_n] = nid_val
-                else:
-                    bg_lookup[idx_n] = next_free_id
-                    cyto_id_set.add(next_free_id)
-                    next_free_id += 1
-        reconciled_nuc[bg_nuc_mask] = bg_lookup[bg_inv]
+    out_nuc = np.zeros(nuc_mask.shape, dtype=out_dtype)
+    out_cyto = np.zeros(cyto_mask.shape, dtype=out_dtype)
+    if u_rec_n.size > 0:
+        lut_vals = np.asarray([nid_target[int(v)] for v in u_rec_n.tolist()], dtype=out_dtype)
+        rn_pos = rec_nuc > 0
+        if np.any(rn_pos):
+            out_nuc[rn_pos] = lut_vals[np.searchsorted(u_rec_n, rec_nuc[rn_pos])]
+        rc_pos = rec_cyto > 0
+        if np.any(rc_pos):
+            out_cyto[rc_pos] = lut_vals[np.searchsorted(u_rec_n, rec_cyto[rc_pos])]
 
-    return reconciled_nuc, cyto_mask
+    anucleate_pos = cyto_pos & (rec_cyto == 0) & (rec_nuc == 0)
+    if np.any(anucleate_pos):
+        anuc_vals = np.asarray(cyto_mask[anucleate_pos], dtype=out_dtype)
+        if claimed_cids:
+            claimed_arr = np.asarray(sorted(claimed_cids), dtype=out_dtype)
+            keep_anuc = ~np.isin(anuc_vals, claimed_arr)
+            out_cyto[anucleate_pos] = np.where(
+                keep_anuc, anuc_vals, np.asarray(0, dtype=out_dtype)
+            )
+        else:
+            out_cyto[anucleate_pos] = anuc_vals
+
+    return out_nuc, out_cyto
 
 
 def _build_membrane_ring_mask(
@@ -662,18 +578,19 @@ def _build_membrane_ring_mask(
     scale_factor: float = 1.0,
     calibrated: bool = False,
     ring_width_um: float = 1.5,
+    ring_width_px: int = 1,
 ) -> np.ndarray:
     """Build a physically scaled inner membrane ring strictly outside nuclear pixels."""
     if whole_mask.size == 0 or not _has_positive_labels(whole_mask):
         return np.zeros_like(whole_mask)
 
     if calibrated and float(scale_factor) > 0.0:
-        ring_width_px = max(1, int(round(float(ring_width_um) / float(scale_factor))))
+        eff_width_px = max(1, int(round(float(ring_width_um) / float(scale_factor))))
     else:
-        ring_width_px = 1
+        eff_width_px = max(1, int(round(float(ring_width_px))))
 
     inner = find_boundaries(whole_mask, mode="inner")
-    if ring_width_px <= 1:
+    if eff_width_px <= 1:
         ring_bounds = inner
     elif not np.any(inner):
         return np.zeros_like(whole_mask)
@@ -682,7 +599,7 @@ def _build_membrane_ring_mask(
         ring_bounds = (
             (whole_mask > 0)
             & (whole_mask == whole_mask[inds[0], inds[1]])
-            & (dist <= (ring_width_px - 1))
+            & (dist <= (eff_width_px - 1))
         )
 
     if nuclear_mask is not None and nuclear_mask.shape == whole_mask.shape:
@@ -709,6 +626,7 @@ def extract_cell_features(
     microns_per_pixel: Optional[float] = None,
     measure_compartments: Optional[List[str]] = None,
     ring_width_um: float = 1.5,
+    ring_width_px: int = 1,
 ) -> pd.DataFrame:
     """Extract single-cell morphology and multi-channel intensity statistics.
 
@@ -772,6 +690,9 @@ def extract_cell_features(
             if multi_compartment
             else set()
         )
+    emit_comp_areas = multi_compartment and (
+        has_cyto or bool(active_compartments & {"nuclear", "cytoplasm", "nc_ratio"})
+    )
 
     assert mask is not None
     if has_cyto:
@@ -802,10 +723,20 @@ def extract_cell_features(
     n_channels = min(int(raw_image.shape[0]), len(markers)) if has_image else 0
     need_median = "median" in stat_order
 
-    do_base = bool(n_channels > 0 and stat_order and (not multi_compartment or "whole_cell" in active_compartments))
-    do_nuc = bool(n_channels > 0 and multi_compartment and stat_order and "nuclear" in active_compartments)
-    do_cyto = bool(n_channels > 0 and multi_compartment and stat_order and "cytoplasm" in active_compartments)
-    do_mem = bool(n_channels > 0 and multi_compartment and stat_order and "membrane" in active_compartments)
+    do_base = bool(
+        n_channels > 0
+        and stat_order
+        and (not multi_compartment or "whole_cell" in active_compartments)
+    )
+    do_nuc = bool(
+        n_channels > 0 and multi_compartment and stat_order and "nuclear" in active_compartments
+    )
+    do_cyto = bool(
+        n_channels > 0 and multi_compartment and stat_order and "cytoplasm" in active_compartments
+    )
+    do_mem = bool(
+        n_channels > 0 and multi_compartment and stat_order and "membrane" in active_compartments
+    )
     do_nc = bool(n_channels > 0 and multi_compartment and "nc_ratio" in active_compartments)
 
     base_int_uses_nuc = bool(not multi_compartment and has_cyto)
@@ -851,30 +782,24 @@ def extract_cell_features(
         "Pos_Y": morph_vals["Pos_Y"],
         "Pos_X": morph_vals["Pos_X"],
     }
+    if is_cal:
+        columns_dict["pixel_size_um"] = np.full(n_rows, float(eff_scale), dtype=np.float64)
     for k in native_morph_keys:
         if k in morph_vals:
             columns_dict[k] = morph_vals[k]
 
-    if "circularity" in morph_keys or "compactness" in morph_keys:
-        if "area" in columns_dict and "perimeter" in columns_dict:
-            area_px = columns_dict["area"]
-            perim_px = columns_dict["perimeter"]
-            if "circularity" in morph_keys:
-                columns_dict["circularity"] = np.where(
-                    perim_px > 0.0,
-                    np.clip(
-                        (4.0 * np.pi * area_px) / np.where(perim_px > 0.0, perim_px ** 2, 1.0),
-                        0.0,
-                        1.0,
-                    ),
-                    np.nan,
-                )
-            if "compactness" in morph_keys:
-                columns_dict["compactness"] = np.where(
-                    area_px > 0.0,
-                    (perim_px ** 2) / np.where(area_px > 0.0, 4.0 * np.pi * area_px, 1.0),
-                    np.nan,
-                )
+    if "circularity" in morph_keys and ("area" in columns_dict and "perimeter" in columns_dict):
+        area_px = columns_dict["area"]
+        perim_px = columns_dict["perimeter"]
+        columns_dict["circularity"] = np.where(
+            perim_px > 0.0,
+            np.clip(
+                (4.0 * np.pi * area_px) / np.where(perim_px > 0.0, perim_px ** 2, 1.0),
+                0.0,
+                1.0,
+            ),
+            np.nan,
+        )
 
     if "elongation" in morph_keys and (
         "major_axis_length" in columns_dict and "minor_axis_length" in columns_dict
@@ -908,7 +833,7 @@ def extract_cell_features(
     cyto_csr: Optional[_CompartmentCSR] = None
     mem_csr: Optional[_CompartmentCSR] = None
 
-    if multi_compartment:
+    if emit_comp_areas or do_nuc or do_cyto or do_nc:
         if base_is_nuc:
             nuc_csr = _with_seg_codes(base_csr) if (do_nuc and need_median) else base_csr
         else:
@@ -956,14 +881,17 @@ def extract_cell_features(
             cyto_trows, cyto_vmask, cyto_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
             cyto_area_arr = np.zeros(n_rows, dtype=np.float64)
 
-        columns_dict["nuclear_area"] = nuc_area_arr
-        columns_dict["cyto_area"] = cyto_area_arr
-        columns_dict["nc_area_ratio"] = np.where(
-            cyto_area_arr > 0.0,
-            nuc_area_arr / np.where(cyto_area_arr > 0.0, cyto_area_arr, 1.0),
-            np.nan,
-        )
+        if emit_comp_areas:
+            columns_dict["nuclear_area"] = nuc_area_arr
+            columns_dict["cyto_area"] = cyto_area_arr
+            columns_dict["nc_area_ratio"] = np.where(
+                cyto_area_arr > 0.0,
+                nuc_area_arr / np.where(cyto_area_arr > 0.0, cyto_area_arr, 1.0),
+                np.nan,
+            )
     else:
+        nuc_area_arr = np.zeros(n_rows, dtype=np.float64)
+        cyto_area_arr = np.zeros(n_rows, dtype=np.float64)
         nuc_trows, nuc_vmask, nuc_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
         cyto_trows, cyto_vmask, cyto_exact = np.empty(0, dtype=np.int64), np.empty(0, dtype=bool), False
 
@@ -974,6 +902,7 @@ def extract_cell_features(
             scale_factor=eff_scale,
             calibrated=is_cal,
             ring_width_um=ring_width_um,
+            ring_width_px=ring_width_px,
         )
         mem_csr = _build_compartment_csr(mem_mask, need_seg_codes=need_median)
         del mem_mask
@@ -1157,11 +1086,13 @@ def extract_cell_features(
                 valid_nc = np.isfinite(n_arr) & np.isfinite(c_arr)
                 nc_arr = np.full(n_rows, np.nan, dtype=np.float64)
                 if np.any(valid_nc):
+                    n_pos = np.maximum(n_arr[valid_nc], 0.0)
+                    c_pos = np.maximum(c_arr[valid_nc], 0.0)
                     denom_nc = np.maximum(
-                        c_arr[valid_nc],
-                        1e-3 * np.maximum(n_arr[valid_nc], 1e-6),
+                        c_pos,
+                        1e-3 * np.maximum(n_pos, 1e-6),
                     )
-                    nc_arr[valid_nc] = n_arr[valid_nc] / denom_nc
+                    nc_arr[valid_nc] = n_pos / denom_nc
                 nc_cols[f"{mname}_nc_ratio"] = nc_arr
 
                 assert nuc_sum_aligned is not None and cyto_sum_aligned is not None

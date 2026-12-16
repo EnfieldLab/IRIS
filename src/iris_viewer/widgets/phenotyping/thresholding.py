@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from iris_common.schema import find_sample_column as _schema_find_sample_column
+from iris_common.schema import resolve_marker_column as _schema_resolve_marker_column
 from iris_common.widgets.theme import (
     COLOR_MUTED,
     CONFIDENCE_HIGH_COLOR,
@@ -88,37 +89,15 @@ def transform_values(
 def resolve_marker_col(
     df: Optional[pd.DataFrame],
     marker: str,
-    preferred_stat: str = "mean",
+    preferred_stat: Optional[str] = None,
 ) -> Optional[str]:
-    """Resolve a marker name to an existing column in *df*.
-
-    Checks exact match, ``{marker}_{preferred_stat}``, and case-insensitive
-    matches for both forms.
-
-    Args:
-        df: Cell feature table.
-        marker: Marker name to resolve.
-        preferred_stat: Summary statistic suffix to check after exact match.
-
-    Returns:
-        Resolved column name in *df*, or ``None`` if unavailable.
-    """
-    if df is None or not marker:
-        return None
-    if marker in df.columns:
-        return marker
-    suffixed = f"{marker}_{preferred_stat}"
-    if suffixed in df.columns:
-        return suffixed
-
-    lower_map = {str(c).lower(): c for c in df.columns}
-    m_low = marker.lower()
-    if m_low in lower_map:
-        return lower_map[m_low]
-    s_low = f"{m_low}_{preferred_stat.lower()}"
-    if s_low in lower_map:
-        return lower_map[s_low]
-    return None
+    """Resolve *marker* to an intensity column in *df* via ``iris_common.schema.resolve_marker_column``."""
+    return _schema_resolve_marker_column(
+        df,
+        marker,
+        preferred_stat=preferred_stat or "mean",
+        allow_stat_fallback=preferred_stat is None,
+    )
 
 
 def compute_optimal_threshold(

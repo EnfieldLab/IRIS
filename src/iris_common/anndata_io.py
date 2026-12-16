@@ -43,6 +43,7 @@ from .schema import (
     SAMPLE_COLUMN_CANDIDATES,
     X_COORD_ALIASES,
     Y_COORD_ALIASES,
+    _find_cell_type_column,
     _normalize_coordinate_unit_arg,
     _resolve_canonical_cell_ids,
     detect_coordinate_columns_and_unit,
@@ -165,8 +166,26 @@ _NON_MARKER_EXACT_LOWER: frozenset[str] = (
             "unnamed: 0",
             "index",
             "level_0",
+            "source_row_idx",
             "_source_row_idx",
             "_orig_object_number",
+            "cell_uid",
+            "block_id",
+            "core_id",
+            "pixel_size_um",
+            "microns_per_pixel",
+            "scale_factor",
+            "area_px2",
+            "area_um2",
+            "qc_artifact_mask",
+            "qc_artifact_reason",
+            "hitl_model_agreement",
+            "hitl_confidence",
+            "is_control_core",
+            "has_tiff_and_boundary",
+            "aleatoric_entropy",
+            "epistemic_jsd",
+            "group",
             "batch",
             "donor",
             "tissue",
@@ -184,6 +203,10 @@ _NON_MARKER_EXACT_LOWER: frozenset[str] = (
 )
 
 _NON_MARKER_PREFIXES: Tuple[str, ...] = (
+    "_",
+    "hitl_",
+    "hitlensemble_",
+    "qc_artifact_",
     "pred_",
     "prob_",
     "sim_",
@@ -199,9 +222,12 @@ _NON_MARKER_PREFIXES: Tuple[str, ...] = (
     "spatiallda_",
     "spatial_lda_",
     "unnamed:",
+    "raw::",
+    "prior_",
 )
 
 _NON_MARKER_SUFFIXES: Tuple[str, ...] = (
+    "_nuclear_fraction",
     "_nc_ratio",
     "_agreement",
     "_nimbus_positivity",
@@ -615,6 +641,16 @@ def _detect_markers_and_columns(
                     if cand_low in lower_map:
                         matched_col = lower_map[cand_low]
                         break
+                if matched_col is None:
+                    for comp_suf in ("_nuc_mean", "_mem_mean", "_cyto_mean"):
+                        cand = f"{m}{comp_suf}"
+                        if cand in col_set:
+                            matched_col = cand
+                            break
+                        cand_low = f"{m.lower()}{comp_suf}"
+                        if cand_low in lower_map:
+                            matched_col = lower_map[cand_low]
+                            break
             if matched_col is not None:
                 seen.add(m)
                 selected_markers.append(m)
@@ -624,6 +660,8 @@ def _detect_markers_and_columns(
                     comp_col = f"{m}{suffix}"
                     if comp_col in col_set:
                         consumed.add(comp_col)
+                    elif comp_col.lower() in lower_map:
+                        consumed.add(lower_map[comp_col.lower()])
         return selected_markers, source_map, consumed
 
     stat_rank = {stat: idx for idx, stat in enumerate(INTENSITY_STAT_PRIORITY)}
@@ -660,6 +698,30 @@ def _detect_markers_and_columns(
             if rank < prev_rank:
                 candidates[base] = (prev_ord, rank, col_str)
 
+    if not candidates:
+        flat_suffixes = (("_nuc_mean", 0), ("_mem_mean", 1), ("_cyto_mean", 2))
+        for col in df.columns:
+            col_str = str(col).strip()
+            col_low = col_str.lower()
+            if col_low in excluded_lower:
+                continue
+            series = df[col]
+            if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+                continue
+            for suf, rank in flat_suffixes:
+                if col_low.endswith(suf):
+                    base = col_str[: len(col_str) - len(suf)].strip()
+                    if not base or base.lower() in excluded_lower or _is_non_marker_column(base):
+                        break
+                    if base not in candidates:
+                        candidates[base] = (order_counter, rank, str(col))
+                        order_counter += 1
+                    else:
+                        prev_ord, prev_rank, _prev_col = candidates[base]
+                        if rank < prev_rank:
+                            candidates[base] = (prev_ord, rank, str(col))
+                    break
+
     ordered = sorted(candidates.items(), key=lambda kv: kv[1][0])
     selected_markers = [name for name, _ in ordered]
     source_map = {name: meta[2] for name, meta in ordered}
@@ -669,6 +731,8 @@ def _detect_markers_and_columns(
             comp_col = f"{m}{suffix}"
             if comp_col in col_set:
                 consumed.add(comp_col)
+            elif comp_col.lower() in lower_map:
+                consumed.add(lower_map[comp_col.lower()])
     return selected_markers, source_map, consumed
 
 
@@ -1131,11 +1195,7 @@ def anndata_to_dataframe(
             converted_from_um = True
 
     if COL_CELL_TYPE not in out.columns:
-        ct_src = _find_df_col(
-            out, (*CELL_TYPE_ALIASES, *_CLUSTER_CELLTYPE_ALIASES), numeric_only=False
-        )
-        if ct_src is None:
-            ct_src = _find_df_col(out, _CLUSTER_CELLTYPE_ALIASES, numeric_only=None)
+        ct_src = _find_cell_type_column(out, include_cluster_fallbacks=True)
         if ct_src is not None:
             raw_ct = out[ct_src]
             out[COL_CELL_TYPE] = _transform_string_series_fast(
@@ -1276,7 +1336,7 @@ def dataframe_to_anndata(
     resolved_ct = (
         cell_type_col
         if (cell_type_col is not None and cell_type_col in df.columns)
-        else _find_df_col(df, (*CELL_TYPE_ALIASES, *_CLUSTER_CELLTYPE_ALIASES), numeric_only=False)
+        else _find_cell_type_column(df, include_cluster_fallbacks=True)
     )
 
     excluded = [c for c in (resolved_sample, resolved_x, resolved_y, resolved_id, resolved_ct) if c]
@@ -1333,6 +1393,8 @@ def dataframe_to_anndata(
                     comp_arr[:, j] = vals
                     if n_obs == 0 or not np.all(np.isnan(vals)):
                         measured_markers.append(marker_name)
+            if n_obs > 0 and not measured_markers:
+                continue
             layer_valid_markers[comp_layer] = measured_markers
             if sparse_x:
                 layers[comp_layer] = _to_sparse_if_nan_free(

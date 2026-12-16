@@ -118,6 +118,12 @@ _METADATA_COLS_LOWER: frozenset[str] = frozenset(
         "level_0",
         "_source_row_idx",
         "_orig_object_number",
+        "group",
+        "hitl_model_agreement",
+        "hitl_confidence",
+        "microns_per_pixel",
+        "scale_factor",
+        "has_tiff_and_boundary",
     }
 )
 
@@ -158,6 +164,10 @@ _MORPH_COLS_LOWER: frozenset[str] = frozenset(
 )
 
 _META_PREFIXES: Tuple[str, ...] = (
+    "_",
+    "hitl_",
+    "hitlensemble_",
+    "qc_artifact_",
     "pred_",
     "prob_",
     "sim_",
@@ -170,10 +180,15 @@ _META_PREFIXES: Tuple[str, ...] = (
     "is_novel_",
     "islowconf_",
     "is_low_conf_",
+    "spatiallda_",
+    "spatial_lda_",
     "unnamed:",
+    "raw::",
+    "prior_",
 )
 
 _META_SUFFIXES: Tuple[str, ...] = (
+    "_nuclear_fraction",
     "_nc_ratio",
     "_agreement",
     "_nimbus_positivity",
@@ -185,6 +200,8 @@ _META_SUFFIXES: Tuple[str, ...] = (
     "_islowconf",
     "_is_low_conf",
     "_is_low_confidence",
+    "_prob",
+    "_probability",
 )
 
 _COMPARTMENT_STAT_RE = re.compile(
@@ -377,6 +394,27 @@ def detect_available_markers(df: pd.DataFrame) -> List[str]:
             if rank < prev_rank:
                 candidates[base] = (prev_ord, rank)
 
+    if not candidates:
+        flat_suffixes = (("_nuc_mean", 0), ("_mem_mean", 1), ("_cyto_mean", 2))
+        for col in df.columns:
+            col_str = str(col).strip()
+            if not pd.api.types.is_numeric_dtype(df[col]) or pd.api.types.is_bool_dtype(df[col]):
+                continue
+            col_low = col_str.lower()
+            for suf, rank in flat_suffixes:
+                if col_low.endswith(suf):
+                    base = col_str[: len(col_str) - len(suf)].strip()
+                    if not base or _is_non_marker_column(base):
+                        break
+                    if base not in candidates:
+                        candidates[base] = (order_counter, rank)
+                        order_counter += 1
+                    else:
+                        prev_ord, prev_rank = candidates[base]
+                        if rank < prev_rank:
+                            candidates[base] = (prev_ord, rank)
+                    break
+
     ordered = sorted(candidates.items(), key=lambda kv: kv[1][0])
     return [name for name, _ in ordered]
 
@@ -475,17 +513,28 @@ def _derive_morphology_columns(
     maj_col = _find_col(src_df, ("major_axis_length", "Cell: Max caliper"), numeric_only=True)
     min_col = _find_col(src_df, ("minor_axis_length", "Cell: Min caliper"), numeric_only=True)
 
-    sph_col = _find_col(src_df, ("sphericity",), numeric_only=True)
+    sph_col = _find_col(
+        src_df,
+        ("sphericity", "circularity", "Cell: Circularity"),
+        numeric_only=True,
+    )
     if sph_col is not None:
         out_df["sphericity"] = pd.to_numeric(src_df[sph_col], errors="coerce").to_numpy(
             dtype=np.float64
         )
         sources["sphericity"] = sph_col
     elif area_col is not None and perim_col is not None:
+        raw_area_px2_col = _find_col(src_df, ("area_px2",), numeric_only=True)
+        perim_low = str(perim_col).strip().lower().replace("\u03bc", "\u00b5")
+        area_for_perim = (
+            pd.to_numeric(src_df[raw_area_px2_col], errors="coerce").to_numpy(dtype=np.float64)
+            if (raw_area_px2_col is not None and not perim_low.endswith(("um", "\u00b5m")))
+            else area_vals
+        )
         perim = pd.to_numeric(src_df[perim_col], errors="coerce").to_numpy(dtype=np.float64)
-        sph = (4.0 * np.pi * area_vals) / np.maximum(perim ** 2, 1e-6)
+        sph = (4.0 * np.pi * area_for_perim) / np.maximum(perim ** 2, 1e-6)
         out_df["sphericity"] = np.clip(sph, 0.01, 1.0)
-        sources["sphericity"] = f"derived:{area_col},{perim_col}"
+        sources["sphericity"] = f"derived:{raw_area_px2_col or area_col},{perim_col}"
     elif ecc_col is not None:
         ecc = pd.to_numeric(src_df[ecc_col], errors="coerce").to_numpy(dtype=np.float64)
         out_df["sphericity"] = np.sqrt(np.maximum(1.0 - ecc ** 2, 0.01))
@@ -609,7 +658,13 @@ def prepare_cohort_dataframe(
 
     orig_obj_col = _find_col(df, ("ObjectNumber", "object_number"), numeric_only=True)
     if orig_obj_col is not None:
-        out["_orig_object_number"] = pd.to_numeric(df[orig_obj_col], errors="coerce").to_numpy()
+        orig_obj_arr = pd.to_numeric(df[orig_obj_col], errors="coerce").to_numpy()
+        out["ObjectNumber"] = (
+            orig_obj_arr.astype(np.int64)
+            if (n_rows == 0 or np.all(np.isfinite(orig_obj_arr)))
+            else orig_obj_arr
+        )
+        out["_orig_object_number"] = orig_obj_arr
 
     cell_id_regenerated = True
     if "cell_id" in df.columns:
@@ -720,10 +775,16 @@ def prepare_cohort_dataframe(
         if gating_col not in df.columns:
             raise ValueError(f"Requested gating_col {gating_col!r} not found in DataFrame.")
         resolved_gating_col: Optional[str] = gating_col
+    elif (
+        "GROUP" in df.columns
+        and not pd.api.types.is_numeric_dtype(df["GROUP"])
+        and not pd.api.types.is_bool_dtype(df["GROUP"])
+    ):
+        resolved_gating_col = "GROUP"
     else:
         resolved_gating_col = _find_col(
             df,
-            ("GROUP", "CellType", "Verified_CellType", "cell_type", "Cluster"),
+            ("CellType", "Verified_CellType", "cell_type", "Cluster"),
             numeric_only=False,
         )
 
@@ -1373,12 +1434,31 @@ def load_multiblock_cohort_tables(
                 vx_um = vx_px * um_per_px
                 vy_um = vy_px * um_per_px
 
+            has_existing_cal_scale = False
+            if "pixel_size_um" in raw_df.columns:
+                ex_mpp = pd.to_numeric(raw_df["pixel_size_um"], errors="coerce")
+                has_existing_cal_scale = bool((np.isfinite(ex_mpp) & (ex_mpp > 0.0)).any())
+            has_existing_area_um2 = _find_col(raw_df, ("area_um2",), numeric_only=True) is not None
+            raw_area_unit = (
+                str((getattr(raw_df, "attrs", {}) or {}).get("area_unit", ""))
+                .strip()
+                .lower()
+                .replace("\u03bc", "\u00b5")
+            )
+            area_already_cal = (
+                is_already_um
+                or has_existing_cal_scale
+                or has_existing_area_um2
+                or raw_area_unit
+                in {"um2", "um^2", "um\u00b2", "\u00b5m2", "\u00b5m^2", "\u00b5m\u00b2"}
+            )
+
             um_area_candidates = ("area_um2", "Cell: Area \u00b5m^2", "Cell: Area um^2")
             px_area_candidates = ("area", "cellSize", "cell_size", "Cell: Area")
             area_col = _find_col(
                 raw_df,
                 (*um_area_candidates, *px_area_candidates)
-                if is_already_um
+                if area_already_cal
                 else (*px_area_candidates, *um_area_candidates),
                 numeric_only=True,
             )
@@ -1387,7 +1467,7 @@ def load_multiblock_cohort_tables(
                 if area_col is not None
                 else np.full(n_rows, np.nan, dtype=np.float64)
             )
-            area_is_um2 = is_already_um or (
+            area_is_um2 = area_already_cal or (
                 area_col is not None
                 and str(area_col).strip().lower().replace("\u03bc", "\u00b5")
                 in {c.lower() for c in um_area_candidates}

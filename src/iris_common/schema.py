@@ -68,6 +68,30 @@ SAMPLE_COLUMN_CANDIDATES: Tuple[str, ...] = (
 
 SAMPLE_COL_ALIASES: Tuple[str, ...] = SAMPLE_COLUMN_CANDIDATES
 
+SAMPLE_ALIASES: Tuple[str, ...] = SAMPLE_COLUMN_CANDIDATES + (
+    "core_id",
+    "block_id",
+    "raw_file",
+    "unique_region",
+    "tile_name",
+)
+
+DONOR_ALIASES: Tuple[str, ...] = (
+    "replicate",
+    "replicate_id",
+    "biological_replicate",
+    "study_id",
+    "path_case_no",
+    "donor",
+    "donor_id",
+    "patient",
+    "patient_id",
+    "subject_id",
+    "subject",
+    "case",
+    "case_id",
+)
+
 CELL_ID_ALIASES: Tuple[str, ...] = (
     "ObjectNumber",
     "object_number",
@@ -145,8 +169,21 @@ CELL_TYPE_ALIASES: Tuple[str, ...] = (
     "verified_celltype",
     "Phenotype",
     "phenotype",
-    "GROUP",
-    "group",
+    "manual_label",
+    "class",
+    "label",
+)
+
+_PRE_GROUP_CELL_TYPE_ALIASES: Tuple[str, ...] = (
+    "cell_type",
+    "CellType",
+    "celltype",
+    "Verified_CellType",
+    "verified_celltype",
+    "Phenotype",
+    "phenotype",
+)
+_POST_GROUP_CELL_TYPE_ALIASES: Tuple[str, ...] = (
     "manual_label",
     "class",
     "label",
@@ -213,8 +250,10 @@ def _resolve_marker_in_names(
     cols: Sequence[str],
     marker: str,
     preferred_stat: str = "mean",
+    *,
+    allow_stat_fallback: bool = True,
 ) -> Optional[str]:
-    """Match *marker* against *cols* across exact, stat-suffixed, and QuPath compartment names."""
+    """Match *marker* against *cols* across exact, stat-suffixed, flat compartment, and QuPath names."""
     if not marker or not cols:
         return None
 
@@ -226,15 +265,24 @@ def _resolve_marker_in_names(
     if pref_col in col_set:
         return pref_col
 
-    lower_map = {c.strip().lower(): c for c in cols}
+    lower_map: Dict[str, str] = {}
+    for c in cols:
+        c_low = c.strip().lower()
+        if c_low not in lower_map:
+            lower_map[c_low] = c
+
     marker_clean = marker.strip()
     marker_lower = marker_clean.lower()
     if marker_lower in lower_map:
         return lower_map[marker_lower]
 
-    pref_lower = f"{marker_lower}_{preferred_stat.strip().lower()}"
+    pref_s = preferred_stat.strip().lower()
+    pref_lower = f"{marker_lower}_{pref_s}"
     if pref_lower in lower_map:
         return lower_map[pref_lower]
+
+    if not allow_stat_fallback:
+        return None
 
     for stat in INTENSITY_STAT_PRIORITY:
         cand = f"{marker}_{stat}"
@@ -257,7 +305,14 @@ def _resolve_marker_in_names(
             if base_lower:
                 target_lowers.add(base_lower)
 
-    pref_s = preferred_stat.strip().lower()
+    for comp_suffix in ("_nuc_mean", "_mem_mean", "_cyto_mean"):
+        cand = f"{marker_clean}{comp_suffix}"
+        if cand in col_set:
+            return cand
+        cand_lower = f"{marker_lower}{comp_suffix}"
+        if cand_lower in lower_map:
+            return lower_map[cand_lower]
+
     if pref_s.startswith("std"):
         pref_s = "std"
     qupath_stats = ("mean", "median", "max", "min", "std")
@@ -287,31 +342,55 @@ def _resolve_marker_in_names(
             best_key = cand_key
             best_col = col
 
-    return best_col
+    if best_col is not None:
+        return best_col
+
+    raw_pref = f"raw::{marker_clean}"
+    if raw_pref in col_set:
+        return raw_pref
+    raw_pref_low = f"raw::{marker_lower}"
+    if raw_pref_low in lower_map:
+        return lower_map[raw_pref_low]
+    return None
 
 
 def resolve_marker_column(
     df_or_adata: Optional[Any],
     marker: str,
     preferred_stat: str = "mean",
+    *,
+    allow_stat_fallback: bool = True,
 ) -> Optional[str]:
     """Resolve *marker* to its matching intensity column or ``var_names`` entry."""
     if df_or_adata is None or not marker:
         return None
     if _is_anndata_obj(df_or_adata):
         var_cols = [str(v) for v in df_or_adata.var_names]
-        hit = _resolve_marker_in_names(var_cols, marker, preferred_stat=preferred_stat)
+        hit = _resolve_marker_in_names(
+            var_cols,
+            marker,
+            preferred_stat=preferred_stat,
+            allow_stat_fallback=allow_stat_fallback,
+        )
         if hit is not None:
             return hit
         if hasattr(df_or_adata, "obs") and df_or_adata.obs is not None:
             obs_cols = [str(c) for c in df_or_adata.obs.columns]
-            return _resolve_marker_in_names(obs_cols, marker, preferred_stat=preferred_stat)
+            return _resolve_marker_in_names(
+                obs_cols,
+                marker,
+                preferred_stat=preferred_stat,
+                allow_stat_fallback=allow_stat_fallback,
+            )
         return None
 
     if len(df_or_adata.columns) == 0:
         return None
     return _resolve_marker_in_names(
-        [str(c) for c in df_or_adata.columns], marker, preferred_stat=preferred_stat
+        [str(c) for c in df_or_adata.columns],
+        marker,
+        preferred_stat=preferred_stat,
+        allow_stat_fallback=allow_stat_fallback,
     )
 
 
@@ -418,6 +497,30 @@ def _find_matching_column(
         if numeric_only is False and is_num:
             continue
         return matched
+    return None
+
+
+def _find_cell_type_column(
+    df: pd.DataFrame,
+    *,
+    include_cluster_fallbacks: bool = True,
+) -> Optional[str]:
+    """Resolve canonical phenotype column, matching legacy ``GROUP`` case-sensitively only."""
+    hit = _find_matching_column(df, _PRE_GROUP_CELL_TYPE_ALIASES, numeric_only=False)
+    if hit is not None:
+        return hit
+    if "GROUP" in df.columns:
+        ser = df["GROUP"]
+        if not pd.api.types.is_numeric_dtype(ser) and not pd.api.types.is_bool_dtype(ser):
+            return "GROUP"
+    hit = _find_matching_column(df, _POST_GROUP_CELL_TYPE_ALIASES, numeric_only=False)
+    if hit is not None:
+        return hit
+    if include_cluster_fallbacks:
+        hit = _find_matching_column(df, _CLUSTER_CELLTYPE_FALLBACKS, numeric_only=False)
+        if hit is None:
+            hit = _find_matching_column(df, _CLUSTER_CELLTYPE_FALLBACKS, numeric_only=None)
+        return hit
     return None
 
 
@@ -725,15 +828,672 @@ def ensure_canonical_dataframe(
 
     # 4. Phenotype column ('cell_type')
     if COL_CELL_TYPE not in out.columns:
-        ct_src = _find_matching_column(out, CELL_TYPE_ALIASES, numeric_only=False)
-        if ct_src is None:
-            ct_src = _find_matching_column(out, _CLUSTER_CELLTYPE_FALLBACKS, numeric_only=None)
+        ct_src = _find_cell_type_column(out, include_cluster_fallbacks=True)
         if ct_src is not None:
             raw_ct = out[ct_src]
             cleaned = raw_ct.astype("string").str.strip()
             out[COL_CELL_TYPE] = cleaned.astype(object).where(raw_ct.notna(), other=np.nan)
 
     return out
+
+
+_SCHEMA_MORPH_LOWER: frozenset[str] = frozenset(
+    {
+        "area",
+        "area_px2",
+        "area_um2",
+        "perimeter",
+        "eccentricity",
+        "solidity",
+        "major_axis_length",
+        "minor_axis_length",
+        "orientation",
+        "extent",
+        "equivalent_diameter_area",
+        "elongation",
+        "circularity",
+        "compactness",
+        "roundness",
+        "cellsize",
+        "cell_size",
+        "dilated_area",
+        "annular_area",
+        "sphericity",
+        "nuclear_area",
+        "cyto_area",
+        "nc_area_ratio",
+        "nucleus/cell area ratio",
+    }
+)
+
+_SCHEMA_ALWAYS_TECH_LOWER: frozenset[str] = frozenset(
+    {
+        "hoechst",
+        "hoechst33342",
+        "hoechst 33342",
+        "hoechst_33342",
+        "autofluorescence",
+        "af",
+        "dna",
+        "dna1",
+        "dna2",
+        "dna_amount",
+        "integrated_dna",
+    }
+)
+_SCHEMA_COUNTERSTAIN_LOWER: frozenset[str] = (
+    frozenset({"dapi", "tritc", "cy5"}) | _SCHEMA_ALWAYS_TECH_LOWER
+)
+
+_SCHEMA_COORD_AND_ID_LOWER: frozenset[str] = (
+    frozenset(s.lower().replace("\u03bc", "\u00b5") for s in X_COORD_ALIASES)
+    | frozenset(s.lower().replace("\u03bc", "\u00b5") for s in Y_COORD_ALIASES)
+    | frozenset(s.lower() for s in CELL_ID_ALIASES)
+    | frozenset(
+        {
+            "voron_x_px",
+            "voron_y_px",
+            "pos_x_px",
+            "pos_y_px",
+            "x_cent",
+            "y_cent",
+            "z",
+            "cell_uid",
+            "global_id",
+            "source_row_idx",
+            "_source_row_idx",
+            "_orig_object_number",
+            "object id",
+            "barcode",
+            "cell_barcode",
+            "spot_id",
+            "bead_id",
+            "obs_name",
+            "obs_id",
+            "uuid",
+            "unnamed: 0",
+            "index",
+            "level_0",
+        }
+    )
+)
+
+_SCHEMA_KNOWN_PHENOTYPE_LOWER: frozenset[str] = (
+    frozenset(s.lower() for s in CELL_TYPE_ALIASES)
+    | frozenset(_CLUSTER_CELLTYPE_FALLBACKS)
+    | frozenset(
+        {
+            "manual_gate",
+            "cluster_phenotype",
+            "final_phenotype",
+            "gating_phenotype",
+            "predicted_phenotype",
+            "hitlensemble",
+            "hitlensemble_openworld",
+            "hitlensemble_prioronly",
+            "hitl_ensemble_celltype",
+            "hitl_final_phenotype",
+            "hitl_candidate_label",
+            "candidate_label",
+            "candidate_label_before",
+            "hc_label",
+            "human_label",
+            "maps",
+            "maps_celltype",
+            "stellar",
+            "stellar_celltype",
+            "astir",
+            "astir_celltype",
+            "nimbus",
+            "nimbus_celltype",
+            "cellsighter",
+            "cellsighter_celltype",
+            "cellular_neighborhood",
+            "cellular_neighborhood_id",
+            "spatial_context",
+            "cell_type_a",
+            "clustername",
+            "cluster_id",
+        }
+    )
+)
+
+_SCHEMA_SAMPLE_LOWER: frozenset[str] = frozenset(s.lower() for s in SAMPLE_ALIASES)
+_SCHEMA_DONOR_LOWER: frozenset[str] = frozenset(s.lower() for s in DONOR_ALIASES)
+_SCHEMA_CONDITION_LOWER: frozenset[str] = frozenset(
+    {
+        "group",
+        "condition",
+        "sample_group",
+        "cohort",
+        "batch",
+        "tissue",
+        "histology_type",
+        "treatment",
+        "timepoint",
+        "domain",
+        "split",
+        "eval_split",
+    }
+)
+
+_SCHEMA_AUDIT_QC_LOWER: frozenset[str] = frozenset(
+    {
+        "annotated_region",
+        "qc_class",
+        "qc_flag",
+        "qc_artifact_mask",
+        "qc_artifact_reason",
+        "hitl_model_agreement",
+        "hitl_confidence",
+        "hitl_confidence_level",
+        "hitl_top2_candidates",
+        "hitl_review_status",
+        "hitl_triage_category",
+        "hitl_triage_reason",
+        "hitl_triage_flags",
+        "hitlensemble_confidence",
+        "is_high_confidence",
+        "label_source",
+        "sample_weight",
+        "confidence",
+        "confidence_level",
+        "is_novel",
+        "isnovel",
+        "is_low_conf",
+        "islowconf",
+        "is_low_confidence",
+        "triage_reason",
+        "triage_flags",
+        "triage_category",
+        "top2_prob_margin",
+        "prior_sim_margin",
+        "top2_candidates",
+        "max_marker_threshold_ratio",
+        "max_conflict_score",
+        "conflict_markers",
+        "conflict_details",
+        "review_status",
+        "review_notes",
+        "reviewed_round",
+        "round_num",
+        "event_idx",
+        "adjudication_granularity",
+        "action_mode",
+        "cluster_size",
+        "aleatoric_entropy",
+        "epistemic_jsd",
+        "spatiallda_entropy",
+        "local_shannon_diversity",
+        "local_cell_density",
+        "pixel_size_um",
+        "microns_per_pixel",
+        "scale_factor",
+        "is_control_core",
+        "has_tiff_and_boundary",
+        "method_name",
+        "notes",
+        "row",
+        "col",
+        "pointnum",
+        "parent",
+        "name",
+        "openworld",
+        "prioronly",
+    }
+)
+
+_SCHEMA_NON_MARKER_LOWER: frozenset[str] = (
+    _SCHEMA_MORPH_LOWER
+    | _SCHEMA_COORD_AND_ID_LOWER
+    | _SCHEMA_KNOWN_PHENOTYPE_LOWER
+    | _SCHEMA_SAMPLE_LOWER
+    | _SCHEMA_DONOR_LOWER
+    | _SCHEMA_CONDITION_LOWER
+    | _SCHEMA_AUDIT_QC_LOWER
+)
+
+_SCHEMA_NON_MARKER_PREFIXES: Tuple[str, ...] = (
+    "_",
+    "hitl_",
+    "hitlensemble_",
+    "qc_artifact_",
+    "pred_",
+    "prob_",
+    "sim_",
+    "ensemble_",
+    "nimbus_",
+    "triage_",
+    "review_",
+    "confidence_",
+    "isnovel_",
+    "is_novel_",
+    "islowconf_",
+    "is_low_conf_",
+    "spatiallda_",
+    "spatial_lda_",
+    "unnamed:",
+    "raw::",
+    "prior_",
+)
+
+_SCHEMA_NON_MARKER_SUFFIXES: Tuple[str, ...] = (
+    "_nuclear_fraction",
+    "_nc_ratio",
+    "_agreement",
+    "_nimbus_positivity",
+    "_confidence",
+    "_confidencelevel",
+    "_triagereason",
+    "_triage_reason",
+    "_isnovel",
+    "_is_novel",
+    "_islowconf",
+    "_is_low_conf",
+    "_is_low_confidence",
+    "_prob",
+    "_probability",
+)
+
+_SCHEMA_COMPARTMENT_STAT_RE = re.compile(
+    r"^(?P<marker>.+?)_(?P<comp>nuc|nuclear|cyto|cytoplasm|mem|membrane|whole_cell)_(?P<stat>"
+    + "|".join(INTENSITY_STAT_PRIORITY)
+    + r")$",
+    re.IGNORECASE,
+)
+
+_SCHEMA_STAT_SUFFIX_RE = re.compile(
+    r"^(?P<marker>.+?)_(?P<stat>" + "|".join(INTENSITY_STAT_PRIORITY) + r")$",
+    re.IGNORECASE,
+)
+
+_SCHEMA_QUPATH_MORPH_RE = re.compile(
+    r"^(?:cell|cytoplasm|nucleus|membrane)\s*:\s*(?:area|perimeter|circularity|solidity|"
+    r"max\s+caliper|min\s+caliper|eccentricity|length|diameter|roundness|extent|centroid)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_schema_non_marker_name(name: str, *, exclude_counterstains: bool = False) -> bool:
+    """Return True if *name* is metadata, morphology, technical DNA, or audit output."""
+    low = str(name).strip().lower().replace("\u03bc", "\u00b5")
+    if not low or low in _SCHEMA_NON_MARKER_LOWER:
+        return True
+    tech_set = _SCHEMA_COUNTERSTAIN_LOWER if exclude_counterstains else _SCHEMA_ALWAYS_TECH_LOWER
+    if low in tech_set:
+        return True
+    if low.startswith(_SCHEMA_NON_MARKER_PREFIXES) or low.endswith(_SCHEMA_NON_MARKER_SUFFIXES):
+        return True
+    if _SCHEMA_QUPATH_MORPH_RE.match(low):
+        return True
+    return False
+
+
+def list_biological_markers(
+    df: pd.DataFrame,
+    *,
+    exclude_counterstains: bool = False,
+) -> List[str]:
+    """Return deduplicated biological protein marker base names from *df*."""
+    if df is None:
+        return []
+    if _is_anndata_obj(df):
+        out_ad: List[str] = []
+        seen_ad: set[str] = set()
+        for v in df.var_names:
+            vs = str(v).strip()
+            v_low = vs.lower()
+            if (
+                vs
+                and v_low not in seen_ad
+                and not _is_schema_non_marker_name(vs, exclude_counterstains=exclude_counterstains)
+            ):
+                seen_ad.add(v_low)
+                out_ad.append(vs)
+        return out_ad
+
+    if len(df.columns) == 0:
+        return []
+
+    stat_rank = {stat: idx for idx, stat in enumerate(INTENSITY_STAT_PRIORITY)}
+    candidates: Dict[str, Tuple[int, int, str]] = {}
+    order_counter = 0
+
+    for col in df.columns:
+        col_str = str(col).strip()
+        if not col_str:
+            continue
+        series = df[col]
+        if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+            continue
+        if _is_schema_non_marker_name(col_str, exclude_counterstains=exclude_counterstains):
+            continue
+        if _SCHEMA_COMPARTMENT_STAT_RE.match(col_str):
+            continue
+
+        m_qp = _QUPATH_COMPARTMENT_RE.match(col_str)
+        if m_qp is not None:
+            comp = m_qp.group("comp").strip().lower()
+            raw_stat = m_qp.group("stat").strip().lower()
+            norm_stat = "std" if raw_stat.startswith("std") else raw_stat
+            if comp not in ("cell", "cytoplasm") or norm_stat not in stat_rank:
+                continue
+            base = m_qp.group("marker").strip()
+            rank = (10 if comp == "cell" else 20) + stat_rank[norm_stat]
+        else:
+            m_stat = _SCHEMA_STAT_SUFFIX_RE.match(col_str)
+            if m_stat is not None:
+                base = m_stat.group("marker").strip()
+                rank = stat_rank.get(m_stat.group("stat").lower(), 99) + 1
+            else:
+                base = col_str
+                rank = 0
+
+        if not base or _is_schema_non_marker_name(
+            base, exclude_counterstains=exclude_counterstains
+        ):
+            continue
+        base_low = base.lower()
+        if base_low not in candidates:
+            candidates[base_low] = (order_counter, rank, base)
+            order_counter += 1
+        else:
+            prev_ord, prev_rank, prev_name = candidates[base_low]
+            if rank < prev_rank:
+                candidates[base_low] = (prev_ord, rank, base)
+            else:
+                candidates[base_low] = (prev_ord, prev_rank, prev_name)
+
+    if not candidates:
+        flat_suffixes = (("_nuc_mean", 0), ("_mem_mean", 1), ("_cyto_mean", 2))
+        for col in df.columns:
+            col_str = str(col).strip()
+            col_low = col_str.lower()
+            series = df[col]
+            if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+                continue
+            for suf, rank in flat_suffixes:
+                if col_low.endswith(suf):
+                    base = col_str[: len(col_str) - len(suf)].strip()
+                    if not base or _is_schema_non_marker_name(
+                        base, exclude_counterstains=exclude_counterstains
+                    ):
+                        break
+                    base_low = base.lower()
+                    if base_low not in candidates:
+                        candidates[base_low] = (order_counter, rank, base)
+                        order_counter += 1
+                    else:
+                        prev_ord, prev_rank, prev_name = candidates[base_low]
+                        if rank < prev_rank:
+                            candidates[base_low] = (prev_ord, rank, base)
+                        else:
+                            candidates[base_low] = (prev_ord, prev_rank, prev_name)
+                    break
+
+    ordered = sorted(candidates.values(), key=lambda item: item[0])
+    return [item[2] for item in ordered]
+
+
+_PRIORITY_PHENOTYPE_COLS_ORDER: Tuple[str, ...] = (
+    "cell_type",
+    "Verified_CellType",
+    "CellType",
+    "GROUP",
+    "Phenotype",
+    "Manual_Gate",
+    "Cluster_Phenotype",
+    "Final_Phenotype",
+    "Gating_Phenotype",
+    "Predicted_Phenotype",
+    "HITLEnsemble",
+    "HITLEnsemble_OpenWorld",
+    "HITLEnsemble_PriorOnly",
+    "HITL_Ensemble_CellType",
+    "HITL_Final_Phenotype",
+    "MAPS",
+    "MAPS_CellType",
+    "STELLAR",
+    "STELLAR_CellType",
+    "ASTIR",
+    "ASTIR_CellType",
+    "Nimbus",
+    "Nimbus_CellType",
+    "CellSighter",
+    "CellSighter_CellType",
+    "Cellular_Neighborhood",
+    "leiden",
+    "louvain",
+    "cluster",
+    "clusters",
+    "seurat_clusters",
+    "manual_label",
+    "Label",
+    "Class",
+)
+
+_EXCLUDED_PHENOTYPE_LOWER: frozenset[str] = (
+    _SCHEMA_SAMPLE_LOWER
+    | _SCHEMA_DONOR_LOWER
+    | _SCHEMA_CONDITION_LOWER
+    | _SCHEMA_COORD_AND_ID_LOWER
+    | _SCHEMA_MORPH_LOWER
+    | _SCHEMA_AUDIT_QC_LOWER
+    | _SCHEMA_ALWAYS_TECH_LOWER
+)
+
+_EXCLUDED_PHENOTYPE_TOKENS: Tuple[str, ...] = (
+    "_nuc_",
+    "_cyto_",
+    "_mem_",
+    "nimbus_pos_",
+)
+
+
+def _count_series_unique_non_null(series: pd.Series) -> int:
+    """Count unique non-null, non-empty values in *series* quickly."""
+    if len(series) == 0:
+        return 0
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        codes = np.asarray(series.cat.codes)
+        present_idx = np.unique(codes[codes >= 0])
+        if present_idx.size == 0:
+            return 0
+        cats = series.cat.categories
+        return sum(1 for i in present_idx.tolist() if str(cats[i]).strip() != "")
+    try:
+        return int(series.dropna().nunique(dropna=True))
+    except TypeError:
+        return len({str(v) for v in series.dropna().tolist() if str(v).strip()})
+
+
+def list_phenotype_columns(df: pd.DataFrame) -> List[str]:
+    """Return valid categorical phenotype columns in *df* ordered by priority (never falling back to all columns)."""
+    if df is None or not isinstance(df, pd.DataFrame) or len(df.columns) == 0:
+        return []
+
+    n_rows = len(df)
+    max_card = max(200, int(0.05 * max(n_rows, 1)))
+    markers_lower = {m.lower() for m in list_biological_markers(df)}
+
+    prio_rank_map: Dict[str, int] = {}
+    for idx_p, pname in enumerate(_PRIORITY_PHENOTYPE_COLS_ORDER):
+        if pname == "GROUP":
+            continue
+        prio_rank_map.setdefault(pname.lower(), idx_p)
+    group_prio_idx = _PRIORITY_PHENOTYPE_COLS_ORDER.index("GROUP")
+
+    eligible: List[Tuple[Tuple[int, int], str]] = []
+    for col_idx, col in enumerate(df.columns):
+        col_str = str(col)
+        col_clean = col_str.strip()
+        if not col_clean or col_clean.startswith("_"):
+            continue
+        col_low = col_clean.lower()
+        is_exact_group = col_clean == "GROUP"
+
+        if not is_exact_group and (
+            col_low in _EXCLUDED_PHENOTYPE_LOWER
+            or col_low in markers_lower
+            or col_low.startswith(("unnamed", "raw::", "prior_", "prob_", "sim_", "qc_artifact_"))
+        ):
+            continue
+        if col_low.endswith(_SCHEMA_NON_MARKER_SUFFIXES) or _SCHEMA_STAT_SUFFIX_RE.match(col_clean):
+            continue
+        if any(tok in col_low for tok in _EXCLUDED_PHENOTYPE_TOKENS):
+            continue
+        if _QUPATH_COMPARTMENT_RE.match(col_clean) or _SCHEMA_QUPATH_MORPH_RE.match(col_low):
+            continue
+
+        series = df[col]
+        if pd.api.types.is_bool_dtype(series) or pd.api.types.is_float_dtype(series):
+            continue
+
+        prio_idx: Optional[int] = (
+            group_prio_idx if is_exact_group else prio_rank_map.get(col_low)
+        )
+        is_priority = (
+            prio_idx is not None
+            or col_low in _SCHEMA_KNOWN_PHENOTYPE_LOWER
+            or col_low.endswith(("_celltype", "_phenotype", "_gate"))
+        )
+
+        if pd.api.types.is_integer_dtype(series):
+            if not (
+                is_priority
+                or "cluster" in col_low
+                or "celltype" in col_low
+                or "niche" in col_low
+            ):
+                continue
+        elif not (
+            isinstance(series.dtype, (pd.CategoricalDtype, pd.StringDtype))
+            or series.dtype == object
+        ):
+            continue
+
+        if n_rows > 0:
+            n_uniq = _count_series_unique_non_null(series)
+            if n_uniq < 1:
+                continue
+            if not is_priority and n_uniq > max_card:
+                continue
+
+        if prio_idx is not None:
+            rank_key = (0, prio_idx)
+        elif col_low.startswith(("hitlensemble", "hitl_ensemble")):
+            rank_key = (1, col_idx)
+        elif col_low.startswith(("maps", "stellar", "astir", "nimbus", "cellsighter")):
+            rank_key = (2, col_idx)
+        elif is_priority or "celltype" in col_low or "phenotype" in col_low:
+            rank_key = (3, col_idx)
+        else:
+            rank_key = (4, col_idx)
+        eligible.append((rank_key, col_str))
+
+    eligible.sort(key=lambda item: item[0])
+    return [col_name for _, col_name in eligible]
+
+
+def list_sample_level_metadata_columns(
+    df: pd.DataFrame,
+    sample_col: Optional[str] = None,
+) -> List[str]:
+    """Return replicate/donor/condition metadata columns constant within each sample."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty or len(df.columns) == 0:
+        return []
+
+    resolved_s_col = (
+        sample_col
+        if (sample_col is not None and sample_col in df.columns)
+        else find_sample_column(df)
+    )
+    s_col_low = str(resolved_s_col).strip().lower() if resolved_s_col is not None else ""
+    markers_lower = {m.lower() for m in list_biological_markers(df)}
+
+    excluded_low = (
+        _SCHEMA_SAMPLE_LOWER
+        | _SCHEMA_KNOWN_PHENOTYPE_LOWER
+        | _SCHEMA_COORD_AND_ID_LOWER
+        | _SCHEMA_MORPH_LOWER
+        | _SCHEMA_AUDIT_QC_LOWER
+        | _SCHEMA_ALWAYS_TECH_LOWER
+        | markers_lower
+    )
+    if s_col_low:
+        excluded_low = excluded_low | {s_col_low}
+
+    s_codes: Optional[np.ndarray] = None
+    n_samples = 0
+    if resolved_s_col is not None and resolved_s_col in df.columns:
+        s_codes_raw, s_uniques = pd.factorize(df[resolved_s_col], use_na_sentinel=True)
+        s_codes = np.asarray(s_codes_raw, dtype=np.int64)
+        n_samples = len(s_uniques)
+
+    donor_rank_map = {alias.lower(): idx for idx, alias in enumerate(DONOR_ALIASES)}
+    n_rows = len(df)
+    valid_cols: List[Tuple[Tuple[int, int], str]] = []
+
+    for col_idx, col in enumerate(df.columns):
+        col_str = str(col)
+        col_clean = col_str.strip()
+        if not col_clean or col_clean == "GROUP" or col_clean.startswith("_"):
+            continue
+        col_low = col_clean.lower()
+        if col_low in excluded_low:
+            continue
+        if (
+            col_low.startswith(_SCHEMA_NON_MARKER_PREFIXES)
+            or col_low.endswith(_SCHEMA_NON_MARKER_SUFFIXES)
+            or col_low.endswith(("_celltype", "_phenotype", "_gate"))
+            or _SCHEMA_STAT_SUFFIX_RE.match(col_clean)
+            or _SCHEMA_COMPARTMENT_STAT_RE.match(col_clean)
+            or any(tok in col_low for tok in _EXCLUDED_PHENOTYPE_TOKENS)
+            or _QUPATH_COMPARTMENT_RE.match(col_clean)
+            or _SCHEMA_QUPATH_MORPH_RE.match(col_low)
+        ):
+            continue
+
+        series = df[col]
+        if pd.api.types.is_bool_dtype(series):
+            continue
+        is_donor_alias = col_low in donor_rank_map
+        if pd.api.types.is_float_dtype(series) and not is_donor_alias:
+            continue
+        if pd.api.types.is_integer_dtype(series) and not is_donor_alias:
+            n_u = _count_series_unique_non_null(series)
+            if not (1 <= n_u < max(2, int(0.5 * n_rows))):
+                continue
+
+        try:
+            v_codes_raw, v_uniques = pd.factorize(series, use_na_sentinel=True)
+        except TypeError:
+            v_codes_raw, v_uniques = pd.factorize(series.astype(str), use_na_sentinel=True)
+        if len(v_uniques) == 0:
+            continue
+
+        if s_codes is not None and n_samples > 0:
+            v_codes = np.asarray(v_codes_raw, dtype=np.int64)
+            valid_pair = (s_codes >= 0) & (v_codes >= 0)
+            if np.any(valid_pair):
+                min_vc = np.full(n_samples, len(v_uniques) + 1, dtype=np.int64)
+                max_vc = np.full(n_samples, -1, dtype=np.int64)
+                sc_v = s_codes[valid_pair]
+                vc_v = v_codes[valid_pair]
+                np.minimum.at(min_vc, sc_v, vc_v)
+                np.maximum.at(max_vc, sc_v, vc_v)
+                seen_s = max_vc >= 0
+                if np.any(min_vc[seen_s] != max_vc[seen_s]):
+                    continue
+
+        if is_donor_alias:
+            rank_key = (0, donor_rank_map[col_low])
+        else:
+            rank_key = (1, col_idx)
+        valid_cols.append((rank_key, col_str))
+
+    valid_cols.sort(key=lambda item: item[0])
+    return [col_name for _, col_name in valid_cols]
 
 
 __all__ = [
@@ -745,7 +1505,9 @@ __all__ = [
     "COL_CELL_TYPE",
     "CELL_ID_ALIASES",
     "CELL_TYPE_ALIASES",
+    "DONOR_ALIASES",
     "INTENSITY_STAT_PRIORITY",
+    "SAMPLE_ALIASES",
     "SAMPLE_COL_ALIASES",
     "SAMPLE_COLUMN_CANDIDATES",
     "X_COORD_ALIASES",
@@ -755,6 +1517,9 @@ __all__ = [
     "detect_coordinate_columns_and_unit",
     "ensure_canonical_dataframe",
     "find_sample_column",
+    "list_biological_markers",
+    "list_phenotype_columns",
+    "list_sample_level_metadata_columns",
     "normalize_sample_id",
     "normalize_tma_core_id",
     "resolve_data_scale_calibration",
