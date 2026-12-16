@@ -472,21 +472,6 @@ class ImageService:
         state = getattr(ctx, "state", None)
         if state is None:
             return
-        if not preserve_cli_scale:
-            if hasattr(state, "scale_placeholder_from_table"):
-                state.scale_placeholder_from_table = False
-            if hasattr(state, "set_scale_calibration"):
-                state.set_scale_calibration(1.0, False)
-            else:
-                state.scale_factor = 1.0
-                state.scale_calibrated = False
-            cw = getattr(ctx, "control_widget", None)
-            if cw is not None and hasattr(cw, "set_scale_calibration"):
-                cw.set_scale_calibration(1.0, False, emit=True)
-            comp = getattr(ctx, "comparison_widget", None)
-            if comp is not None and hasattr(comp, "set_scale_calibration"):
-                comp.set_scale_calibration(1.0, False)
-
         batch_res = getattr(state, "batch_results", None)
         if isinstance(batch_res, dict):
             batch_res.clear()
@@ -496,6 +481,9 @@ class ImageService:
         areas = getattr(state, "areas_map", None)
         if isinstance(areas, dict):
             areas.clear()
+        sl_map = getattr(state, "sample_layers_map", None)
+        if isinstance(sl_map, dict):
+            sl_map.clear()
         fp = getattr(ctx, "feature_panel", None)
         if fp is not None and hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
             fp.clear_sample_state()
@@ -512,6 +500,21 @@ class ImageService:
         qc_hook = getattr(ctx, "on_directory_loaded_artifact_qc", None)
         if callable(qc_hook):
             qc_hook(str(dir_path))
+
+        if not preserve_cli_scale:
+            if hasattr(state, "scale_placeholder_from_table"):
+                state.scale_placeholder_from_table = False
+            if hasattr(state, "set_scale_calibration"):
+                state.set_scale_calibration(1.0, False)
+            else:
+                state.scale_factor = 1.0
+                state.scale_calibrated = False
+            cw = getattr(ctx, "control_widget", None)
+            if cw is not None and hasattr(cw, "set_scale_calibration"):
+                cw.set_scale_calibration(1.0, False, emit=True)
+            comp = getattr(ctx, "comparison_widget", None)
+            if comp is not None and hasattr(comp, "set_scale_calibration"):
+                comp.set_scale_calibration(1.0, False)
 
     def on_load_directory(
         self,
@@ -1229,7 +1232,41 @@ class ImageService:
                     mask_path = ws_mask
             except ImportError:
                 pass
+        skip_companion_load = False
         if mask_path.exists():
+            try:
+                from iris_viewer.io.mask_store import (
+                    _is_duplicate_companion_file,
+                    _resolve_candidate_roots,
+                    _scan_sample_subdir,
+                )
+
+                image_dir = getattr(ctx.state, "image_dir", None) or img_path.parent
+                saved_root = getattr(ctx.state, "saved_masks_dir", None)
+                cand_roots = list(_resolve_candidate_roots(image_dir, saved_root))
+                if Path(img_path.parent) != Path(image_dir):
+                    for extra_root in _resolve_candidate_roots(img_path.parent, saved_root):
+                        if extra_root not in cand_roots:
+                            cand_roots.append(extra_root)
+                if (Path(image_dir) / sample_name / "manifest.json").is_file() and Path(image_dir) not in cand_roots:
+                    cand_roots.append(Path(image_dir))
+                for cand_root in cand_roots:
+                    s_dir = cand_root / sample_name
+                    if not s_dir.is_dir():
+                        continue
+                    scanned = _scan_sample_subdir(s_dir)
+                    if scanned is None:
+                        continue
+                    _sn, _entries, manifest, indexed_paths = scanned
+                    if indexed_paths and (
+                        _is_duplicate_companion_file(mask_path, manifest, indexed_paths)
+                        or bool(manifest.get("pipelines"))
+                    ):
+                        skip_companion_load = True
+                        break
+            except ImportError:
+                pass
+        if mask_path.exists() and not skip_companion_load:
             self.load_and_display_mask(mask_path, sample_name, scale_val)
 
         # Auto-load companion tissue boundary if it exists alongside image or in workspace cache

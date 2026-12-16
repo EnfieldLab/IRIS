@@ -916,11 +916,11 @@ def test_external_mask_directory_and_downstream_pipeline(
 
 
 @pytest.mark.slow_regression
-def test_segmentation_completion_auto_saves_companion_mask_no_duplicate(
+def test_segmentation_completion_auto_saves_iris_masks_only(
     qapp: Any,
     tmp_path: Path,
 ) -> None:
-    """Verify _on_all_segmentations_complete writes <sample>_mask.tiff without Saved Mask duplicate."""
+    """Verify _on_all_segmentations_complete persists only iris_masks/ without <sample>_mask.tiff."""
     img, nuc_mask = _make_bimodal_tissue_and_mask((128, 128))
     cyto_mask = nuc_mask.copy()
 
@@ -954,36 +954,38 @@ def test_segmentation_completion_auto_saves_companion_mask_no_duplicate(
         ctrl._on_all_segmentations_complete()
 
         companion_mask = img_dir / "CoreS_mask.tiff"
-        assert companion_mask.is_file()
-        loaded_comp = load_existing_mask(companion_mask)
-        assert loaded_comp is not None
-        assert loaded_comp.shape == (2, 128, 128)
-        np.testing.assert_array_equal(loaded_comp[0], nuc_mask)
-        np.testing.assert_array_equal(loaded_comp[1], cyto_mask)
+        assert not companion_mask.exists()
+
+        saved_pipe_mask = img_dir / "iris_masks" / "CoreS" / "StarDist_mask.tiff"
+        assert saved_pipe_mask.is_file()
+        loaded_pipe = load_existing_mask(saved_pipe_mask)
+        assert loaded_pipe is not None
+        assert loaded_pipe.shape == (2, 128, 128)
+        np.testing.assert_array_equal(loaded_pipe[0], nuc_mask)
+        np.testing.assert_array_equal(loaded_pipe[1], cyto_mask)
 
         manifest_path = img_dir / "iris_masks" / "CoreS" / "manifest.json"
         assert manifest_path.is_file()
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert "StarDist" in manifest.get("pipelines", {})
-        assert manifest.get("companion_mask", {}).get("file") == "CoreS_mask.tiff"
+        assert "companion_mask" not in manifest
 
         discovered = discover_saved_masks_in_directory(img_dir)
         assert list(discovered.keys()) == ["CoreS"]
         assert list(discovered["CoreS"].keys()) == ["StarDist"]
         assert "Saved Mask" not in discovered["CoreS"]
 
-        companion_mask.unlink()
         pb.chk_save_masks_to_disk.setChecked(False)
         ctrl._save_masks_to_disk = False
         ctrl.state.saved_mask_index.clear()
         ctrl.state.saved_masks_dir = None
-        (img_dir / "iris_masks" / "CoreS" / "manifest.json").unlink()
-        (img_dir / "iris_masks" / "CoreS" / "StarDist_mask.tiff").unlink()
+        manifest_path.unlink()
+        saved_pipe_mask.unlink()
         (img_dir / "iris_masks" / "CoreS").rmdir()
         (img_dir / "iris_masks").rmdir()
 
         ctrl._on_all_segmentations_complete()
-        assert companion_mask.is_file()
+        assert not companion_mask.exists()
         assert not (img_dir / "iris_masks").exists()
     finally:
         _close_controller(ctrl, qapp)

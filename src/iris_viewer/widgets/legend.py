@@ -139,6 +139,22 @@ _COMPACT_ICON_BTN_STYLE = f"""
     }}
 """
 
+_REMOVE_BTN_STYLE = """
+    QPushButton {
+        background-color: transparent;
+        color: #6E7787;
+        border: none;
+        border-radius: 3px;
+        padding: 0px;
+        font-size: 13px;
+        font-weight: bold;
+    }
+    QPushButton:hover {
+        background-color: rgba(255, 69, 58, 0.18);
+        color: #FF6B6B;
+    }
+"""
+
 _GROUP_CONTAINER_STYLE = f"""
     QFrame#LegendSubGroup {{
         background-color: {COLOR_CARD_BG};
@@ -310,6 +326,150 @@ def _resolve_seg_sample_info(layer: Any, name: str) -> Tuple[Optional[str], str]
     return sample_name, str(display).strip()
 
 
+_PROTECTED_LEGEND_TYPES = frozenset({"channel", "bounds"})
+_PROTECTED_LEGEND_NAMES = frozenset({"Sample Bounds", "Bounds"})
+_QC_AND_BOUNDARY_TYPES = frozenset(
+    {
+        "tissue_boundary",
+        "annotated_regions",
+        "artifact_exclusion",
+        "artifact_annotations",
+    }
+)
+_QC_AND_BOUNDARY_NAMES = frozenset(
+    {
+        "Tissue Boundaries",
+        "Tissue Boundary",
+        "Annotated Regions Mask",
+        "Artifact Exclusion Mask",
+        "Artifact QC Annotations",
+        "Density Inclusion ROIs",
+        "Density Exclusion Holes",
+    }
+)
+
+
+def _is_protected_legend_target(
+    layer: Any = None,
+    name: str = "",
+    layer_type: str = "",
+) -> bool:
+    """Return True for raw Channels and Sample Bounds that must never be removable."""
+    clean = str(name or "").strip()
+    lt = str(layer_type or "").strip().lower()
+    if lt in _PROTECTED_LEGEND_TYPES:
+        return True
+    if clean in _PROTECTED_LEGEND_NAMES or clean.startswith("Bounds - "):
+        return True
+    if layer is not None:
+        if get_layer_type(layer) in _PROTECTED_LEGEND_TYPES:
+            return True
+        lyr_name = str(getattr(layer, "name", "") or "").strip()
+        if lyr_name in _PROTECTED_LEGEND_NAMES or lyr_name.startswith("Bounds - "):
+            return True
+        lbase = get_layer_base_name(layer)
+        if lbase in _PROTECTED_LEGEND_NAMES:
+            return True
+    return False
+
+
+def _is_boundary_or_qc_target(
+    layer: Any = None,
+    name: str = "",
+    layer_type: str = "",
+) -> bool:
+    """Return True for Tissue Boundaries, Artifact QC, and Density ROI layers."""
+    clean = str(name or "").strip()
+    lt = str(layer_type or "").strip().lower()
+    if lt in _QC_AND_BOUNDARY_TYPES:
+        return True
+    if (
+        clean in _QC_AND_BOUNDARY_NAMES
+        or clean.startswith("Boundary - ")
+        or clean.startswith(("Annotated Regions Mask", "Artifact Exclusion Mask", "Artifact QC"))
+    ):
+        return True
+    if layer is not None:
+        if get_layer_type(layer) in _QC_AND_BOUNDARY_TYPES:
+            return True
+        lyr_name = str(getattr(layer, "name", "") or "").strip()
+        lbase = get_layer_base_name(layer)
+        for cand in (lyr_name, lbase):
+            if (
+                cand in _QC_AND_BOUNDARY_NAMES
+                or cand.startswith("Boundary - ")
+                or cand.startswith(("Annotated Regions Mask", "Artifact Exclusion Mask", "Artifact QC"))
+            ):
+                return True
+    return False
+
+
+def _is_roi_preview_target(
+    layer: Any = None,
+    name: str = "",
+    layer_type: str = "",
+) -> bool:
+    """Return True for Segmentation ROI preview shapes or preview mask layers."""
+    clean = str(name or "").strip()
+    lt = str(layer_type or "").strip().lower()
+    if lt == "roi_preview":
+        return True
+    if clean == "Segmentation Preview ROI" or clean.startswith("ROI Preview"):
+        return True
+    if layer is not None:
+        if get_layer_type(layer) == "roi_preview":
+            return True
+        lyr_name = str(getattr(layer, "name", "") or "").strip()
+        lbase = get_layer_base_name(layer)
+        for cand in (lyr_name, lbase):
+            if cand == "Segmentation Preview ROI" or cand.startswith("ROI Preview"):
+                return True
+    return False
+
+
+def _parse_pipeline_and_compartment(
+    name: str = "",
+    layer: Any = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Extract ``(pipeline_name, compartment)`` from a mask layer or legend row name."""
+    candidates: List[str] = []
+    if layer is not None:
+        lbase = get_layer_base_name(layer)
+        if lbase:
+            candidates.append(lbase)
+        lname = str(getattr(layer, "name", "") or "").strip()
+        if lname and lname not in candidates:
+            candidates.append(lname)
+    clean = str(name or "").strip()
+    if clean and clean not in candidates:
+        candidates.append(clean)
+
+    for cand in candidates:
+        if (
+            _is_protected_legend_target(layer, cand)
+            or _is_boundary_or_qc_target(layer, cand)
+            or _is_roi_preview_target(layer, cand)
+            or cand == "Curation Selection ROI"
+        ):
+            return None, None
+        if cand == "Nuclear Segmentation":
+            return "Loaded", "nuclear"
+        if cand == "Cytoplasm Segmentation":
+            return "Loaded", "cytoplasm"
+        if cand.startswith("Segmentation Ch"):
+            return "Loaded", None
+        for sfx, comp in (
+            (" Nuclear Mask", "nuclear"),
+            (" Cyto Mask", "cytoplasm"),
+            (" Cytoplasm Mask", "cytoplasm"),
+        ):
+            if cand.endswith(sfx) and len(cand) > len(sfx):
+                prefix = cand[: -len(sfx)].strip()
+                if prefix:
+                    return prefix, comp
+    return None, None
+
+
 class _TriStateCheckBox(QCheckBox):
     """CheckBox whose interactive clicks toggle cleanly without getting stuck in partial."""
 
@@ -438,6 +598,8 @@ class ViewerLegendRow(QWidget):
     visibilityChanged = Signal(str, bool)
     layerClicked = Signal(str)
     layerDoubleClicked = Signal(str)
+    removeRequested = Signal()
+    selectionRequested = Signal(object)
 
     def __init__(
         self,
@@ -446,10 +608,12 @@ class ViewerLegendRow(QWidget):
         initial_visible: bool = True,
         is_clickable: bool = True,
         tristate: bool = False,
+        removable: bool = False,
     ):
         super().__init__()
         self.name = name
         self.hex_color = "#FFFFFF"
+        self.removable: bool = bool(removable)
         self._is_qc_method_row = False
         self._bound_layer = None
         self._bound_layers: List[Any] = []
@@ -458,7 +622,9 @@ class ViewerLegendRow(QWidget):
         self._layer_type = "image"
         self._shapes_click_wired = False
         self._channel_group_name: Optional[str] = None
+        self._sample_name: Optional[str] = None
         self._is_active_row: bool = False
+        self._is_selected_row: bool = False
 
         self.setObjectName("LegendRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -467,7 +633,7 @@ class ViewerLegendRow(QWidget):
         self.layout.setContentsMargins(2, 2, 2, 2)
         self.layout.setSpacing(6)
         self.setLayout(self.layout)
-        self.setStyleSheet("QWidget#LegendRow { background-color: transparent; color: #E0E0E0; }")
+        self._refresh_row_style()
 
         self.checkbox = _TriStateCheckBox()
         self.checkbox.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed))
@@ -496,6 +662,17 @@ class ViewerLegendRow(QWidget):
         self.label.mouseDoubleClickEvent = self._on_double_click
         self.layout.addWidget(self.label, 1)
 
+        self.btn_remove: Optional[QPushButton] = None
+        if self.removable:
+            self.btn_remove = QPushButton("\u00d7")
+            self.btn_remove.setObjectName("LegendRemoveButton")
+            self.btn_remove.setFixedSize(18, 18)
+            self.btn_remove.setToolTip("Remove layer")
+            self.btn_remove.setCursor(Qt.PointingHandCursor)
+            self.btn_remove.setStyleSheet(_REMOVE_BTN_STYLE)
+            self.btn_remove.clicked.connect(lambda _checked=False: self.removeRequested.emit())
+            self.layout.addWidget(self.btn_remove)
+
     @property
     def color_btn(self) -> QLabel:
         """Compatibility alias exposing the color swatch widget."""
@@ -520,13 +697,14 @@ class ViewerLegendRow(QWidget):
         """Update checkbox checked boolean without emitting visibilityChanged."""
         self.set_check_state_silent(Qt.Checked if checked else Qt.Unchecked)
 
-    def set_active_highlight(self, active: bool) -> None:
-        """Highlight row when its backing Napari layer is actively selected."""
-        is_act = bool(active)
-        if self._is_active_row == is_act:
-            return
-        self._is_active_row = is_act
-        if is_act:
+    def _refresh_row_style(self) -> None:
+        """Apply row background style reflecting multi-selection and active layer states."""
+        if self._is_selected_row:
+            self.setStyleSheet(
+                "QWidget#LegendRow { background-color: rgba(75, 130, 181, 0.35); "
+                "border: 1px solid rgba(91, 155, 213, 0.65); border-radius: 4px; color: #FFFFFF; }"
+            )
+        elif self._is_active_row:
             self.setStyleSheet(
                 "QWidget#LegendRow { background-color: rgba(58, 106, 154, 0.28); "
                 "border-radius: 4px; color: #FFFFFF; }"
@@ -536,9 +714,27 @@ class ViewerLegendRow(QWidget):
                 "QWidget#LegendRow { background-color: transparent; color: #E0E0E0; }"
             )
 
+    def set_active_highlight(self, active: bool) -> None:
+        """Highlight row when its backing Napari layer is actively selected."""
+        is_act = bool(active)
+        if self._is_active_row == is_act:
+            return
+        self._is_active_row = is_act
+        self._refresh_row_style()
+
+    def set_selected_highlight(self, selected: bool) -> None:
+        """Highlight row when selected for multi-row removal."""
+        is_sel = bool(selected) and self.removable
+        if self._is_selected_row == is_sel:
+            return
+        self._is_selected_row = is_sel
+        self._refresh_row_style()
+
     def _on_label_click(self, event) -> None:
         if hasattr(event, "button") and event.button() == Qt.LeftButton:
+            mods = event.modifiers() if hasattr(event, "modifiers") else Qt.NoModifier
             self.layerClicked.emit(self.name)
+            self.selectionRequested.emit(mods)
         QLabel.mousePressEvent(self.label, event)
         if hasattr(event, "accept"):
             event.accept()
@@ -558,8 +754,14 @@ class ViewerLegendRow(QWidget):
             if (
                 not self.checkbox.geometry().contains(pos)
                 and not self.swatch.geometry().contains(pos)
+                and not (
+                    self.btn_remove is not None
+                    and self.btn_remove.geometry().contains(pos)
+                )
             ):
+                mods = event.modifiers() if hasattr(event, "modifiers") else Qt.NoModifier
                 self.layerClicked.emit(self.name)
+                self.selectionRequested.emit(mods)
         super().mousePressEvent(event)
         return None
 
@@ -569,6 +771,10 @@ class ViewerLegendRow(QWidget):
             if (
                 not self.checkbox.geometry().contains(pos)
                 and not self.swatch.geometry().contains(pos)
+                and not (
+                    self.btn_remove is not None
+                    and self.btn_remove.geometry().contains(pos)
+                )
             ):
                 self.layerDoubleClicked.emit(self.name)
         super().mouseDoubleClickEvent(event)
@@ -942,8 +1148,11 @@ class _SampleMaskGroupWidget(QFrame):
         layer_type: str,
         layer: Any,
         row_factory: Callable[[str, str, bool, str, Any], ViewerLegendRow],
+        removable: Optional[bool] = None,
     ) -> None:
         """Record or update a deferred child row spec without creating Qt widgets yet."""
+        if removable is None:
+            removable = not _is_protected_legend_target(layer, display_name, layer_type)
         if dict.__contains__(self.child_rows, display_name):
             child_row = dict.__getitem__(self.child_rows, display_name)
             child_row._layer_type = layer_type
@@ -960,6 +1169,7 @@ class _SampleMaskGroupWidget(QFrame):
             "layer_type": layer_type,
             "layer": layer,
             "row_factory": row_factory,
+            "removable": bool(removable),
         }
 
     def _materialize_child_row(self, display_name: str) -> Optional[ViewerLegendRow]:
@@ -1060,6 +1270,7 @@ class ViewerLegendWidget(QWidget):
 
     layerSelected = Signal(str)
     layerControlsRequested = Signal(object)
+    layersRemoveRequested = Signal(object)
     channelColorChanged = Signal(str, str)
     celltypeColorChanged = Signal(str, str)
     channelGroupsChanged = Signal(dict)
@@ -1078,6 +1289,7 @@ class ViewerLegendWidget(QWidget):
             _apply_tip_fn()
         self.setStyleSheet(SHARED_DARK_THEME)
         self.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding))
+        self.setFocusPolicy(Qt.StrongFocus)
         self._scale_factor: float = 1.0
         self._scale_calibrated: bool = False
         self._centroid_mode_active: bool = False
@@ -1106,6 +1318,8 @@ class ViewerLegendWidget(QWidget):
         self._dirty_phenotype_layers: List[Any] = []
         self._active_layer: Any = None
         self._reset_view_handled_externally: bool = False
+        self._selected_removable_rows: set[ViewerLegendRow] = set()
+        self._last_selected_removable_row: Optional[ViewerLegendRow] = None
 
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(6, 8, 6, 8)
@@ -1184,7 +1398,12 @@ class ViewerLegendWidget(QWidget):
             self.seg_layout,
             self.seg_rows,
             self._seg_card_vbox,
-        ) = self._create_group("Segmentation Masks", return_vbox=True)
+        ) = self._create_group("Segmentation Masks", return_vbox=True, show_remove=True)
+        self.btn_seg_remove_menu: Optional[QPushButton] = getattr(
+            self.seg_group, "_btn_remove_menu", None
+        )
+        if self.btn_seg_remove_menu is not None:
+            self.btn_seg_remove_menu.clicked.connect(self._show_seg_remove_menu)
         self._init_segmentation_controls(self._seg_card_vbox)
 
         (
@@ -1207,7 +1426,12 @@ class ViewerLegendWidget(QWidget):
             self.spatial_overlay_group,
             self.spatial_overlay_layout,
             self.spatial_overlay_rows,
-        ) = self._create_group("Spatial Overlays")
+        ) = self._create_group("Spatial Overlays", show_remove=True)
+        self.btn_spatial_remove_menu: Optional[QPushButton] = getattr(
+            self.spatial_overlay_group, "_btn_remove_menu", None
+        )
+        if self.btn_spatial_remove_menu is not None:
+            self.btn_spatial_remove_menu.clicked.connect(self._show_spatial_remove_menu)
 
     def sizeHint(self) -> QSize:
         """Return compact default dock dimensions for the left Legend panel."""
@@ -1329,8 +1553,13 @@ class ViewerLegendWidget(QWidget):
         """Compatibility alias returning phenotype/cell-type rows."""
         return self.ref_ct_rows
 
-    def _create_group(self, title_text: str, return_vbox: bool = False):
-        """Create a Control-styled card group with Show/Hide All buttons."""
+    def _create_group(
+        self,
+        title_text: str,
+        return_vbox: bool = False,
+        show_remove: bool = False,
+    ):
+        """Create a Control-styled card group with Show/Hide All and optional Remove buttons."""
         group, vbox = create_section_card(margins=(8, 6, 8, 8), spacing=6)
         group.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
 
@@ -1348,6 +1577,16 @@ class ViewerLegendWidget(QWidget):
         btn_hide.setFixedHeight(22)
         header.addWidget(btn_show)
         header.addWidget(btn_hide)
+
+        group._btn_remove_menu = None
+        if show_remove:
+            btn_remove = QPushButton("Remove \u25be")
+            btn_remove.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+            btn_remove.setFixedHeight(22)
+            btn_remove.setToolTip(f"Remove layers from {title_text}")
+            header.addWidget(btn_remove)
+            group._btn_remove_menu = btn_remove
+
         vbox.addLayout(header)
 
         row_container = QVBoxLayout()
@@ -1959,6 +2198,870 @@ class ViewerLegendWidget(QWidget):
             row.label.setCursor(Qt.PointingHandCursor)
             row.label.setToolTip(f"{row.label.text()} - Click to select and edit ROI on canvas")
 
+    # Layer Removal Selection, Shortcuts & Menus
+
+    def _iter_all_removable_rows(self) -> List[ViewerLegendRow]:
+        """Return all live removable rows across Legend sections."""
+        out: List[ViewerLegendRow] = []
+        for row_list in (
+            self.seg_rows,
+            self.disagreement_rows,
+            self.cn_rows,
+            self.spatial_overlay_rows,
+        ):
+            for r in row_list:
+                if getattr(r, "removable", False):
+                    out.append(r)
+        for sg in self.sample_group_widgets.values():
+            for r in dict.values(sg.child_rows):
+                if getattr(r, "removable", False):
+                    out.append(r)
+        return out
+
+    def _iter_ordered_removable_rows(self) -> List[ViewerLegendRow]:
+        """Return visible removable rows in top-to-bottom display order for Shift-selection."""
+        ordered: List[ViewerLegendRow] = []
+        for r in self.seg_rows:
+            if getattr(r, "removable", False) and not r.isHidden():
+                ordered.append(r)
+        for sg in self.sample_group_widgets.values():
+            if sg.expanded and not sg.isHidden():
+                for disp in sg.iter_child_keys():
+                    if dict.__contains__(sg.child_rows, disp):
+                        cr = dict.__getitem__(sg.child_rows, disp)
+                        if getattr(cr, "removable", False) and not cr.isHidden():
+                            ordered.append(cr)
+        for row_list in (
+            self.disagreement_rows,
+            self.cn_rows,
+            self.spatial_overlay_rows,
+        ):
+            for r in row_list:
+                if getattr(r, "removable", False) and not r.isHidden():
+                    ordered.append(r)
+        return ordered
+
+    def _discard_selected_row(self, row: Optional[ViewerLegendRow]) -> None:
+        """Discard *row* from multi-selection tracking before widget deletion."""
+        if row is None:
+            return
+        self._selected_removable_rows.discard(row)
+        if self._last_selected_removable_row is row:
+            self._last_selected_removable_row = None
+
+    def _sync_selected_row_highlights(self) -> None:
+        """Refresh visual selection highlights across all removable rows."""
+        live_rows = set(self._iter_all_removable_rows())
+        self._selected_removable_rows.intersection_update(live_rows)
+        if self._last_selected_removable_row not in live_rows:
+            self._last_selected_removable_row = None
+        for r in live_rows:
+            r.set_selected_highlight(r in self._selected_removable_rows)
+
+    def _clear_removable_selection(self) -> None:
+        """Clear multi-row selection without altering active-layer highlight."""
+        if not self._selected_removable_rows and self._last_selected_removable_row is None:
+            return
+        self._selected_removable_rows.clear()
+        self._last_selected_removable_row = None
+        self._sync_selected_row_highlights()
+
+    def _on_row_selection_clicked(
+        self, row: ViewerLegendRow, modifiers: Any
+    ) -> None:
+        """Handle plain, Ctrl/Cmd, and Shift clicks for multi-row removal selection."""
+        try:
+            mods_int = int(getattr(modifiers, "value", modifiers) or 0)
+        except (TypeError, ValueError):
+            mods_int = 0
+        ctrl_mask = _qt_flag_int(Qt.ControlModifier, Qt.MetaModifier)
+        shift_mask = _qt_flag_int(Qt.ShiftModifier)
+        is_ctrl = bool(mods_int & ctrl_mask)
+        is_shift = bool(mods_int & shift_mask)
+
+        if not getattr(row, "removable", False):
+            if not is_ctrl and not is_shift:
+                self._clear_removable_selection()
+            return
+
+        if not self.hasFocus():
+            self.setFocus(Qt.MouseFocusReason)
+
+        if is_shift:
+            ordered = self._iter_ordered_removable_rows()
+            if (
+                self._last_selected_removable_row in ordered
+                and row in ordered
+            ):
+                idx_a = ordered.index(self._last_selected_removable_row)
+                idx_b = ordered.index(row)
+                lo, hi = min(idx_a, idx_b), max(idx_a, idx_b)
+                if not is_ctrl:
+                    self._selected_removable_rows.clear()
+                for target_r in ordered[lo : hi + 1]:
+                    self._selected_removable_rows.add(target_r)
+            else:
+                if not is_ctrl:
+                    self._selected_removable_rows.clear()
+                self._selected_removable_rows.add(row)
+                self._last_selected_removable_row = row
+        elif is_ctrl:
+            if row in self._selected_removable_rows:
+                self._selected_removable_rows.discard(row)
+                if self._last_selected_removable_row is row:
+                    self._last_selected_removable_row = next(
+                        iter(self._selected_removable_rows), None
+                    )
+            else:
+                self._selected_removable_rows.add(row)
+                self._last_selected_removable_row = row
+        else:
+            self._selected_removable_rows = {row}
+            self._last_selected_removable_row = row
+
+        self._sync_selected_row_highlights()
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802
+        """Delete selected removable rows when Delete or Backspace is pressed."""
+        key = event.key() if hasattr(event, "key") else None
+        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+            if (
+                not self.txt_channel_search.hasFocus()
+                and not self.txt_sample_search.hasFocus()
+                and self._selected_removable_rows
+            ):
+                self._request_remove_selected()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _wire_row_interactions(self, row: ViewerLegendRow) -> None:
+        """Connect multi-selection, remove button, and context menu on *row* once."""
+        if getattr(row, "_iris_remove_wired", False):
+            return
+        row._iris_remove_wired = True
+        row.selectionRequested.connect(
+            lambda mods, r=row: self._on_row_selection_clicked(r, mods)
+        )
+        if getattr(row, "removable", False):
+            row.removeRequested.connect(
+                lambda r=row: self._request_remove_single_row(r)
+            )
+            row.setContextMenuPolicy(Qt.CustomContextMenu)
+            row.customContextMenuRequested.connect(
+                lambda pos, r=row: self._show_removable_row_context_menu(r, pos)
+            )
+
+    @staticmethod
+    def _dedup_removable_layers(layers: Sequence[Any]) -> List[Any]:
+        """Deduplicate layers while dropping protected raw channel and bounds layers."""
+        out: List[Any] = []
+        seen: set[int] = set()
+        for lyr in layers:
+            if lyr is None or id(lyr) in seen:
+                continue
+            if _is_protected_legend_target(lyr):
+                continue
+            seen.add(id(lyr))
+            out.append(lyr)
+        return out
+
+    def _collect_targets_for_rows(
+        self, rows: Sequence[ViewerLegendRow]
+    ) -> Tuple[List[Any], List[Tuple[str, str]]]:
+        """Collect removable viewer layers and deferred pending specs for *rows*."""
+        raw_layers: List[Any] = []
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        for row in rows:
+            if not getattr(row, "removable", False):
+                continue
+            if _is_protected_legend_target(row._bound_layer, row.name, row._layer_type):
+                continue
+            raw_layers.extend(self._resolve_row_target_layers(row))
+            if row in self.seg_rows:
+                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
+                for sn, sg in self.sample_group_widgets.items():
+                    for disp, spec in sg._pending_specs.items():
+                        if not spec.get("removable", True):
+                            continue
+                        spec_lyr = spec.get("layer")
+                        if _is_protected_legend_target(
+                            spec_lyr, disp, spec.get("layer_type", "")
+                        ):
+                            continue
+                        if _resolve_seg_global_name(spec_lyr, disp) == row.name:
+                            if spec_lyr is not None:
+                                raw_layers.append(spec_lyr)
+                            key = (sn, disp)
+                            if key not in seen_specs:
+                                seen_specs.add(key)
+                                pending_specs.append(key)
+            else:
+                row_sn = getattr(row, "_sample_name", None)
+                if row_sn and row_sn in self.sample_group_widgets:
+                    sg = self.sample_group_widgets[row_sn]
+                    if row.name in sg._pending_specs:
+                        key = (row_sn, row.name)
+                        if key not in seen_specs:
+                            seen_specs.add(key)
+                            pending_specs.append(key)
+
+        return self._dedup_removable_layers(raw_layers), pending_specs
+
+    def _emit_remove_request(
+        self,
+        layers: Sequence[Any],
+        *,
+        pipelines: Sequence[str] = (),
+        pending_specs: Sequence[Tuple[str, str]] = (),
+        mode: str = "single",
+    ) -> None:
+        """Emit structured ``layersRemoveRequested`` payload."""
+        clean_layers = self._dedup_removable_layers(layers)
+        clean_pipelines = _unique_ordered(list(pipelines))
+        clean_specs = list(dict.fromkeys((str(sn), str(dn)) for sn, dn in pending_specs))
+        self.layersRemoveRequested.emit(
+            {
+                "layers": clean_layers,
+                "pipelines": clean_pipelines,
+                "pending_specs": clean_specs,
+                "mode": str(mode or "single"),
+            }
+        )
+
+    def _request_remove_single_row(self, row: ViewerLegendRow) -> None:
+        if not getattr(row, "removable", False):
+            return
+        layers, pending_specs = self._collect_targets_for_rows([row])
+        self._emit_remove_request(
+            layers,
+            pipelines=(),
+            pending_specs=pending_specs,
+            mode="single",
+        )
+
+    def _request_remove_selected(self) -> None:
+        live_rows = [
+            r
+            for r in self._iter_all_removable_rows()
+            if r in self._selected_removable_rows
+        ]
+        if not live_rows:
+            return
+        layers, pending_specs = self._collect_targets_for_rows(live_rows)
+        self._emit_remove_request(
+            layers,
+            pipelines=(),
+            pending_specs=pending_specs,
+            mode="selected",
+        )
+
+    def _resolve_active_pipeline_name(self) -> Optional[str]:
+        """Resolve active segmentation pipeline name from controller state or active layer."""
+        ctx = getattr(self, "ctx", None)
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        active = getattr(state, "active_segmentation_method", None) if state else None
+        if active and str(active).strip():
+            return str(active).strip()
+        dp = getattr(ctx, "disagreement_panel", None) if ctx is not None else None
+        if dp is not None and hasattr(dp, "get_active_method"):
+            dp_act = str(dp.get_active_method() or "").strip()
+            if dp_act:
+                return dp_act
+        fp = getattr(ctx, "feature_panel", None) if ctx is not None else None
+        if fp is not None and hasattr(fp, "get_selected_mask_source"):
+            fp_act = str(fp.get_selected_mask_source() or "").strip()
+            if fp_act:
+                return fp_act
+        if self._active_layer is not None:
+            p_name, _ = _parse_pipeline_and_compartment("", self._active_layer)
+            if p_name:
+                return p_name
+        return None
+
+    def _collect_loaded_pipelines(self) -> Dict[str, Dict[str, bool]]:
+        """Collect loaded segmentation pipelines and compartment flags in display order."""
+        pipelines: Dict[str, Dict[str, bool]] = {}
+
+        def _record(name: str, lyr: Any) -> None:
+            p_name, comp = _parse_pipeline_and_compartment(name, lyr)
+            if not p_name:
+                return
+            entry = pipelines.setdefault(
+                p_name, {"nuclear": False, "cytoplasm": False}
+            )
+            if comp in ("nuclear", "cytoplasm"):
+                entry[comp] = True
+
+        for row in self.seg_rows:
+            _record(row.name, row._bound_layer)
+            for lyr in self._global_seg_layers.get(row.name, ()):
+                _record(row.name, lyr)
+        for sg in self.sample_group_widgets.values():
+            for disp in sg.iter_child_keys():
+                if dict.__contains__(sg.child_rows, disp):
+                    cr = dict.__getitem__(sg.child_rows, disp)
+                    _record(disp, cr._bound_layer)
+                elif disp in sg._pending_specs:
+                    _record(disp, sg._pending_specs[disp].get("layer"))
+                for lyr in sg.child_layers.get(disp, ()):
+                    _record(disp, lyr)
+        if self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                _record(getattr(lyr, "name", ""), lyr)
+
+        ctx = getattr(self, "ctx", None)
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        seg_res = getattr(state, "segmentation_results", None) if state else None
+        if isinstance(seg_res, dict):
+            for p_name, res in seg_res.items():
+                if not p_name or not isinstance(res, dict):
+                    continue
+                if res.get("nuclear") is None and res.get("cytoplasm") is None:
+                    continue
+                entry = pipelines.setdefault(
+                    str(p_name), {"nuclear": False, "cytoplasm": False}
+                )
+                if res.get("nuclear") is not None:
+                    entry["nuclear"] = True
+                if res.get("cytoplasm") is not None:
+                    entry["cytoplasm"] = True
+
+        return pipelines
+
+    @staticmethod
+    def _format_pipeline_menu_label(
+        pipeline_name: str, comps: Dict[str, bool]
+    ) -> str:
+        has_nuc = bool(comps.get("nuclear"))
+        has_cyto = bool(comps.get("cytoplasm"))
+        if has_nuc and has_cyto:
+            return f"{pipeline_name} (Nuclear + Cyto)"
+        if has_nuc:
+            return f"{pipeline_name} (Nuclear)"
+        if has_cyto:
+            return f"{pipeline_name} (Cyto)"
+        return pipeline_name
+
+    def _collect_layers_and_specs_for_pipeline(
+        self, pipeline_name: str
+    ) -> Tuple[List[Any], List[Tuple[str, str]]]:
+        """Collect all layers and deferred specs belonging to *pipeline_name*."""
+        raw_layers: List[Any] = []
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        for row in self.seg_rows:
+            if _parse_pipeline_and_compartment(row.name, row._bound_layer)[0] == pipeline_name:
+                raw_layers.extend(self._resolve_row_target_layers(row))
+                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
+
+        for sn, sg in self.sample_group_widgets.items():
+            for disp in sg.iter_child_keys():
+                s_lyrs = sg.child_layers.get(disp, ())
+                rep = s_lyrs[0] if s_lyrs else None
+                if dict.__contains__(sg.child_rows, disp):
+                    cr = dict.__getitem__(sg.child_rows, disp)
+                    if rep is None:
+                        rep = cr._bound_layer
+                    if _parse_pipeline_and_compartment(disp, rep)[0] == pipeline_name:
+                        raw_layers.extend(self._resolve_row_target_layers(cr))
+                        raw_layers.extend(s_lyrs)
+                elif disp in sg._pending_specs:
+                    spec = sg._pending_specs[disp]
+                    if rep is None:
+                        rep = spec.get("layer")
+                    if _parse_pipeline_and_compartment(disp, rep)[0] == pipeline_name:
+                        if rep is not None:
+                            raw_layers.append(rep)
+                        raw_layers.extend(s_lyrs)
+                        key = (sn, disp)
+                        if key not in seen_specs:
+                            seen_specs.add(key)
+                            pending_specs.append(key)
+
+        if self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                if _parse_pipeline_and_compartment(getattr(lyr, "name", ""), lyr)[0] == pipeline_name:
+                    raw_layers.append(lyr)
+
+        return self._dedup_removable_layers(raw_layers), pending_specs
+
+    def _collect_hidden_masks_and_previews(
+        self,
+    ) -> Tuple[List[Any], List[Tuple[str, str]]]:
+        """Collect unchecked removable segmentation/preview layers and hidden lazy specs."""
+        raw_layers: List[Any] = []
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        for row in self.seg_rows:
+            if not getattr(row, "removable", False):
+                continue
+            if _is_protected_legend_target(row._bound_layer, row.name, row._layer_type):
+                continue
+            if _is_boundary_or_qc_target(row._bound_layer, row.name, row._layer_type):
+                continue
+            if row.checkbox.checkState() == Qt.Unchecked:
+                t_layers, t_specs = self._collect_targets_for_rows([row])
+                raw_layers.extend(t_layers)
+                for sp in t_specs:
+                    if sp not in seen_specs:
+                        seen_specs.add(sp)
+                        pending_specs.append(sp)
+
+        for sn, sg in self.sample_group_widgets.items():
+            for disp, cr in list(dict.items(sg.child_rows)):
+                if not getattr(cr, "removable", False):
+                    continue
+                if _is_protected_legend_target(cr._bound_layer, disp, cr._layer_type):
+                    continue
+                if _is_boundary_or_qc_target(cr._bound_layer, disp, cr._layer_type):
+                    continue
+                if cr.checkbox.checkState() == Qt.Unchecked:
+                    raw_layers.extend(self._resolve_row_target_layers(cr))
+                    raw_layers.extend(sg.child_layers.get(disp, ()))
+
+            for disp, spec in list(sg._pending_specs.items()):
+                if not spec.get("removable", True):
+                    continue
+                spec_lyr = spec.get("layer")
+                spec_lt = str(spec.get("layer_type", "") or "")
+                if _is_protected_legend_target(spec_lyr, disp, spec_lt):
+                    continue
+                if _is_boundary_or_qc_target(spec_lyr, disp, spec_lt):
+                    continue
+                is_vis = (
+                    bool(getattr(spec_lyr, "visible", spec.get("initial_vis", True)))
+                    if spec_lyr is not None
+                    else bool(spec.get("initial_vis", True))
+                )
+                if not is_vis:
+                    if spec_lyr is not None:
+                        raw_layers.append(spec_lyr)
+                    raw_layers.extend(sg.child_layers.get(disp, ()))
+                    key = (sn, disp)
+                    if key not in seen_specs:
+                        seen_specs.add(key)
+                        pending_specs.append(key)
+
+        return self._dedup_removable_layers(raw_layers), pending_specs
+
+    def _collect_keep_only_active_targets(
+        self, active_pipeline: Optional[str]
+    ) -> Tuple[List[Any], List[str], List[Tuple[str, str]]]:
+        """Collect inactive trial pipelines and ROI previews while preserving active/bounds/QC."""
+        if not active_pipeline:
+            return [], [], []
+        raw_layers: List[Any] = []
+        pipelines: List[str] = []
+        seen_pipes: set[str] = set()
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        def _should_drop(name: str, lyr: Any, ltype: str = "") -> Tuple[bool, Optional[str]]:
+            if _is_protected_legend_target(lyr, name, ltype):
+                return False, None
+            if _is_boundary_or_qc_target(lyr, name, ltype):
+                return False, None
+            if _is_roi_preview_target(lyr, name, ltype):
+                return True, None
+            p_name, _ = _parse_pipeline_and_compartment(name, lyr)
+            if p_name and p_name != active_pipeline:
+                return True, p_name
+            return False, None
+
+        for p_name in self._collect_loaded_pipelines().keys():
+            if p_name != active_pipeline and p_name not in seen_pipes:
+                seen_pipes.add(p_name)
+                pipelines.append(p_name)
+
+        for row in self.seg_rows:
+            if not getattr(row, "removable", False):
+                continue
+            drop, p_name = _should_drop(row.name, row._bound_layer, row._layer_type)
+            if drop:
+                if p_name and p_name not in seen_pipes:
+                    seen_pipes.add(p_name)
+                    pipelines.append(p_name)
+                raw_layers.extend(self._resolve_row_target_layers(row))
+                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
+
+        for sn, sg in self.sample_group_widgets.items():
+            for disp, cr in list(dict.items(sg.child_rows)):
+                if not getattr(cr, "removable", False):
+                    continue
+                drop, p_name = _should_drop(disp, cr._bound_layer, cr._layer_type)
+                if drop:
+                    if p_name and p_name not in seen_pipes:
+                        seen_pipes.add(p_name)
+                        pipelines.append(p_name)
+                    raw_layers.extend(self._resolve_row_target_layers(cr))
+                    raw_layers.extend(sg.child_layers.get(disp, ()))
+            for disp, spec in list(sg._pending_specs.items()):
+                if not spec.get("removable", True):
+                    continue
+                spec_lyr = spec.get("layer")
+                spec_lt = str(spec.get("layer_type", "") or "")
+                drop, p_name = _should_drop(disp, spec_lyr, spec_lt)
+                if drop:
+                    if p_name and p_name not in seen_pipes:
+                        seen_pipes.add(p_name)
+                        pipelines.append(p_name)
+                    if spec_lyr is not None:
+                        raw_layers.append(spec_lyr)
+                    raw_layers.extend(sg.child_layers.get(disp, ()))
+                    key = (sn, disp)
+                    if key not in seen_specs:
+                        seen_specs.add(key)
+                        pending_specs.append(key)
+
+        if self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                drop, p_name = _should_drop(getattr(lyr, "name", ""), lyr)
+                if drop:
+                    if p_name and p_name not in seen_pipes:
+                        seen_pipes.add(p_name)
+                        pipelines.append(p_name)
+                    raw_layers.append(lyr)
+
+        return self._dedup_removable_layers(raw_layers), pipelines, pending_specs
+
+    def _collect_roi_preview_targets(
+        self,
+    ) -> Tuple[List[Any], List[Tuple[str, str]]]:
+        """Collect all ROI preview layers and specs."""
+        raw_layers: List[Any] = []
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        for row in self.seg_rows:
+            if getattr(row, "removable", False) and _is_roi_preview_target(
+                row._bound_layer, row.name, row._layer_type
+            ):
+                t_layers, t_specs = self._collect_targets_for_rows([row])
+                raw_layers.extend(t_layers)
+                for sp in t_specs:
+                    if sp not in seen_specs:
+                        seen_specs.add(sp)
+                        pending_specs.append(sp)
+
+        if self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                if _is_roi_preview_target(lyr, getattr(lyr, "name", "")):
+                    raw_layers.append(lyr)
+
+        return self._dedup_removable_layers(raw_layers), pending_specs
+
+    def _collect_all_mask_targets(
+        self,
+    ) -> Tuple[List[Any], List[str], List[Tuple[str, str]]]:
+        """Collect all segmentation mask & preview targets, preserving bounds, boundaries, and QC."""
+        raw_layers: List[Any] = []
+        pipelines: List[str] = list(self._collect_loaded_pipelines().keys())
+        seen_pipes: set[str] = set(pipelines)
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        def _include(name: str, lyr: Any, ltype: str = "") -> bool:
+            if _is_protected_legend_target(lyr, name, ltype):
+                return False
+            if _is_boundary_or_qc_target(lyr, name, ltype):
+                return False
+            return True
+
+        for row in self.seg_rows:
+            if not getattr(row, "removable", False):
+                continue
+            if not _include(row.name, row._bound_layer, row._layer_type):
+                continue
+            p_name, _ = _parse_pipeline_and_compartment(row.name, row._bound_layer)
+            if p_name and p_name not in seen_pipes:
+                seen_pipes.add(p_name)
+                pipelines.append(p_name)
+            t_layers, t_specs = self._collect_targets_for_rows([row])
+            raw_layers.extend(t_layers)
+            for sp in t_specs:
+                if sp not in seen_specs:
+                    seen_specs.add(sp)
+                    pending_specs.append(sp)
+
+        for sn, sg in self.sample_group_widgets.items():
+            for disp, cr in list(dict.items(sg.child_rows)):
+                if not getattr(cr, "removable", False):
+                    continue
+                if not _include(disp, cr._bound_layer, cr._layer_type):
+                    continue
+                p_name, _ = _parse_pipeline_and_compartment(disp, cr._bound_layer)
+                if p_name and p_name not in seen_pipes:
+                    seen_pipes.add(p_name)
+                    pipelines.append(p_name)
+                raw_layers.extend(self._resolve_row_target_layers(cr))
+                raw_layers.extend(sg.child_layers.get(disp, ()))
+            for disp, spec in list(sg._pending_specs.items()):
+                if not spec.get("removable", True):
+                    continue
+                spec_lyr = spec.get("layer")
+                spec_lt = str(spec.get("layer_type", "") or "")
+                if not _include(disp, spec_lyr, spec_lt):
+                    continue
+                p_name, _ = _parse_pipeline_and_compartment(disp, spec_lyr)
+                if p_name and p_name not in seen_pipes:
+                    seen_pipes.add(p_name)
+                    pipelines.append(p_name)
+                if spec_lyr is not None:
+                    raw_layers.append(spec_lyr)
+                raw_layers.extend(sg.child_layers.get(disp, ()))
+                key = (sn, disp)
+                if key not in seen_specs:
+                    seen_specs.add(key)
+                    pending_specs.append(key)
+
+        if self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                if not _include(getattr(lyr, "name", ""), lyr):
+                    continue
+                p_name, _ = _parse_pipeline_and_compartment(getattr(lyr, "name", ""), lyr)
+                if p_name or _is_roi_preview_target(lyr, getattr(lyr, "name", "")):
+                    if p_name and p_name not in seen_pipes:
+                        seen_pipes.add(p_name)
+                        pipelines.append(p_name)
+                    raw_layers.append(lyr)
+
+        return self._dedup_removable_layers(raw_layers), pipelines, pending_specs
+
+    def _collect_spatial_overlay_targets(self, *, hidden_only: bool = False) -> List[Any]:
+        """Collect removable layers from the Spatial Overlays section."""
+        targets: List[ViewerLegendRow] = []
+        for row in self.spatial_overlay_rows:
+            if not getattr(row, "removable", False):
+                continue
+            if hidden_only and row.checkbox.checkState() != Qt.Unchecked:
+                continue
+            targets.append(row)
+        layers, _ = self._collect_targets_for_rows(targets)
+        return layers
+
+    def _build_seg_remove_menu(self) -> QMenu:
+        """Build the dark-themed Segmentation Masks header Remove dropdown menu."""
+        menu = QMenu(self)
+        menu.setStyleSheet(DIALOG_DARK_THEME)
+
+        selected_rows = [
+            r
+            for r in self._iter_all_removable_rows()
+            if r in self._selected_removable_rows
+        ]
+        n_sel = len(selected_rows)
+        act_sel = QAction(f"Remove Selected ({n_sel})", menu)
+        act_sel.setEnabled(n_sel > 0)
+        act_sel.triggered.connect(lambda: self._request_remove_selected())
+        menu.addAction(act_sel)
+
+        hid_layers, hid_specs = self._collect_hidden_masks_and_previews()
+        act_hidden = QAction("Clear Hidden Masks & Previews", menu)
+        act_hidden.setEnabled(bool(hid_layers or hid_specs))
+        act_hidden.triggered.connect(
+            lambda _checked=False, lyrs=hid_layers, specs=hid_specs: self._emit_remove_request(
+                lyrs,
+                pipelines=(),
+                pending_specs=specs,
+                mode="clear_hidden_masks",
+            )
+        )
+        menu.addAction(act_hidden)
+
+        active_pipe = self._resolve_active_pipeline_name()
+        keep_layers, keep_pipes, keep_specs = self._collect_keep_only_active_targets(
+            active_pipe
+        )
+        act_keep = QAction("Keep Only Active Mask", menu)
+        act_keep.setEnabled(bool(active_pipe and (keep_layers or keep_pipes or keep_specs)))
+        act_keep.triggered.connect(
+            lambda _checked=False, lyrs=keep_layers, pipes=keep_pipes, specs=keep_specs: self._emit_remove_request(
+                lyrs,
+                pipelines=pipes,
+                pending_specs=specs,
+                mode="keep_only_active",
+            )
+        )
+        menu.addAction(act_keep)
+
+        pipe_sub = QMenu("Remove Pipeline", menu)
+        pipe_sub.setStyleSheet(DIALOG_DARK_THEME)
+        loaded_pipes = self._collect_loaded_pipelines()
+        if not loaded_pipes:
+            act_none = QAction("(No pipelines loaded)", pipe_sub)
+            act_none.setEnabled(False)
+            pipe_sub.addAction(act_none)
+        else:
+            for p_name, comps in loaded_pipes.items():
+                lbl = self._format_pipeline_menu_label(p_name, comps)
+                act_p = QAction(lbl, pipe_sub)
+
+                def _trigger_pipe(_checked=False, target_p=p_name) -> None:
+                    p_layers, p_specs = self._collect_layers_and_specs_for_pipeline(
+                        target_p
+                    )
+                    self._emit_remove_request(
+                        p_layers,
+                        pipelines=[target_p],
+                        pending_specs=p_specs,
+                        mode="pipeline",
+                    )
+
+                act_p.triggered.connect(_trigger_pipe)
+                pipe_sub.addAction(act_p)
+        menu.addMenu(pipe_sub)
+
+        roi_layers, roi_specs = self._collect_roi_preview_targets()
+        act_roi = QAction("Clear ROI Previews", menu)
+        act_roi.setEnabled(bool(roi_layers or roi_specs))
+        act_roi.triggered.connect(
+            lambda _checked=False, lyrs=roi_layers, specs=roi_specs: self._emit_remove_request(
+                lyrs,
+                pipelines=(),
+                pending_specs=specs,
+                mode="clear_roi_previews",
+            )
+        )
+        menu.addAction(act_roi)
+
+        menu.addSeparator()
+
+        all_layers, all_pipes, all_specs = self._collect_all_mask_targets()
+        act_all = QAction("Remove All Masks", menu)
+        act_all.setEnabled(bool(all_layers or all_pipes or all_specs))
+        act_all.triggered.connect(
+            lambda _checked=False, lyrs=all_layers, pipes=all_pipes, specs=all_specs: self._emit_remove_request(
+                lyrs,
+                pipelines=pipes,
+                pending_specs=specs,
+                mode="remove_all_masks",
+            )
+        )
+        menu.addAction(act_all)
+        return menu
+
+    def _show_seg_remove_menu(self) -> None:
+        btn = getattr(self, "btn_seg_remove_menu", None)
+        if btn is None:
+            return
+        menu = self._build_seg_remove_menu()
+        menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _build_spatial_remove_menu(self) -> QMenu:
+        """Build the dark-themed Spatial Overlays header Remove dropdown menu."""
+        menu = QMenu(self)
+        menu.setStyleSheet(DIALOG_DARK_THEME)
+
+        selected_rows = [
+            r
+            for r in self._iter_all_removable_rows()
+            if r in self._selected_removable_rows
+        ]
+        n_sel = len(selected_rows)
+        act_sel = QAction(f"Remove Selected ({n_sel})", menu)
+        act_sel.setEnabled(n_sel > 0)
+        act_sel.triggered.connect(lambda: self._request_remove_selected())
+        menu.addAction(act_sel)
+
+        hid_layers = self._collect_spatial_overlay_targets(hidden_only=True)
+        act_hid = QAction("Clear Hidden Overlays", menu)
+        act_hid.setEnabled(bool(hid_layers))
+        act_hid.triggered.connect(
+            lambda _checked=False, lyrs=hid_layers: self._emit_remove_request(
+                lyrs,
+                pipelines=(),
+                pending_specs=(),
+                mode="clear_hidden_overlays",
+            )
+        )
+        menu.addAction(act_hid)
+
+        all_layers = self._collect_spatial_overlay_targets(hidden_only=False)
+        act_all = QAction("Clear All Spatial Overlays", menu)
+        act_all.setEnabled(bool(all_layers or self.spatial_overlay_rows))
+        act_all.triggered.connect(
+            lambda _checked=False, lyrs=all_layers: self._emit_remove_request(
+                lyrs,
+                pipelines=(),
+                pending_specs=(),
+                mode="clear_all_overlays",
+            )
+        )
+        menu.addAction(act_all)
+        return menu
+
+    def _show_spatial_remove_menu(self) -> None:
+        btn = getattr(self, "btn_spatial_remove_menu", None)
+        if btn is None:
+            return
+        menu = self._build_spatial_remove_menu()
+        menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _build_removable_row_context_menu(self, row: ViewerLegendRow) -> QMenu:
+        """Build right-click removal context menu for a removable *ViewerLegendRow*."""
+        menu = QMenu(self)
+        menu.setStyleSheet(DIALOG_DARK_THEME)
+
+        act_single = QAction("Remove Layer", menu)
+        act_single.triggered.connect(
+            lambda _checked=False, target_r=row: self._request_remove_single_row(target_r)
+        )
+        menu.addAction(act_single)
+
+        p_name, _ = _parse_pipeline_and_compartment(row.name, row._bound_layer)
+        if p_name:
+            act_pipe = QAction(f'Remove Pipeline "{p_name}"', menu)
+
+            def _trigger_row_pipe(_checked=False, target_p=p_name) -> None:
+                p_layers, p_specs = self._collect_layers_and_specs_for_pipeline(target_p)
+                self._emit_remove_request(
+                    p_layers,
+                    pipelines=[target_p],
+                    pending_specs=p_specs,
+                    mode="pipeline",
+                )
+
+            act_pipe.triggered.connect(_trigger_row_pipe)
+            menu.addAction(act_pipe)
+
+        selected_rows = [
+            r
+            for r in self._iter_all_removable_rows()
+            if r in self._selected_removable_rows
+        ]
+        n_sel = len(selected_rows)
+        act_sel = QAction(f"Remove Selected ({n_sel})", menu)
+        act_sel.setEnabled(n_sel > 0)
+        act_sel.triggered.connect(lambda: self._request_remove_selected())
+        menu.addAction(act_sel)
+
+        menu.addSeparator()
+
+        hid_layers, hid_specs = self._collect_hidden_masks_and_previews()
+        act_hidden = QAction("Clear Hidden Masks & Previews", menu)
+        act_hidden.setEnabled(bool(hid_layers or hid_specs))
+        act_hidden.triggered.connect(
+            lambda _checked=False, lyrs=hid_layers, specs=hid_specs: self._emit_remove_request(
+                lyrs,
+                pipelines=(),
+                pending_specs=specs,
+                mode="clear_hidden_masks",
+            )
+        )
+        menu.addAction(act_hidden)
+        return menu
+
+    def _show_removable_row_context_menu(self, row: ViewerLegendRow, pos: Any) -> None:
+        if not getattr(row, "removable", False):
+            return
+        menu = self._build_removable_row_context_menu(row)
+        menu.exec(row.mapToGlobal(pos))
+
     # Part A: Non-Exclusive User-Defined Channel Grouping
 
     def get_channel_groups(self) -> Dict[str, List[str]]:
@@ -2250,6 +3353,7 @@ class ViewerLegendWidget(QWidget):
             marker,
             entry["color"],
             initial_visible=bool(entry["visible"]),
+            removable=False,
         )
         row._layer_type = "image"
         row._bound_layer = entry["layer"]
@@ -2259,6 +3363,7 @@ class ViewerLegendWidget(QWidget):
         row.customContextMenuRequested.connect(
             lambda pos, r=row: self._show_channel_context_menu(r, pos)
         )
+        self._wire_row_interactions(row)
         row.layerClicked.connect(self.layerSelected.emit)
         row.layerDoubleClicked.connect(
             lambda _n, r=row: self._emit_row_layer_controls(r)
@@ -3228,15 +4333,18 @@ class ViewerLegendWidget(QWidget):
         initial_vis = (
             bool(layer.visible) if (layer is not None and hasattr(layer, "visible")) else True
         )
+        removable = not _is_protected_legend_target(layer, global_name, effective_type)
         row = ViewerLegendRow(
             global_name,
             resolved_color,
             initial_visible=initial_vis,
             tristate=True,
+            removable=removable,
         )
         row._layer_type = effective_type
         row._bound_layer = layer
         row._bound_layers = list(self._global_seg_layers.get(global_name, ()))
+        self._wire_row_interactions(row)
         row.layerDoubleClicked.connect(
             lambda _n, r=row: self._emit_row_layer_controls(r)
         )
@@ -3315,10 +4423,18 @@ class ViewerLegendWidget(QWidget):
             ltype: str,
             lyr_obj: Any,
         ) -> ViewerLegendRow:
-            c_row = ViewerLegendRow(dn, col, initial_visible=vis_flag)
+            c_removable = not _is_protected_legend_target(lyr_obj, dn, ltype)
+            c_row = ViewerLegendRow(
+                dn,
+                col,
+                initial_visible=vis_flag,
+                removable=c_removable,
+            )
             c_row._layer_type = ltype
+            c_row._sample_name = clean_sample
             c_row._bound_layer = lyr_obj
             c_row._bound_layers = list(sg.child_layers.get(dn, ()))
+            self._wire_row_interactions(c_row)
             c_row.layerDoubleClicked.connect(
                 lambda _n, r=c_row: self._emit_row_layer_controls(r)
             )
@@ -3369,6 +4485,9 @@ class ViewerLegendWidget(QWidget):
                 layer_type=layer_type,
                 layer=layer,
                 row_factory=_build_child_row,
+                removable=not _is_protected_legend_target(
+                    layer, display_name, layer_type
+                ),
             )
 
         sg.refresh_master_state()
@@ -3547,10 +4666,20 @@ class ViewerLegendWidget(QWidget):
             resolved.append(lyr)
 
         if not resolved and viewer is not None and hasattr(viewer, "layers") and row_name:
+            row_sample = getattr(row, "_sample_name", None)
             for lyr in viewer.layers:
                 if id(lyr) in seen:
                     continue
-                if (
+                if row_sample is not None:
+                    lyr_sn, lyr_disp = _resolve_seg_sample_info(
+                        lyr, getattr(lyr, "name", "")
+                    )
+                    if lyr_sn != row_sample:
+                        continue
+                    if lyr_disp == row_name or getattr(lyr, "name", "") == row_name:
+                        seen.add(id(lyr))
+                        resolved.append(lyr)
+                elif (
                     get_layer_base_name(lyr) == row_name
                     or getattr(lyr, "name", "") == row_name
                 ):
@@ -3677,12 +4806,27 @@ class ViewerLegendWidget(QWidget):
                 else True
             )
         )
-        row = ViewerLegendRow(name, initial_color, initial_visible=initial_vis)
+        eff_cn_id = int(cn_id) if cn_id is not None else None
+        if target_list is self.ref_ct_rows:
+            row_removable = False
+        elif target_list is self.cn_rows and eff_cn_id is not None:
+            row_removable = False
+        else:
+            row_removable = not _is_protected_legend_target(
+                primary_layer, name, layer_type
+            )
+        row = ViewerLegendRow(
+            name,
+            initial_color,
+            initial_visible=initial_vis,
+            removable=row_removable,
+        )
         row._layer_type = layer_type
-        row._cn_id = int(cn_id) if cn_id is not None else None
+        row._cn_id = eff_cn_id
         row._bound_layer = primary_layer
         row._bound_layers = bound_layers
         row._explicit_layers = layers is not None
+        self._wire_row_interactions(row)
         row.layerDoubleClicked.connect(
             lambda _n, r=row: self._emit_row_layer_controls(r)
         )
@@ -3986,9 +5130,11 @@ class ViewerLegendWidget(QWidget):
                 hex_color,
                 initial_visible=is_checked,
                 is_clickable=True,
+                removable=False,
             )
             row._is_qc_method_row = True
             row._bound_layer = layer
+            self._wire_row_interactions(row)
             row.layerDoubleClicked.connect(
                 lambda _n, r=row: self._emit_row_layer_controls(r)
             )
@@ -4432,6 +5578,7 @@ class ViewerLegendWidget(QWidget):
                     sg.child_layers.pop(disp_name, None)
                     c_row = sg.remove_child_entry(disp_name)
                     if c_row is not None:
+                        self._discard_selected_row(c_row)
                         sg.body_layout.removeWidget(c_row)
                         c_row.hide()
                         c_row.setParent(None)
@@ -4469,6 +5616,7 @@ class ViewerLegendWidget(QWidget):
                 if not _is_live(row._bound_layer):
                     row._bound_layer = rem_g[0]
             else:
+                self._discard_selected_row(row)
                 self._unbind_layer_visibility(row)
                 self.seg_rows.remove(row)
                 self.seg_layout.removeWidget(row)
@@ -4519,6 +5667,7 @@ class ViewerLegendWidget(QWidget):
                         row._bound_layer = rem_b[0]
                         self._bind_layer_visibility(row, rem_b[0], layers=rem_b)
                 elif was_bound or (has_viewer_layers and not live_layers):
+                    self._discard_selected_row(row)
                     self._unbind_layer_visibility(row)
                     row_list.remove(row)
                     layout.removeWidget(row)
@@ -4529,6 +5678,7 @@ class ViewerLegendWidget(QWidget):
             if group is self.disagreement_group:
                 for row in list(self.disagreement_method_rows):
                     if row._bound_layer is layer or (has_viewer_layers and not live_layers):
+                        self._discard_selected_row(row)
                         self._unbind_layer_visibility(row)
                         self.disagreement_method_rows.remove(row)
                         layout.removeWidget(row)
@@ -4561,6 +5711,7 @@ class ViewerLegendWidget(QWidget):
             sg = self.sample_group_widgets[sample_sn]
             child_row = sg.remove_child_entry(sample_disp)
             if child_row is not None:
+                self._discard_selected_row(child_row)
                 sg.body_layout.removeWidget(child_row)
                 child_row.hide()
                 child_row.setParent(None)
@@ -4587,6 +5738,7 @@ class ViewerLegendWidget(QWidget):
         remove_tier1 = not sample_sn or not self._find_matching_global_layers(global_seg_name)
         for row in list(self.seg_rows):
             if row.name == layer_name or (row.name == global_seg_name and remove_tier1):
+                self._discard_selected_row(row)
                 self._unbind_layer_visibility(row)
                 self.seg_rows.remove(row)
                 self.seg_layout.removeWidget(row)
@@ -4611,6 +5763,7 @@ class ViewerLegendWidget(QWidget):
         ]:
             for row in list(row_list):
                 if row.name == layer_name:
+                    self._discard_selected_row(row)
                     self._unbind_layer_visibility(row)
                     row_list.remove(row)
                     layout.removeWidget(row)
@@ -4620,6 +5773,7 @@ class ViewerLegendWidget(QWidget):
             if group is self.disagreement_group:
                 for row in list(self.disagreement_method_rows):
                     if row.name == layer_name:
+                        self._discard_selected_row(row)
                         self._unbind_layer_visibility(row)
                         self.disagreement_method_rows.remove(row)
                         layout.removeWidget(row)
@@ -4643,6 +5797,8 @@ class ViewerLegendWidget(QWidget):
 
     def clear(self) -> None:
         """Remove all dynamic rows/widgets while preserving user-defined channel_groups."""
+        self._selected_removable_rows.clear()
+        self._last_selected_removable_row = None
         for b_lyr, b_cb in self._bound_channel_layers:
             self._disconnect_layer_callback(b_lyr, b_cb)
         self._bound_channel_layers.clear()

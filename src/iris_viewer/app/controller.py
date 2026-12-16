@@ -10,6 +10,7 @@ import gc
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -132,7 +133,6 @@ from iris_viewer.io.mask_store import (
     resolve_sidecar_read_path,
     resolve_writable_mask_root,
     save_annotated_regions_mask_for_sample,
-    save_companion_sample_mask,
     save_exclusion_mask_for_sample,
     save_pipeline_mask_for_sample,
     save_region_annotations_for_sample,
@@ -145,6 +145,11 @@ from iris_viewer.widgets import (
     PhenotyperPanelWidget,
     SegmentationPanelWidget,
     ViewerLegendWidget,
+)
+from iris_viewer.widgets.legend import (
+    _is_protected_legend_target,
+    _is_roi_preview_target,
+    _parse_pipeline_and_compartment,
 )
 
 try:
@@ -415,9 +420,24 @@ class ViewerController:
         self._disagreement_task_seq: int = 0
         self._artifact_qc_worker: Any = None
         self._artifact_qc_task_seq: int = 0
+        self._bulk_removing_layers: bool = False
+        self._clearing_layers: bool = False
+        self._refreshing_outer_contours: bool = False
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
+        orig_layers_clear = getattr(getattr(self.viewer, "layers", None), "clear", None)
+        if callable(orig_layers_clear):
+
+            def _wrapped_layers_clear() -> None:
+                prev_clr = self._clearing_layers
+                self._clearing_layers = True
+                try:
+                    orig_layers_clear()
+                finally:
+                    self._clearing_layers = prev_clr
+
+            self.viewer.layers.clear = _wrapped_layers_clear
         fn = getattr(theme_mod, "apply_dark_tooltip_theme", None)
         if callable(fn):
             fn()
@@ -494,6 +514,15 @@ class ViewerController:
         # Tabify Legend with napari's layer list and raise Legend active
         leg_wrapper = _get_dock_wrapper(legend_dock)
         self._legend_dock_wrapper = leg_wrapper
+        self._iris_docks = {
+            "Legend": leg_wrapper,
+            "Control": control_dock,
+            "Canvas": canvas_dock,
+            "Segmentation": seg_dock,
+            "Phenotyper": pheno_dock,
+            "Expression": expr_dock,
+            "Analyzer": analyzer_dock,
+        }
         for d in qt.findChildren(QDockWidget):
             if d.windowTitle().lower() == "layer list":
                 qt.tabifyDockWidget(d, leg_wrapper)
@@ -725,6 +754,13 @@ class ViewerController:
             float(getattr(self.state, "scale_factor", 1.0)),
             bool(getattr(self.state, "scale_calibrated", False)),
         )
+        self.iris_menubar = None
+        try:
+            from iris_viewer.app.menubar import install_iris_menubar_and_docks
+
+            self.iris_menubar = install_iris_menubar_and_docks(self)
+        except ImportError:
+            pass
 
     # Configuration
 
@@ -1595,6 +1631,10 @@ class ViewerController:
                 self, "_on_outer_contour_changed"
             ):
                 lw.outerContourChanged.connect(self._on_outer_contour_changed)
+            if hasattr(lw, "layersRemoveRequested") and hasattr(
+                self, "_remove_layers_and_sync_state"
+            ):
+                lw.layersRemoveRequested.connect(self._remove_layers_and_sync_state)
 
         viewer = getattr(self, "viewer", None)
         if viewer is not None and hasattr(self, "_bind_layer_hotspot_marker_sync"):
@@ -1716,6 +1756,478 @@ class ViewerController:
         if lw is not None and hasattr(lw, "on_viewer_layer_removed"):
             lw.on_viewer_layer_removed(layer)
 
+        if (
+            not getattr(self, "_bulk_removing_layers", False)
+            and not getattr(self, "_clearing_layers", False)
+            and not getattr(getattr(self, "_ctx", None), "_clearing_layers", False)
+            and get_layer_type(layer) != "outer_mask_contour"
+            and hasattr(self, "_reconcile_state_after_layer_removal")
+        ):
+            self._reconcile_state_after_layer_removal([layer])
+
+    def _remove_layers_and_sync_state(self, payload: Any) -> None:
+        """Remove requested non-protected layers from Napari and reconcile IRIS state."""
+        if isinstance(payload, dict):
+            req_layers = list(payload.get("layers") or ())
+            explicit_pipelines = [
+                str(p).strip()
+                for p in (payload.get("pipelines") or ())
+                if str(p).strip()
+            ]
+            pending_specs = list(payload.get("pending_specs") or ())
+        elif isinstance(payload, (list, tuple, set)):
+            req_layers = list(payload)
+            explicit_pipelines = []
+            pending_specs = []
+        else:
+            return
+
+        viewer = getattr(self, "viewer", None)
+        explicit_set = set(explicit_pipelines)
+        target_layers: List[Any] = [
+            lyr for lyr in req_layers if not _is_protected_legend_target(lyr)
+        ]
+        if explicit_set and viewer is not None and hasattr(viewer, "layers"):
+            for lyr in list(viewer.layers):
+                if _is_protected_legend_target(lyr):
+                    continue
+                p_name, _ = _parse_pipeline_and_compartment(
+                    getattr(lyr, "name", ""), lyr
+                )
+                if p_name in explicit_set:
+                    target_layers.append(lyr)
+
+        prev_bulk = getattr(self, "_bulk_removing_layers", False)
+        self._bulk_removing_layers = True
+        removed_layers: List[Any] = []
+        try:
+            lw = getattr(self, "legend_widget", None)
+            ctx_mgr = (
+                lw.suspend_refresh()
+                if (lw is not None and hasattr(lw, "suspend_refresh"))
+                else nullcontext()
+            )
+            with ctx_mgr:
+                seen_ids: set[int] = set()
+                for lyr in target_layers:
+                    if lyr is None or id(lyr) in seen_ids or _is_protected_legend_target(lyr):
+                        continue
+                    seen_ids.add(id(lyr))
+                    if viewer is not None and hasattr(viewer, "layers") and lyr in viewer.layers:
+                        try:
+                            viewer.layers.remove(lyr)
+                            removed_layers.append(lyr)
+                        except Exception:
+                            pass
+                    else:
+                        if lw is not None and hasattr(lw, "on_viewer_layer_removed"):
+                            lw.on_viewer_layer_removed(lyr)
+                        removed_layers.append(lyr)
+
+                if (
+                    lw is not None
+                    and pending_specs
+                    and hasattr(lw, "sample_group_widgets")
+                ):
+                    for spec_ref in pending_specs:
+                        if isinstance(spec_ref, dict):
+                            sn = spec_ref.get("sample_name")
+                            disp = spec_ref.get("display_name")
+                        elif isinstance(spec_ref, (tuple, list)) and len(spec_ref) >= 2:
+                            sn, disp = spec_ref[0], spec_ref[1]
+                        else:
+                            continue
+                        sg = lw.sample_group_widgets.get(sn)
+                        if sg is None:
+                            continue
+                        c_row = sg.remove_child_entry(disp)
+                        if c_row is not None:
+                            if hasattr(lw, "_discard_selected_row"):
+                                lw._discard_selected_row(c_row)
+                            sg.body_layout.removeWidget(c_row)
+                            c_row.hide()
+                            c_row.setParent(None)
+                            c_row.deleteLater()
+                        sg.child_layers.pop(disp, None)
+                        is_mosaic_only = not sg.btn_expand.isVisible()
+                        if not sg.child_rows and not is_mosaic_only:
+                            lw.sample_group_widgets.pop(sn, None)
+                            lw.sample_accordion_layout.removeWidget(sg)
+                            sg.hide()
+                            sg.setParent(None)
+                            sg.deleteLater()
+                        else:
+                            sg.refresh_master_state()
+                    lw.lbl_samples_header.setText(
+                        f"Samples ({len(lw.sample_group_widgets)})"
+                    )
+                    if not lw.sample_group_widgets:
+                        lw.sample_masks_section.hide()
+                    if hasattr(lw, "_refresh_tier1_seg_checkboxes"):
+                        lw._refresh_tier1_seg_checkboxes()
+                    if not lw.seg_rows and not lw.sample_group_widgets:
+                        lw.seg_group.hide()
+
+                self._reconcile_state_after_layer_removal(
+                    removed_layers,
+                    explicit_pipelines=explicit_pipelines,
+                    pending_specs=pending_specs,
+                )
+        finally:
+            self._bulk_removing_layers = prev_bulk
+
+    def _reconcile_state_after_layer_removal(
+        self,
+        removed_layers: Sequence[Any],
+        explicit_pipelines: Sequence[str] = (),
+        *,
+        pending_specs: Sequence[Any] = (),
+    ) -> None:
+        """Synchronize app state, panels, outer contours, and overlays after layer deletion."""
+        state = getattr(self, "state", None)
+        viewer = getattr(self, "viewer", None)
+        lw = getattr(self, "legend_widget", None)
+        if state is None:
+            return
+
+        explicit_set = {str(p).strip() for p in (explicit_pipelines or ()) if str(p).strip()}
+        removed_pipe_events: List[Tuple[Optional[str], str, Optional[str]]] = []
+        removed_roi_preview = False
+        removed_boundary_samples: set[Optional[str]] = set()
+        removed_method_comparison = False
+
+        for lyr in removed_layers or ():
+            if lyr is None:
+                continue
+            lname = str(getattr(lyr, "name", "") or "").strip()
+            lbase = get_layer_base_name(lyr)
+            ltype = get_layer_type(lyr)
+            lsample = get_layer_sample_name(lyr)
+
+            if ltype == "disagreement_method_overlay" or lbase == "Method Comparison Overlay" or lname == "Method Comparison Overlay":
+                removed_method_comparison = True
+            if _is_roi_preview_target(lyr, lname, ltype):
+                removed_roi_preview = True
+            if (
+                ltype == "tissue_boundary"
+                or lname == "Tissue Boundary"
+                or lbase == "Tissue Boundaries"
+                or lname.startswith("Boundary - ")
+            ):
+                b_sn = lsample
+                if not b_sn and lname.startswith("Boundary - "):
+                    b_sn = lname[len("Boundary - ") :].strip() or None
+                removed_boundary_samples.add(b_sn)
+
+            p_name, comp = _parse_pipeline_and_compartment(lname, lyr)
+            if p_name:
+                removed_pipe_events.append((lsample, p_name, comp))
+
+        for spec_ref in pending_specs or ():
+            if isinstance(spec_ref, dict):
+                sn = spec_ref.get("sample_name")
+                disp = str(spec_ref.get("display_name") or "")
+            elif isinstance(spec_ref, (tuple, list)) and len(spec_ref) >= 2:
+                sn = spec_ref[0]
+                disp = str(spec_ref[1] or "")
+            else:
+                continue
+            if _is_roi_preview_target(None, disp):
+                removed_roi_preview = True
+            p_name, comp = _parse_pipeline_and_compartment(disp, None)
+            if p_name:
+                removed_pipe_events.append((str(sn).strip() if sn else None, p_name, comp))
+
+        live_global_comps: Dict[str, set[str]] = {}
+        live_by_sample_comps: Dict[str, Dict[str, set[str]]] = {}
+        live_boundary_samples: set[str] = set()
+        live_roi_preview = False
+        live_mask_samples: set[str] = set()
+
+        if viewer is not None and hasattr(viewer, "layers"):
+            for lyr in viewer.layers:
+                lname = str(getattr(lyr, "name", "") or "").strip()
+                lbase = get_layer_base_name(lyr)
+                ltype = get_layer_type(lyr)
+                lsample = get_layer_sample_name(lyr)
+                if _is_roi_preview_target(lyr, lname, ltype):
+                    live_roi_preview = True
+                if (
+                    ltype == "tissue_boundary"
+                    or lname == "Tissue Boundary"
+                    or lbase == "Tissue Boundaries"
+                    or lname.startswith("Boundary - ")
+                ):
+                    b_sn = lsample
+                    if not b_sn and lname.startswith("Boundary - "):
+                        b_sn = lname[len("Boundary - ") :].strip() or None
+                    if b_sn:
+                        live_boundary_samples.add(b_sn)
+                p_name, comp = _parse_pipeline_and_compartment(lname, lyr)
+                if p_name:
+                    comp_key = comp or "nuclear"
+                    live_global_comps.setdefault(p_name, set()).add(comp_key)
+                    if lsample:
+                        live_by_sample_comps.setdefault(lsample, {}).setdefault(
+                            p_name, set()
+                        ).add(comp_key)
+                        live_mask_samples.add(lsample)
+
+        cur_sample = getattr(state, "current_sample_name", None)
+        is_multi = bool(getattr(state, "multi_sample_images", None))
+        seg_res = getattr(state, "segmentation_results", None)
+        batch_res = getattr(state, "batch_results", None)
+        saved_idx = getattr(state, "saved_mask_index", None)
+        sample_seg_res = getattr(state, "_sample_seg_results", None)
+
+        affected_pipelines: set[str] = set(explicit_set)
+        affected_compartments: Dict[str, set[str]] = {}
+        curated_removed = FINAL_CURATED_MASK_NAME in explicit_set
+        removed_curated_samples: set[str] = set()
+
+        def _pop_pipeline_from_sample_maps(sn_key: str, pipe_key: str) -> None:
+            keys_to_drop = {pipe_key}
+            if pipe_key == "Loaded":
+                keys_to_drop.add("Saved Mask")
+            if isinstance(batch_res, dict) and isinstance(batch_res.get(sn_key), dict):
+                for dk in keys_to_drop:
+                    batch_res[sn_key].pop(dk, None)
+                if not batch_res[sn_key]:
+                    batch_res.pop(sn_key, None)
+            if isinstance(saved_idx, dict) and isinstance(saved_idx.get(sn_key), dict):
+                for dk in keys_to_drop:
+                    saved_idx[sn_key].pop(dk, None)
+                if not saved_idx[sn_key]:
+                    saved_idx.pop(sn_key, None)
+            if isinstance(sample_seg_res, dict) and isinstance(
+                sample_seg_res.get(sn_key), dict
+            ):
+                for dk in keys_to_drop:
+                    sample_seg_res[sn_key].pop(dk, None)
+
+        for p_name in explicit_set:
+            if isinstance(seg_res, dict):
+                seg_res.pop(p_name, None)
+            if isinstance(batch_res, dict):
+                for sn_k in list(batch_res.keys()):
+                    if not live_by_sample_comps.get(sn_k, {}).get(p_name):
+                        _pop_pipeline_from_sample_maps(sn_k, p_name)
+            if isinstance(saved_idx, dict):
+                for sn_k in list(saved_idx.keys()):
+                    if not live_by_sample_comps.get(sn_k, {}).get(p_name):
+                        _pop_pipeline_from_sample_maps(sn_k, p_name)
+
+        for sn, p_name, comp in removed_pipe_events:
+            affected_pipelines.add(p_name)
+            if comp:
+                affected_compartments.setdefault(p_name, set()).add(comp)
+
+            if p_name == FINAL_CURATED_MASK_NAME:
+                if comp in (None, "nuclear"):
+                    curated_removed = True
+                if sn:
+                    removed_curated_samples.add(sn)
+
+            rem_global = live_global_comps.get(p_name, set())
+
+            should_update_seg = (
+                not is_multi
+                or sn is None
+                or sn == cur_sample
+                or not rem_global
+            )
+            if should_update_seg and isinstance(seg_res, dict) and p_name in seg_res:
+                entry = seg_res[p_name]
+                if comp in ("nuclear", "cytoplasm") and isinstance(entry, dict):
+                    if comp not in rem_global:
+                        entry[comp] = None
+                    if entry.get("nuclear") is None and entry.get("cytoplasm") is None:
+                        seg_res.pop(p_name, None)
+                elif not rem_global:
+                    seg_res.pop(p_name, None)
+
+            target_sns = [sn] if sn else ([cur_sample] if cur_sample else [])
+            for tsn in target_sns:
+                rem_here = (
+                    live_by_sample_comps.get(tsn, {}).get(p_name, set())
+                    if (is_multi or sn)
+                    else rem_global
+                )
+                if isinstance(batch_res, dict) and isinstance(batch_res.get(tsn), dict):
+                    b_entry = batch_res[tsn].get(p_name)
+                    if isinstance(b_entry, dict) and comp in ("nuclear", "cytoplasm"):
+                        if comp not in rem_here:
+                            b_entry[comp] = None
+                        if (
+                            b_entry.get("nuclear") is None
+                            and b_entry.get("cytoplasm") is None
+                            and not rem_here
+                        ):
+                            _pop_pipeline_from_sample_maps(tsn, p_name)
+                    elif not rem_here:
+                        _pop_pipeline_from_sample_maps(tsn, p_name)
+                elif not rem_here:
+                    _pop_pipeline_from_sample_maps(tsn, p_name)
+
+        if isinstance(seg_res, dict) and FINAL_CURATED_MASK_NAME not in seg_res:
+            if (
+                FINAL_CURATED_MASK_NAME in affected_pipelines
+                or getattr(state, "curated_mask_state", None) is not None
+            ):
+                if FINAL_CURATED_MASK_NAME in affected_pipelines:
+                    curated_removed = True
+        elif (
+            isinstance(seg_res, dict)
+            and FINAL_CURATED_MASK_NAME in seg_res
+            and "cytoplasm" in affected_compartments.get(FINAL_CURATED_MASK_NAME, set())
+            and seg_res[FINAL_CURATED_MASK_NAME].get("cytoplasm") is None
+            and getattr(state, "curated_mask_state", None) is not None
+        ):
+            try:
+                state.curated_mask_state.cytoplasm = None
+            except Exception:
+                pass
+
+        if curated_removed:
+            state.curated_mask_state = None
+            rsvc = getattr(self, "review_svc", None)
+            cur_states = getattr(rsvc, "_curated_states", None) if rsvc is not None else None
+            if isinstance(cur_states, dict):
+                if FINAL_CURATED_MASK_NAME in explicit_set:
+                    cur_states.clear()
+                else:
+                    for key in list(removed_curated_samples) + [cur_sample, "__default__"]:
+                        if key:
+                            cur_states.pop(key, None)
+            dp = getattr(self, "disagreement_panel", None)
+            if dp is not None and hasattr(dp, "set_final_mask_status"):
+                dp.set_final_mask_status("Final Mask: None", active=False)
+            sp = getattr(self, "segmentation_panel", None)
+            popup = getattr(sp, "popup_dialog", None) if sp is not None else None
+            if popup is not None and hasattr(popup, "lbl_final_mask_status"):
+                popup.lbl_final_mask_status.setText("Final Mask: None")
+
+        if removed_roi_preview and not live_roi_preview:
+            if hasattr(state, "preview_roi_bbox"):
+                state.preview_roi_bbox = None
+            pb = getattr(getattr(self, "segmentation_panel", None), "pipeline_builder", None)
+            if pb is not None and hasattr(pb, "btn_preview_roi"):
+                pb.btn_preview_roi.setEnabled(True)
+
+        if removed_boundary_samples and isinstance(getattr(state, "areas_map", None), dict):
+            for b_sn in removed_boundary_samples:
+                target_bsn = b_sn or cur_sample
+                if target_bsn and target_bsn not in live_boundary_samples:
+                    state.areas_map.pop(target_bsn, None)
+
+        if removed_method_comparison and lw is not None and hasattr(lw, "sync_disagreement_method_rows"):
+            lw.sync_disagreement_method_rows(None, {})
+
+        report = getattr(state, "disagreement_report", None)
+        if report is not None and affected_pipelines:
+            report_methods = set(getattr(report, "methods", ()) or ())
+            compare_mode = str(getattr(report, "compare_mode", "Nuclear Masks"))
+            report_invalid = False
+            for p_name in affected_pipelines:
+                if p_name not in report_methods:
+                    continue
+                if not isinstance(seg_res, dict) or p_name not in seg_res:
+                    report_invalid = True
+                    break
+                p_entry = seg_res.get(p_name) or {}
+                if compare_mode == "Nuclear Masks" and p_entry.get("nuclear") is None:
+                    report_invalid = True
+                    break
+                if compare_mode == "Cytoplasm Masks" and p_entry.get("cytoplasm") is None:
+                    report_invalid = True
+                    break
+                if compare_mode == "Both" and affected_compartments.get(p_name):
+                    report_invalid = True
+                    break
+
+            if report_invalid:
+                state.disagreement_report = None
+                state.disagreement_heatmap = None
+                if hasattr(self, "_ctx") and self._ctx is not None:
+                    self._ctx.flagged_cells = []
+                    self._ctx.current_issue_idx = -1
+
+                overlay_names = (
+                    "Disagreement Heatmap",
+                    "Disagreement Contours",
+                    "Method Comparison Overlay",
+                    "Active Disagreement Isolation",
+                    "Review BBox",
+                )
+                if viewer is not None and hasattr(viewer, "layers"):
+                    prev_bulk_inner = getattr(self, "_bulk_removing_layers", False)
+                    self._bulk_removing_layers = True
+                    try:
+                        for ov_name in overlay_names:
+                            if ov_name in viewer.layers:
+                                try:
+                                    viewer.layers.remove(viewer.layers[ov_name])
+                                except Exception:
+                                    pass
+                    finally:
+                        self._bulk_removing_layers = prev_bulk_inner
+
+                if lw is not None and hasattr(lw, "sync_disagreement_method_rows"):
+                    lw.sync_disagreement_method_rows(None, {})
+
+                dp = getattr(self, "disagreement_panel", None)
+                if dp is not None:
+                    preserved_final = (
+                        FINAL_CURATED_MASK_NAME in seg_res
+                        if isinstance(seg_res, dict)
+                        else False
+                    )
+                    prev_status_txt = (
+                        dp.lbl_final_mask_status.text()
+                        if (preserved_final and hasattr(dp, "lbl_final_mask_status"))
+                        else ""
+                    )
+                    if hasattr(dp, "clear_sample_state"):
+                        dp.clear_sample_state()
+                    if (
+                        preserved_final
+                        and prev_status_txt
+                        and hasattr(dp, "set_final_mask_status")
+                    ):
+                        dp.set_final_mask_status(prev_status_txt, active=True)
+
+        masks_map = getattr(state, "masks_map", None)
+        if isinstance(masks_map, dict):
+            for sn, _p, _c in removed_pipe_events:
+                tsn = sn or cur_sample
+                if tsn and tsn not in live_mask_samples and (
+                    not isinstance(seg_res, dict) or not seg_res
+                ):
+                    masks_map.pop(tsn, None)
+
+        if hasattr(self, "_sync_segmentation_sources"):
+            self._sync_segmentation_sources()
+
+        sp = getattr(self, "segmentation_panel", None)
+        if sp is not None and (not isinstance(seg_res, dict) or not seg_res):
+            if hasattr(sp, "lbl_disagreement_status"):
+                sp.lbl_disagreement_status.setText("Pending Masks")
+            if hasattr(sp, "lbl_studio_summary"):
+                sp.lbl_studio_summary.setText(
+                    "Pipelines: 0 applied | Disagreements: Ready | Features: Idle"
+                )
+        if sp is not None and getattr(sp, "popup_dialog", None) is not None:
+            popup = sp.popup_dialog
+            if hasattr(popup, "isVisible") and popup.isVisible() and hasattr(
+                popup, "refresh_data"
+            ):
+                popup.refresh_data()
+
+        if hasattr(self, "_refresh_outer_contour_layers"):
+            self._refresh_outer_contour_layers()
+        if hasattr(self, "_refresh_canvas_legend"):
+            self._refresh_canvas_legend()
+
     @staticmethod
     def _extract_layer_style_hex(layer: Any, prop_name: str) -> Optional[str]:
         """Extract representative hex color for a layer after a face or edge update."""
@@ -1794,6 +2306,10 @@ class ViewerController:
                 overlay.refresh()
             elif hasattr(overlay, "_update_legend") and callable(overlay._update_legend):
                 overlay._update_legend()
+            if hasattr(overlay, "flush_pending_refresh") and callable(
+                overlay.flush_pending_refresh
+            ):
+                overlay.flush_pending_refresh()
 
     def _schedule_canvas_legend_refresh(self) -> None:
         """Schedule a coalesced single-shot redraw on the on-canvas legend overlay."""
@@ -2334,11 +2850,20 @@ class ViewerController:
 
     def _refresh_outer_contour_layers(self) -> None:
         """Rebuild or remove independent outer cell contour overlay layers."""
+        if getattr(self, "_refreshing_outer_contours", False):
+            return
         viewer = getattr(self, "viewer", None)
         state = getattr(self, "state", None)
         if viewer is None or state is None:
             return
 
+        self._refreshing_outer_contours = True
+        try:
+            self._refresh_outer_contour_layers_impl(viewer, state)
+        finally:
+            self._refreshing_outer_contours = False
+
+    def _refresh_outer_contour_layers_impl(self, viewer: Any, state: Any) -> None:
         to_remove = [
             lyr
             for lyr in list(getattr(viewer, "layers", []))
@@ -2346,14 +2871,19 @@ class ViewerController:
             or str(getattr(lyr, "name", "")).startswith("Cell Outer Contour")
         ]
         sample_layers_map = getattr(state, "sample_layers_map", None) or {}
-        for lyr in to_remove:
-            try:
-                viewer.layers.remove(lyr)
-            except Exception:
-                pass
-            for s_list in sample_layers_map.values():
-                if lyr in s_list:
-                    s_list.remove(lyr)
+        prev_clr = getattr(self, "_clearing_layers", False)
+        self._clearing_layers = True
+        try:
+            for lyr in to_remove:
+                try:
+                    viewer.layers.remove(lyr)
+                except Exception:
+                    pass
+                for s_list in sample_layers_map.values():
+                    if lyr in s_list:
+                        s_list.remove(lyr)
+        finally:
+            self._clearing_layers = prev_clr
 
         if not getattr(state, "outer_contour_enabled", False):
             return
@@ -3643,43 +4173,8 @@ class ViewerController:
             self.state.saved_mask_index.setdefault(sample_name, {})[group_name] = saved_p
         return saved_p
 
-    def _sync_companion_mask_on_disk(
-        self,
-        sample_name: Optional[str],
-        nuc: Optional[np.ndarray],
-        cyto: Optional[np.ndarray],
-        *,
-        source_pipeline: Optional[str] = None,
-    ) -> Optional[Path]:
-        """Mirror active masks to ``<sample_name>_mask.tiff`` alongside the sample image."""
-        if not sample_name or (nuc is None and cyto is None):
-            return None
-        file_map = getattr(self.state, "file_map", None) or {}
-        img_entry = file_map.get(sample_name)
-        if img_entry is None:
-            return None
-        img_path = Path(
-            img_entry.primary_path if hasattr(img_entry, "primary_path") else img_entry
-        )
-        if not img_path.parent.is_dir():
-            return None
-        save_to_disk = ViewerController._should_persist_masks_to_disk(self, sample_name)
-        mask_root = (
-            ViewerController._resolve_mask_root(self, sample_name)
-            if save_to_disk
-            else None
-        )
-        return save_companion_sample_mask(
-            img_path.parent,
-            sample_name,
-            nuc,
-            cyto,
-            mask_root=mask_root,
-            source_pipeline=source_pipeline,
-        )
-
     def _on_curation_state_changed(self) -> None:
-        """Persist Final Curated Mask to disk and sync companion ``<sample>_mask.tiff``."""
+        """Persist Final Curated Mask to disk when mask persistence is enabled."""
         cur_sample = getattr(self.state, "current_sample_name", None)
         if not cur_sample or FINAL_CURATED_MASK_NAME not in self.state.segmentation_results:
             return
@@ -3693,13 +4188,6 @@ class ViewerController:
                 nuc,
                 cyto,
             )
-        ViewerController._sync_companion_mask_on_disk(
-            self,
-            cur_sample,
-            nuc,
-            cyto,
-            source_pipeline=FINAL_CURATED_MASK_NAME,
-        )
         primary = (
             nuc
             if _has_positive_labels(nuc)
@@ -3995,10 +4483,11 @@ class ViewerController:
             self.segmentation_panel.sync_available_results([], active_method=None)
             fp = getattr(self, "feature_panel", None)
             cur_active: Optional[str] = None
-            if fp is not None and hasattr(fp, "update_mask_sources") and feature_methods:
+            if feature_methods:
                 cur_active = self.state.active_segmentation_method
                 if not cur_active or cur_active not in feature_methods:
                     cur_active = feature_methods[0]
+            if fp is not None and hasattr(fp, "update_mask_sources"):
                 fp.update_mask_sources(feature_methods, active=cur_active)
             _update_feature_panel_cytoplasm_awareness(self, cur_active)
             if hasattr(self, "_refresh_outer_contour_layers"):
@@ -4027,7 +4516,7 @@ class ViewerController:
         except TypeError:
             self.segmentation_panel.sync_available_results(methods, active_method=active)
         fp = getattr(self, "feature_panel", None)
-        if fp is not None and hasattr(fp, "update_mask_sources") and saved_methods:
+        if fp is not None and hasattr(fp, "update_mask_sources"):
             fp.update_mask_sources(feature_methods, active=active)
         _update_feature_panel_cytoplasm_awareness(self, active)
 
@@ -4360,24 +4849,6 @@ class ViewerController:
                     ):
                         saved_path = save_pipeline_mask_for_sample(
                             sample_mask_root, sample_name, group_name, nuc, cyto
-                        )
-                    if (
-                        group_name == active_group
-                        and img_path is not None
-                        and (nuc is not None or cyto is not None)
-                    ):
-                        raw_img_p = Path(
-                            img_path.primary_path
-                            if hasattr(img_path, "primary_path")
-                            else img_path
-                        )
-                        save_companion_sample_mask(
-                            raw_img_p.parent,
-                            sample_name,
-                            nuc,
-                            cyto,
-                            mask_root=(sample_mask_root if save_to_disk else None),
-                            source_pipeline=group_name,
                         )
 
                     keep_in_ram = (
@@ -4901,14 +5372,6 @@ class ViewerController:
         n = len(masks)
         active = self.state.active_segmentation_method or next(iter(masks))
         nuc_active, cyto_active = self.state.get_active_masks()
-        if cur_s:
-            ViewerController._sync_companion_mask_on_disk(
-                self,
-                cur_s,
-                nuc_active,
-                cyto_active,
-                source_pipeline=active,
-            )
         n_cells = _count_labels(
             nuc_active if _has_positive_labels(nuc_active) else cyto_active
         )
@@ -5177,9 +5640,14 @@ class ViewerController:
                     )
                     img_svc._on_image_loaded((pyr, int(pyr[0].shape[0])), sample_name)
                     if "Loaded" not in sample_seg:
-                        for dup_name in ("Nuclear Segmentation", "Cytoplasm Segmentation"):
-                            if dup_name in viewer.layers:
-                                viewer.layers.remove(viewer.layers[dup_name])
+                        prev_clr_dup = getattr(self, "_clearing_layers", False)
+                        self._clearing_layers = True
+                        try:
+                            for dup_name in ("Nuclear Segmentation", "Cytoplasm Segmentation"):
+                                if dup_name in viewer.layers:
+                                    viewer.layers.remove(viewer.layers[dup_name])
+                        finally:
+                            self._clearing_layers = prev_clr_dup
                 else:
                     raw_arr, _ = load_multichannel_tiff(img_p)
                     self.state.raw_image = raw_arr
@@ -5285,30 +5753,6 @@ class ViewerController:
             nuc, cyto = self.state.set_active_segmentation_method(method)
 
         ViewerController._sync_masks_map_for_method(self, method, nuc)
-        cur_s = getattr(self.state, "current_sample_name", None)
-        file_map = getattr(self.state, "file_map", None) or {}
-        if cur_s and cur_s in file_map:
-            entry = self.state.segmentation_results.get(method, {})
-            nuc_out = entry.get("nuclear", nuc) if isinstance(entry, dict) else nuc
-            cyto_out = entry.get("cytoplasm", cyto) if isinstance(entry, dict) else cyto
-            img_entry = file_map[cur_s]
-            img_p = Path(
-                img_entry.primary_path if hasattr(img_entry, "primary_path") else img_entry
-            )
-            comp_exists = (
-                img_p.with_name(f"{cur_s}_mask.tiff").is_file()
-                or img_p.with_name(f"{cur_s}_mask.tif").is_file()
-            )
-            if (nuc_out is not None or cyto_out is not None) and (
-                comp_exists or bool(self.state.segmentation_results)
-            ):
-                ViewerController._sync_companion_mask_on_disk(
-                    self,
-                    cur_s,
-                    nuc_out,
-                    cyto_out,
-                    source_pipeline=method,
-                )
 
         methods = [
             m

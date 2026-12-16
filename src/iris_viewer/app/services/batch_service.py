@@ -33,42 +33,9 @@ from iris_viewer.engine.pipeline import (
 from iris_viewer.io.exporters import (
     export_disagreement_map,
     export_features_csv,
-    export_segmentation_mask,
 )
 from iris_viewer.io.loaders import load_multichannel_tiff, probe_panel_metadata
 from iris_viewer.io.mask_store import load_annotated_regions_mask_for_sample
-
-
-def _save_companion_mask_safe(
-    output_dir: Path,
-    sample_name: str,
-    nuclear_mask,
-    cytoplasm_mask=None,
-    mask_root: Optional[Path] = None,
-    source_pipeline: Optional[str] = None,
-) -> Optional[Path]:
-    """Save ``<sample_name>_mask.tiff`` alongside the sample image via mask_store."""
-    try:
-        from iris_viewer.io.mask_store import save_companion_sample_mask
-
-        return save_companion_sample_mask(
-            output_dir,
-            sample_name,
-            nuclear_mask,
-            cytoplasm_mask=cytoplasm_mask,
-            mask_root=mask_root,
-            source_pipeline=source_pipeline,
-        )
-    except ImportError:
-        if nuclear_mask is None and cytoplasm_mask is None:
-            return None
-        out_path = Path(output_dir) / f"{sample_name}_mask.tiff"
-        primary = nuclear_mask if _has_positive_labels(nuclear_mask) else cytoplasm_mask
-        if primary is None:
-            primary = nuclear_mask
-        cyto_arg = cytoplasm_mask if (_has_positive_labels(nuclear_mask) and _has_positive_labels(cytoplasm_mask)) else None
-        export_segmentation_mask(out_path, primary, cyto_arg)
-        return out_path
 
 
 def _resolve_writable_mask_root_safe(image_dir: Path, *, create: bool = True) -> Path:
@@ -610,19 +577,6 @@ class BatchService:
                         sample_df.attrs.update(features_df.attrs)
 
                 out_dir = img_path.parent
-                companion_mask_root = (
-                    Path(saved_masks_dir)
-                    if saved_masks_dir is not None
-                    else _resolve_writable_mask_root_safe(out_dir, create=True)
-                )
-                _save_companion_mask_safe(
-                    out_dir,
-                    sample_name,
-                    primary_mask,
-                    cyto_arg,
-                    mask_root=companion_mask_root,
-                    source_pipeline=active_name,
-                )
                 features_out_path = _resolve_sidecar_write_path_safe(
                     out_dir, f"{sample_name}_features.csv"
                 )
@@ -1076,18 +1030,23 @@ class BatchService:
         viewer = getattr(ctx, "viewer", None)
         sample_layers = (getattr(ctx.state, "sample_layers_map", None) or {}).get(cur_sample)
         if viewer is not None and hasattr(viewer, "layers"):
-            for lyr in list(viewer.layers):
-                meta = getattr(lyr, "metadata", None)
-                if isinstance(meta, dict) and meta.get("layer_type") == "segmentation":
-                    try:
-                        viewer.layers.remove(lyr)
-                    except Exception:
-                        pass
-                    if isinstance(sample_layers, list) and lyr in sample_layers:
-                        sample_layers.remove(lyr)
-                    added = getattr(ctx, "added_legend_entries", None)
-                    if isinstance(added, set):
-                        added.discard(getattr(lyr, "name", ""))
+            prev_clr = getattr(ctx, "_clearing_layers", False)
+            ctx._clearing_layers = True
+            try:
+                for lyr in list(viewer.layers):
+                    meta = getattr(lyr, "metadata", None)
+                    if isinstance(meta, dict) and meta.get("layer_type") == "segmentation":
+                        try:
+                            viewer.layers.remove(lyr)
+                        except Exception:
+                            pass
+                        if isinstance(sample_layers, list) and lyr in sample_layers:
+                            sample_layers.remove(lyr)
+                        added = getattr(ctx, "added_legend_entries", None)
+                        if isinstance(added, set):
+                            added.discard(getattr(lyr, "name", ""))
+            finally:
+                ctx._clearing_layers = prev_clr
 
         seg_res = getattr(ctx.state, "segmentation_results", None)
         if isinstance(seg_res, dict):
