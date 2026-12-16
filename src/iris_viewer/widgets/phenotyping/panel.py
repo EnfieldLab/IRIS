@@ -67,12 +67,39 @@ from iris_common.widgets.theme import (
     CONFIDENCE_HIGH_COLOR,
     segmented_nav_button_style,
 )
+from iris_viewer.widgets.marker_expression.dialog import (
+    _discover_biological_markers,
+    _discover_categorical_phenotype_columns,
+)
 from iris_viewer.widgets.phenotyping.diagnostics_dialog import PhenotyperDiagnosticDialog
 from iris_viewer.widgets.phenotyping.ensemble_inspector_widgets import (
     combine_whole_cell_mask,
 )
 from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 from iris_viewer.widgets.phenotyping.sample_impact_dialog import _ScopeComboBox
+
+
+class _DataComboBox(QComboBox):
+    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
+
+    def setCurrentText(self, text: str) -> None:
+        raw = str(text or "").strip()
+        idx = self.findText(raw)
+        if idx < 0:
+            idx = self.findData(raw)
+        if idx < 0:
+            low = raw.lower()
+            for i in range(self.count()):
+                if (
+                    self.itemText(i).strip().lower() == low
+                    or str(self.itemData(i) or "").strip().lower() == low
+                ):
+                    idx = i
+                    break
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
 from iris_viewer.widgets.phenotyping.thresholding import (
     arcsinh_transform,
     find_sample_column,
@@ -490,7 +517,7 @@ class PhenotyperPanelWidget(QWidget):
         bl_thresh.addLayout(row_cut)
 
         row_target_col = QHBoxLayout()
-        row_target_col.addWidget(QLabel("Output Column:"))
+        row_target_col.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_astir_col = QLineEdit("ASTIR_CellType")
         row_target_col.addWidget(self.txt_astir_col)
         bl_thresh.addLayout(row_target_col)
@@ -558,7 +585,7 @@ class PhenotyperPanelWidget(QWidget):
         bl_arch.addLayout(row_mode)
 
         row_ref = QHBoxLayout()
-        row_ref.addWidget(QLabel("Reference Label Column:"))
+        row_ref.addWidget(QLabel("Training Label Column:"))
         self.combo_maps_ref_col = QComboBox()
         row_ref.addWidget(self.combo_maps_ref_col, 1)
         bl_arch.addLayout(row_ref)
@@ -625,7 +652,7 @@ class PhenotyperPanelWidget(QWidget):
         self.spin_maps_batch.setSingleStep(32)
         row_batch.addWidget(self.spin_maps_batch)
 
-        row_batch.addWidget(QLabel("Output Column:"))
+        row_batch.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_maps_col = QLineEdit("MAPS_CellType")
         row_batch.addWidget(self.txt_maps_col)
         bl_hp.addLayout(row_batch)
@@ -683,7 +710,7 @@ class PhenotyperPanelWidget(QWidget):
         )
 
         row_ref_col = QHBoxLayout()
-        row_ref_col.addWidget(QLabel("Reference Label Column:"))
+        row_ref_col.addWidget(QLabel("Training Label Column:"))
         self.combo_stellar_ref_col = QComboBox()
         row_ref_col.addWidget(self.combo_stellar_ref_col, 1)
         bl_ref.addLayout(row_ref_col)
@@ -756,7 +783,7 @@ class PhenotyperPanelWidget(QWidget):
         self.spin_stellar_novel_thresh.setSingleStep(0.05)
         row_g3.addWidget(self.spin_stellar_novel_thresh)
 
-        row_g3.addWidget(QLabel("Output Column:"))
+        row_g3.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_stellar_col = QLineEdit("STELLAR_CellType")
         row_g3.addWidget(self.txt_stellar_col)
         bl_hp.addLayout(row_g3)
@@ -831,7 +858,7 @@ class PhenotyperPanelWidget(QWidget):
         bl_cfg.addLayout(row_mode)
 
         row_ref = QHBoxLayout()
-        row_ref.addWidget(QLabel("Reference Label Column:"))
+        row_ref.addWidget(QLabel("Training Label Column:"))
         self.combo_cs_ref_col = QComboBox()
         row_ref.addWidget(self.combo_cs_ref_col, 1)
         bl_cfg.addLayout(row_ref)
@@ -879,8 +906,9 @@ class PhenotyperPanelWidget(QWidget):
 
         row_norm = QHBoxLayout()
         row_norm.addWidget(QLabel("Normalization:"))
-        self.combo_cs_norm = QComboBox()
-        self.combo_cs_norm.addItems(["quantile", "anscombe"])
+        self.combo_cs_norm = _DataComboBox()
+        self.combo_cs_norm.addItem("Quantile", "quantile")
+        self.combo_cs_norm.addItem("Anscombe", "anscombe")
         row_norm.addWidget(self.combo_cs_norm)
 
         row_norm.addWidget(QLabel("Epochs:"))
@@ -899,7 +927,7 @@ class PhenotyperPanelWidget(QWidget):
         self.spin_cs_lr.setSingleStep(1e-4)
         row_lr.addWidget(self.spin_cs_lr)
 
-        row_lr.addWidget(QLabel("Output Column:"))
+        row_lr.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_cs_col = QLineEdit("CellSighter_CellType")
         row_lr.addWidget(self.txt_cs_col)
         bl_hp.addLayout(row_lr)
@@ -1020,13 +1048,13 @@ class PhenotyperPanelWidget(QWidget):
         bl_ds.addLayout(row_n_rules)
 
         row_k = QHBoxLayout()
-        row_k.addWidget(QLabel("n_clusters:"))
+        row_k.addWidget(QLabel("Number of Clusters:"))
         self.spin_nimbus_clusters = QSpinBox()
         self.spin_nimbus_clusters.setRange(2, 60)
         self.spin_nimbus_clusters.setValue(12)
         row_k.addWidget(self.spin_nimbus_clusters)
 
-        row_k.addWidget(QLabel("Output Column:"))
+        row_k.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_nimbus_col = QLineEdit("Nimbus_CellType")
         row_k.addWidget(self.txt_nimbus_col)
         bl_ds.addLayout(row_k)
@@ -1106,7 +1134,7 @@ class PhenotyperPanelWidget(QWidget):
         bl_prior.addLayout(row_prior_btns)
 
         row_hitl_col = QHBoxLayout()
-        row_hitl_col.addWidget(QLabel("Output Column:"))
+        row_hitl_col.addWidget(QLabel("Output Phenotype Column:"))
         self.txt_hitl_col = QLineEdit("HITL_Ensemble_CellType")
         row_hitl_col.addWidget(self.txt_hitl_col, 1)
         bl_prior.addLayout(row_hitl_col)
@@ -2341,43 +2369,10 @@ class PhenotyperPanelWidget(QWidget):
             SCOPE_ALL,
             SCOPE_SELECTED,
             SCOPE_ACTIVE,
-            "Custom Sample Checklist",
         ])
         self.combo_cluster_scope.currentIndexChanged.connect(self._on_cluster_scope_changed)
         row_scope.addWidget(self.combo_cluster_scope, 1)
         bl_alg.addLayout(row_scope)
-
-        # Custom Sample Checklist Widget
-        self.box_cluster_checklist = QWidget()
-        chk_lyt = QVBoxLayout(self.box_cluster_checklist)
-        chk_lyt.setContentsMargins(0, 2, 0, 4)
-        chk_lyt.setSpacing(4)
-
-        chk_btn_row = QHBoxLayout()
-        chk_btn_row.setSpacing(6)
-        btn_chk_all = QPushButton("Select All")
-        btn_chk_none = QPushButton("Select None")
-        btn_chk_all.setStyleSheet(BUTTON_SECONDARY)
-        btn_chk_none.setStyleSheet(BUTTON_SECONDARY)
-        btn_chk_all.clicked.connect(self._select_all_cluster_samples)
-        btn_chk_none.clicked.connect(self._select_none_cluster_samples)
-        chk_btn_row.addWidget(btn_chk_all)
-        chk_btn_row.addWidget(btn_chk_none)
-        chk_btn_row.addStretch(1)
-        chk_lyt.addLayout(chk_btn_row)
-
-        self.list_cluster_samples = QListWidget()
-        self.list_cluster_samples.setFixedHeight(90)
-        self.list_cluster_samples.setStyleSheet(f"""
-            QListWidget {{
-                background-color: #1b1f27; color: {COLOR_TEXT_HEADER};
-                border: 1px solid {COLOR_CARD_BORDER};
-                border-radius: 3px; padding: 2px; font-size: 11px;
-            }}
-        """)
-        chk_lyt.addWidget(self.list_cluster_samples)
-        self.box_cluster_checklist.setVisible(False)
-        bl_alg.addWidget(self.box_cluster_checklist)
 
         # Marker Selection for Clustering
         row_m_hdr = QHBoxLayout()
@@ -2687,28 +2682,11 @@ class PhenotyperPanelWidget(QWidget):
         )
         markers = [m for m in avail if resolve_marker_col(raw_df, m) is not None]
         if not markers:
-            mean_cols = [
-                str(c)
-                for c in raw_df.columns
-                if str(c).endswith("_mean")
-                and pd.api.types.is_numeric_dtype(raw_df[c])
+            markers = [
+                m
+                for m in _discover_biological_markers(raw_df)
+                if resolve_marker_col(raw_df, m) is not None
             ]
-            if mean_cols:
-                markers = [c[:-5] for c in mean_cols]
-            else:
-                markers = [
-                    str(c)
-                    for c in raw_df.select_dtypes(include=[np.number]).columns
-                    if not str(c)
-                    .lower()
-                    .startswith(("x", "y", "z", "area", "id", "cell", "object", "pos"))
-                    and not str(c).lower().endswith((
-                        "_confidence",
-                        "_isnovel",
-                        "_nimbus_positivity",
-                    ))
-                    and str(c).lower() not in {"confidence", "is_novel", "cluster"}
-                ]
         return markers
 
     @staticmethod
@@ -2726,68 +2704,27 @@ class PhenotyperPanelWidget(QWidget):
 
     @staticmethod
     def _discover_reference_columns(raw_df: Optional[pd.DataFrame]) -> List[str]:
-        if raw_df is None or raw_df.empty:
-            return []
-        priority = [
-            "cell_type",
-            "CellType",
-            "Verified_CellType",
-            "Cluster",
-            "ASTIR_CellType",
-            "MAPS_CellType",
-            "STELLAR_CellType",
-            "CellSighter_CellType",
-            "Nimbus_CellType",
-            "HITL_Ensemble_CellType",
-        ]
-        skip = {
-            "x",
-            "y",
-            "z",
-            "pos_x",
-            "pos_y",
-            "x_centroid",
-            "y_centroid",
-            "centroid_x",
-            "centroid_y",
-            "area",
-            "eccentricity",
-            "perimeter",
-            "solidity",
-            "objectnumber",
-            "cell_id",
-            "id",
-            "image",
-            "sample",
-            "sample_name",
-            "sample_id",
-        }
-        cols: List[str] = [c for c in priority if c in raw_df.columns]
-        for col in raw_df.columns:
-            c_str = str(col)
-            c_low = c_str.lower()
-            if (
-                c_str in cols
-                or c_low in skip
-                or c_low.endswith((
-                    "_mean",
-                    "_median",
-                    "_confidence",
-                    "_agreement",
-                    "_isnovel",
-                    "_islowconf",
-                    "_nimbus_positivity",
-                ))
-            ):
-                continue
-            ser = raw_df[col]
-            if (
-                ser.dtype == object
-                or ser.dtype.name in ("category", "string")
-                or (pd.api.types.is_integer_dtype(ser) and ser.nunique() <= 60)
-            ):
-                cols.append(c_str)
-        return cols
+        return _discover_categorical_phenotype_columns(
+            raw_df,
+            min_unique=2,
+            max_unique=200,
+            priority=(
+                "cell_type",
+                "CellType",
+                "Verified_CellType",
+                "GROUP",
+                "Manual_Gate",
+                "Cluster_Phenotype",
+                "Cluster",
+                "HITL_Phenotype",
+                "HITL_Ensemble_CellType",
+                "ASTIR_CellType",
+                "MAPS_CellType",
+                "STELLAR_CellType",
+                "CellSighter_CellType",
+                "Nimbus_CellType",
+            ),
+        )
 
     def _sync_reference_columns(self, raw_df: Optional[pd.DataFrame] = None) -> None:
         df = raw_df
@@ -2917,14 +2854,17 @@ class PhenotyperPanelWidget(QWidget):
                             for c in cols:
                                 rdf[c] = raw_df[c].to_numpy()
 
-            cw = getattr(self.ctx, "control_widget", None)
-            if cw is not None and hasattr(cw, "combo_ref"):
-                cb = cw.combo_ref
-                if cb.findText(primary_col) == -1:
-                    cb.addItem(primary_col)
-                cb.blockSignals(True)
-                cb.setCurrentText(primary_col)
-                cb.blockSignals(False)
+            for ref_widget in (
+                getattr(self.ctx, "control_widget", None),
+                getattr(self.ctx, "comparison_widget", None),
+            ):
+                cb = getattr(ref_widget, "combo_ref", None) if ref_widget is not None else None
+                if cb is not None:
+                    if cb.findText(primary_col) == -1:
+                        cb.addItem(primary_col)
+                    cb.blockSignals(True)
+                    cb.setCurrentText(primary_col)
+                    cb.blockSignals(False)
 
             pal = list(
                 palette
@@ -3788,11 +3728,9 @@ class PhenotyperPanelWidget(QWidget):
             if hasattr(self, "manual_gating"):
                 self.manual_gating.set_scope_samples(mode, resolved_samples, emit=False)
             if hasattr(self, "combo_cluster_scope"):
-                if self.combo_cluster_scope.currentText() != "Custom Sample Checklist":
-                    self.combo_cluster_scope.blockSignals(True)
-                    self.combo_cluster_scope.setCurrentText(mode)
-                    self.combo_cluster_scope.blockSignals(False)
-                    self.box_cluster_checklist.setVisible(False)
+                self.combo_cluster_scope.blockSignals(True)
+                self.combo_cluster_scope.setCurrentText(mode)
+                self.combo_cluster_scope.blockSignals(False)
             if hasattr(self, "list_stellar_target_samples") and mode != SCOPE_ALL:
                 for i in range(self.list_stellar_target_samples.count()):
                     it = self.list_stellar_target_samples.item(i)
@@ -3980,9 +3918,15 @@ class PhenotyperPanelWidget(QWidget):
             except Exception:
                 df = None
         if (df is None or df.empty) and state is not None:
-            df = getattr(state, "current_mapped_df", None)
+            getter = getattr(state, "get_active_df", None)
+            if callable(getter):
+                df = getter()
             if df is None or df.empty:
-                df = getattr(state, "master_df", None)
+                for attr in ("master_df", "features_df", "current_mapped_df"):
+                    cand = getattr(state, attr, None)
+                    if cand is not None and not cand.empty:
+                        df = cand
+                        break
         if df is None or df.empty:
             return None
 
@@ -5418,7 +5362,7 @@ class PhenotyperPanelWidget(QWidget):
         ref_col = self.combo_stellar_ref_col.currentText().strip()
         if not ref_col or ref_col not in raw_df.columns:
             self.lbl_stellar_status.setText(
-                "Select a valid Reference Label Column for STELLAR."
+                "Select a valid Training Label Column for STELLAR."
             )
             self.lbl_stellar_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
@@ -5696,7 +5640,9 @@ class PhenotyperPanelWidget(QWidget):
         ckpt_path = self.edit_cs_ckpt.text().strip()
         crop_size = self._get_cs_crop_size_px()
         crop_input_size = min(crop_size, int(self.spin_cs_crop_input_size.value()))
-        normalization = self.combo_cs_norm.currentText()
+        normalization = str(
+            self.combo_cs_norm.currentData() or self.combo_cs_norm.currentText()
+        ).strip().lower()
         epochs = self.spin_cs_epochs.value()
         lr = self.spin_cs_lr.value()
         col = self.txt_cs_col.text().strip() or "CellSighter_CellType"
@@ -5709,7 +5655,7 @@ class PhenotyperPanelWidget(QWidget):
         if mode == "Train on Reference Column":
             if not ref_col or ref_col not in raw_df.columns:
                 self.lbl_cs_status.setText(
-                    "Select a valid Reference Label Column for CellSighter training."
+                    "Select a valid Training Label Column for CellSighter training."
                 )
                 self.lbl_cs_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
                 return
@@ -6164,48 +6110,9 @@ class PhenotyperPanelWidget(QWidget):
             return list(self.ctx.state.sample_layers_map.keys()) or ([self.ctx.state.current_sample_name] if self.ctx.state.current_sample_name else [])
         return []
 
-    def _sync_clustering_samples(self):
-        if not hasattr(self, 'list_cluster_samples'):
-            return
-        raw_df = self.manual_gating.get_active_dataframe() if hasattr(self, 'manual_gating') else None
-        scol = find_sample_column(raw_df) if raw_df is not None else None
-
-        samples = []
-        if raw_df is not None and scol is not None:
-            samples = sorted([str(s).strip() for s in raw_df[scol].dropna().unique()])
-        elif self.ctx and hasattr(self.ctx, 'state') and self.ctx.state:
-            samples = list(self.ctx.state.sample_layers_map.keys()) or list(self.ctx.state.file_map.keys())
-
-        curr_checked = set(self._get_checked_clustering_samples())
-        self.list_cluster_samples.clear()
-        for s in samples:
-            item = QListWidgetItem(s)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if (not curr_checked or s in curr_checked) else Qt.Unchecked)
-            self.list_cluster_samples.addItem(item)
-
-    def _get_checked_clustering_samples(self) -> List[str]:
-        if not hasattr(self, 'list_cluster_samples'):
-            return []
-        return [
-            self.list_cluster_samples.item(i).text().strip()
-            for i in range(self.list_cluster_samples.count())
-            if self.list_cluster_samples.item(i).checkState() == Qt.Checked
-        ]
-
-    def _select_all_cluster_samples(self):
-        for i in range(self.list_cluster_samples.count()):
-            self.list_cluster_samples.item(i).setCheckState(Qt.Checked)
-
-    def _select_none_cluster_samples(self):
-        for i in range(self.list_cluster_samples.count()):
-            self.list_cluster_samples.item(i).setCheckState(Qt.Unchecked)
-
     def _on_cluster_scope_changed(self):
         scope = self.combo_cluster_scope.currentText()
-        is_custom = (scope == "Custom Sample Checklist")
-        self.box_cluster_checklist.setVisible(is_custom)
-        if not self._syncing_scope and hasattr(self, "sample_scope_bar") and not is_custom:
+        if not self._syncing_scope and hasattr(self, "sample_scope_bar"):
             self._syncing_scope = True
             try:
                 self.sample_scope_bar.set_scope_mode(scope, emit=False)
@@ -6284,17 +6191,11 @@ class PhenotyperPanelWidget(QWidget):
             else []
         )
         if not all_markers and raw_df is not None:
-            mean_cols = [
-                str(c) for c in raw_df.columns
-                if str(c).endswith("_mean") and pd.api.types.is_numeric_dtype(raw_df[c])
+            all_markers = [
+                m
+                for m in _discover_biological_markers(raw_df)
+                if resolve_marker_col(raw_df, m) is not None
             ]
-            if mean_cols:
-                all_markers = [c[:-5] for c in mean_cols]
-            else:
-                all_markers = [
-                    c for c in raw_df.select_dtypes(include=[np.number]).columns
-                    if not c.lower().startswith(('x', 'y', 'z', 'area', 'id', 'cell', 'pos', 'object'))
-                ]
 
         curr_checked = set(self._get_checked_clustering_markers())
         self.list_cluster_markers.blockSignals(True)
@@ -6416,26 +6317,8 @@ class PhenotyperPanelWidget(QWidget):
             self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
             return
 
-        # Determine sample cohort mask from shared sample scope (or Custom Sample Checklist)
-        scol = find_sample_column(raw_df)
-        scope = self.combo_cluster_scope.currentText()
-        if scope == "Custom Sample Checklist":
-            checked_samples = self._get_checked_clustering_samples()
-            if not checked_samples:
-                self.lbl_cluster_status.setText("Please check at least one sample in the checklist.")
-                self.lbl_cluster_status.setStyleSheet(f"color: {COLOR_DANGER}; font-size: 11px;")
-                return
-            if scol:
-                s_vals = raw_df[scol].astype(str).str.strip()
-                norms = {_normalize_sample_name(s) for s in checked_samples}
-                mask_cells = (
-                    s_vals.isin(checked_samples) | s_vals.map(_normalize_sample_name).isin(norms)
-                ).to_numpy()
-            else:
-                mask_cells = np.ones(len(raw_df), dtype=bool)
-            scope_desc = f"{len(checked_samples)} custom checked sample(s)"
-        else:
-            mask_cells, _, scope_desc, _ = self._resolve_scoped_rows_and_df(raw_df)
+        # Determine sample cohort mask from shared sample scope
+        mask_cells, _, scope_desc, _ = self._resolve_scoped_rows_and_df(raw_df)
 
         markers = self._get_checked_clustering_markers()
         if not markers:
@@ -6759,15 +6642,9 @@ class PhenotyperPanelWidget(QWidget):
 
         if self.ctx and hasattr(self.ctx, 'marker_widget') and self.ctx.marker_widget:
             try:
-                scope = self.combo_cluster_scope.currentText()
                 target_ds = SCOPE_ALL
                 subset_list = None
-                if scope == "Custom Sample Checklist":
-                    checked = self._get_checked_clustering_samples()
-                    if checked:
-                        subset_list = checked
-                        target_ds = SCOPE_SELECTED
-                elif hasattr(self, "sample_scope_bar"):
+                if hasattr(self, "sample_scope_bar"):
                     target_ds = self.sample_scope_bar.get_scope_mode()
                     if target_ds == SCOPE_SELECTED:
                         subset_list = self.sample_scope_bar.get_checked_samples()
@@ -6831,8 +6708,10 @@ class PhenotyperPanelWidget(QWidget):
 
         target_col = "CellType"
         if self.ctx and hasattr(self.ctx, "control_widget") and hasattr(self.ctx.control_widget, "combo_ref"):
-            ref = self.ctx.control_widget.combo_ref.currentText()
-            if ref:
+            ref = self.ctx.control_widget.combo_ref.currentText().strip()
+            if ref == "GROUP" or ref.lower() in {"group", "pathologist_gt"}:
+                target_col = "Cluster_Phenotype"
+            elif ref and not ref.startswith("("):
                 target_col = ref
 
         if target_col not in raw_df.columns:
@@ -6883,8 +6762,10 @@ class PhenotyperPanelWidget(QWidget):
 
         target_col = "CellType"
         if self.ctx and hasattr(self.ctx, "control_widget") and hasattr(self.ctx.control_widget, "combo_ref"):
-            ref = self.ctx.control_widget.combo_ref.currentText()
-            if ref:
+            ref = self.ctx.control_widget.combo_ref.currentText().strip()
+            if ref == "GROUP" or ref.lower() in {"group", "pathologist_gt"}:
+                target_col = "Cluster_Phenotype"
+            elif ref and not ref.startswith("("):
                 target_col = ref
 
         if target_col not in raw_df.columns:
@@ -7018,7 +6899,6 @@ class PhenotyperPanelWidget(QWidget):
         if hasattr(self, "manual_gating"):
             self.manual_gating.set_data(df, markers)
         self.sync_sample_scope(df)
-        self._sync_clustering_samples()
         self._sync_clustering_markers()
         self._sync_reference_columns(df)
         self._sync_stellar_samples(df)

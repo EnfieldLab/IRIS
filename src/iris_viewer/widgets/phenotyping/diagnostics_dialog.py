@@ -121,7 +121,12 @@ class PhenotyperDiagnosticDialog(QDialog):
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         if state is None:
             return None
-        for attr in ("master_df", "current_mapped_df", "features_df"):
+        getter = getattr(state, "get_active_df", None)
+        if callable(getter):
+            cand = getter()
+            if cand is not None and not cand.empty:
+                return cand
+        for attr in ("master_df", "features_df", "current_mapped_df"):
             cand = getattr(state, attr, None)
             if cand is not None and not cand.empty:
                 return cand

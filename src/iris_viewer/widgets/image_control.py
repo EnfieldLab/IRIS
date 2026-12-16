@@ -48,6 +48,27 @@ from iris_viewer.widgets.styles import (
 )
 
 
+def _normalize_sb_pos_key(value: object) -> str:
+    norm = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return norm if norm in {"bottom_left", "bottom_right", "top_left", "top_right"} else ""
+
+
+class _ScaleBarPosComboBox(QComboBox):
+    """QComboBox displaying Title-Case scale bar corners backed by snake_case keys."""
+
+    def setCurrentText(self, text: str) -> None:
+        raw = str(text or "").strip()
+        idx = self.findText(raw)
+        if idx < 0:
+            norm = _normalize_sb_pos_key(raw)
+            if norm:
+                idx = self.findData(norm)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
+
+
 def _detect_total_ram_gb() -> Optional[float]:
     """Return total physical system RAM in GiB, or ``None`` if unavailable."""
     try:
@@ -353,19 +374,22 @@ class ImageControlWidget(QWidget):
         # Input coordinate units selector
         row_units = QHBoxLayout()
         row_units.setSpacing(8)
-        lbl_units = QLabel("Coord units:")
-        lbl_units.setFixedWidth(70)
+        lbl_units = QLabel("Table X/Y Units:")
+        lbl_units.setToolTip(
+            "Coordinate units expected for imported CSV, Excel, or Parquet cell tables."
+        )
         row_units.addWidget(lbl_units)
 
         self.combo_coord_units = QComboBox()
+        self.combo_coord_unit = self.combo_coord_units
         configure_dark_combobox(self.combo_coord_units)
         self.combo_coord_units.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_coord_units.addItem("Auto (px / µm)", "auto")
         self.combo_coord_units.addItem("Pixels (px)", "px")
         self.combo_coord_units.addItem("Micrometers (µm)", "um")
         self.combo_coord_units.setToolTip(
-            "Coordinate units expected for imported cell tables.\n"
-            "Auto detects µm headers (e.g. Centroid X µm) vs pixel coordinates."
+            "Coordinate units expected for imported CSV, Excel, or Parquet cell tables.\n"
+            "Auto detects µm headers (e.g. Centroid X µm) versus pixel coordinates."
         )
         self.combo_coord_units.currentIndexChanged.connect(self._on_coord_units_changed)
         row_units.addWidget(self.combo_coord_units)
@@ -502,14 +526,23 @@ class ImageControlWidget(QWidget):
         lbl_pos.setFixedWidth(30)
         row_sb_row1.addWidget(lbl_pos)
 
-        self.combo_sb_pos = QComboBox()
+        self.combo_sb_pos = _ScaleBarPosComboBox()
         configure_dark_combobox(self.combo_sb_pos)
-        self.combo_sb_pos.addItems(["bottom_left", "bottom_right", "top_left", "top_right"])
-        self.combo_sb_pos.setCurrentText("bottom_left")
+        for disp_pos, key_pos in (
+            ("Bottom-Left", "bottom_left"),
+            ("Bottom-Right", "bottom_right"),
+            ("Top-Left", "top_left"),
+            ("Top-Right", "top_right"),
+        ):
+            self.combo_sb_pos.addItem(disp_pos, key_pos)
+        self.combo_sb_pos.setCurrentIndex(0)
         row_sb_row1.addWidget(self.combo_sb_pos)
 
-        lbl_sb_op = QLabel("Opacity:")
-        lbl_sb_op.setFixedWidth(50)
+        box_opacity_tip = (
+            "Opacity of the background box behind the overlay (0 = transparent background)"
+        )
+        lbl_sb_op = QLabel("Box Opacity:")
+        lbl_sb_op.setToolTip(box_opacity_tip)
         row_sb_row1.addWidget(lbl_sb_op)
 
         self.spin_sb_opacity = QDoubleSpinBox()
@@ -517,6 +550,7 @@ class ImageControlWidget(QWidget):
         self.spin_sb_opacity.setValue(0.0)
         self.spin_sb_opacity.setSingleStep(0.1)
         self.spin_sb_opacity.setDecimals(1)
+        self.spin_sb_opacity.setToolTip(box_opacity_tip)
         row_sb_row1.addWidget(self.spin_sb_opacity)
         layout.addLayout(row_sb_row1)
 
@@ -568,12 +602,15 @@ class ImageControlWidget(QWidget):
 
         row_leg_details = QHBoxLayout()
         row_leg_details.setSpacing(8)
-        row_leg_details.addWidget(QLabel("Opacity:"))
+        lbl_leg_op = QLabel("Box Opacity:")
+        lbl_leg_op.setToolTip(box_opacity_tip)
+        row_leg_details.addWidget(lbl_leg_op)
         self.spin_legend_opacity = QDoubleSpinBox()
         self.spin_legend_opacity.setRange(0.0, 1.0)
         self.spin_legend_opacity.setValue(0.0)
         self.spin_legend_opacity.setSingleStep(0.1)
         self.spin_legend_opacity.setDecimals(1)
+        self.spin_legend_opacity.setToolTip(box_opacity_tip)
         row_leg_details.addWidget(self.spin_legend_opacity)
 
         row_leg_details.addWidget(QLabel("Font Size:"))
@@ -794,7 +831,7 @@ class ImageControlWidget(QWidget):
                 self.viewer,
                 calibrated=self._scale_calibrated,
             )
-            self.custom_scale_bar.set_position(self.combo_sb_pos.currentText())
+            self.custom_scale_bar.set_position(self.get_scale_bar_position())
             self.custom_scale_bar.set_font_size(self.spin_sb_size.value())
             self.custom_scale_bar.set_thickness(self.spin_sb_thick.value())
             self.custom_scale_bar.set_opacity(self.spin_sb_opacity.value())
@@ -804,7 +841,9 @@ class ImageControlWidget(QWidget):
             )
             self.custom_scale_bar.set_show_text(self.chk_show_scalebar_text.isChecked())
             self.custom_scale_bar.setVisible(self.chk_show_scalebar.isChecked())
-            self.combo_sb_pos.currentTextChanged.connect(self.custom_scale_bar.set_position)
+            self.combo_sb_pos.currentIndexChanged.connect(
+                lambda _idx: self.custom_scale_bar.set_position(self.get_scale_bar_position())
+            )
             self.spin_sb_size.valueChanged.connect(self.custom_scale_bar.set_font_size)
             self.spin_sb_thick.valueChanged.connect(self.custom_scale_bar.set_thickness)
             self.spin_sb_opacity.valueChanged.connect(self.custom_scale_bar.set_opacity)
@@ -1267,6 +1306,13 @@ class ImageControlWidget(QWidget):
         self._scale_return_pressed = False
         if not self._scale_calibrated:
             self.activate_um_calibration()
+
+    def get_scale_bar_position(self) -> str:
+        """Return normalized snake_case scale bar position key."""
+        norm = _normalize_sb_pos_key(
+            self.combo_sb_pos.currentData() or self.combo_sb_pos.currentText()
+        )
+        return norm or "bottom_left"
 
     def _on_coord_units_changed(self, _index: int = 0) -> None:
         unit_val = str(self.combo_coord_units.currentData() or "auto")

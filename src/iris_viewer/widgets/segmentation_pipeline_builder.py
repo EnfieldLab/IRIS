@@ -144,9 +144,43 @@ def get_supported_cellpose_models() -> List[str]:
     return ["cyto3", "nuclei"]
 
 
+class _DataComboBox(QComboBox):
+    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
+
+    def setCurrentText(self, text: str) -> None:
+        raw = str(text or "").strip()
+        idx = self.findText(raw)
+        if idx < 0:
+            idx = self.findData(raw)
+        if idx < 0:
+            low = raw.lower()
+            for i in range(self.count()):
+                if (
+                    self.itemText(i).strip().lower() == low
+                    or str(self.itemData(i) or "").strip().lower() == low
+                ):
+                    idx = i
+                    break
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
+
+
 def _set_combo_value(combo: QComboBox, value: str) -> None:
-    """Select *value* in *combo*, falling back to edit text when editable."""
+    """Select *value* in *combo*, falling back to ``userData`` or edit text."""
     idx = combo.findText(value)
+    if idx < 0:
+        idx = combo.findData(value)
+    if idx < 0:
+        low = str(value or "").strip().lower()
+        for i in range(combo.count()):
+            if (
+                combo.itemText(i).strip().lower() == low
+                or str(combo.itemData(i) or "").strip().lower() == low
+            ):
+                idx = i
+                break
     if idx >= 0:
         combo.setCurrentIndex(idx)
     elif combo.isEditable():
@@ -701,8 +735,9 @@ class StepWidget(QFrame):
         self.spin_dilate.setSingleStep(1.0)
         self.spin_dilate.setValue(5.0)
         self.lbl_dilate_mode = QLabel("Mode:")
-        self.combo_dilate_mode = QComboBox()
-        self.combo_dilate_mode.addItems(["distance", "watershed"])
+        self.combo_dilate_mode = _DataComboBox()
+        self.combo_dilate_mode.addItem("Distance", "distance")
+        self.combo_dilate_mode.addItem("Watershed", "watershed")
         self.combo_dilate_mode.currentTextChanged.connect(self._on_dilate_mode_changed)
 
         self.row_method.addWidget(self.lbl_dilate)
@@ -817,8 +852,16 @@ class StepWidget(QFrame):
         self.spin_gaussian_sigma.setSingleStep(0.1)
         self.spin_gaussian_sigma.setDecimals(2)
         self.spin_gaussian_sigma.setValue(0.0)
+        self.spin_gaussian_sigma.setSuffix(" px")
+        self.spin_gaussian_sigma.setToolTip(
+            "Pre-segmentation Gaussian smoothing kernel standard deviation in pixels (0 = disabled)"
+        )
         row_area_sigma.addWidget(self.spin_max_cell_area, 1)
-        row_area_sigma.addWidget(QLabel("Sigma:"))
+        lbl_sigma = QLabel("Sigma:")
+        lbl_sigma.setToolTip(
+            "Pre-segmentation Gaussian smoothing kernel standard deviation in pixels (0 = disabled)"
+        )
+        row_area_sigma.addWidget(lbl_sigma)
         row_area_sigma.addWidget(self.spin_gaussian_sigma)
         shared_form.addRow(self.lbl_max_cell_area, row_area_sigma)
 
@@ -853,8 +896,9 @@ class StepWidget(QFrame):
         self.spin_expand_radius.setRange(0.0, 200.0)
         self.spin_expand_radius.setSingleStep(1.0)
         self.spin_expand_radius.setValue(0.0)
-        self.combo_expansion_mode = QComboBox()
-        self.combo_expansion_mode.addItems(["distance", "watershed"])
+        self.combo_expansion_mode = _DataComboBox()
+        self.combo_expansion_mode.addItem("Distance", "distance")
+        self.combo_expansion_mode.addItem("Watershed", "watershed")
         row_expand.addWidget(self.spin_expand_radius)
         row_expand.addWidget(QLabel("Mode:"))
         row_expand.addWidget(self.combo_expansion_mode, 1)
@@ -862,8 +906,11 @@ class StepWidget(QFrame):
 
         self.txt_extra_kwargs = QLineEdit()
         self.txt_extra_kwargs.setPlaceholderText('{"key": value} optional native kwargs')
+        self.txt_extra_kwargs.setToolTip(
+            'Optional JSON dictionary of native backend keyword arguments (for example {"diameter": 30})'
+        )
         self.txt_extra_kwargs.textChanged.connect(self._validate_extra_kwargs_style)
-        shared_form.addRow("Extra Kwargs:", self.txt_extra_kwargs)
+        shared_form.addRow("Advanced Model Options (JSON):", self.txt_extra_kwargs)
 
         parent_layout.addLayout(shared_form)
 
@@ -973,6 +1020,9 @@ class StepWidget(QFrame):
         self.spin_cp_niter.setRange(0, 2000)
         self.spin_cp_niter.setValue(0)
         self.spin_cp_niter.setSpecialValueText("Auto")
+        self.spin_cp_niter.setToolTip(
+            "Number of Euler flow-integration iterations in Cellpose (0 = Auto based on diameter)"
+        )
         self.spin_cp_max_size_frac = QDoubleSpinBox()
         self.spin_cp_max_size_frac.setRange(0.05, 1.00)
         self.spin_cp_max_size_frac.setSingleStep(0.05)
@@ -981,7 +1031,7 @@ class StepWidget(QFrame):
         row_niter.addWidget(self.spin_cp_niter, 1)
         row_niter.addWidget(QLabel("Max Size Frac:"))
         row_niter.addWidget(self.spin_cp_max_size_frac)
-        form.addRow("Niter:", row_niter)
+        form.addRow("Dynamics Iterations:", row_niter)
 
         row_batch = QHBoxLayout()
         self.spin_cp_batch_size = QSpinBox()
@@ -992,7 +1042,9 @@ class StepWidget(QFrame):
         self.spin_cp_bsize.setValue(0)
         self.spin_cp_bsize.setSpecialValueText("Auto")
         row_batch.addWidget(self.spin_cp_batch_size, 1)
-        row_batch.addWidget(QLabel("Tile bsize:"))
+        lbl_tile_bsize = QLabel("Tile Block Size (px):")
+        lbl_tile_bsize.setToolTip("Tile block size in pixels used during Cellpose inference (0 = Auto)")
+        row_batch.addWidget(lbl_tile_bsize)
         row_batch.addWidget(self.spin_cp_bsize, 1)
         form.addRow("Batch Size:", row_batch)
 
@@ -1158,8 +1210,14 @@ class StepWidget(QFrame):
         form.setContentsMargins(0, 2, 0, 2)
         form.setSpacing(4)
 
-        self.combo_is_target = QComboBox()
-        self.combo_is_target.addItems(["auto", "all_outputs", "nuclei", "cells"])
+        self.combo_is_target = _DataComboBox()
+        for disp_t, raw_t in (
+            ("Auto", "auto"),
+            ("All Outputs (Nuclei + Cells)", "all_outputs"),
+            ("Nuclei", "nuclei"),
+            ("Cells", "cells"),
+        ):
+            self.combo_is_target.addItem(disp_t, raw_t)
         form.addRow("Target Head:", self.combo_is_target)
 
         self.chk_is_resolve = QCheckBox("Resolve Cell & Nucleus")
@@ -1313,8 +1371,13 @@ class StepWidget(QFrame):
         form.addRow("Model Path:", self.txt_cs_model_path)
 
         row_wsi = QHBoxLayout()
-        self.combo_cs_use_wsi = QComboBox()
-        self.combo_cs_use_wsi.addItems(["auto", "true", "false"])
+        self.combo_cs_use_wsi = _DataComboBox()
+        for disp_w, raw_w in (
+            ("Auto", "auto"),
+            ("Enabled", "true"),
+            ("Disabled", "false"),
+        ):
+            self.combo_cs_use_wsi.addItem(disp_w, raw_w)
         self.chk_cs_low_contrast = QCheckBox("Low Contrast")
         self.chk_cs_low_contrast.setChecked(False)
         row_wsi.addWidget(self.combo_cs_use_wsi, 1)
@@ -1553,7 +1616,8 @@ class StepWidget(QFrame):
 
     def _on_dilate_mode_changed(self, mode: str) -> None:
         if self.combo_type.currentText() == "Cytoplasm (Dilate Remaining)":
-            show_mem = str(mode).strip().lower() == "watershed"
+            eff_mode = str(self.combo_dilate_mode.currentData() or mode).strip().lower()
+            show_mem = eff_mode == "watershed"
             self.lbl_mem.setVisible(show_mem)
             self.combo_mem.setVisible(show_mem)
 
@@ -1679,7 +1743,9 @@ class StepWidget(QFrame):
                 "dilation_radius": max(
                     1, int(round(float(self.spin_dilate.value()) / eff))
                 ),
-                "dilation_mode": self.combo_dilate_mode.currentText(),
+                "dilation_mode": str(
+                    self.combo_dilate_mode.currentData() or self.combo_dilate_mode.currentText()
+                ).strip().lower(),
             }
             return SegmentationStep(method_name=method, params=params, rule=rule)
 
@@ -1700,7 +1766,9 @@ class StepWidget(QFrame):
             "expand_radius": max(
                 0, int(round(float(self.spin_expand_radius.value()) / eff))
             ),
-            "expansion_mode": self.combo_expansion_mode.currentText(),
+            "expansion_mode": str(
+                self.combo_expansion_mode.currentData() or self.combo_expansion_mode.currentText()
+            ).strip().lower(),
             "extra_kwargs": self._parse_extra_kwargs(),
         }
 
@@ -1750,7 +1818,9 @@ class StepWidget(QFrame):
             else:
                 params["pixel_size"] = None
             params["cleanup_fragments"] = bool(self.chk_is_cleanup.isChecked())
-            params["target"] = self.combo_is_target.currentText()
+            params["target"] = str(
+                self.combo_is_target.currentData() or self.combo_is_target.currentText()
+            ).strip().lower()
             params["resolve_cell_and_nucleus"] = bool(self.chk_is_resolve.isChecked())
             params["normalise"] = bool(self.chk_is_normalise.isChecked())
             params["rescale_output"] = bool(self.chk_is_rescale_output.isChecked())
@@ -1767,7 +1837,9 @@ class StepWidget(QFrame):
             params["bbox_threshold"] = float(self.spin_cs_bbox.value())
             params["model_path"] = self.txt_cs_model_path.text().strip()
             params["low_contrast_enhancement"] = bool(self.chk_cs_low_contrast.isChecked())
-            params["use_wsi"] = self.combo_cs_use_wsi.currentText()
+            params["use_wsi"] = str(
+                self.combo_cs_use_wsi.currentData() or self.combo_cs_use_wsi.currentText()
+            ).strip().lower()
             params["gauge_cell_size"] = bool(self.chk_cs_gauge_size.isChecked())
             params["block_size"] = int(self.spin_cs_block_size.value())
             params["overlap"] = int(self.spin_cs_overlap.value())
@@ -2498,7 +2570,7 @@ class PipelineBuilderWidget(QWidget):
         # Sample Scope Selector
         self.sample_scope_bar = SampleScopeBar(
             default_mode=SCOPE_ACTIVE,
-            label="Target Scope:",
+            label="Sample Scope:",
             compact=True,
         )
         self.sample_scope_bar.scopeChanged.connect(self._on_scope_changed)

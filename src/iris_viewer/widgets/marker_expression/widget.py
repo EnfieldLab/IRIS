@@ -30,7 +30,11 @@ from iris_common.widgets.sample_scope import (
     SCOPE_SELECTED,
     SampleScopeBar,
 )
-from iris_viewer.widgets.marker_expression.dialog import MarkerExpressionDialog
+from iris_viewer.widgets.marker_expression.dialog import (
+    MarkerExpressionDialog,
+    _discover_biological_markers,
+    _discover_categorical_phenotype_columns,
+)
 from iris_viewer.widgets.marker_expression.subset_dialog import SampleSubsetDialog
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
 from iris_viewer.widgets.styles import (
@@ -90,7 +94,7 @@ class IrisMarkerExpressionWidget(QWidget):
         # Sample scope bar (Active Sample(s) / Selected Samples dropdown / All Samples)
         self.sample_scope_bar = SampleScopeBar(
             default_mode=SCOPE_ACTIVE,
-            label="Dataset:",
+            label="Sample Scope:",
             compact=True,
             parent=config_box,
         )
@@ -111,7 +115,7 @@ class IrisMarkerExpressionWidget(QWidget):
         self.btn_subset.setMinimumHeight(28)
         self.btn_subset.setToolTip("Open sample subset selection dialog")
         self.btn_subset.clicked.connect(self._open_subset_dialog)
-        row1.addWidget(self.btn_subset)
+        self.btn_subset.hide()
         cb.addLayout(row1)
 
         # Row 2: Mode & Colormap
@@ -208,11 +212,7 @@ class IrisMarkerExpressionWidget(QWidget):
         if markers is not None:
             self.markers = list(markers)
         elif self.df is not None and not self.markers:
-            skip = {"pos_x", "pos_y", "objectnumber", "cell_id", "area", "eccentricity"}
-            self.markers = [
-                c for c in self.df.columns
-                if c.lower() not in skip and pd.api.types.is_numeric_dtype(self.df[c])
-            ]
+            self.markers = _discover_biological_markers(self.df)
 
         if celltype_col:
             self.celltype_col = celltype_col
@@ -242,35 +242,17 @@ class IrisMarkerExpressionWidget(QWidget):
         self.combo_group_by.blockSignals(True)
         self.combo_group_by.clear()
 
-        candidates = []
-        if self.df is not None:
-            priority = ["Cluster", "cell_type", "Verified_CellType", "CellType", "Phenotype", "GROUP", "Label"]
-            for col in priority:
-                if col in self.df.columns and col not in candidates:
-                    candidates.append(col)
-            skip_terms = {"x", "y", "z", "pos_x", "pos_y", "area", "eccentricity", "objectnumber", "cell_id"}
-            resolved_marker_cols = {
-                c for m in self.markers if (c := resolve_marker_col(self.df, m)) is not None
-            }
-            for col in self.df.columns:
-                if (
-                    col.lower() in skip_terms
-                    or col in self.markers
-                    or col in resolved_marker_cols
-                    or col in candidates
-                ):
-                    continue
-                if (
-                    self.df[col].dtype == 'object'
-                    or self.df[col].dtype.name == 'category'
-                    or self.df[col].dtype.name == 'string'
-                ):
-                    candidates.append(col)
-                elif pd.api.types.is_integer_dtype(self.df[col]) and self.df[col].nunique() <= 60:
-                    candidates.append(col)
-
+        candidates = _discover_categorical_phenotype_columns(
+            self.df,
+            self.markers,
+            min_unique=1,
+            max_unique=200,
+        )
         if not candidates:
-            candidates = [self.celltype_col or "Cluster"]
+            if self.df is None:
+                candidates = [self.celltype_col or "Cluster"]
+            else:
+                candidates = ["Cluster"]
 
         self.combo_group_by.addItems(candidates)
         idx = self.combo_group_by.findText(curr)

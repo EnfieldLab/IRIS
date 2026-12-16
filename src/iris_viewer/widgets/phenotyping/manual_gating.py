@@ -117,6 +117,8 @@ class ManualGatingWidget(QWidget):
         self._preview_line_x = None
         self._preview_line_y = None
         self._preview_render_key: Optional[tuple] = None
+        self._user_edited_output_col: bool = False
+        self._syncing_output_col: bool = False
 
         self.hierarchy_root = GatingHierarchyNode("Root (All Cells)")
 
@@ -152,20 +154,29 @@ class ManualGatingWidget(QWidget):
         bl_proj.addLayout(row_parent)
 
         # Sample Scope & Selection Row
-        self.scope_bar = SampleScopeBar(self, default_mode=SCOPE_ALL, label="")
-        self.scope_bar.hide()
+        self.scope_bar = SampleScopeBar(
+            self,
+            default_mode=SCOPE_ALL,
+            label="Sample Scope:",
+            compact=True,
+        )
         self.scope_bar.scopeChanged.connect(self._on_scope_bar_changed)
         self.scope_bar.combo_scope.currentTextChanged.connect(
             self._on_scope_bar_combo_changed
         )
+        bl_proj.addWidget(self.scope_bar)
+
+        self._legacy_scope_container = QWidget(self)
+        legacy_scope_lyt = QVBoxLayout(self._legacy_scope_container)
+        legacy_scope_lyt.setContentsMargins(0, 0, 0, 0)
 
         row_scope = QHBoxLayout()
-        row_scope.addWidget(QLabel("Scope:"))
+        row_scope.addWidget(QLabel("Sample Scope:"))
         self.combo_scope = _ScopeComboBox()
         self.combo_scope.addItems([SCOPE_ALL, SCOPE_SELECTED, SCOPE_ACTIVE])
         self.combo_scope.currentIndexChanged.connect(self._on_scope_changed)
         row_scope.addWidget(self.combo_scope)
-        bl_proj.addLayout(row_scope)
+        legacy_scope_lyt.addLayout(row_scope)
 
         self.row_sample_select = QHBoxLayout()
         self.row_sample_select.addWidget(QLabel("Sample:"))
@@ -173,7 +184,8 @@ class ManualGatingWidget(QWidget):
         self.combo_sample.setToolTip("Select specific sample / core for manual gating")
         self.combo_sample.currentIndexChanged.connect(self._on_sample_selection_changed)
         self.row_sample_select.addWidget(self.combo_sample)
-        bl_proj.addLayout(self.row_sample_select)
+        legacy_scope_lyt.addLayout(self.row_sample_select)
+        self._legacy_scope_container.hide()
 
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel("Mode:"))
@@ -386,6 +398,18 @@ class ManualGatingWidget(QWidget):
         row_name.addWidget(self.btn_color)
         bl_class.addLayout(row_name)
 
+        row_out_col = QHBoxLayout()
+        row_out_col.addWidget(QLabel("Output Phenotype Column:"))
+        self.combo_col = QComboBox()
+        self.combo_col.setEditable(True)
+        self.combo_col.addItems(["Manual_Gate", "CellType", "Verified_CellType", "Gated_Phenotype"])
+        self.combo_col.setToolTip(
+            "Destination cell-type column written when applying gates (protected ground-truth GROUP redirects to Manual_Gate)"
+        )
+        self.combo_col.currentTextChanged.connect(self._on_output_col_edited)
+        row_out_col.addWidget(self.combo_col, 1)
+        bl_class.addLayout(row_out_col)
+
         btn_row_apply = QHBoxLayout()
         self.btn_apply = QPushButton("Apply Gate to Cells")
         self.btn_apply.setAutoDefault(False)
@@ -418,6 +442,42 @@ class ManualGatingWidget(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
         configure_dark_comboboxes(self)
+
+    def _on_output_col_edited(self, text: str) -> None:
+        if self._syncing_output_col:
+            return
+        cleaned = str(text or "").strip()
+        if cleaned:
+            self._user_edited_output_col = True
+
+    def _resolve_default_target_col(self, raw_df: Optional[pd.DataFrame]) -> str:
+        ref = ""
+        if (
+            self.ctx
+            and hasattr(self.ctx, "control_widget")
+            and hasattr(self.ctx.control_widget, "combo_ref")
+        ):
+            ref = self.ctx.control_widget.combo_ref.currentText().strip()
+        if ref and ref.lower() not in _PROTECTED_GT_COLS and not ref.startswith("("):
+            return ref
+        if raw_df is not None and "Manual_Gate" in raw_df.columns:
+            return "Manual_Gate"
+        if raw_df is not None and "Verified_CellType" in raw_df.columns:
+            return "Verified_CellType"
+        return "Manual_Gate"
+
+    def _set_output_col_text(self, col_name: str) -> None:
+        if not hasattr(self, "combo_col") or not col_name:
+            return
+        self._syncing_output_col = True
+        try:
+            self.combo_col.blockSignals(True)
+            if self.combo_col.findText(col_name) == -1:
+                self.combo_col.addItem(col_name)
+            self.combo_col.setCurrentText(col_name)
+            self.combo_col.blockSignals(False)
+        finally:
+            self._syncing_output_col = False
 
     def _current_cofactor(self) -> float:
         if hasattr(self, "spin_cofactor"):
@@ -773,6 +833,13 @@ class ManualGatingWidget(QWidget):
         else:
             self._ensure_auto_mode_for_df(self.get_active_dataframe())
 
+        if not self._user_edited_output_col:
+            self._set_output_col_text(
+                self._resolve_default_target_col(
+                    df if df is not None else self.get_active_dataframe()
+                )
+            )
+
         self._update_marker_quadrant_labels()
         self._on_params_changed()
 
@@ -818,16 +885,17 @@ class ManualGatingWidget(QWidget):
         Returns:
             Active pandas DataFrame, or ``None`` if no dataset is loaded.
         """
-        if self.ctx is not None and getattr(self.ctx, "state", None) is not None:
-            if self.ctx.state.master_df is not None and not self.ctx.state.master_df.empty:
-                return self.ctx.state.master_df
-            if (
-                self.ctx.state.current_mapped_df is not None
-                and not self.ctx.state.current_mapped_df.empty
-            ):
-                return self.ctx.state.current_mapped_df
-            if self.ctx.state.features_df is not None and not self.ctx.state.features_df.empty:
-                return self.ctx.state.features_df
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+        if state is not None:
+            getter = getattr(state, "get_active_df", None)
+            if callable(getter):
+                cand = getter()
+                if cand is not None and not cand.empty:
+                    return cand
+            for attr in ("master_df", "features_df", "current_mapped_df"):
+                cand = getattr(state, attr, None)
+                if cand is not None and not cand.empty:
+                    return cand
         if getattr(self, "_df", None) is not None and not self._df.empty:
             return self._df
         return None
@@ -1531,22 +1599,19 @@ class ManualGatingWidget(QWidget):
         )
         self._refresh_dock_hierarchy_tree()
 
-        ref = ""
-        if (
-            self.ctx
-            and hasattr(self.ctx, "control_widget")
-            and hasattr(self.ctx.control_widget, "combo_ref")
-        ):
-            ref = self.ctx.control_widget.combo_ref.currentText().strip()
-
-        if ref and ref.lower() not in _PROTECTED_GT_COLS:
-            target_col = ref
-        elif "Manual_Gate" in raw_df.columns:
-            target_col = "Manual_Gate"
-        elif "Verified_CellType" in raw_df.columns:
-            target_col = "Verified_CellType"
+        if self._user_edited_output_col and hasattr(self, "combo_col"):
+            raw_target = self.combo_col.currentText().strip()
+            if (
+                raw_target
+                and raw_target.lower() not in _PROTECTED_GT_COLS
+                and not raw_target.startswith("(")
+            ):
+                target_col = raw_target
+            else:
+                target_col = self._resolve_default_target_col(raw_df)
         else:
-            target_col = "Manual_Gate"
+            target_col = self._resolve_default_target_col(raw_df)
+        self._set_output_col_text(target_col)
 
         if target_col not in raw_df.columns:
             raw_df[target_col] = "Unassigned"
@@ -1595,6 +1660,18 @@ class ManualGatingWidget(QWidget):
         target_col = gate_info.get("target_col", "CellType")
         defer_refresh = bool(gate_info.get("defer_refresh", False))
 
+        self._set_output_col_text(target_col)
+        if (
+            self.popup_dialog is not None
+            and hasattr(self.popup_dialog, "combo_col")
+            and self.popup_dialog.combo_col.currentText().strip() != target_col
+        ):
+            self.popup_dialog.combo_col.blockSignals(True)
+            if self.popup_dialog.combo_col.findText(target_col) == -1:
+                self.popup_dialog.combo_col.addItem(target_col)
+            self.popup_dialog.combo_col.setCurrentText(target_col)
+            self.popup_dialog.combo_col.blockSignals(False)
+
         if self.ctx is None:
             if not defer_refresh:
                 self.phenotypesUpdated.emit()
@@ -1614,13 +1691,17 @@ class ManualGatingWidget(QWidget):
                 color_svc.celltype_colors[label_name] = color
                 color_svc.celltype_colors[label_name.lower()] = color
 
-        if hasattr(self.ctx, "control_widget") and hasattr(self.ctx.control_widget, "combo_ref"):
-            cb = self.ctx.control_widget.combo_ref
-            if cb.findText(target_col) == -1:
-                cb.addItem(target_col)
-            cb.blockSignals(True)
-            cb.setCurrentText(target_col)
-            cb.blockSignals(False)
+        for ref_widget in (
+            getattr(self.ctx, "control_widget", None),
+            getattr(self.ctx, "comparison_widget", None),
+        ):
+            cb = getattr(ref_widget, "combo_ref", None) if ref_widget is not None else None
+            if cb is not None:
+                if cb.findText(target_col) == -1:
+                    cb.addItem(target_col)
+                cb.blockSignals(True)
+                cb.setCurrentText(target_col)
+                cb.blockSignals(False)
 
         if defer_refresh:
             return

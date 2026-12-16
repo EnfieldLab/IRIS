@@ -341,6 +341,29 @@ class _QueueModeComboBox(QComboBox):
         super().setCurrentText(mapped)
 
 
+class _DataComboBox(QComboBox):
+    """QComboBox displaying human-readable labels backed by raw key ``userData``."""
+
+    def setCurrentText(self, text: str) -> None:
+        raw = str(text or "").strip()
+        idx = self.findText(raw)
+        if idx < 0:
+            idx = self.findData(raw)
+        if idx < 0:
+            low = raw.lower()
+            for i in range(self.count()):
+                if (
+                    self.itemText(i).strip().lower() == low
+                    or str(self.itemData(i) or "").strip().lower() == low
+                ):
+                    idx = i
+                    break
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
+
+
 def _make_step_guide_banner(text: str) -> QLabel:
     """Create a concise 1-line plain-English guide banner for a studio step."""
     lbl = QLabel(text)
@@ -1111,9 +1134,15 @@ class HITLEnsembleStudioDialog(QDialog):
         self.spin_random_iter.setMinimumHeight(26)
         adv_stage2_form.addRow("Random Iter:", self.spin_random_iter)
 
-        self.combo_imbalance = QComboBox()
+        self.combo_imbalance = _DataComboBox()
         self.combo_imbalance.setMinimumHeight(26)
-        self.combo_imbalance.addItems(["class_weight", "none", "smote", "combined"])
+        for disp_lbl, raw_key in (
+            ("Class Weights", "class_weight"),
+            ("None", "none"),
+            ("SMOTE", "smote"),
+            ("Class Weights + SMOTE", "combined"),
+        ):
+            self.combo_imbalance.addItem(disp_lbl, raw_key)
         adv_stage2_form.addRow("Imbalance Strategy:", self.combo_imbalance)
 
         self.chk_stage2_morph = QCheckBox("Include Morphology")
@@ -1446,9 +1475,11 @@ class HITLEnsembleStudioDialog(QDialog):
         ctrl.addWidget(self.combo_stage2_plot, 1)
 
         ctrl.addWidget(QLabel("Model:"))
-        self.combo_stage2_model = QComboBox()
+        self.combo_stage2_model = _DataComboBox()
         self.combo_stage2_model.setMinimumHeight(26)
-        self.combo_stage2_model.addItems(["All Models"] + list(MODEL_NAMES))
+        self.combo_stage2_model.addItem("All Models", "All Models")
+        for mname in MODEL_NAMES:
+            self.combo_stage2_model.addItem(_MODEL_DISPLAY_NAMES.get(mname, mname), mname)
         self.combo_stage2_model.currentIndexChanged.connect(self._render_stage2_plot)
         ctrl.addWidget(self.combo_stage2_model)
 
@@ -1508,7 +1539,7 @@ class HITLEnsembleStudioDialog(QDialog):
         form.setSpacing(5)
         self.txt_target_col = QLineEdit("HITL_Ensemble_CellType")
         self.txt_target_col.setMinimumHeight(26)
-        form.addRow("Target Column:", self.txt_target_col)
+        form.addRow("Output Phenotype Column:", self.txt_target_col)
         g_lyt.addLayout(form)
 
         self.chk_auto_pan_neg = QCheckBox("Auto-Unassign Pan-Negative Cells")
@@ -1718,7 +1749,7 @@ class HITLEnsembleStudioDialog(QDialog):
         self.combo_queue_mode.currentIndexChanged.connect(self._on_queue_filter_changed)
         flt_row1.addWidget(self.combo_queue_mode, 1)
 
-        flt_row1.addWidget(QLabel("Gran:"))
+        flt_row1.addWidget(QLabel("Granularity:"))
         self.combo_cluster_granularity = _prep_filter_combo(QComboBox())
         self.combo_cluster_granularity.addItems(list(_CLUSTER_GRANULARITY_RESOLUTIONS.keys()))
         self.combo_cluster_granularity.setCurrentText("Balanced (1.0)")
@@ -1753,9 +1784,14 @@ class HITLEnsembleStudioDialog(QDialog):
 
         flt_row2 = QHBoxLayout()
         flt_row2.setSpacing(5)
-        flt_row2.addWidget(QLabel("Cat:"))
+        lbl_cat = QLabel("Category:")
+        lbl_cat.setToolTip("Filter review queue by active-learning triage category")
+        flt_row2.addWidget(lbl_cat)
         self.combo_triage_category = _prep_filter_combo(QComboBox())
         self.combo_triage_category.addItems(["All Categories", *TRIAGE_CATEGORIES])
+        self.combo_triage_category.setToolTip(
+            "Filter review queue by active-learning triage category"
+        )
         self.combo_triage_category.currentIndexChanged.connect(self._on_queue_filter_changed)
         flt_row2.addWidget(self.combo_triage_category, 1)
 
@@ -2348,11 +2384,17 @@ class HITLEnsembleStudioDialog(QDialog):
         if raw_df is None:
             state = getattr(self.ctx, "state", None) if self.ctx is not None else None
             if state is not None:
-                for attr in ("master_df", "current_mapped_df", "features_df"):
-                    cand = getattr(state, attr, None)
+                getter = getattr(state, "get_active_df", None)
+                if callable(getter):
+                    cand = getter()
                     if cand is not None and not cand.empty:
                         raw_df = cand
-                        break
+                if raw_df is None:
+                    for attr in ("master_df", "features_df", "current_mapped_df"):
+                        cand = getattr(state, attr, None)
+                        if cand is not None and not cand.empty:
+                            raw_df = cand
+                            break
         if (
             raw_df is not None
             and not raw_df.empty
@@ -2544,7 +2586,9 @@ class HITLEnsembleStudioDialog(QDialog):
             cosine_sim_top_percentile=int(self.spin_top_pct.value()),
             min_cells_per_type=int(self.spin_min_seeds.value()),
             cv_group_col=cv_group_col,
-            imbalance_strategy=str(self.combo_imbalance.currentText()),
+            imbalance_strategy=str(
+                self.combo_imbalance.currentData() or self.combo_imbalance.currentText()
+            ),
             random_search_n_iter=int(self.spin_random_iter.value()),
             optuna_n_trials=int(self.spin_optuna_trials.value()),
             ensemble_agreement_threshold=float(self.spin_agree_thresh.value()),
@@ -3893,10 +3937,14 @@ class HITLEnsembleStudioDialog(QDialog):
                     mname, "Done" if mname in res.models else "Skipped"
                 )
 
-        curr_m = self.combo_stage2_model.currentText()
+        curr_m = str(
+            self.combo_stage2_model.currentData() or self.combo_stage2_model.currentText()
+        )
         self.combo_stage2_model.blockSignals(True)
         self.combo_stage2_model.clear()
-        self.combo_stage2_model.addItems(["All Models"] + list(res.models.keys()))
+        self.combo_stage2_model.addItem("All Models", "All Models")
+        for mname in res.models.keys():
+            self.combo_stage2_model.addItem(_MODEL_DISPLAY_NAMES.get(mname, mname), mname)
         if curr_m in (["All Models"] + list(res.models.keys())):
             self.combo_stage2_model.setCurrentText(curr_m)
         self.combo_stage2_model.blockSignals(False)
@@ -4144,7 +4192,9 @@ class HITLEnsembleStudioDialog(QDialog):
 
     def _render_stage2_plot(self) -> None:
         plot_kind = self.combo_stage2_plot.currentText()
-        model_choice = self.combo_stage2_model.currentText()
+        model_choice = str(
+            self.combo_stage2_model.currentData() or self.combo_stage2_model.currentText()
+        )
         plot_fn, _, _ = self._compute_stage2_plot_payload(plot_kind, model_choice)
         if plot_fn is None:
             msg = (
@@ -9054,7 +9104,9 @@ class HITLEnsembleStudioDialog(QDialog):
             title = f"Stage 1: {v} - Figure Studio"
         elif tab_idx == 1:
             p_kind = self.combo_stage2_plot.currentText()
-            m_sel = self.combo_stage2_model.currentText()
+            m_sel = str(
+                self.combo_stage2_model.currentData() or self.combo_stage2_model.currentText()
+            )
             plot_fn_raw, summary_df, categories = self._compute_stage2_plot_payload(p_kind, m_sel)
             if self.stage2_res is not None:
                 stats_df = self.stage2_res.metrics_df.copy()

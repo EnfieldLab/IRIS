@@ -35,6 +35,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from iris_common import schema as schema_mod
 from iris_common.logging import iris_log
 from iris_common.schema import find_sample_column
 from iris_common.widgets import theme as iris_theme
@@ -65,6 +66,330 @@ from iris_common.widgets.theme import (
 )
 from iris_viewer.widgets.marker_expression.subset_dialog import SampleSubsetDialog
 from iris_viewer.widgets.phenotyping.thresholding import resolve_marker_col
+
+_STAT_SUFFIXES = ("_mean", "_median", "_sum", "_max", "_min", "_std")
+_COMPARTMENT_TOKENS = ("_nuc_", "_cyto_", "_mem_", "_nc_ratio", "_nuclear_fraction")
+_NON_MARKER_SUBSTRINGS = (
+    "_confidence",
+    "_agreement",
+    "_prob",
+    "_probability",
+    "_nimbus_positivity",
+    "nimbus_pos_",
+    "is_novel",
+    "isnovel",
+    "is_low_conf",
+    "islowconf",
+    "triage",
+    "hitl_",
+    "qc_artifact_",
+    "spatiallda_",
+    "voron_",
+)
+_MORPH_AND_TECH_COLS = frozenset(
+    {
+        "x",
+        "y",
+        "z",
+        "pos_x",
+        "pos_y",
+        "voron_x",
+        "voron_y",
+        "voron_x_px",
+        "voron_y_px",
+        "centroid_x",
+        "centroid_y",
+        "x_centroid",
+        "y_centroid",
+        "center_x",
+        "center_y",
+        "centroid-0",
+        "centroid-1",
+        "centroid x \u00b5m",
+        "centroid y \u00b5m",
+        "centroid x um",
+        "centroid y um",
+        "x (\u00b5m)",
+        "y (\u00b5m)",
+        "x (um)",
+        "y (um)",
+        "x_um",
+        "y_um",
+        "x_\u00b5m",
+        "y_\u00b5m",
+        "pos_x_um",
+        "pos_y_um",
+        "x_micron",
+        "y_micron",
+        "x_microns",
+        "y_microns",
+        "centroid_x_um",
+        "centroid_y_um",
+        "objectnumber",
+        "object_number",
+        "cell_id",
+        "cell_uid",
+        "label_id",
+        "id",
+        "global_id",
+        "barcode",
+        "cell_barcode",
+        "spot_id",
+        "bead_id",
+        "obs_name",
+        "obs_id",
+        "uuid",
+        "index",
+        "unnamed: 0",
+        "row",
+        "col",
+        "source_row_idx",
+        "_source_row_idx",
+        "_orig_object_number",
+        "pixel_size_um",
+        "microns_per_pixel",
+        "scale_factor",
+        "reviewed_round",
+        "is_control_core",
+        "has_tiff_and_boundary",
+        "area",
+        "area_um2",
+        "nuclear_area",
+        "cyto_area",
+        "nc_area_ratio",
+        "dilated_area",
+        "annular_area",
+        "perimeter",
+        "eccentricity",
+        "solidity",
+        "major_axis_length",
+        "minor_axis_length",
+        "equivalent_diameter_area",
+        "circularity",
+        "sphericity",
+        "elongation",
+        "compactness",
+        "extent",
+        "orientation",
+        "roundness",
+        "aleatoric_entropy",
+        "epistemic_jsd",
+        "local_shannon_diversity",
+        "local_cell_density",
+        "spatiallda_entropy",
+    }
+)
+_CLUSTER_GROUPING_COLS = frozenset(
+    {
+        "cluster",
+        "clusters",
+        "leiden",
+        "louvain",
+        "seurat_clusters",
+        "cellular_neighborhood",
+        "cellular_neighborhood_id",
+    }
+)
+_EXCLUDED_PHENOTYPE_COLS = (
+    _MORPH_AND_TECH_COLS
+    | frozenset(c.strip().lower() for c in schema_mod.SAMPLE_COLUMN_CANDIDATES)
+    | frozenset(
+        {
+            "core_id",
+            "block_id",
+            "batch",
+            "patient_id",
+            "donor_id",
+            "subject_id",
+            "study_id",
+            "replicate_id",
+            "replicate",
+            "donor",
+            "patient",
+            "subject",
+            "path_case_no",
+            "case_id",
+            "tissue",
+            "qc_artifact_mask",
+            "qc_artifact_reason",
+            "qc_class",
+            "qc_flag",
+            "hitl_top2_candidates",
+            "hitl_review_status",
+            "hitl_triage_category",
+            "hitl_confidence",
+            "hitl_model_agreement",
+            "review_notes",
+            "notes",
+            "eval_split",
+            "annotated_region",
+        }
+    )
+)
+
+
+def _discover_biological_markers(df: Optional[pd.DataFrame]) -> List[str]:
+    """Return deduplicated biological marker names for *df* without metadata/compartment leaks."""
+    if df is None or df.empty:
+        return []
+    fn = getattr(schema_mod, "list_biological_markers", None)
+    if callable(fn):
+        return [str(m) for m in fn(df)]
+
+    try:
+        from iris_viewer.io.data_adapter import IrisDataAdapter
+
+        raw_candidates = [str(m) for m in IrisDataAdapter(df).markers]
+    except Exception:
+        raw_candidates = [str(c) for c in df.columns]
+
+    out: List[str] = []
+    seen_low: Set[str] = set()
+    sample_low = {c.strip().lower() for c in schema_mod.SAMPLE_COLUMN_CANDIDATES}
+    non_marker_all = _EXCLUDED_PHENOTYPE_COLS | _CLUSTER_GROUPING_COLS | sample_low | {"label"}
+
+    for col in raw_candidates:
+        if col not in df.columns:
+            cl_miss = col.strip().lower().replace("\u03bc", "\u00b5")
+            if cl_miss and cl_miss not in non_marker_all and cl_miss not in seen_low:
+                seen_low.add(cl_miss)
+                out.append(col)
+            continue
+        ser = df[col]
+        if pd.api.types.is_bool_dtype(ser) or not pd.api.types.is_numeric_dtype(ser):
+            continue
+        cs = str(col).strip()
+        cl = cs.lower().replace("\u03bc", "\u00b5")
+        if not cl or cl in non_marker_all or cl.startswith(("_", "unnamed")):
+            continue
+        if any(tok in cl for tok in _COMPARTMENT_TOKENS) or any(
+            tok in cl for tok in _NON_MARKER_SUBSTRINGS
+        ):
+            continue
+        base = cs
+        for sfx in _STAT_SUFFIXES:
+            if cl.endswith(sfx) and len(cs) > len(sfx):
+                cand_base = cs[: -len(sfx)]
+                if not cand_base.lower().endswith(("_nuc", "_cyto", "_mem")):
+                    base = cand_base
+                break
+        base_low = base.strip().lower().replace("\u03bc", "\u00b5")
+        if base_low in non_marker_all or base_low in seen_low:
+            continue
+        seen_low.add(base_low)
+        out.append(base)
+
+    if not out:
+        for col in df.columns:
+            ser = df[col]
+            if pd.api.types.is_bool_dtype(ser) or not pd.api.types.is_numeric_dtype(ser):
+                continue
+            cs = str(col).strip()
+            cl = cs.lower().replace("\u03bc", "\u00b5")
+            for sfx in ("_nuc_mean", "_mem_mean", "_cyto_mean"):
+                if cl.endswith(sfx) and len(cs) > len(sfx):
+                    base = cs[: -len(sfx)]
+                    base_low = base.strip().lower().replace("\u03bc", "\u00b5")
+                    if base_low not in non_marker_all and base_low not in seen_low:
+                        seen_low.add(base_low)
+                        out.append(base)
+                    break
+    return out
+
+
+def _discover_categorical_phenotype_columns(
+    df: Optional[pd.DataFrame],
+    markers: Sequence[str] = (),
+    *,
+    min_unique: int = 1,
+    max_unique: int = 200,
+    priority: Sequence[str] = (
+        "Cluster",
+        "cell_type",
+        "Verified_CellType",
+        "CellType",
+        "Phenotype",
+        "GROUP",
+        "Manual_Gate",
+        "Cluster_Phenotype",
+        "HITL_Phenotype",
+        "HITL_Ensemble_CellType",
+        "Cellular_Neighborhood",
+        "Label",
+    ),
+) -> List[str]:
+    """Return bounded categorical phenotype/cluster columns without ID, sample, or QC leaks."""
+    if df is None or df.empty:
+        return []
+
+    marker_cols: Set[str] = {str(m) for m in markers}
+    for m in markers:
+        resolved = resolve_marker_col(df, str(m))
+        if resolved is not None:
+            marker_cols.add(str(resolved))
+    marker_low = {m.strip().lower() for m in marker_cols}
+
+    fn = getattr(schema_mod, "list_phenotype_columns", None)
+    schema_allowed: Optional[Set[str]] = None
+    scan_order: List[str] = []
+    for p_col in priority:
+        if p_col in df.columns and p_col not in scan_order:
+            scan_order.append(p_col)
+    if callable(fn):
+        schema_cols = [str(c) for c in fn(df) if c in df.columns]
+        schema_allowed = set(schema_cols)
+        for c in schema_cols:
+            if c not in scan_order:
+                scan_order.append(c)
+    for col in df.columns:
+        cs = str(col)
+        if cs not in scan_order:
+            if schema_allowed is None or cs.strip().lower() in _CLUSTER_GROUPING_COLS:
+                scan_order.append(cs)
+
+    bad_suffixes = _STAT_SUFFIXES + (
+        "_confidence",
+        "_agreement",
+        "_prob",
+        "_probability",
+        "_isnovel",
+        "_is_novel",
+        "_islowconf",
+        "_is_low_conf",
+        "_nimbus_positivity",
+        "_nc_ratio",
+        "_nuclear_fraction",
+    )
+    candidates: List[str] = []
+    for col in scan_order:
+        if col not in df.columns or col in candidates or col in marker_cols:
+            continue
+        cl = col.strip().lower().replace("\u03bc", "\u00b5")
+        if (
+            not cl
+            or cl in _EXCLUDED_PHENOTYPE_COLS
+            or cl in marker_low
+            or cl.startswith(("_", "unnamed:", "qc_artifact_"))
+            or cl.endswith(bad_suffixes)
+        ):
+            continue
+        ser = df[col]
+        if pd.api.types.is_bool_dtype(ser):
+            continue
+        is_cat_or_str = (
+            ser.dtype == object
+            or isinstance(ser.dtype, pd.CategoricalDtype)
+            or pd.api.types.is_string_dtype(ser)
+        )
+        is_cluster_int = pd.api.types.is_integer_dtype(ser) and cl in _CLUSTER_GROUPING_COLS
+        if not (is_cat_or_str or is_cluster_int):
+            continue
+        if len(ser) > 5000 and int(ser.iloc[:5000].nunique(dropna=True)) > max_unique:
+            continue
+        n_uniq = int(ser.nunique(dropna=True))
+        if min_unique <= n_uniq <= max_unique:
+            candidates.append(col)
+    return candidates
 
 
 class MarkerExpressionDialog(QDialog):
@@ -105,7 +430,7 @@ class MarkerExpressionDialog(QDialog):
         configure_independent_window(self)
 
         self.df = df
-        self.markers = list(markers)
+        self.markers = list(markers) if markers else _discover_biological_markers(df)
         self.celltype_col = celltype_col
         self.current_dataset = current_dataset
         self.current_mode = current_mode
@@ -121,9 +446,9 @@ class MarkerExpressionDialog(QDialog):
 
         # Custom user order and visibility sets
         self.ordered_cell_types: List[str] = []
-        self.ordered_markers: List[str] = list(markers)
+        self.ordered_markers: List[str] = list(self.markers)
         self.visible_cell_types: Set[str] = set()
-        self.visible_markers: Set[str] = set(markers)
+        self.visible_markers: Set[str] = set(self.markers)
         self.cached_matrix: Optional[pd.DataFrame] = None
         self.row_linkage: Optional[np.ndarray] = None
         self.col_linkage: Optional[np.ndarray] = None
@@ -161,7 +486,7 @@ class MarkerExpressionDialog(QDialog):
         top_bar1 = QHBoxLayout()
         top_bar1.setSpacing(10)
 
-        top_bar1.addWidget(QLabel("Dataset:"))
+        top_bar1.addWidget(QLabel("Sample Scope:"))
         self.combo_dataset = QComboBox()
         self.combo_dataset.currentIndexChanged.connect(self._on_dataset_changed)
         top_bar1.addWidget(self.combo_dataset)
@@ -534,35 +859,17 @@ class MarkerExpressionDialog(QDialog):
         self.combo_group_by.blockSignals(True)
         self.combo_group_by.clear()
 
-        candidates = []
-        if self.df is not None:
-            priority = ["Cluster", "cell_type", "Verified_CellType", "CellType", "Phenotype", "GROUP", "Label"]
-            for col in priority:
-                if col in self.df.columns and col not in candidates:
-                    candidates.append(col)
-            skip_terms = {"x", "y", "z", "pos_x", "pos_y", "area", "eccentricity", "objectnumber", "cell_id"}
-            resolved_marker_cols = {
-                c for m in self.markers if (c := resolve_marker_col(self.df, m)) is not None
-            }
-            for col in self.df.columns:
-                if (
-                    col.lower() in skip_terms
-                    or col in self.markers
-                    or col in resolved_marker_cols
-                    or col in candidates
-                ):
-                    continue
-                if (
-                    self.df[col].dtype == 'object'
-                    or self.df[col].dtype.name == 'category'
-                    or self.df[col].dtype.name == 'string'
-                ):
-                    candidates.append(col)
-                elif pd.api.types.is_integer_dtype(self.df[col]) and self.df[col].nunique() <= 60:
-                    candidates.append(col)
-
+        candidates = _discover_categorical_phenotype_columns(
+            self.df,
+            self.markers,
+            min_unique=1,
+            max_unique=200,
+        )
         if not candidates:
-            candidates = [self.celltype_col or "Cluster"]
+            if self.df is None:
+                candidates = [self.celltype_col or "Cluster"]
+            else:
+                candidates = ["Cluster"]
 
         self.combo_group_by.addItems(candidates)
         idx = self.combo_group_by.findText(curr)
@@ -821,7 +1128,12 @@ class MarkerExpressionDialog(QDialog):
         else:
             if self.df is not None:
                 ct_col = self.celltype_col
-                target_col = "CellType" if "CellType" in self.df.columns else ct_col
+                if "CellType" in self.df.columns:
+                    target_col = "CellType"
+                elif ct_col == "GROUP":
+                    target_col = "Cluster_Phenotype"
+                else:
+                    target_col = ct_col
                 m = (self.df[ct_col].astype(str).str.strip() == row_name)
                 if not m.any() and re.findall(r'\d+', row_name):
                     c_num = int(re.findall(r'\d+', row_name)[0])
@@ -2034,10 +2346,11 @@ class MarkerExpressionDialog(QDialog):
     ) -> None:
         """Replace backing cohort DataFrame and refresh the heatmap."""
         self.df = df
-        self.markers = list(markers)
+        self.markers = list(markers) if markers else _discover_biological_markers(df)
         self.celltype_col = celltype_col
         if selected_samples is not None:
             self.selected_samples = list(selected_samples)
         self._sync_available_samples()
+        self._sync_grouping_dropdown()
         self.recompute_and_render()
 

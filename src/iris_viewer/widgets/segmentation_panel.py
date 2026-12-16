@@ -99,7 +99,7 @@ class SegmentationPanelWidget(QWidget):
         cb.addLayout(nav_row)
 
         self.lbl_studio_summary = QLabel(
-            "Pipelines: Ready | Disagreements: Ready | Features: Idle"
+            "Tissue QC: Ready | Segment: Ready | Review: Ready | Features: Idle"
         )
         self.lbl_studio_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
         cb.addWidget(self.lbl_studio_summary)
@@ -300,7 +300,7 @@ class SegmentationPanelWidget(QWidget):
         self.pipeline_builder.set_running_state(is_running)
         if is_running:
             self.lbl_studio_summary.setText(
-                "Pipelines: Running... | Disagreements: Pending | Features: Idle"
+                "Tissue QC: Ready | Segment: Running... | Review: Pending | Features: Idle"
             )
             self.lbl_studio_summary.setStyleSheet(
                 f"color: {COLOR_INFO}; font-size: 11px; font-weight: bold; "
@@ -308,7 +308,7 @@ class SegmentationPanelWidget(QWidget):
             )
         else:
             self.lbl_studio_summary.setText(
-                "Pipelines: Ready | Disagreements: Ready | Features: Idle"
+                "Tissue QC: Ready | Segment: Ready | Review: Ready | Features: Idle"
             )
             self.lbl_studio_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
 

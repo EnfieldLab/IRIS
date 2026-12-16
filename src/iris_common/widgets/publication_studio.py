@@ -1936,11 +1936,15 @@ class PublicationStyleSidebar(QWidget):
         self.spin_legend_size = self._make_double_spin(5.0, 24.0, 0.5, 1, 9.0)
         self.spin_stat_size = self._make_double_spin(5.0, 24.0, 0.5, 1, 9.0)
 
+        self.spin_stat_size.setToolTip(
+            "Font size in points for significance brackets and statistical p/q annotations"
+        )
+
         form.addRow("Title Size (pt):", self.spin_title_size)
         form.addRow("Label Size (pt):", self.spin_label_size)
         form.addRow("Tick Size (pt):", self.spin_tick_size)
         form.addRow("Legend Size (pt):", self.spin_legend_size)
-        form.addRow("Stat Size (pt):", self.spin_stat_size)
+        form.addRow("Bracket Font Size (pt):", self.spin_stat_size)
 
         self.chk_bold_title = QCheckBox("Bold Title")
         self.chk_bold_title.toggled.connect(self._on_control_changed)
@@ -2022,7 +2026,8 @@ class PublicationStyleSidebar(QWidget):
         form.addRow("Grid Line:", self.combo_grid_style)
 
         self.spin_grid_alpha = self._make_double_spin(0.05, 1.0, 0.05, 2, 0.35)
-        form.addRow("Grid Alpha:", self.spin_grid_alpha)
+        self.spin_grid_alpha.setToolTip("Opacity of background grid lines (0.05 = faint, 1.0 = solid)")
+        form.addRow("Grid Opacity:", self.spin_grid_alpha)
 
         card_layout.addLayout(form)
         self._form_container.addWidget(group)
@@ -2044,8 +2049,11 @@ class PublicationStyleSidebar(QWidget):
         self.combo_p_mode = QComboBox()
         configure_dark_combobox(self.combo_p_mode)
         self.combo_p_mode.addItems(list(P_DISPLAY_MODES))
+        self.combo_p_mode.setToolTip(
+            "Format used on statistical brackets (significance stars *, exact p/q values, or combined)"
+        )
         self.combo_p_mode.currentTextChanged.connect(self._on_control_changed)
-        form.addRow("Display Mode:", self.combo_p_mode)
+        form.addRow("Significance Format:", self.combo_p_mode)
 
         card_layout.addLayout(form)
         self._form_container.addWidget(group)

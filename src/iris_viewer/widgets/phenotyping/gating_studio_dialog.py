@@ -50,6 +50,7 @@ from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
     SCOPE_SELECTED,
+    SampleScopeBar,
     _normalize_sample_name,
 )
 from iris_common.widgets.theme import (
@@ -318,13 +319,28 @@ class GatingStudioDialog(QDialog):
         row_parent.addWidget(self.combo_parent_pop)
         layout.addLayout(row_parent)
 
+        self.sample_scope_bar = SampleScopeBar(
+            self,
+            default_mode=SCOPE_ALL,
+            label="Sample Scope:",
+            compact=True,
+        )
+        self.sample_scope_bar.scopeChanged.connect(self._on_scope_bar_changed)
+        layout.addWidget(self.sample_scope_bar)
+        self._scoped_samples: list[str] = []
+        self._syncing_scope: bool = False
+
+        self._legacy_scope_container = QWidget(self)
+        legacy_scope_lyt = QVBoxLayout(self._legacy_scope_container)
+        legacy_scope_lyt.setContentsMargins(0, 0, 0, 0)
+
         row_scope = QHBoxLayout()
         row_scope.addWidget(QLabel("Sample Scope:"))
         self.combo_scope = _ScopeComboBox()
         self.combo_scope.addItems([SCOPE_ALL, SCOPE_SELECTED, SCOPE_ACTIVE])
         self.combo_scope.currentIndexChanged.connect(self._on_scope_changed)
         row_scope.addWidget(self.combo_scope)
-        layout.addLayout(row_scope)
+        legacy_scope_lyt.addLayout(row_scope)
 
         self.row_sample_select = QHBoxLayout()
         self.row_sample_select.addWidget(QLabel("Sample:"))
@@ -332,7 +348,8 @@ class GatingStudioDialog(QDialog):
         self.combo_sample.setToolTip("Select specific sample / core for manual gating")
         self.combo_sample.currentIndexChanged.connect(self._on_sample_changed)
         self.row_sample_select.addWidget(self.combo_sample)
-        layout.addLayout(self.row_sample_select)
+        legacy_scope_lyt.addLayout(self.row_sample_select)
+        self._legacy_scope_container.hide()
 
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel("Mode:"))
@@ -540,10 +557,10 @@ class GatingStudioDialog(QDialog):
         layout.addLayout(row_color)
 
         row_col = QHBoxLayout()
-        row_col.addWidget(QLabel("Target Column:"))
+        row_col.addWidget(QLabel("Output Phenotype Column:"))
         self.combo_col = QComboBox()
         self.combo_col.setEditable(True)
-        self.combo_col.addItems(["CellType", "Verified_CellType", "Gated_Phenotype"])
+        self.combo_col.addItems(["CellType", "Verified_CellType", "Gated_Phenotype", "Manual_Gate"])
         row_col.addWidget(self.combo_col)
         layout.addLayout(row_col)
 
@@ -733,10 +750,41 @@ class GatingStudioDialog(QDialog):
             self.combo_sample.blockSignals(False)
 
         if hasattr(self.host_widget, "combo_scope") and hasattr(self, "combo_scope"):
+            host_scope = self.host_widget.combo_scope.currentText()
             self.combo_scope.blockSignals(True)
-            self.combo_scope.setCurrentText(self.host_widget.combo_scope.currentText())
+            self.combo_scope.setCurrentText(host_scope)
             self.combo_scope.blockSignals(False)
             self._apply_scope_ui()
+            if hasattr(self, "sample_scope_bar"):
+                known = (
+                    [self.combo_sample.itemText(i) for i in range(self.combo_sample.count())]
+                    if hasattr(self, "combo_sample")
+                    else []
+                )
+                active_s = (
+                    self.host_widget._get_active_samples()
+                    if hasattr(self.host_widget, "_get_active_samples")
+                    else []
+                )
+                scoped_s = list(getattr(self.host_widget, "_scoped_samples", None) or [])
+                self._scoped_samples = list(scoped_s)
+                self._syncing_scope = True
+                try:
+                    self.sample_scope_bar.set_samples(known, active_s or None, emit=False)
+                    if scoped_s:
+                        self.sample_scope_bar.set_checked_samples(scoped_s, emit=False)
+                    self.sample_scope_bar.set_scope_mode(host_scope, emit=False)
+                finally:
+                    self._syncing_scope = False
+
+        if hasattr(self.host_widget, "combo_col") and hasattr(self, "combo_col"):
+            host_col = self.host_widget.combo_col.currentText().strip()
+            if host_col and host_col.lower() not in _PROTECTED_GT_COLS:
+                self.combo_col.blockSignals(True)
+                if self.combo_col.findText(host_col) == -1:
+                    self.combo_col.addItem(host_col)
+                self.combo_col.setCurrentText(host_col)
+                self.combo_col.blockSignals(False)
 
         df_id = id(raw_df) if raw_df is not None else None
         if df_id != self._last_synced_df_id:
@@ -791,12 +839,47 @@ class GatingStudioDialog(QDialog):
         self._update_marker_quadrant_labels()
         self._render_plot()
 
+    def _on_scope_bar_changed(self, mode: str, resolved_samples: list[str]) -> None:
+        if getattr(self, "_syncing_scope", False):
+            return
+        self._syncing_scope = True
+        try:
+            cleaned = [str(s).strip() for s in resolved_samples if str(s).strip()]
+            if mode == SCOPE_SELECTED:
+                self._scoped_samples = cleaned
+                if cleaned and hasattr(self, "combo_sample"):
+                    idx = self.combo_sample.findText(cleaned[0])
+                    if idx >= 0:
+                        self.combo_sample.blockSignals(True)
+                        self.combo_sample.setCurrentIndex(idx)
+                        self.combo_sample.blockSignals(False)
+            if hasattr(self, "combo_scope"):
+                self.combo_scope.blockSignals(True)
+                self.combo_scope.setCurrentText(mode)
+                self.combo_scope.blockSignals(False)
+            self._apply_scope_ui()
+            if self.host_widget is not None and hasattr(self.host_widget, "set_scope_samples"):
+                self.host_widget.set_scope_samples(mode, cleaned, emit=True)
+        finally:
+            self._syncing_scope = False
+        self._invalidate_caches()
+        self._render_plot()
+
     def _on_scope_changed(self):
         self._apply_scope_ui()
+        if not getattr(self, "_syncing_scope", False) and hasattr(self, "sample_scope_bar"):
+            self._syncing_scope = True
+            try:
+                self.sample_scope_bar.set_scope_mode(self.combo_scope.currentText(), emit=False)
+            finally:
+                self._syncing_scope = False
         self._invalidate_caches()
         self._render_plot()
 
     def _on_sample_changed(self):
+        sel = self.combo_sample.currentText().strip() if hasattr(self, "combo_sample") else ""
+        if sel:
+            self._scoped_samples = [sel]
         if hasattr(self, "combo_scope") and not self.combo_scope.currentText().startswith(
             "Selected"
         ):
@@ -805,6 +888,14 @@ class GatingStudioDialog(QDialog):
             self.combo_scope.blockSignals(False)
             if hasattr(self, "combo_sample"):
                 self.combo_sample.setEnabled(True)
+        if not getattr(self, "_syncing_scope", False) and hasattr(self, "sample_scope_bar"):
+            self._syncing_scope = True
+            try:
+                if sel:
+                    self.sample_scope_bar.set_checked_samples([sel], emit=False)
+                self.sample_scope_bar.set_scope_mode(SCOPE_SELECTED, emit=False)
+            finally:
+                self._syncing_scope = False
         self._invalidate_caches()
         self._render_plot()
 
@@ -1014,6 +1105,8 @@ class GatingStudioDialog(QDialog):
     def _build_scope_key(self) -> tuple:
         scope = self.combo_scope.currentText()
         if scope.startswith("Selected"):
+            if getattr(self, "_scoped_samples", None):
+                return ("Selected", tuple(self._scoped_samples))
             if self.host_widget and getattr(self.host_widget, "_scoped_samples", None):
                 return ("Selected", tuple(self.host_widget._scoped_samples))
             sel = self.combo_sample.currentText().strip() if hasattr(self, "combo_sample") else ""
@@ -1032,7 +1125,9 @@ class GatingStudioDialog(QDialog):
             return np.ones(len(df), dtype=bool)
         targets: list[str] = []
         if scope.startswith("Selected"):
-            if self.host_widget and getattr(self.host_widget, "_scoped_samples", None):
+            if getattr(self, "_scoped_samples", None):
+                targets = list(self._scoped_samples)
+            elif self.host_widget and getattr(self.host_widget, "_scoped_samples", None):
                 targets = list(self.host_widget._scoped_samples)
             elif hasattr(self, "combo_sample"):
                 sel = self.combo_sample.currentText().strip()
@@ -2810,10 +2905,14 @@ class GatingStudioDialog(QDialog):
                     elif len(state.resolved_dfs) == 1 and len(rdf) == len(raw_df):
                         rdf[target_col] = col_vals
 
-        if ctx is not None and hasattr(ctx, "control_widget") and ctx.control_widget:
-            cb = getattr(ctx.control_widget, "combo_ref", None)
-            if cb is not None and cb.findText(target_col) == -1:
-                cb.addItem(target_col)
+        if ctx is not None:
+            for ref_widget in (
+                getattr(ctx, "control_widget", None),
+                getattr(ctx, "comparison_widget", None),
+            ):
+                cb = getattr(ref_widget, "combo_ref", None) if ref_widget is not None else None
+                if cb is not None and cb.findText(target_col) == -1:
+                    cb.addItem(target_col)
 
         if multi_svc is not None:
             self.host_widget._updating_canvas = True

@@ -48,6 +48,7 @@ from iris_viewer.widgets.styles import (
     BUTTON_SECONDARY,
     COLOR_CARD_BG,
     COLOR_CARD_BORDER,
+    COLOR_DANGER,
     COLOR_INFO,
     COLOR_INPUT_BG,
     COLOR_INPUT_BORDER,
@@ -340,6 +341,10 @@ class ArtifactQCPanelWidget(QWidget):
         row_clf.setSpacing(8)
         row_clf.addWidget(QLabel("Classifier:"))
         self.lbl_classifier_model = QLabel("Random Forest (Multi-Scale OOB)")
+        self.lbl_classifier_model.setToolTip(
+            "Multi-scale Random Forest pixel classifier evaluated using Out-Of-Bag (OOB) "
+            "internal bootstrap validation accuracy."
+        )
         self.lbl_classifier_model.setStyleSheet(
             f"color: {COLOR_TEXT_HEADER}; font-weight: bold; font-size: 11px; "
             "background-color: transparent;"
@@ -454,7 +459,7 @@ class ArtifactQCPanelWidget(QWidget):
 
         self.sample_scope_bar = SampleScopeBar(
             default_mode=SCOPE_ACTIVE,
-            label="Target Scope:",
+            label="Sample Scope:",
             compact=True,
         )
         self.sample_scope_bar.setMinimumWidth(0)
@@ -587,7 +592,21 @@ class ArtifactQCPanelWidget(QWidget):
             row_l.addWidget(color_btn)
             self.class_color_buttons[spec.name] = color_btn
 
-            if not spec.builtin:
+            if spec.builtin:
+                badge_txt = "[Excl]" if spec.is_excluded else "[Incl]"
+                badge_color = COLOR_DANGER if spec.is_excluded else CONFIDENCE_HIGH_COLOR
+                lbl_badge = QLabel(badge_txt)
+                lbl_badge.setStyleSheet(
+                    f"color: {badge_color}; font-size: 10px; font-weight: bold; "
+                    "padding: 1px 4px; background-color: transparent;"
+                )
+                lbl_badge.setToolTip(
+                    f"Built-in class '{spec.name}' is excluded from segmentation and viable tissue area."
+                    if spec.is_excluded
+                    else f"Built-in class '{spec.name}' is included as viable tissue."
+                )
+                row_l.addWidget(lbl_badge)
+            else:
                 chk_excl = QCheckBox("Excl")
                 chk_excl.setMinimumWidth(0)
                 chk_excl.setChecked(bool(spec.is_excluded))

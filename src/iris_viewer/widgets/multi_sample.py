@@ -132,11 +132,14 @@ class MultiSampleComparisonWidget(QWidget):
         row_gap.addWidget(self.spin_gap)
         layout.addLayout(row_gap)
 
-        row_units = QHBoxLayout()
+        self._coord_units_row_widget = QWidget(self)
+        row_units = QHBoxLayout(self._coord_units_row_widget)
+        row_units.setContentsMargins(0, 0, 0, 0)
         row_units.setSpacing(8)
-        self.lbl_coord_units = QLabel("Coord units:")
+        self.lbl_coord_units = QLabel("Table X/Y Units:")
         row_units.addWidget(self.lbl_coord_units)
         self.combo_coord_units = QComboBox()
+        self.combo_coord_unit = self.combo_coord_units
         configure_dark_combobox(self.combo_coord_units)
         self.combo_coord_units.addItem("Auto (px / µm)", "auto")
         self.combo_coord_units.addItem("Pixels (px)", "px")
@@ -150,7 +153,7 @@ class MultiSampleComparisonWidget(QWidget):
             )
         )
         row_units.addWidget(self.combo_coord_units, 1)
-        layout.addLayout(row_units)
+        self._coord_units_row_widget.hide()
 
         info = QLabel(
             "TMA cores named with _r{row}c{col}_ (e.g. Core_r2c3_image.tiff)\n"
