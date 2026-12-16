@@ -109,12 +109,14 @@ _EXCLUDED_PHENOTYPE_EXACT = (
         "hitl_review_status",
         "hitl_triage_category",
         "hitl_confidence",
+        "hitl_model_agreement",
         "hitl_margin",
         "hitl_entropy",
         "qc_artifact_reason",
         "review_notes",
         "reviewed_round",
         "is_control_core",
+        "cluster_size",
     }
 )
 
@@ -165,7 +167,10 @@ def _is_phenotype_candidate_column(
     df: pd.DataFrame, col: str, marker_set_lower: set[str]
 ) -> bool:
     """Return True when *col* holds categorical phenotype/clustering labels."""
-    cl = str(col).strip().lower()
+    col_clean = str(col).strip()
+    cl = col_clean.lower()
+    if cl == "group" and col_clean != "GROUP":
+        return False
     if (
         not cl
         or cl in _EXCLUDED_PHENOTYPE_EXACT

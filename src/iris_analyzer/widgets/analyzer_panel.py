@@ -784,9 +784,15 @@ class IrisAnalyzerPanelWidget(QWidget):
                     prev_idx = combo.currentIndex()
                     prev_blk = combo.blockSignals(True)
                     try:
+                        p_idx = combo.findText("(No Phenotype Column)")
+                        if isinstance(p_idx, int) and p_idx >= 0 and hasattr(combo, "removeItem"):
+                            combo.removeItem(p_idx)
+                            prev_idx = -1
                         combo.addItem("Cellular_Neighborhood")
                         if prev_idx >= 0:
                             combo.setCurrentIndex(prev_idx)
+                        if hasattr(combo, "setEnabled"):
+                            combo.setEnabled(True)
                     finally:
                         combo.blockSignals(prev_blk)
 

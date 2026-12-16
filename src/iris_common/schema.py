@@ -1307,7 +1307,11 @@ def _count_series_unique_non_null(series: pd.Series) -> int:
         return len({str(v) for v in series.dropna().tolist() if str(v).strip()})
 
 
-def list_phenotype_columns(df: pd.DataFrame) -> List[str]:
+def list_phenotype_columns(
+    df: pd.DataFrame,
+    *,
+    markers: Optional[Sequence[str]] = None,
+) -> List[str]:
     """Return valid categorical phenotype columns in *df* ordered by priority (never falling back to all columns)."""
     if df is None or not isinstance(df, pd.DataFrame) or len(df.columns) == 0:
         return []
@@ -1315,6 +1319,8 @@ def list_phenotype_columns(df: pd.DataFrame) -> List[str]:
     n_rows = len(df)
     max_card = max(200, int(0.05 * max(n_rows, 1)))
     markers_lower = {m.lower() for m in list_biological_markers(df)}
+    if markers:
+        markers_lower.update(str(m).strip().lower() for m in markers if str(m).strip())
 
     prio_rank_map: Dict[str, int] = {}
     for idx_p, pname in enumerate(_PRIORITY_PHENOTYPE_COLS_ORDER):

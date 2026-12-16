@@ -2911,8 +2911,16 @@ class GatingStudioDialog(QDialog):
                 getattr(ctx, "comparison_widget", None),
             ):
                 cb = getattr(ref_widget, "combo_ref", None) if ref_widget is not None else None
-                if cb is not None and cb.findText(target_col) == -1:
-                    cb.addItem(target_col)
+                if cb is not None:
+                    cb.blockSignals(True)
+                    p_idx = cb.findText("(No Phenotype Column)")
+                    if isinstance(p_idx, int) and p_idx >= 0 and hasattr(cb, "removeItem"):
+                        cb.removeItem(p_idx)
+                    if cb.findText(target_col) == -1:
+                        cb.addItem(target_col)
+                    if hasattr(cb, "setEnabled"):
+                        cb.setEnabled(True)
+                    cb.blockSignals(False)
 
         if multi_svc is not None:
             self.host_widget._updating_canvas = True

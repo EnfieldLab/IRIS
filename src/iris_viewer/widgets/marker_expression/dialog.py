@@ -152,6 +152,7 @@ _MORPH_AND_TECH_COLS = frozenset(
         "reviewed_round",
         "is_control_core",
         "has_tiff_and_boundary",
+        "cluster_size",
         "area",
         "area_um2",
         "nuclear_area",
@@ -365,6 +366,8 @@ def _discover_categorical_phenotype_columns(
         if col not in df.columns or col in candidates or col in marker_cols:
             continue
         cl = col.strip().lower().replace("\u03bc", "\u00b5")
+        if cl == "group" and col.strip() != "GROUP":
+            continue
         if (
             not cl
             or cl in _EXCLUDED_PHENOTYPE_COLS
@@ -381,7 +384,10 @@ def _discover_categorical_phenotype_columns(
             or isinstance(ser.dtype, pd.CategoricalDtype)
             or pd.api.types.is_string_dtype(ser)
         )
-        is_cluster_int = pd.api.types.is_integer_dtype(ser) and cl in _CLUSTER_GROUPING_COLS
+        is_cluster_int = pd.api.types.is_integer_dtype(ser) and (
+            cl in _CLUSTER_GROUPING_COLS
+            or (schema_allowed is not None and col in schema_allowed)
+        )
         if not (is_cat_or_str or is_cluster_int):
             continue
         if len(ser) > 5000 and int(ser.iloc[:5000].nunique(dropna=True)) > max_unique:

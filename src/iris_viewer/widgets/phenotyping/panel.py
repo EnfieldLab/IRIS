@@ -2860,10 +2860,15 @@ class PhenotyperPanelWidget(QWidget):
             ):
                 cb = getattr(ref_widget, "combo_ref", None) if ref_widget is not None else None
                 if cb is not None:
+                    cb.blockSignals(True)
+                    p_idx = cb.findText("(No Phenotype Column)")
+                    if isinstance(p_idx, int) and p_idx >= 0 and hasattr(cb, "removeItem"):
+                        cb.removeItem(p_idx)
                     if cb.findText(primary_col) == -1:
                         cb.addItem(primary_col)
-                    cb.blockSignals(True)
                     cb.setCurrentText(primary_col)
+                    if hasattr(cb, "setEnabled"):
+                        cb.setEnabled(True)
                     cb.blockSignals(False)
 
             pal = list(
@@ -6709,7 +6714,15 @@ class PhenotyperPanelWidget(QWidget):
         target_col = "CellType"
         if self.ctx and hasattr(self.ctx, "control_widget") and hasattr(self.ctx.control_widget, "combo_ref"):
             ref = self.ctx.control_widget.combo_ref.currentText().strip()
-            if ref == "GROUP" or ref.lower() in {"group", "pathologist_gt"}:
+            if ref == "GROUP" or ref.lower() in {
+                "group",
+                "pathologist_gt",
+                "cluster",
+                "clusters",
+                "leiden",
+                "louvain",
+                "seurat_clusters",
+            }:
                 target_col = "Cluster_Phenotype"
             elif ref and not ref.startswith("("):
                 target_col = ref
@@ -6763,7 +6776,15 @@ class PhenotyperPanelWidget(QWidget):
         target_col = "CellType"
         if self.ctx and hasattr(self.ctx, "control_widget") and hasattr(self.ctx.control_widget, "combo_ref"):
             ref = self.ctx.control_widget.combo_ref.currentText().strip()
-            if ref == "GROUP" or ref.lower() in {"group", "pathologist_gt"}:
+            if ref == "GROUP" or ref.lower() in {
+                "group",
+                "pathologist_gt",
+                "cluster",
+                "clusters",
+                "leiden",
+                "louvain",
+                "seurat_clusters",
+            }:
                 target_col = "Cluster_Phenotype"
             elif ref and not ref.startswith("("):
                 target_col = ref

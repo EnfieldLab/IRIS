@@ -472,6 +472,9 @@ class IrisMarkerExpressionWidget(QWidget):
             matrix = per_sample.groupby(level=1, observed=True).mean().fillna(0)
         else:
             matrix = df_work.groupby(ct_col, observed=True)[col_names].mean().fillna(0)
+        if matrix.empty:
+            self._render_empty("No assigned cells in selected scope.")
+            return
         matrix.columns = valid_markers
         matrix.index = matrix.index.astype(str)
         if ct_col.lower() == "cluster":
