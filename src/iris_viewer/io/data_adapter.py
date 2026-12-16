@@ -13,6 +13,9 @@ import numpy as np
 import pandas as pd
 
 from iris_common.anndata_io import (
+    _convert_um_coords_to_px,
+    _has_multiblock_pixel_metadata,
+    _resolve_anndata_coord_conversion,
     anndata_to_dataframe,
     dataframe_to_anndata,
     is_anndata,
@@ -447,18 +450,25 @@ class IrisDataAdapter:
             adata = df
             if getattr(adata, "obs", None) is not None:
                 _, _, raw_adata_unit = detect_coordinate_columns_and_unit(adata.obs)
+            iris_uns_in = getattr(adata, "uns", {}).get("iris")
+            pre_conv = (
+                bool(iris_uns_in.get("coordinates_converted_from_um", False))
+                if isinstance(iris_uns_in, Mapping)
+                else False
+            )
             df = anndata_to_dataframe(
                 df,
                 include_markers=True,
                 markers=markers,
                 max_dense_markers=max_dense_markers,
-                coordinate_units=self.coordinate_units_requested,
-                microns_per_pixel=self.microns_per_pixel,
+                coordinate_units=self.coordinate_units_requested if pre_conv else "px",
+                microns_per_pixel=self.microns_per_pixel if pre_conv else None,
             )
         elif adata is not None and getattr(adata, "obs", None) is not None:
             _, _, raw_adata_unit = detect_coordinate_columns_and_unit(adata.obs)
 
         self._adata: Optional[Any] = adata
+        self._raw_adata_unit: Optional[str] = raw_adata_unit
         self._raw = df.copy(deep=False)
         self._intensity_stat = intensity_stat
 
@@ -475,45 +485,8 @@ class IrisDataAdapter:
         self.celltype_col_original = self._detect_col(
             celltype_col, _CELLTYPE_PRIORITY, required=False
         )
-        raw_attrs = getattr(self._raw, "attrs", {}) or {}
-        already_converted = bool(raw_attrs.get("coordinates_converted_from_um", False))
-        raw_coord_unit = ""
-        if raw_attrs.get("coordinate_units") is not None:
-            try:
-                raw_coord_unit = _normalize_adapter_coord_unit(
-                    str(raw_attrs.get("coordinate_units"))
-                )
-            except ValueError:
-                raw_coord_unit = ""
-        prefer_um_cols = (
-            self.coordinate_units_requested == "um" or raw_coord_unit == "um"
-        ) and not already_converted
-        x_aliases = _COORD_X_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_X_PRIORITY
-        y_aliases = _COORD_Y_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_Y_PRIORITY
-        self._x_col = self._detect_col(None, x_aliases, required=True, prefer_numeric=True)
-        self._y_col = self._detect_col(None, y_aliases, required=True, prefer_numeric=True)
         self._id_col = self._detect_col(None, _ID_PRIORITY, required=False)
-
-        x_is_um = _is_um_coordinate_column(self._x_col, _X_UM_SET)
-        y_is_um = _is_um_coordinate_column(self._y_col, _Y_UM_SET)
-        raw_attr_unit = str(raw_attrs.get("detected_coordinate_unit") or "").lower()
-        if already_converted:
-            self.detected_coordinate_unit: str = "um"
-        elif raw_coord_unit == "um" or x_is_um or y_is_um:
-            self.detected_coordinate_unit = "um"
-        elif raw_adata_unit == "um":
-            self.detected_coordinate_unit = "um"
-        elif raw_attr_unit == "um":
-            self.detected_coordinate_unit = "um"
-        else:
-            self.detected_coordinate_unit = "px"
-
-        self.effective_coordinate_unit: str = (
-            self.detected_coordinate_unit
-            if self.coordinate_units_requested == "auto"
-            else self.coordinate_units_requested
-        )
-        self.coordinates_converted_from_um: bool = already_converted
+        self._refresh_coordinate_column_detection()
 
         if self._adata is not None:
             col_set = {str(c) for c in self._raw.columns}
@@ -632,6 +605,169 @@ class IrisDataAdapter:
             if lower in _MORPH_COLS
         ]
 
+    def _refresh_coordinate_column_detection(self) -> None:
+        """Select active raw X/Y columns and resolve detected/effective coordinate units."""
+        raw_attrs = getattr(self._raw, "attrs", {}) or {}
+        already_converted = bool(raw_attrs.get("coordinates_converted_from_um", False))
+        raw_coord_unit = ""
+        if raw_attrs.get("coordinate_units") is not None:
+            try:
+                raw_coord_unit = _normalize_adapter_coord_unit(
+                    str(raw_attrs.get("coordinate_units"))
+                )
+            except ValueError:
+                raw_coord_unit = ""
+        prefer_um_cols = (
+            self.coordinate_units_requested == "um"
+            or (self.coordinate_units_requested == "auto" and raw_coord_unit == "um")
+        ) and not already_converted
+        x_aliases = _COORD_X_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_X_PRIORITY
+        y_aliases = _COORD_Y_UM_FIRST_PRIORITY if prefer_um_cols else _COORD_Y_PRIORITY
+        self._x_col = self._detect_col(None, x_aliases, required=True, prefer_numeric=True)
+        self._y_col = self._detect_col(None, y_aliases, required=True, prefer_numeric=True)
+
+        x_is_um = _is_um_coordinate_column(self._x_col, _X_UM_SET)
+        y_is_um = _is_um_coordinate_column(self._y_col, _Y_UM_SET)
+        raw_attr_unit = str(raw_attrs.get("detected_coordinate_unit") or "").lower()
+        if already_converted:
+            self.detected_coordinate_unit: str = "um"
+        elif raw_coord_unit == "um" or x_is_um or y_is_um:
+            self.detected_coordinate_unit = "um"
+        elif self._raw_adata_unit == "um":
+            self.detected_coordinate_unit = "um"
+        elif raw_attr_unit == "um":
+            self.detected_coordinate_unit = "um"
+        else:
+            self.detected_coordinate_unit = "px"
+
+        self.effective_coordinate_unit: str = (
+            self.detected_coordinate_unit
+            if self.coordinate_units_requested == "auto"
+            else self.coordinate_units_requested
+        )
+        self.coordinates_converted_from_um: bool = already_converted
+
+    def _resolve_coordinates_arrays(
+        self,
+        *,
+        allow_row_mpp_without_scalar: bool = False,
+        use_adata_uns_fallback: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray, bool]:
+        """Compute canonical ``(Pos_X, Pos_Y, converted_from_um)`` from ``self._raw``."""
+        pos_x = pd.to_numeric(self._raw[self._x_col], errors="coerce").to_numpy(
+            dtype=np.float64, copy=True
+        )
+        pos_y = pd.to_numeric(self._raw[self._y_col], errors="coerce").to_numpy(
+            dtype=np.float64, copy=True
+        )
+        if len(self._raw) > 0:
+            if np.isinf(pos_x).any() or np.isinf(pos_y).any():
+                raise ValueError(
+                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain infinite values."
+                )
+            if not np.any(np.isfinite(pos_x) & np.isfinite(pos_y)):
+                raise ValueError(
+                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain no finite values."
+                )
+
+        raw_attrs = getattr(self._raw, "attrs", {}) or {}
+        raw_already_conv = bool(raw_attrs.get("coordinates_converted_from_um", False))
+        if raw_already_conv or self.effective_coordinate_unit != "um":
+            return pos_x, pos_y, raw_already_conv
+
+        conv_mpp = self.microns_per_pixel
+        if conv_mpp is None and use_adata_uns_fallback and self._adata is not None:
+            iris_uns = getattr(self._adata, "uns", {}).get("iris")
+            _eu, uns_mpp = _resolve_anndata_coord_conversion(
+                iris_uns,
+                self.coordinate_units_requested,
+                None,
+                self.detected_coordinate_unit,
+                obs_df=self._raw,
+            )
+            conv_mpp = uns_mpp
+
+        bmap = (
+            raw_attrs.get("block_pixel_size_um")
+            if isinstance(raw_attrs.get("block_pixel_size_um"), Mapping)
+            else None
+        )
+        can_convert = (conv_mpp is not None and conv_mpp > 0.0) or (
+            allow_row_mpp_without_scalar
+            and _has_multiblock_pixel_metadata(self._raw, raw_attrs)
+        )
+        if not can_convert:
+            return pos_x, pos_y, False
+
+        prefer_row = self.microns_per_pixel is None or _has_multiblock_pixel_metadata(
+            self._raw, raw_attrs
+        )
+        conv_x, conv_y, did_conv = _convert_um_coords_to_px(
+            self._raw,
+            pos_x,
+            pos_y,
+            conv_mpp,
+            block_pixel_size_um=bmap,
+            prefer_row_metadata=prefer_row,
+        )
+        return conv_x, conv_y, did_conv
+
+    def reconcile_coordinates(
+        self,
+        target_df: Optional[pd.DataFrame] = None,
+        *,
+        coordinate_units: str = "auto",
+        microns_per_pixel: Optional[float] = None,
+        allow_row_mpp_without_scalar: bool = False,
+    ) -> Tuple[pd.DataFrame, bool]:
+        """Re-normalize ``Pos_X, Pos_Y`` from raw table columns for updated units/scale."""
+        self.coordinate_units_requested = _normalize_adapter_coord_unit(coordinate_units)
+        eff_mpp: Optional[float] = None
+        if microns_per_pixel is not None:
+            try:
+                mpp_val = float(microns_per_pixel)
+                if np.isfinite(mpp_val) and mpp_val > 0.0:
+                    eff_mpp = mpp_val
+            except (TypeError, ValueError):
+                eff_mpp = None
+        self.microns_per_pixel = eff_mpp
+        self._refresh_coordinate_column_detection()
+
+        new_x, new_y, did_conv = self._resolve_coordinates_arrays(
+            allow_row_mpp_without_scalar=allow_row_mpp_without_scalar,
+            use_adata_uns_fallback=False,
+        )
+        self.coordinates_converted_from_um = did_conv
+
+        ref_df = (
+            target_df
+            if (target_df is not None and len(target_df) == len(self._raw))
+            else self.normalised
+        )
+        old_x = pd.to_numeric(ref_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+        old_y = pd.to_numeric(ref_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+        coords_changed = not (
+            len(old_x) == len(new_x)
+            and np.allclose(old_x, new_x, rtol=1e-9, atol=1e-9, equal_nan=True)
+            and np.allclose(old_y, new_y, rtol=1e-9, atol=1e-9, equal_nan=True)
+        )
+
+        eff_attr_unit = (
+            "px"
+            if (did_conv or self.effective_coordinate_unit == "px")
+            else "um"
+        )
+        for df_upd in (self.normalised, target_df):
+            if df_upd is None or len(df_upd) != len(self._raw):
+                continue
+            df_upd["Pos_X"] = new_x
+            df_upd["Pos_Y"] = new_y
+            df_upd.attrs["coordinate_units"] = eff_attr_unit
+            df_upd.attrs["coordinates_converted_from_um"] = bool(did_conv)
+            df_upd.attrs["detected_coordinate_unit"] = self.detected_coordinate_unit
+
+        return (target_df if target_df is not None else self.normalised), coords_changed
+
     # Normalisation
 
     def _build_normalised(self) -> pd.DataFrame:
@@ -667,37 +803,16 @@ class IrisDataAdapter:
             )
 
         # Coordinates (normalized into canonical 0-based image pixels when possible)
-        pos_x = pd.to_numeric(self._raw[self._x_col], errors="coerce").to_numpy(
-            dtype=np.float64, copy=False
-        )
-        pos_y = pd.to_numeric(self._raw[self._y_col], errors="coerce").to_numpy(
-            dtype=np.float64, copy=False
-        )
-        if len(out) > 0:
-            if np.isinf(pos_x).any() or np.isinf(pos_y).any():
-                raise ValueError(
-                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain infinite values."
-                )
-            if not np.any(np.isfinite(pos_x) & np.isfinite(pos_y)):
-                raise ValueError(
-                    f"Spatial coordinates ({self._x_col!r}, {self._y_col!r}) contain no finite values."
-                )
-        if (
-            not self.coordinates_converted_from_um
-            and self.effective_coordinate_unit == "um"
-            and self.microns_per_pixel is not None
-            and self.microns_per_pixel > 0.0
-        ):
-            mpp = float(self.microns_per_pixel)
-            pos_x = pos_x / mpp
-            pos_y = pos_y / mpp
-            self.coordinates_converted_from_um = True
+        pos_x, pos_y, did_conv = self._resolve_coordinates_arrays()
+        self.coordinates_converted_from_um = did_conv
 
         out["Pos_X"] = pos_x
         out["Pos_Y"] = pos_y
         if self.coordinates_converted_from_um:
             out.attrs["coordinate_units"] = "px"
             out.attrs["coordinates_converted_from_um"] = True
+        elif self.effective_coordinate_unit == "um":
+            out.attrs["coordinate_units"] = "um"
         out.attrs["detected_coordinate_unit"] = self.detected_coordinate_unit
 
         # Cell type
@@ -861,14 +976,20 @@ class IrisDataAdapter:
             raise TypeError(f"Expected anndata.AnnData, got {type(adata).__name__}")
         norm_unit = _normalize_adapter_coord_unit(coordinate_units)
         effective_max = None if markers is not None else max_dense_markers
+        iris_uns_in = getattr(adata, "uns", {}).get("iris")
+        pre_conv = (
+            bool(iris_uns_in.get("coordinates_converted_from_um", False))
+            if isinstance(iris_uns_in, Mapping)
+            else False
+        )
         df = anndata_to_dataframe(
             adata,
             include_markers=True,
             markers=markers,
             max_dense_markers=effective_max,
             layer=layer,
-            coordinate_units=norm_unit,
-            microns_per_pixel=microns_per_pixel,
+            coordinate_units=norm_unit if pre_conv else "px",
+            microns_per_pixel=microns_per_pixel if pre_conv else None,
         )
         return cls(
             df,
@@ -894,7 +1015,7 @@ class IrisDataAdapter:
         """Load an XLSX/CSV/TSV/Parquet/AnnData (.h5ad) file into ``IrisDataAdapter``."""
         path = Path(path)
         if path.suffix.lower() == ".h5ad":
-            adata = read_spatial_anndata(path)
+            adata = read_spatial_anndata(path, coordinate_units="px")
             return cls.from_anndata(adata, **kwargs)
         df = _read_tabular_file(path, sheet_name=sheet_name)
         return cls(df, **kwargs)

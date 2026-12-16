@@ -61,6 +61,7 @@ from iris_viewer.io.loaders import (
     is_standardized_image_path,
     load_existing_mask,
     load_multichannel_tiff,
+    probe_panel_metadata,
     validate_directory_sample_sources,
 )
 from iris_viewer.widgets.styles import DEFAULT_CELLTYPE_PALETTE
@@ -493,6 +494,100 @@ def _unpack_mask_entry(entry: Any) -> Tuple[Optional[Any], Optional[Any]]:
     return entry, None
 
 
+def _parse_saved_boundary_polygons(
+    saved: Dict[str, Any],
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Parse inclusion and interior hole polygons from a ``*_boundary.json`` payload."""
+    raw_incl = saved.get("inclusion_polygons")
+    incl_polys: List[np.ndarray] = []
+    if isinstance(raw_incl, list) and raw_incl:
+        incl_polys = [
+            np.asarray(p, dtype=float)
+            for p in raw_incl
+            if p is not None and len(p) >= 3
+        ]
+    if not incl_polys and "vertices" in saved and saved["vertices"] is not None:
+        verts = np.asarray(saved["vertices"], dtype=float)
+        if len(verts) >= 3:
+            incl_polys = [verts]
+    raw_excl = saved.get("exclusion_polygons")
+    excl_polys = (
+        [
+            np.asarray(p, dtype=float)
+            for p in raw_excl
+            if p is not None and len(p) >= 3
+        ]
+        if isinstance(raw_excl, list)
+        else []
+    )
+    return incl_polys, excl_polys
+
+
+def _rebase_maskless_core_df_and_shape(
+    sub_df: Optional[pd.DataFrame],
+    *,
+    has_image: bool,
+    has_mask: bool,
+    img_h: int = 2000,
+    img_w: int = 2000,
+    pad: int = 40,
+) -> Tuple[Optional[pd.DataFrame], int, int, float, float]:
+    """Rebase slide-global or imageless maskless TMA core coordinates to compact tile origin."""
+    if (
+        has_mask
+        or sub_df is None
+        or sub_df.empty
+        or not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns)
+    ):
+        return sub_df, img_h, img_w, 0.0, 0.0
+
+    ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
+    xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
+    fin_mask = np.isfinite(ys) & np.isfinite(xs)
+    if not np.any(fin_mask):
+        return sub_df, img_h, img_w, 0.0, 0.0
+
+    min_y = float(np.min(ys[fin_mask]))
+    max_y = float(np.max(ys[fin_mask]))
+    min_x = float(np.min(xs[fin_mask]))
+    max_x = float(np.max(xs[fin_mask]))
+    span_y = max_y - min_y
+    span_x = max_x - min_x
+
+    if not has_image:
+        off_y = min_y - float(pad)
+        off_x = min_x - float(pad)
+        tile_h = max(int(2 * pad), int(np.ceil(span_y + 2.0 * float(pad))))
+        tile_w = max(int(2 * pad), int(np.ceil(span_x + 2.0 * float(pad))))
+    else:
+        is_slide_global = (
+            (
+                min_x >= float(img_w)
+                or min_y >= float(img_h)
+                or (
+                    (min_x > 256.0 or min_y > 256.0)
+                    and (max_x > float(img_w) * 1.1 or max_y > float(img_h) * 1.1)
+                    and (
+                        span_x < max_x * 0.65
+                        or span_y < max_y * 0.65
+                    )
+                )
+            )
+            and span_x <= max(float(img_w) * 1.25, 4096.0)
+            and span_y <= max(float(img_h) * 1.25, 4096.0)
+        )
+        if not is_slide_global:
+            return sub_df, img_h, img_w, 0.0, 0.0
+        off_y = min_y - float(pad)
+        off_x = min_x - float(pad)
+        tile_h, tile_w = img_h, img_w
+
+    rebased = sub_df.copy()
+    rebased["Pos_Y"] = ys - off_y
+    rebased["Pos_X"] = xs - off_x
+    return rebased, tile_h, tile_w, off_y, off_x
+
+
 class MultiSampleService:
     """Orchestrates multi-sample canvas loading, grid layout, and phenotype overlays.
 
@@ -587,6 +682,13 @@ class MultiSampleService:
                 svc.celltype_colors[t_low] = hex_color
         return hex_color
 
+    def _resolve_active_source_df(self) -> Optional[pd.DataFrame]:
+        """Return ``master_df`` when loaded, falling back to ``features_df`` when ``master_df is None``."""
+        m_df = getattr(self.ctx.state, "master_df", None)
+        if m_df is not None:
+            return m_df
+        return getattr(self.ctx.state, "features_df", None)
+
     @staticmethod
     def _resolve_effective_phenotype_col(sub_df: pd.DataFrame, preferred_col: str) -> str:
         """Resolve *preferred_col* or fall back to standard phenotype columns present in *sub_df*."""
@@ -596,6 +698,11 @@ class MultiSampleService:
         for cand in (
             "cell_type",
             "Verified_CellType",
+            "HITL_Ensemble_CellType",
+            "HITLEnsemble",
+            "Manual_Gate",
+            "Cluster",
+            "Cellular_Neighborhood",
             "CellType",
             "GROUP",
             "Phenotype",
@@ -910,7 +1017,7 @@ class MultiSampleService:
             elif not pd.api.types.is_integer_dtype(out["ObjectNumber"]):
                 out["ObjectNumber"] = raw_ids.astype(np.int64)
 
-        master_df = getattr(self.ctx.state, "master_df", None)
+        master_df = self._resolve_active_source_df()
         if needs_sync and master_df is not None and not master_df.empty:
             if "ObjectNumber" not in master_df.columns:
                 master_df["ObjectNumber"] = np.nan
@@ -1531,6 +1638,7 @@ class MultiSampleService:
             getattr(r, "name", ""): r
             for r in getattr(lw, "ref_ct_rows", ())
         }
+        viewer_layers = set(getattr(ctx.viewer, "layers", ()))
         for ct_name in sorted(type_hex_map.keys()):
             hex_c = type_hex_map[ct_name]
             if ct_name not in existing_rows:
@@ -1539,7 +1647,11 @@ class MultiSampleService:
                 self._added_master_legends.add(ct_name)
             else:
                 row = existing_rows[ct_name]
-                bound = list(getattr(row, "_bound_layers", ()) or ())
+                bound = [
+                    l
+                    for l in (getattr(row, "_bound_layers", ()) or ())
+                    if l in viewer_layers
+                ]
                 seen = {id(l) for l in bound}
                 for p_lyr in pheno_layers:
                     if id(p_lyr) not in seen:
@@ -1549,9 +1661,10 @@ class MultiSampleService:
                 row._explicit_layers = True
 
     def _update_mosaic_phenotypes_on_canvas(self) -> None:
-        """Refresh global Virtual Mosaic Phenotypes Labels layer from ``master_df``."""
+        """Refresh global Virtual Mosaic Phenotypes/Centroids layer from active table."""
         ctx = self.ctx
-        if ctx.state.master_df is None or ctx.state.master_df.empty:
+        source_df = self._resolve_active_source_df()
+        if source_df is None or source_df.empty:
             return
         slots = getattr(ctx.state, "mosaic_core_slots", None) or {}
         if not slots:
@@ -1564,15 +1677,24 @@ class MultiSampleService:
         )
         scale_val = self._get_effective_scale()
 
-        # Remove old phenotype layers in viewer
+        # Remove old phenotype and mosaic centroid layers in viewer
         old_phenos: List[Any] = []
         old_names: set[str] = set()
         for lyr in list(getattr(ctx.viewer, "layers", [])):
-            if is_phenotype_labels_layer(lyr) or get_layer_type(lyr) == "phenotype":
+            meta = getattr(lyr, "metadata", None) or {}
+            is_mosaic_centroids = (
+                get_layer_type(lyr) == "centroids" and bool(meta.get("mosaic"))
+            )
+            if (
+                is_phenotype_labels_layer(lyr)
+                or get_layer_type(lyr) == "phenotype"
+                or is_mosaic_centroids
+            ):
                 old_phenos.append(lyr)
-                meta = getattr(lyr, "metadata", None) or {}
                 if is_phenotype_labels_layer(lyr):
                     old_names.update((meta.get("type_to_rgba") or {}).keys())
+                elif is_mosaic_centroids:
+                    old_names.update((meta.get("_iris_phenotype_legend") or {}).keys())
                 else:
                     old_names.add(get_layer_base_name(lyr))
         for lyr in old_phenos:
@@ -1591,35 +1713,102 @@ class MultiSampleService:
             None,
         )
         global_dfs: List[pd.DataFrame] = []
+        centroid_pts_list: List[np.ndarray] = []
+        centroid_rgba_list: List[np.ndarray] = []
+        centroid_pheno_list: List[str] = []
         eff_ref_col = ref_col
         all_type_colors: Dict[str, str] = {}
         max_global_id = 0
+        cached_cores = getattr(self, "_mosaic_cached_cores", None) or {}
+        ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
 
         for s_name, slot in slots.items():
-            sub_df = get_sample_sub_df(ctx.state.master_df, s_name)
+            sub_df = get_sample_sub_df(source_df, s_name)
             if sub_df.empty:
                 continue
             eff_ref_col, s_colors = self._resolve_sample_phenotype_palette(sub_df, ref_col)
             all_type_colors.update(s_colors)
             mask = ctx.state.masks_map.get(s_name)
+            if mask is None and s_name in cached_cores:
+                c_entry = cached_cores[s_name]
+                mask = (
+                    c_entry.get("nuc_mask")
+                    if c_entry.get("nuc_mask") is not None
+                    else c_entry.get("cyto_mask")
+                )
             id_off = int(slot.get("id_offset", 0))
             max_loc = int(slot.get("max_local_id", 0))
             if mask is not None:
-                mapper = IrisPhenotypeMapper(mask, sub_df, target_col=eff_ref_col, max_id_bound=max_loc or None)
+                mapper = IrisPhenotypeMapper(
+                    mask, sub_df, target_col=eff_ref_col, max_id_bound=max_loc or None
+                )
                 res_df = mapper.resolve_ids()
             else:
-                res_df = sub_df.copy()
+                has_img = bool(
+                    s_name in ms_imgs
+                    or (s_name in cached_cores and cached_cores[s_name].get("img_pyr"))
+                )
+                rebased_sub, _, _, _, _ = _rebase_maskless_core_df_and_shape(
+                    sub_df,
+                    has_image=has_img,
+                    has_mask=False,
+                    img_h=int(slot.get("h", 2000)),
+                    img_w=int(slot.get("w", 2000)),
+                )
+                res_df = (rebased_sub if rebased_sub is not None else sub_df).copy()
+                if s_name in cached_cores:
+                    cached_cores[s_name]["sub_df"] = res_df
             res_df["Image"] = s_name
             ctx.state.resolved_dfs[s_name] = res_df
-            if nuc_lyr is not None and "ObjectNumber" in res_df.columns:
+            if mask is not None and nuc_lyr is not None and "ObjectNumber" in res_df.columns:
                 g_df = res_df.copy()
-                g_oids = pd.to_numeric(g_df["ObjectNumber"], errors="coerce").fillna(0).astype(np.int64)
+                g_oids = (
+                    pd.to_numeric(g_df["ObjectNumber"], errors="coerce")
+                    .fillna(0)
+                    .astype(np.int64)
+                )
                 g_df["ObjectNumber"] = np.where(g_oids > 0, g_oids + id_off, 0)
                 if g_oids.gt(0).any():
-                    max_global_id = max(max_global_id, id_off + max(max_loc, int(g_oids.max())))
+                    max_global_id = max(
+                        max_global_id, id_off + max(max_loc, int(g_oids.max()))
+                    )
                 global_dfs.append(g_df)
+            elif (
+                mask is None
+                and {"Pos_X", "Pos_Y"}.issubset(res_df.columns)
+                and eff_ref_col in res_df.columns
+            ):
+                xs = pd.to_numeric(res_df["Pos_X"], errors="coerce").to_numpy(
+                    dtype=np.float64
+                )
+                ys = pd.to_numeric(res_df["Pos_Y"], errors="coerce").to_numpy(
+                    dtype=np.float64
+                )
+                valid = np.isfinite(xs) & np.isfinite(ys)
+                if np.any(valid):
+                    off_y_slot = float(slot.get("ty", slot.get("offset_y", 0.0)))
+                    off_x_slot = float(slot.get("tx", slot.get("offset_x", 0.0)))
+                    pts = np.column_stack([ys[valid] + off_y_slot, xs[valid] + off_x_slot])
+                    centroid_pts_list.append(pts)
+                    cts = (
+                        res_df[eff_ref_col]
+                        .astype(object)
+                        .where(res_df[eff_ref_col].notna(), "Unassigned")
+                        .astype(str)
+                        .to_numpy()[valid]
+                    )
+                    rgba_arr = np.array(
+                        [
+                            hex_to_rgba_tuple(s_colors.get(ct, "#CCCCCC"), 0.7)
+                            for ct in cts
+                        ],
+                        dtype=np.float32,
+                    )
+                    centroid_rgba_list.append(rgba_arr)
+                    centroid_pheno_list.extend(cts.tolist())
 
         new_names: set[str] = set()
+        lw = getattr(ctx, "legend_widget", None)
         if nuc_lyr is not None and global_dfs:
             combined_g_df = pd.concat(global_dfs, ignore_index=True)
             p_lyr, _, hex_map = self._add_consolidated_phenotype_layer(
@@ -1637,26 +1826,148 @@ class MultiSampleService:
             )
             if p_lyr is not None:
                 self._register_layer(p_lyr, "Phenotypes")
-                new_names = set(hex_map.keys())
-                lw = getattr(ctx, "legend_widget", None)
+                new_names.update(hex_map.keys())
                 if lw is not None and hasattr(lw, "suspend_refresh"):
+                    with lw.suspend_refresh():
+                        if not centroid_pts_list:
+                            for obs in sorted(old_names - new_names):
+                                lw.remove_row(obs)
+                                self._added_master_legends.discard(obs)
+                        self._register_phenotype_legend_rows([p_lyr], hex_map)
+                else:
+                    if lw is not None and not centroid_pts_list:
+                        for obs in sorted(old_names - new_names):
+                            if hasattr(lw, "remove_row"):
+                                lw.remove_row(obs)
+                            self._added_master_legends.discard(obs)
+                    self._register_phenotype_legend_rows([p_lyr], hex_map)
+
+        if centroid_pts_list:
+            c_pts = np.vstack(centroid_pts_list)
+            c_rgba = np.vstack(centroid_rgba_list)
+            pt_sz = self._resolve_soma_size_px(scale_val, prefer_auto_calibrated=True)
+            blending_mode = resolve_points_blending()
+            legend_map = {
+                ct: str(all_type_colors.get(ct) or self._resolve_celltype_hex(ct))
+                for ct in dict.fromkeys(ct for ct in centroid_pheno_list if ct)
+            }
+            c_kw = {
+                "name": "Centroids",
+                "size": float(pt_sz),
+                "face_color": c_rgba,
+                "border_width": 0.05,
+                "border_width_is_relative": True,
+                "border_color": "transparent",
+                "visible": True,
+                "scale": (scale_val, scale_val),
+                "metadata": {
+                    "base_name": "Centroids",
+                    "layer_type": "centroids",
+                    "representation": "centroid",
+                    "cell_phenotypes": centroid_pheno_list,
+                    "_iris_phenotype_legend": legend_map,
+                    "phenotype_visible": {ct: True for ct in legend_map},
+                    "phenotype_alpha": 0.7,
+                    "mosaic": True,
+                },
+            }
+            try:
+                c_lyr = ctx.viewer.add_points(c_pts, blending=blending_mode, **c_kw)
+            except Exception:
+                c_lyr = ctx.viewer.add_points(c_pts, blending="translucent", **c_kw)
+            if hasattr(c_lyr, "refresh"):
+                try:
+                    c_lyr.refresh()
+                except Exception:
+                    pass
+            self._register_layer(c_lyr, "Centroids")
+            new_names.update(legend_map.keys())
+            if lw is not None:
+                if hasattr(lw, "suspend_refresh"):
                     with lw.suspend_refresh():
                         for obs in sorted(old_names - new_names):
                             lw.remove_row(obs)
                             self._added_master_legends.discard(obs)
-                        self._register_phenotype_legend_rows([p_lyr], hex_map)
+                        if not global_dfs:
+                            self._register_phenotype_legend_rows([c_lyr], legend_map)
                 else:
-                    self._register_phenotype_legend_rows([p_lyr], hex_map)
+                    for obs in sorted(old_names - new_names):
+                        if hasattr(lw, "remove_row"):
+                            lw.remove_row(obs)
+                        self._added_master_legends.discard(obs)
+                    if not global_dfs:
+                        self._register_phenotype_legend_rows([c_lyr], legend_map)
+        elif not global_dfs and old_names and lw is not None and hasattr(lw, "remove_row"):
+            for obs in sorted(old_names):
+                lw.remove_row(obs)
+                self._added_master_legends.discard(obs)
 
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in slots.keys() if sn in ctx.state.resolved_dfs]
         if all_dfs:
             ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
         self._sync_centroid_legend_mode()
 
-    def update_phenotypes_on_canvas(self) -> None:
-        """Refresh phenotype overlay layers across canvas samples from ``master_df``."""
+    def refresh_canvas_after_coordinate_reconcile(self, *, has_raster: bool) -> None:
+        """Refresh canvas overlays and re-layout maskless synthetic tiles after unit/scale reconciliation."""
         ctx = self.ctx
-        if ctx.state.master_df is None or ctx.state.master_df.empty:
+        source_df = self._resolve_active_source_df()
+        if source_df is None or source_df.empty:
+            return
+        if not has_raster:
+            cached_cores = getattr(self, "_mosaic_cached_cores", None)
+            if getattr(ctx.state, "mosaic_core_slots", None) and cached_cores:
+                for s_name, c_entry in list(cached_cores.items()):
+                    sub = get_sample_sub_df(source_df, s_name)
+                    rebased_sub, th, tw, _, _ = _rebase_maskless_core_df_and_shape(
+                        sub,
+                        has_image=bool(c_entry.get("img_pyr")),
+                        has_mask=bool(
+                            c_entry.get("nuc_mask") is not None
+                            or c_entry.get("cyto_mask") is not None
+                        ),
+                        img_h=int(c_entry.get("h", 2000)),
+                        img_w=int(c_entry.get("w", 2000)),
+                    )
+                    c_entry["sub_df"] = rebased_sub
+                    c_entry["h"] = th
+                    c_entry["w"] = tw
+                self._on_samples_loaded_virtual_mosaic(
+                    [], list(cached_cores.keys()), self._get_effective_scale()
+                )
+                return
+
+            updated_any_bounds = False
+            for sn, s_layers in list(ctx.state.sample_layers_map.items()):
+                bbox_lyr = next(
+                    (l for l in s_layers if getattr(l, "name", "") == f"Bounds - {sn}"),
+                    None,
+                )
+                if bbox_lyr is None:
+                    continue
+                sub = get_sample_sub_df(source_df, sn)
+                if (
+                    sub.empty
+                    and len(ctx.state.sample_layers_map) == 1
+                    and _is_single_sample_master_df(source_df)
+                ):
+                    sub = source_df.copy()
+                _, th, tw, _, _ = _rebase_maskless_core_df_and_shape(
+                    sub, has_image=False, has_mask=False
+                )
+                bbox_lyr.data = [
+                    np.array([[0.0, 0.0], [0.0, float(tw)], [float(th), float(tw)], [float(th), 0.0]])
+                ]
+                updated_any_bounds = True
+            if updated_any_bounds and len(ctx.state.sample_layers_map) > 1:
+                self.align_samples_on_canvas(list(ctx.state.sample_layers_map.keys()))
+
+        self.update_phenotypes_on_canvas()
+
+    def update_phenotypes_on_canvas(self) -> None:
+        """Refresh phenotype overlay layers across canvas samples from active table."""
+        ctx = self.ctx
+        source_df = self._resolve_active_source_df()
+        if source_df is None or source_df.empty:
             return
         if getattr(ctx.state, "mosaic_core_slots", None):
             self._update_mosaic_phenotypes_on_canvas()
@@ -1683,13 +1994,13 @@ class MultiSampleService:
                 mask = getattr(ctx.state, "current_mask", None)
             has_mask = _has_positive_labels(mask)
 
-            sub_df = get_sample_sub_df(ctx.state.master_df, sample_name)
+            sub_df = get_sample_sub_df(source_df, sample_name)
             if (
                 sub_df.empty
                 and len(ctx.state.sample_layers_map) == 1
-                and _is_single_sample_master_df(ctx.state.master_df)
+                and _is_single_sample_master_df(source_df)
             ):
-                sub_df = ctx.state.master_df.copy()
+                sub_df = source_df.copy()
                 try:
                     ensure_spatial_coordinates(sub_df)
                 except (ValueError, KeyError):
@@ -1721,8 +2032,33 @@ class MultiSampleService:
                 )
 
             if not has_mask:
-                if not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns) or ref_col not in sub_df.columns:
+                eff_ref_col = self._resolve_effective_phenotype_col(sub_df, ref_col)
+                if not {"Pos_X", "Pos_Y"}.issubset(sub_df.columns) or eff_ref_col not in sub_df.columns:
                     continue
+                ms_imgs = getattr(ctx.state, "multi_sample_images", None) or {}
+                raw_cand = ms_imgs.get(sample_name)
+                if raw_cand is None and sample_name == getattr(ctx.state, "current_sample_name", None):
+                    raw_cand = getattr(ctx.state, "raw_image", None)
+                has_img_for_sample = raw_cand is not None or any(
+                    get_layer_type(l) == "channel" for l in sample_layers
+                )
+                img_h_s, img_w_s = 2000, 2000
+                if raw_cand is not None and hasattr(raw_cand, "shape") and len(raw_cand.shape) >= 2:
+                    img_h_s, img_w_s = int(raw_cand.shape[-2]), int(raw_cand.shape[-1])
+                else:
+                    ch_lyr = next((l for l in sample_layers if get_layer_type(l) == "channel"), None)
+                    if ch_lyr is not None and getattr(ch_lyr, "data", None) is not None:
+                        cd = ch_lyr.data[0] if isinstance(ch_lyr.data, (list, tuple)) else ch_lyr.data
+                        if hasattr(cd, "shape") and len(cd.shape) >= 2:
+                            img_h_s, img_w_s = int(cd.shape[-2]), int(cd.shape[-1])
+                rebased_df, _, _, _, _ = _rebase_maskless_core_df_and_shape(
+                    sub_df,
+                    has_image=has_img_for_sample,
+                    has_mask=False,
+                    img_h=img_h_s,
+                    img_w=img_w_s,
+                )
+                sub_df = rebased_df if rebased_df is not None else sub_df
 
                 layers_to_remove = [
                     l
@@ -1747,7 +2083,7 @@ class MultiSampleService:
                     sample_name,
                     sample_layers,
                     sub_df,
-                    ref_col,
+                    eff_ref_col,
                     scale_val,
                     translation,
                 )
@@ -1758,6 +2094,8 @@ class MultiSampleService:
             eff_ref_col, type_colors = self._resolve_sample_phenotype_palette(
                 sub_df, ref_col
             )
+            if eff_ref_col not in sub_df.columns:
+                continue
             self._upsert_masked_centroids_layer(
                 sample_name,
                 sample_layers,
@@ -1875,6 +2213,15 @@ class MultiSampleService:
                 ctx.state.sync_master_anndata()
             except Exception:
                 pass
+        if (
+            ctx.state.master_df is None
+            and hasattr(ctx.state, "sync_features_anndata")
+            and getattr(ctx.state, "features_adata", None) is not None
+        ):
+            try:
+                ctx.state.sync_features_anndata()
+            except Exception:
+                pass
 
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
@@ -1883,8 +2230,8 @@ class MultiSampleService:
 
         if getattr(ctx, "expression_widget", None) is not None:
             active_df = (
-                ctx.state.master_df
-                if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
+                source_df
+                if (source_df is not None and not source_df.empty)
                 else ctx.state.current_mapped_df
             )
             selected_s = (
@@ -1900,8 +2247,8 @@ class MultiSampleService:
                 )
         if getattr(ctx, "phenotyper_panel", None) is not None:
             active_df = (
-                ctx.state.master_df
-                if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
+                source_df
+                if (source_df is not None and not source_df.empty)
                 else ctx.state.current_mapped_df
             )
             if active_df is not None and not active_df.empty:
@@ -1999,12 +2346,44 @@ class MultiSampleService:
 
         sample_names = pending_names
 
+        if not bool(getattr(ctx.state, "scale_calibrated", False)) or bool(
+            getattr(ctx.state, "scale_placeholder_from_table", False)
+        ):
+            img_svc = getattr(ctx, "image_svc", None)
+            apply_mpp_fn = getattr(img_svc, "_apply_detected_pixel_size_um", None)
+            if callable(apply_mpp_fn):
+                for sn_probe in sample_names:
+                    probe_src = sources_to_check.get(sn_probe) or file_map_snap.get(
+                        sn_probe
+                    )
+                    if probe_src is None:
+                        continue
+                    try:
+                        p_meta = probe_panel_metadata(
+                            probe_src,
+                            directory=getattr(ctx.state, "image_dir", None),
+                            scan_directory=False,
+                        )
+                        if p_meta and p_meta.get("pixel_size_um") is not None:
+                            apply_mpp_fn(p_meta.get("pixel_size_um"))
+                    except Exception:
+                        pass
+                    break
+        reconcile_fn = getattr(ctx, "reconcile_annotation_coordinates", None)
+        if (
+            callable(reconcile_fn)
+            and getattr(ctx.state, "master_df", None) is not None
+            and sources_to_check
+        ):
+            reconcile_fn()
+
         scale_val = self._get_effective_scale()
         use_mosaic = self._should_use_virtual_mosaic(len(names_to_check))
         lazy_inactive = use_mosaic or len(sample_names) > 4
 
         # Snapshot everything the worker needs to avoid Qt calls in the thread
-        master_df_snap = ctx.state.master_df.copy() if ctx.state.master_df is not None else None
+        active_src_df = self._resolve_active_source_df()
+        master_df_snap = active_src_df.copy() if active_src_df is not None else None
         markers_snap   = list(ctx.state.markers)
         ref_col_text = self._get_combo_ref_text()
         saved_mask_index_snap = {
@@ -2931,14 +3310,15 @@ class MultiSampleService:
                 sample_h, sample_w = int(img_pyr[0].shape[-2]), int(img_pyr[0].shape[-1])
             elif active_nuc is not None:
                 sample_h, sample_w = int(active_nuc.shape[-2]), int(active_nuc.shape[-1])
-            elif sub_df is not None and not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
-                ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
-                xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
-                fin_y = ys[np.isfinite(ys)]
-                fin_x = xs[np.isfinite(xs)]
-                if fin_y.size > 0 and fin_x.size > 0:
-                    sample_h = max(256, int(np.ceil(float(np.max(fin_y)))) + 80)
-                    sample_w = max(256, int(np.ceil(float(np.max(fin_x)))) + 80)
+
+            sub_df, sample_h, sample_w, _, _ = _rebase_maskless_core_df_and_shape(
+                sub_df,
+                has_image=bool(img_pyr),
+                has_mask=bool(active_nuc is not None or active_cyto is not None),
+                img_h=sample_h,
+                img_w=sample_w,
+            )
+            ctx.state.resolved_dfs[sample_name] = sub_df
 
             if excl_mask is not None:
                 if hasattr(ctx.state, "exclusion_masks"):
@@ -3402,6 +3782,9 @@ class MultiSampleService:
                 bounds_names.append(s_name)
                 if lw is not None and hasattr(lw, "register_mosaic_sample"):
                     lw.register_mosaic_sample(s_name)
+                self._load_mosaic_saved_boundary_area(
+                    s_name, (int(round(h)), int(round(w))), scale_val
+                )
 
             if bounds_polys:
                 bounds_lyr = ctx.viewer.add_shapes(
@@ -3492,13 +3875,9 @@ class MultiSampleService:
                     if nuc_a is not None:
                         sh, sw = int(nuc_a.shape[-2]), int(nuc_a.shape[-1])
                     elif it_df is not None and not it_df.empty and {"Pos_X", "Pos_Y"}.issubset(it_df.columns):
-                        ys = pd.to_numeric(it_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
-                        xs = pd.to_numeric(it_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
-                        fin_y = ys[np.isfinite(ys)]
-                        fin_x = xs[np.isfinite(xs)]
-                        if fin_y.size > 0 and fin_x.size > 0:
-                            sh = max(256, int(np.ceil(float(np.max(fin_y)))) + 80)
-                            sw = max(256, int(np.ceil(float(np.max(fin_x)))) + 80)
+                        _, sh, sw, _, _ = _rebase_maskless_core_df_and_shape(
+                            it_df, has_image=False, has_mask=False
+                        )
                 max_dim = max(max_dim, sh, sw)
                 core_dims.append({"name": sn, "h": sh, "w": sw})
             gap = self._get_comparison_gap()
@@ -3940,6 +4319,17 @@ class MultiSampleService:
                 has_positive_mask = bool(
                     active_mask_list and _has_positive_labels(active_mask_list[0])
                 )
+                if not has_positive_mask:
+                    rebased_sub, sample_h, sample_w, _, _ = _rebase_maskless_core_df_and_shape(
+                        sub_df,
+                        has_image=bool(img_data or raw is not None),
+                        has_mask=bool(active_mask_list),
+                        img_h=sample_h,
+                        img_w=sample_w,
+                    )
+                    if rebased_sub is not None:
+                        sub_df = rebased_sub
+                        ctx.state.resolved_dfs[sample_name] = sub_df
 
                 # Cell type overlays & masked-mode Centroids
                 eff_ref_col = (
@@ -4000,20 +4390,7 @@ class MultiSampleService:
                     ctx.state.resolved_dfs[sample_name] = resolved_df
 
                 # Bounding box
-                pad = 40
-                if not has_positive_mask and img_data:
-                    min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
-                elif not sub_df.empty and {"Pos_X", "Pos_Y"}.issubset(sub_df.columns):
-                    min_y = sub_df["Pos_Y"].min() - pad
-                    max_y = sub_df["Pos_Y"].max() + pad
-                    min_x = sub_df["Pos_X"].min() - pad
-                    max_x = sub_df["Pos_X"].max() + pad
-                elif active_mask_list:
-                    min_y, min_x, max_y, max_x = _fast_mask_nonzero_bounds(
-                        active_mask_list[0], pad=pad
-                    )
-                else:
-                    min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
+                min_y, min_x, max_y, max_x = 0, 0, sample_h, sample_w
 
                 min_y = max(0, min_y)
                 min_x = max(0, min_x)
@@ -4128,12 +4505,22 @@ class MultiSampleService:
     # Canvas Alignment
 
     def align_samples_on_canvas(
-        self, sample_names: List[str], gap: Optional[int] = None
+        self, sample_names: Optional[List[str]] = None, gap: Optional[int] = None
     ) -> None:
         """Translate samples onto a proportionally spaced TMA ``_rxcx_`` grid."""
         ctx = self.ctx
         if gap is None:
             gap = self._get_comparison_gap()
+        if (
+            getattr(ctx.state, "mosaic_core_slots", None)
+            and getattr(self, "_mosaic_cached_cores", None)
+        ):
+            self._on_samples_loaded_virtual_mosaic(
+                [], list(self._mosaic_cached_cores.keys()), self._get_effective_scale()
+            )
+            return
+        if sample_names is None:
+            sample_names = list(ctx.state.sample_layers_map.keys())
 
         parsed = []
         unmatched = 0
@@ -4249,12 +4636,13 @@ class MultiSampleService:
         if not skip_align and not getattr(ctx.state, "mosaic_core_slots", None):
             self.align_samples_on_canvas(all_loaded)
 
+        source_df = self._resolve_active_source_df()
         all_dfs = []
         for sn in all_loaded:
             if hasattr(ctx.state, "resolved_dfs") and sn in ctx.state.resolved_dfs:
                 df = ctx.state.resolved_dfs[sn]
-            elif ctx.state.master_df is not None:
-                df = get_sample_sub_df(ctx.state.master_df, sn)
+            elif source_df is not None:
+                df = get_sample_sub_df(source_df, sn)
             else:
                 df = pd.DataFrame()
             if not df.empty:
@@ -4266,8 +4654,8 @@ class MultiSampleService:
             ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
 
         active_df = (
-            ctx.state.master_df
-            if (ctx.state.master_df is not None and not ctx.state.master_df.empty)
+            source_df
+            if (source_df is not None and not source_df.empty)
             else ctx.state.current_mapped_df
         )
         if active_df is not None and not active_df.empty:
@@ -4303,39 +4691,110 @@ class MultiSampleService:
 
     # Saved boundary
 
-    def _try_load_saved_boundary(
-        self, sample_name, img_path, mask_channels, scale_val, sample_layers
-    ) -> None:
+    def _resolve_saved_boundary_path(
+        self, sample_name: str, img_path: Optional[Path] = None
+    ) -> Optional[Path]:
+        """Locate ``{sample_name}_boundary.json`` alongside image or in workspace cache."""
         ctx = self.ctx
+        eff_img_path = img_path
+        if eff_img_path is None:
+            eff_img_path = (getattr(ctx.state, "file_map", None) or {}).get(sample_name)
+        if eff_img_path is None and getattr(ctx.state, "image_dir", None):
+            eff_img_path = Path(ctx.state.image_dir) / f"{sample_name}_image.tiff"
+        if eff_img_path is None:
+            return None
         boundary_name = f"{sample_name}_boundary.json"
         boundary_json = None
         try:
             from iris_viewer.io.mask_store import resolve_sidecar_read_path
 
-            boundary_json = resolve_sidecar_read_path(Path(img_path).parent, boundary_name)
+            boundary_json = resolve_sidecar_read_path(
+                Path(eff_img_path).parent, boundary_name
+            )
         except ImportError:
             pass
         if boundary_json is None:
-            cand = Path(img_path).parent / boundary_name
+            cand = Path(eff_img_path).parent / boundary_name
             boundary_json = cand if cand.exists() else None
-        if boundary_json is None or not boundary_json.exists():
+        return boundary_json if (boundary_json is not None and boundary_json.exists()) else None
+
+    def _load_mosaic_saved_boundary_area(
+        self,
+        sample_name: str,
+        fallback_shape: Tuple[int, int],
+        scale_val: float,
+    ) -> None:
+        """Populate ``ctx.state.areas_map[sample_name]`` from ``*_boundary.json`` in Virtual Mosaic mode."""
+        ctx = self.ctx
+        boundary_json = self._resolve_saved_boundary_path(sample_name)
+        if boundary_json is None:
             return
         try:
+            from iris_viewer.engine.geometry import compute_viable_tissue_area
+
             with open(boundary_json, "r", encoding="utf-8") as fh:
                 saved = json.load(fh)
-            hull_verts = np.array(saved["vertices"])
+            incl_polys, excl_polys = _parse_saved_boundary_polygons(saved)
+            if not incl_polys:
+                return
+            is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+            excl_m = (
+                (getattr(ctx.state, "exclusion_masks", None) or {}).get(sample_name)
+                if bool(getattr(ctx.state, "apply_artifact_exclusion", True))
+                else None
+            )
+            verts_arg: Any = incl_polys[0] if len(incl_polys) == 1 else incl_polys
+            area_val, _, _ = compute_viable_tissue_area(
+                verts_arg,
+                fallback_shape,
+                excl_m,
+                scale_val,
+                calibrated=is_cal,
+                exclusion_polygons=excl_polys or None,
+            )
+            ctx.state.areas_map[sample_name] = float(area_val)
+        except Exception as exc:
+            log_warn(
+                "IRIS-Viewer",
+                "Boundary",
+                f"Failed to parse mosaic boundary area for {sample_name}: {exc}",
+            )
+
+    def _try_load_saved_boundary(
+        self, sample_name, img_path, mask_channels, scale_val, sample_layers
+    ) -> None:
+        ctx = self.ctx
+        boundary_json = self._resolve_saved_boundary_path(sample_name, img_path)
+        if boundary_json is None:
+            return
+        try:
+            from iris_analyzer.density import _infer_polygon_shape_hw
+            from iris_viewer.engine.geometry import compute_viable_tissue_area
+
+            with open(boundary_json, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            incl_polys, excl_polys = _parse_saved_boundary_polygons(saved)
+            if not incl_polys:
+                return
             lname = f"Boundary - {sample_name}"
             bounds_lyr = next(
                 (l for l in ctx.viewer.layers if l.name == f"Bounds - {sample_name}"), None
             )
             t_lyr = ctx.viewer.add_shapes(
-                [hull_verts], shape_type="polygon", name=lname,
-                edge_width=2, edge_color="white", face_color="white",
-                opacity=0.5, scale=(scale_val, scale_val),
+                incl_polys,
+                shape_type="polygon",
+                name=lname,
+                edge_width=2,
+                edge_color="white",
+                face_color="white",
+                opacity=0.5,
+                visible=False,
+                scale=(scale_val, scale_val),
                 metadata={
                     "sample_name": sample_name,
                     "layer_type": "tissue_boundary",
                     "base_name": "Tissue Boundaries",
+                    "exclusion_polygons": excl_polys,
                 },
             )
             if bounds_lyr is not None:
@@ -4344,32 +4803,56 @@ class MultiSampleService:
             if lw is not None and hasattr(lw, "add_ref_row"):
                 lw.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
             self._register_layer(t_lyr, "Tissue Boundaries")
+            self._sync_legend_checkbox("Tissue Boundaries", bool(t_lyr.visible))
             if t_lyr not in sample_layers:
                 sample_layers.append(t_lyr)
 
+            ms_img = (getattr(ctx.state, "multi_sample_images", None) or {}).get(sample_name)
             if mask_channels:
                 m_shape = (
-                    (mask_channels[0].shape[-2], mask_channels[0].shape[-1])
+                    (int(mask_channels[0].shape[-2]), int(mask_channels[0].shape[-1]))
                     if mask_channels[0].ndim >= 2
                     else mask_channels[0].shape
                 )
-                from iris_viewer.engine.geometry import recompute_area_from_vertices
+            elif ms_img is not None and hasattr(ms_img, "shape") and len(ms_img.shape) >= 2:
+                m_shape = (int(ms_img.shape[-2]), int(ms_img.shape[-1]))
+            else:
+                inf_h, inf_w = _infer_polygon_shape_hw(incl_polys, excl_polys)
+                m_shape = (inf_h + 16, inf_w + 16)
 
-                is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
-                area_val, _ = recompute_area_from_vertices(
-                    hull_verts, m_shape, scale_val, calibrated=is_cal
+            def _calc_area(polys_list: List[np.ndarray], s_now: float) -> float:
+                cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
+                excl_m = (
+                    (getattr(ctx.state, "exclusion_masks", None) or {}).get(sample_name)
+                    if bool(getattr(ctx.state, "apply_artifact_exclusion", True))
+                    else None
                 )
-                ctx.state.areas_map[sample_name] = area_val
+                meta_now = getattr(t_lyr, "metadata", None)
+                ep_now = (
+                    meta_now.get("exclusion_polygons")
+                    if isinstance(meta_now, dict)
+                    else excl_polys
+                )
+                verts_arg: Any = polys_list[0] if len(polys_list) == 1 else polys_list
+                a_val, _, _ = compute_viable_tissue_area(
+                    verts_arg,
+                    m_shape,
+                    excl_m,
+                    s_now,
+                    calibrated=cal_now,
+                    exclusion_polygons=ep_now or None,
+                )
+                return float(a_val)
 
-                @t_lyr.events.data.connect
-                def _on_polygon_change(event):
-                    if len(t_lyr.data) > 0:
-                        s_val = self._get_effective_scale()
-                        cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
-                        new_a, _ = recompute_area_from_vertices(
-                            t_lyr.data[0], m_shape, s_val, calibrated=cal_now
-                        )
-                        ctx.state.areas_map[sample_name] = new_a
+            ctx.state.areas_map[sample_name] = _calc_area(incl_polys, scale_val)
+
+            @t_lyr.events.data.connect
+            def _on_polygon_change(event):
+                if len(t_lyr.data) > 0:
+                    cur_polys = [np.asarray(p, dtype=float) for p in t_lyr.data]
+                    ctx.state.areas_map[sample_name] = _calc_area(
+                        cur_polys, self._get_effective_scale()
+                    )
         except Exception as exc:
             log_warn("IRIS-Viewer", "Boundary", f"Failed to load boundary for {sample_name}: {exc}")
 

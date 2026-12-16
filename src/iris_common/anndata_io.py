@@ -822,11 +822,153 @@ def _to_sparse_if_nan_free(arr: np.ndarray, *, label: str) -> Any:
     return sp.csr_matrix(arr_f32, dtype=np.float32)
 
 
+def _has_multiblock_pixel_metadata(
+    obs_or_df: Optional[pd.DataFrame],
+    iris_meta: Any,
+) -> bool:
+    """Return True when per-row pixel columns or per-block pixel sizes exist."""
+    if isinstance(iris_meta, Mapping) and iris_meta.get("block_pixel_size_um"):
+        return True
+    if obs_or_df is None or not isinstance(obs_or_df, pd.DataFrame):
+        return False
+    cols = set(obs_or_df.columns)
+    if {"voron_x_px", "voron_y_px"}.issubset(cols):
+        return True
+    if "pixel_size_um" in cols:
+        vals = pd.to_numeric(obs_or_df["pixel_size_um"], errors="coerce")
+        if bool((np.isfinite(vals) & (vals > 0.0)).any()):
+            return True
+    attrs = getattr(obs_or_df, "attrs", {}) or {}
+    if isinstance(attrs.get("block_pixel_size_um"), Mapping) and attrs.get("block_pixel_size_um"):
+        return True
+    return False
+
+
+def _lookup_block_mpp_safe(block_id: str, block_map: Mapping[str, Any]) -> Optional[float]:
+    """Resolve positive finite ``µm/px`` scale factor for *block_id* when present."""
+    b_clean = str(block_id or "").strip()
+    if not b_clean:
+        return None
+    raw: Any = None
+    if b_clean in block_map:
+        raw = block_map[b_clean]
+    else:
+        low_map = {str(k).strip().lower(): v for k, v in block_map.items()}
+        b_low = b_clean.lower()
+        if b_low in low_map:
+            raw = low_map[b_low]
+        elif len(b_low) >= 1 and b_low[0] in low_map:
+            raw = low_map[b_low[0]]
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if (np.isfinite(val) and val > 0.0) else None
+
+
+def _convert_um_coords_to_px(
+    df_or_obs: Optional[pd.DataFrame],
+    pos_x_um: np.ndarray,
+    pos_y_um: np.ndarray,
+    fallback_mpp: Optional[float],
+    *,
+    block_pixel_size_um: Optional[Mapping[str, Any]] = None,
+    prefer_row_metadata: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Convert ``µm`` coordinates to core-local pixels, preferring multi-block metadata."""
+    n = len(pos_x_um)
+    out_x = np.array(pos_x_um, dtype=np.float64, copy=True)
+    out_y = np.array(pos_y_um, dtype=np.float64, copy=True)
+    resolved = np.zeros(n, dtype=bool)
+
+    if prefer_row_metadata and isinstance(df_or_obs, pd.DataFrame) and n == len(df_or_obs):
+        cols = set(df_or_obs.columns)
+        if {"voron_x_px", "voron_y_px"}.issubset(cols):
+            vx = pd.to_numeric(df_or_obs["voron_x_px"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            vy = pd.to_numeric(df_or_obs["voron_y_px"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            ok_v = np.isfinite(vx) & np.isfinite(vy)
+            if ok_v.any():
+                out_x[ok_v] = vx[ok_v]
+                out_y[ok_v] = vy[ok_v]
+                resolved |= ok_v
+
+        if not resolved.all() and "pixel_size_um" in cols:
+            rmpp = pd.to_numeric(df_or_obs["pixel_size_um"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            ok_m = (~resolved) & np.isfinite(rmpp) & (rmpp > 0.0)
+            if ok_m.any():
+                out_x[ok_m] = out_x[ok_m] / rmpp[ok_m]
+                out_y[ok_m] = out_y[ok_m] / rmpp[ok_m]
+                resolved |= ok_m
+
+        eff_bmap = block_pixel_size_um
+        if not eff_bmap:
+            attrs = getattr(df_or_obs, "attrs", {}) or {}
+            if isinstance(attrs.get("block_pixel_size_um"), Mapping):
+                eff_bmap = attrs["block_pixel_size_um"]
+        if not resolved.all() and isinstance(eff_bmap, Mapping) and eff_bmap:
+            b_col = next(
+                (c for c in ("block_id", "Image", "core_id") if c in cols),
+                None,
+            )
+            if b_col is not None:
+                b_vals = (
+                    df_or_obs[b_col]
+                    .astype(object)
+                    .where(df_or_obs[b_col].notna(), "")
+                    .astype(str)
+                )
+                bmpp_arr = np.full(n, np.nan, dtype=np.float64)
+                for uniq_b in b_vals.unique():
+                    bm = _lookup_block_mpp_safe(uniq_b, eff_bmap)
+                    if bm is not None:
+                        bmpp_arr[(b_vals == uniq_b).to_numpy()] = bm
+                ok_b = (~resolved) & np.isfinite(bmpp_arr) & (bmpp_arr > 0.0)
+                if ok_b.any():
+                    out_x[ok_b] = out_x[ok_b] / bmpp_arr[ok_b]
+                    out_y[ok_b] = out_y[ok_b] / bmpp_arr[ok_b]
+                    resolved |= ok_b
+
+    if (
+        not resolved.all()
+        and fallback_mpp is not None
+        and np.isfinite(fallback_mpp)
+        and fallback_mpp > 0.0
+    ):
+        rem = ~resolved
+        f_mpp = float(fallback_mpp)
+        out_x[rem] = out_x[rem] / f_mpp
+        out_y[rem] = out_y[rem] / f_mpp
+        resolved |= rem
+
+    if n == 0:
+        has_fb = (
+            fallback_mpp is not None and np.isfinite(fallback_mpp) and fallback_mpp > 0.0
+        )
+        return out_x, out_y, bool(has_fb)
+    if not resolved.all():
+        return (
+            np.array(pos_x_um, dtype=np.float64, copy=True),
+            np.array(pos_y_um, dtype=np.float64, copy=True),
+            False,
+        )
+    return out_x, out_y, True
+
+
 def _resolve_anndata_coord_conversion(
     iris_uns: Any,
     coordinate_units: str,
     microns_per_pixel: Optional[float],
     detected_unit: str,
+    *,
+    obs_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[str, Optional[float]]:
     """Resolve effective coordinate unit (``'px'`` or ``'um'``) and positive microns_per_pixel."""
     unit_req = _normalize_coordinate_unit_arg(coordinate_units)
@@ -842,13 +984,14 @@ def _resolve_anndata_coord_conversion(
                 uns_unit = None
 
     effective_unit = unit_req if unit_req != "auto" else (uns_unit or detected_unit)
+    has_multiblock = _has_multiblock_pixel_metadata(obs_df, iris_uns)
 
     eff_mpp: Optional[float] = None
     if microns_per_pixel is not None:
         val = float(microns_per_pixel)
         if np.isfinite(val) and val > 0.0:
             eff_mpp = val
-    elif isinstance(iris_uns, Mapping):
+    elif isinstance(iris_uns, Mapping) and not has_multiblock:
         raw_mpp = iris_uns.get("microns_per_pixel")
         if raw_mpp is not None:
             try:
@@ -863,7 +1006,10 @@ def _resolve_anndata_coord_conversion(
                 try:
                     val = float(raw_sf)
                     if np.isfinite(val) and val > 0.0:
-                        eff_mpp = val
+                        if effective_unit == "um" and abs(val - 1.0) <= 1e-9:
+                            eff_mpp = None
+                        else:
+                            eff_mpp = val
                 except (TypeError, ValueError):
                     pass
 
@@ -952,20 +1098,37 @@ def anndata_to_dataframe(
             out[COL_Y] = spatial_coords[:, 1].astype(np.float64)
 
     iris_uns = getattr(adata, "uns", {}).get("iris")
+    already_conv_uns = (
+        bool(iris_uns.get("coordinates_converted_from_um", False))
+        if isinstance(iris_uns, Mapping)
+        else False
+    )
     effective_unit, eff_mpp = _resolve_anndata_coord_conversion(
-        iris_uns, coordinate_units, microns_per_pixel, detected_unit
+        iris_uns, coordinate_units, microns_per_pixel, detected_unit, obs_df=out
     )
     converted_from_um = False
-    if effective_unit == "um" and eff_mpp is not None and eff_mpp > 0.0:
-        if COL_X in out.columns:
-            out[COL_X] = (
-                pd.to_numeric(out[COL_X], errors="coerce").to_numpy(dtype=np.float64) / eff_mpp
-            )
-        if COL_Y in out.columns:
-            out[COL_Y] = (
-                pd.to_numeric(out[COL_Y], errors="coerce").to_numpy(dtype=np.float64) / eff_mpp
-            )
-        converted_from_um = True
+    if (
+        not already_conv_uns
+        and effective_unit == "um"
+        and eff_mpp is not None
+        and eff_mpp > 0.0
+        and COL_X in out.columns
+        and COL_Y in out.columns
+    ):
+        raw_x = pd.to_numeric(out[COL_X], errors="coerce").to_numpy(dtype=np.float64)
+        raw_y = pd.to_numeric(out[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
+        bmap = iris_uns.get("block_pixel_size_um") if isinstance(iris_uns, Mapping) else None
+        conv_x, conv_y, did_conv = _convert_um_coords_to_px(
+            out,
+            raw_x,
+            raw_y,
+            eff_mpp,
+            block_pixel_size_um=bmap if isinstance(bmap, Mapping) else None,
+        )
+        if did_conv:
+            out[COL_X] = conv_x
+            out[COL_Y] = conv_y
+            converted_from_um = True
 
     if COL_CELL_TYPE not in out.columns:
         ct_src = _find_df_col(
@@ -990,6 +1153,8 @@ def anndata_to_dataframe(
     if converted_from_um:
         out.attrs["coordinate_units"] = "px"
         out.attrs["coordinates_converted_from_um"] = True
+    elif effective_unit == "um" and not already_conv_uns:
+        out.attrs["coordinate_units"] = "um"
 
     if not include_markers:
         return out
@@ -1058,6 +1223,8 @@ def anndata_to_dataframe(
     if converted_from_um:
         result.attrs["coordinate_units"] = "px"
         result.attrs["coordinates_converted_from_um"] = True
+    elif effective_unit == "um" and not already_conv_uns:
+        result.attrs["coordinate_units"] = "um"
     return result
 
 
@@ -1249,6 +1416,9 @@ def dataframe_to_anndata(
         "markers": list(selected_markers),
         "modality": str(modality),
     }
+    for opt_k in ("coordinate_units", "coordinates_converted_from_um", "block_pixel_size_um"):
+        if opt_k in attrs:
+            iris_meta[opt_k] = attrs[opt_k]
     if layer_valid_markers:
         iris_meta["layer_valid_markers"] = layer_valid_markers
     uns_dict: Dict[str, Any] = dict(uns) if uns is not None else {}
@@ -1362,47 +1532,72 @@ def read_spatial_anndata(
     adata = ad.read_h5ad(in_path)
 
     iris_uns = adata.uns.get("iris") if hasattr(adata, "uns") else None
+    already_conv = (
+        bool(iris_uns.get("coordinates_converted_from_um", False))
+        if isinstance(iris_uns, Mapping)
+        else False
+    )
     x_det, y_det, detected_unit = detect_coordinate_columns_and_unit(adata.obs)
     effective_unit, eff_mpp = _resolve_anndata_coord_conversion(
-        iris_uns, unit_req, microns_per_pixel, detected_unit
+        iris_uns, unit_req, microns_per_pixel, detected_unit, obs_df=adata.obs
     )
-    if effective_unit == "um" and eff_mpp is not None and eff_mpp > 0.0:
-        if COL_X in adata.obs.columns:
-            adata.obs[COL_X] = (
-                pd.to_numeric(adata.obs[COL_X], errors="coerce").to_numpy(dtype=np.float64)
-                / eff_mpp
+    if not already_conv and effective_unit == "um" and eff_mpp is not None and eff_mpp > 0.0:
+        x_src_col = COL_X if COL_X in adata.obs.columns else x_det
+        y_src_col = COL_Y if COL_Y in adata.obs.columns else y_det
+        bmap = iris_uns.get("block_pixel_size_um") if isinstance(iris_uns, Mapping) else None
+        did_conv = False
+        if x_src_col is not None and y_src_col is not None:
+            raw_x = pd.to_numeric(adata.obs[x_src_col], errors="coerce").to_numpy(dtype=np.float64)
+            raw_y = pd.to_numeric(adata.obs[y_src_col], errors="coerce").to_numpy(dtype=np.float64)
+            conv_x, conv_y, did_conv = _convert_um_coords_to_px(
+                adata.obs,
+                raw_x,
+                raw_y,
+                eff_mpp,
+                block_pixel_size_um=bmap if isinstance(bmap, Mapping) else None,
             )
-        elif x_det is not None:
-            adata.obs[COL_X] = (
-                pd.to_numeric(adata.obs[x_det], errors="coerce").to_numpy(dtype=np.float64)
-                / eff_mpp
-            )
-        if COL_Y in adata.obs.columns:
-            adata.obs[COL_Y] = (
-                pd.to_numeric(adata.obs[COL_Y], errors="coerce").to_numpy(dtype=np.float64)
-                / eff_mpp
-            )
-        elif y_det is not None:
-            adata.obs[COL_Y] = (
-                pd.to_numeric(adata.obs[y_det], errors="coerce").to_numpy(dtype=np.float64)
-                / eff_mpp
-            )
-        for sp_key in ("spatial", "X_spatial"):
-            if hasattr(adata, "obsm") and sp_key in adata.obsm:
-                arr = np.array(adata.obsm[sp_key], dtype=np.float64, copy=True)
-                if arr.ndim == 2 and arr.shape[1] >= 2:
-                    arr[:, :2] = arr[:, :2] / eff_mpp
-                    adata.obsm[sp_key] = arr
+            if did_conv:
+                adata.obs[COL_X] = conv_x
+                adata.obs[COL_Y] = conv_y
+                for sp_key in ("spatial", "X_spatial"):
+                    if hasattr(adata, "obsm") and sp_key in adata.obsm:
+                        arr = np.array(adata.obsm[sp_key], dtype=np.float64, copy=True)
+                        if arr.ndim == 2 and arr.shape[0] == len(conv_x) and arr.shape[1] >= 2:
+                            arr[:, 0] = conv_x
+                            arr[:, 1] = conv_y
+                            adata.obsm[sp_key] = arr
+        else:
+            for sp_key in ("spatial", "X_spatial"):
+                if hasattr(adata, "obsm") and sp_key in adata.obsm:
+                    arr = np.array(adata.obsm[sp_key], dtype=np.float64, copy=True)
+                    if arr.ndim == 2 and arr.shape[1] >= 2:
+                        cx, cy, c_ok = _convert_um_coords_to_px(
+                            adata.obs,
+                            arr[:, 0],
+                            arr[:, 1],
+                            eff_mpp,
+                            block_pixel_size_um=bmap if isinstance(bmap, Mapping) else None,
+                        )
+                        if c_ok:
+                            arr[:, 0] = cx
+                            arr[:, 1] = cy
+                            adata.obsm[sp_key] = arr
+                            did_conv = True
 
-        iris_dict = dict(iris_uns) if isinstance(iris_uns, Mapping) else {}
-        iris_dict.setdefault("schema_version", IRIS_ANNDATA_SCHEMA_VERSION)
-        iris_dict["coordinate_units"] = "px"
-        iris_dict["coordinates_converted_from_um"] = True
-        if microns_per_pixel is not None and np.isfinite(microns_per_pixel) and float(microns_per_pixel) > 0.0:
-            iris_dict["scale_factor"] = float(eff_mpp)
-            iris_dict["scale_calibrated"] = True
-        adata.uns["iris"] = iris_dict
-    elif effective_unit == "um" and isinstance(iris_uns, Mapping):
+        if did_conv:
+            iris_dict = dict(iris_uns) if isinstance(iris_uns, Mapping) else {}
+            iris_dict.setdefault("schema_version", IRIS_ANNDATA_SCHEMA_VERSION)
+            iris_dict["coordinate_units"] = "px"
+            iris_dict["coordinates_converted_from_um"] = True
+            if (
+                microns_per_pixel is not None
+                and np.isfinite(microns_per_pixel)
+                and float(microns_per_pixel) > 0.0
+            ):
+                iris_dict["scale_factor"] = float(eff_mpp)
+                iris_dict["scale_calibrated"] = True
+            adata.uns["iris"] = iris_dict
+    elif effective_unit == "um" and isinstance(iris_uns, Mapping) and not already_conv:
         iris_dict = dict(iris_uns)
         iris_dict.setdefault("coordinate_units", "um")
         adata.uns["iris"] = iris_dict

@@ -17,7 +17,8 @@ import pandas as pd
 from napari.qt import thread_worker
 from qtpy.QtWidgets import QMessageBox
 
-from iris_common.logging import iris_log, log_error
+from iris_common.logging import iris_log, log_error, log_warn
+from iris_viewer.engine.artifact_qc import coerce_region_classes
 from iris_viewer.engine.disagreement import compute_model_disagreement
 from iris_viewer.engine.feature_extraction import extract_cell_features
 from iris_viewer.engine.pipeline import (
@@ -32,6 +33,7 @@ from iris_viewer.io.exporters import (
     export_segmentation_mask,
 )
 from iris_viewer.io.loaders import load_multichannel_tiff, probe_panel_metadata
+from iris_viewer.io.mask_store import load_annotated_regions_mask_for_sample
 
 
 def _save_companion_mask_safe(
@@ -271,20 +273,23 @@ class BatchService:
             np.asarray(snap_ann) if snap_ann is not None else None
         )
         try:
-            from iris_viewer.io.mask_store import coerce_region_classes
-
             snap_region_classes = coerce_region_classes(
                 getattr(ctx.state, "region_classes", None)
             )
             snapshot_region_id_to_name: Optional[Dict[int, str]] = (
                 {
-                    int(rc["id"]): str(rc["name"])
-                    for rc in snap_region_classes
-                    if int(rc["id"]) > 0
+                    int(spec.class_id): str(spec.name)
+                    for spec in snap_region_classes
+                    if int(spec.class_id) > 0
                 }
                 or None
             )
-        except Exception:
+        except Exception as exc:
+            log_warn(
+                "IRIS-Viewer",
+                "Batch",
+                f"Failed to resolve region classes for '{sample_name}': {exc}",
+            )
             snapshot_region_id_to_name = None
         markers: list = list(ctx.state.markers)
         preferred = (
@@ -350,7 +355,8 @@ class BatchService:
             else {}
         )
         prob_threshold = float(pred_cfg.get("prob_threshold", 0.55))
-        min_area_px = int(pred_cfg.get("min_area_px", 250))
+        qc_min_area = 200
+        min_area_px = int(pred_cfg.get("min_area_px", qc_min_area))
 
         ps_lock = getattr(getattr(ctx, "pipeline_service", None), "_gpu_lock", None)
         gpu_lock = ps_lock if ps_lock is not None else self._gpu_lock
@@ -457,9 +463,7 @@ class BatchService:
                 local_region_id_to_name = snapshot_region_id_to_name
                 if ann_mask is None:
                     try:
-                        from iris_viewer.io.mask_store import load_annotated_regions_mask
-
-                        loaded_ann, loaded_ann_cls = load_annotated_regions_mask(
+                        loaded_ann, loaded_ann_cls = load_annotated_regions_mask_for_sample(
                             image_dir or img_path.parent,
                             sample_name,
                             mask_root=saved_masks_dir,
@@ -467,13 +471,29 @@ class BatchService:
                         if loaded_ann is not None:
                             ann_mask = loaded_ann
                         if loaded_ann_cls and not local_region_id_to_name:
-                            local_region_id_to_name = {
-                                int(rc["id"]): str(rc["name"])
-                                for rc in loaded_ann_cls
-                                if int(rc["id"]) > 0
-                            }
-                    except Exception:
-                        pass
+                            parsed_id_map: Dict[int, str] = {}
+                            for rc in loaded_ann_cls:
+                                if isinstance(rc, dict):
+                                    raw_cid = rc.get("class_id", rc.get("id"))
+                                    raw_name = rc.get("name")
+                                else:
+                                    raw_cid = getattr(
+                                        rc, "class_id", getattr(rc, "id", None)
+                                    )
+                                    raw_name = getattr(rc, "name", None)
+                                if (
+                                    raw_cid is not None
+                                    and raw_name
+                                    and int(raw_cid) > 0
+                                ):
+                                    parsed_id_map[int(raw_cid)] = str(raw_name)
+                            local_region_id_to_name = parsed_id_map or None
+                    except Exception as exc:
+                        log_warn(
+                            "IRIS-Viewer",
+                            "Batch",
+                            f"Failed to load annotated regions mask for '{sample_name}': {exc}",
+                        )
 
                 features_df = extract_cell_features(
                     mask=primary_mask,

@@ -6,14 +6,17 @@
 from __future__ import annotations
 
 import types
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 from scipy.ndimage import binary_dilation
 from skimage.segmentation import find_boundaries
 
-from iris_common.logging import iris_log
+from iris_common.logging import iris_log, log_warn
 from iris_viewer.app.services.image_service import _labels_layer_args
+from iris_viewer.engine.artifact_qc import coerce_region_classes
 from iris_viewer.engine.curation import (
     FINAL_CURATED_MASK_NAME,
     NO_CELL_CHOICE,
@@ -33,7 +36,9 @@ from iris_viewer.engine.disagreement import (
     render_disagreement_contours_rgba,
     render_method_comparison_rgba,
 )
-from iris_viewer.io.loaders import build_multiscale_labels_pyramid
+from iris_viewer.engine.feature_extraction import extract_cell_features
+from iris_viewer.engine.pipeline import _has_positive_labels
+from iris_viewer.io.loaders import build_multiscale_labels_pyramid, load_multichannel_tiff
 
 
 def _make_disagreement_colormap():
@@ -1374,6 +1379,7 @@ class ReviewService:
                 if hasattr(dlg, "_sync_final_mask_status"):
                     dlg._sync_final_mask_status()
 
+        self._reextract_curated_sample_features(curated, cur_sample)
         self._refresh_canvas_legend()
         iris_log(
             "IRIS-Viewer",
@@ -1382,6 +1388,172 @@ class ReviewService:
             f"(base={curated.base_method}, curated_regions={curated.curated_regions_count}).",
         )
         return curated
+
+    def _reextract_curated_sample_features(
+        self, curated: CuratedMaskState, cur_sample: Optional[str]
+    ) -> None:
+        """Re-extract *cur_sample* rows in ``state.features_df`` to keep ``ObjectNumber`` aligned."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        if state is None:
+            return
+        fdf = getattr(state, "features_df", None)
+        if fdf is None or not isinstance(fdf, pd.DataFrame) or fdf.empty:
+            return
+
+        eff_sample = str(cur_sample).strip() if cur_sample else ""
+        if "Image" in fdf.columns:
+            if eff_sample:
+                sample_mask = fdf["Image"].astype(str).str.strip() == eff_sample
+            elif fdf["Image"].nunique(dropna=True) == 1:
+                eff_sample = str(fdf["Image"].dropna().iloc[0]).strip()
+                sample_mask = fdf["Image"].astype(str).str.strip() == eff_sample
+            else:
+                return
+            if not bool(sample_mask.any()):
+                return
+        else:
+            if eff_sample and getattr(state, "multi_sample_images", None) and len(
+                state.multi_sample_images
+            ) > 1:
+                return
+            sample_mask = pd.Series(True, index=fdf.index)
+
+        raw_img: Any = None
+        ms_imgs = getattr(state, "multi_sample_images", None)
+        if eff_sample and isinstance(ms_imgs, dict) and ms_imgs.get(eff_sample) is not None:
+            raw_img = ms_imgs[eff_sample]
+        if raw_img is None:
+            raw_img = getattr(state, "raw_image", None)
+        if raw_img is None and eff_sample:
+            fmap = getattr(state, "file_map", None)
+            if isinstance(fmap, dict) and fmap.get(eff_sample) is not None:
+                img_p = Path(fmap[eff_sample])
+                if img_p.is_file():
+                    try:
+                        raw_img, _ = load_multichannel_tiff(img_p)
+                    except Exception as exc:
+                        log_warn(
+                            "IRIS-Viewer",
+                            "Features",
+                            f"Could not reload image '{eff_sample}' for curated feature sync: {exc}",
+                        )
+                        return
+        if raw_img is None:
+            return
+
+        nuc = curated.nuclear
+        cyto = curated.cytoplasm
+        has_nuc = _has_positive_labels(nuc)
+        has_cyto = _has_positive_labels(cyto)
+        primary_mask = nuc if has_nuc else (cyto if has_cyto else nuc)
+        cyto_arg = cyto if (has_nuc and has_cyto) else None
+        if primary_mask is None:
+            return
+
+        markers = list(getattr(state, "markers", None) or [])
+        scale_calibrated = bool(getattr(state, "scale_calibrated", False))
+        scale_val = self._get_scale() if scale_calibrated else 1.0
+        fp = getattr(ctx, "feature_panel", None)
+        compartments = (
+            fp.get_selected_compartments()
+            if fp is not None and hasattr(fp, "get_selected_compartments")
+            else None
+        )
+        selected_morphology = (
+            [k for k, chk in fp.morph_checkboxes.items() if chk.isChecked()]
+            if fp is not None and hasattr(fp, "morph_checkboxes")
+            else None
+        )
+        selected_intensity = (
+            [k for k, chk in fp.intensity_checkboxes.items() if chk.isChecked()]
+            if fp is not None and hasattr(fp, "intensity_checkboxes")
+            else None
+        )
+        ann_masks = getattr(state, "annotated_region_masks", None)
+        ann_mask = (
+            ann_masks.get(eff_sample)
+            if (eff_sample and isinstance(ann_masks, dict))
+            else None
+        )
+        try:
+            specs = coerce_region_classes(getattr(state, "region_classes", None))
+            region_id_to_name = {
+                int(s.class_id): str(s.name) for s in specs if int(s.class_id) > 0
+            } or None
+        except Exception:
+            region_id_to_name = None
+
+        try:
+            new_sub_df = extract_cell_features(
+                mask=primary_mask,
+                raw_image=raw_img,
+                markers=markers,
+                scale_factor=scale_val,
+                selected_morphology=selected_morphology,
+                selected_intensity=selected_intensity,
+                cytoplasm_mask=cyto_arg,
+                compartments=compartments,
+                calibrated=scale_calibrated,
+                annotated_region_mask=ann_mask,
+                region_id_to_name=region_id_to_name,
+            )
+        except Exception as exc:
+            log_warn(
+                "IRIS-Viewer",
+                "Features",
+                f"Failed to re-extract curated features for '{eff_sample or 'active'}': {exc}",
+            )
+            return
+
+        if new_sub_df is not None and ("Image" in fdf.columns or eff_sample):
+            if not new_sub_df.empty or "Image" in fdf.columns:
+                new_sub_df["Image"] = eff_sample or "Sample_1"
+
+        mask_np = sample_mask.to_numpy(dtype=bool)
+        hit_positions = np.flatnonzero(mask_np)
+        first_pos = int(hit_positions[0]) if hit_positions.size > 0 else len(fdf)
+        before_df = fdf.iloc[:first_pos].loc[~sample_mask.iloc[:first_pos]]
+        after_df = fdf.iloc[first_pos:].loc[~sample_mask.iloc[first_pos:]]
+        parts = [
+            part
+            for part in (before_df, new_sub_df, after_df)
+            if part is not None and not part.empty
+        ]
+        if parts:
+            state.features_df = pd.concat(parts, ignore_index=True)
+        elif new_sub_df is not None:
+            state.features_df = new_sub_df.reset_index(drop=True)
+        else:
+            state.features_df = fdf.iloc[0:0].copy()
+
+        if getattr(state, "master_df", None) is None:
+            if hasattr(state, "verified_celltype_source_col"):
+                state.verified_celltype_source_col = None
+            if hasattr(state, "_replaced_phenotype_cols") and isinstance(
+                state._replaced_phenotype_cols, set
+            ):
+                state._replaced_phenotype_cols.clear()
+            res_dfs = getattr(state, "resolved_dfs", None)
+            if isinstance(res_dfs, dict) and eff_sample in res_dfs:
+                res_dfs[eff_sample] = (
+                    new_sub_df.copy() if new_sub_df is not None else pd.DataFrame()
+                )
+                valid_res = [d for d in res_dfs.values() if d is not None and not d.empty]
+                state.current_mapped_df = (
+                    pd.concat(valid_res, ignore_index=True) if valid_res else None
+                )
+
+        if fp is not None and hasattr(fp, "populate_preview"):
+            try:
+                fp.populate_preview(state.features_df)
+            except Exception:
+                pass
+        if hasattr(state, "sync_features_anndata"):
+            state.sync_features_anndata()
+        sync_fn = getattr(ctx, "sync_downstream_panels", None)
+        if callable(sync_fn):
+            sync_fn()
 
     def _resolve_reference_base_method(self) -> str:
         """Prefer Reference method from report/UI when seeding a fresh curated mask."""

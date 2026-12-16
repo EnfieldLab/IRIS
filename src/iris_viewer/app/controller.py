@@ -26,12 +26,12 @@ from qtpy.QtWidgets import (
     QFileDialog,
     QLabel,
     QMessageBox,
-    QVBoxLayout,
     QWidget,
 )
 
 from iris_analyzer.widgets import IrisAnalyzerPanelWidget
 from iris_common.logging import iris_log, log_error, log_warn
+from iris_common.widgets import theme as theme_mod
 from iris_common.widgets.sample_scope import SCOPE_ACTIVE, SCOPE_ALL, SCOPE_SELECTED
 from iris_viewer.app.services import (
     AnnotationService,
@@ -66,6 +66,7 @@ from iris_viewer.core.layers import (
     refresh_consolidated_centroid_layer,
     update_phenotype_labels_colormap,
 )
+from iris_viewer.core.state import normalize_coordinate_units
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     QC_CLASS_COLORS,
@@ -187,6 +188,9 @@ class ViewerController:
 
         # napari Viewer
         self.viewer = napari.Viewer(title="IRIS")
+        fn = getattr(theme_mod, "apply_dark_tooltip_theme", None)
+        if callable(fn):
+            fn()
         sb = resolve_napari_scale_bar(self.viewer)
         if sb is not None:
             try:
@@ -213,6 +217,7 @@ class ViewerController:
         self.phenotyper_panel = PhenotyperPanelWidget()
         self.legend_widget = ViewerLegendWidget(self.viewer)
         self.comparison_widget = self.control_widget.comparison_widget
+        self.multi_sample_widget = self.comparison_widget
         self.marker_widget = IrisMarkerExpressionWidget()
         self.analyzer_panel = IrisAnalyzerPanelWidget()
 
@@ -280,7 +285,21 @@ class ViewerController:
                 screen = qt.screen()
                 if screen:
                     geom = screen.availableGeometry()
-                    qt.resize(int(geom.width() * 0.85), int(geom.height() * 0.85))
+                    target_w = min(
+                        geom.width(),
+                        max(
+                            int(geom.width() * 0.85),
+                            min(qt.minimumSizeHint().width(), geom.width()),
+                        ),
+                    )
+                    target_h = min(
+                        geom.height(),
+                        max(
+                            int(geom.height() * 0.85),
+                            min(qt.minimumSizeHint().height(), geom.height()),
+                        ),
+                    )
+                    qt.resize(target_w, target_h)
                     qt.move(geom.center() - qt.rect().center())
                 qt.showMaximized()
             except RuntimeError:
@@ -347,6 +366,9 @@ class ViewerController:
         self._ctx.sync_segmentation_sources = self._sync_segmentation_sources
         self._ctx.sync_welcome_overlay = self._sync_iris_welcome_overlay
         self._ctx.sync_downstream_panels = self._sync_downstream_panels
+        self._ctx.reconcile_annotation_coordinates = (
+            self._reconcile_annotation_coordinates_and_refresh
+        )
         self._ctx.refresh_outer_contours = self._refresh_outer_contour_layers
         self._ctx.on_napari_layer_style_changed = self._on_napari_layer_style_changed
         self._ctx.artifact_qc_panel = self.artifact_qc_panel
@@ -434,19 +456,11 @@ class ViewerController:
             if callable(getattr(canvas_native, "parentWidget", None))
             else None
         )
-        welcome_parent = canvas_parent if canvas_parent is not None else canvas_native
         self.iris_welcome = IrisCanvasLogoOverlay(
-            parent=welcome_parent,
+            parent=canvas_parent or canvas_native,
             target_canvas=canvas_native,
         )
-        if welcome_parent is canvas_native:
-            layout = canvas_native.layout()
-            if not layout:
-                layout = QVBoxLayout(canvas_native)
-                layout.setContentsMargins(0, 0, 0, 0)
-            layout.addWidget(self.iris_welcome)
-        else:
-            self.iris_welcome.sync_geometry_to_canvas()
+        self.iris_welcome.sync_geometry_to_canvas()
 
         self.viewer.layers.events.removed.connect(self._on_napari_layer_removed)
         self.viewer.layers.events.inserted.connect(self._sync_iris_welcome_overlay)
@@ -660,13 +674,28 @@ class ViewerController:
             for sig_name in ("phenotypesUpdated", "clustersUpdated", "gatingApplied"):
                 sig = getattr(pp, sig_name, None)
                 if sig is not None and hasattr(sig, "connect"):
-                    sig.connect(lambda *_a: self._sync_downstream_panels())
+                    sig.connect(lambda *_a: self._on_phenotyper_output_updated())
             mg = getattr(pp, "manual_gating", None)
             if mg is not None:
                 for sig_name in ("phenotypesUpdated", "gateApplied"):
                     sig = getattr(mg, sig_name, None)
                     if sig is not None and hasattr(sig, "connect"):
-                        sig.connect(lambda *_a: self._sync_downstream_panels())
+                        sig.connect(lambda *_a: self._on_phenotyper_output_updated())
+
+    def _on_phenotyper_output_updated(self) -> None:
+        """Record newly computed phenotyping/clustering/gating column and sync panels."""
+        state = getattr(self, "state", None)
+        if state is not None and hasattr(state, "_replaced_phenotype_cols"):
+            active_col = self._resolve_active_phenotype_col()
+            if active_col:
+                has_verified = any(
+                    isinstance(getattr(state, attr, None), pd.DataFrame)
+                    and "Verified_CellType" in getattr(state, attr).columns
+                    for attr in ("master_df", "features_df", "current_mapped_df")
+                )
+                if has_verified or getattr(state, "verified_celltype_source_col", None):
+                    state._replaced_phenotype_cols.add(active_col)
+        self._sync_downstream_panels()
 
     def _on_legend_celltype_color_changed(self, cell_type: str, hex_color: str) -> None:
         """Sync ``Legend -> Phenotypes`` swatch edits to state and linked canvas layers."""
@@ -826,6 +855,20 @@ class ViewerController:
                     active_df = cand
                     break
 
+        if hasattr(self, "state") and self.state is not None:
+            if (
+                getattr(self.state, "master_adata", None) is not None
+                and getattr(self.state, "master_df", None) is not None
+                and hasattr(self.state, "sync_master_anndata")
+            ):
+                self.state.sync_master_anndata()
+            if (
+                getattr(self.state, "features_adata", None) is not None
+                and getattr(self.state, "features_df", None) is not None
+                and hasattr(self.state, "sync_features_anndata")
+            ):
+                self.state.sync_features_anndata()
+
         markers = list(self.state.markers) if hasattr(self, "state") else []
         if callable(getattr(self, "_get_scale_val", None)):
             scale_val = float(self._get_scale_val())
@@ -908,8 +951,93 @@ class ViewerController:
         ) is not None:
             self.state.sync_master_anndata()
 
+    def _reconcile_annotation_coordinates_and_refresh(self) -> bool:
+        """Re-normalize ``master_df`` coordinates from ``_data_adapter`` and refresh canvas/panels."""
+        state = getattr(self, "state", None)
+        if state is None:
+            return False
+        m_df = getattr(state, "master_df", None)
+        adapter = getattr(state, "_data_adapter", None)
+        if (
+            m_df is None
+            or not isinstance(m_df, pd.DataFrame)
+            or m_df.empty
+            or adapter is None
+            or not hasattr(adapter, "reconcile_coordinates")
+            or len(m_df) != len(getattr(adapter, "raw", m_df))
+        ):
+            self._sync_downstream_panels()
+            return False
+
+        coord_units = normalize_coordinate_units(
+            getattr(state, "coordinate_units", "auto")
+        )
+        has_raster = bool(
+            getattr(state, "file_map", None)
+            or getattr(state, "raw_image", None) is not None
+            or getattr(state, "multi_sample_images", None)
+            or getattr(state, "current_mask", None) is not None
+            or getattr(state, "masks_map", None)
+        )
+        is_real_cal = bool(getattr(state, "scale_calibrated", False)) and not bool(
+            getattr(state, "scale_placeholder_from_table", False)
+        )
+        real_mpp: Optional[float] = None
+        if is_real_cal:
+            cw = getattr(self, "control_widget", None)
+            raw_sf = (
+                float(cw.spin_scale.value())
+                if cw is not None and hasattr(cw, "spin_scale")
+                else float(getattr(state, "scale_factor", 1.0) or 1.0)
+            )
+            if np.isfinite(raw_sf) and raw_sf > 0.0:
+                real_mpp = raw_sf
+
+        _updated_df, coords_changed = adapter.reconcile_coordinates(
+            m_df,
+            coordinate_units=coord_units,
+            microns_per_pixel=real_mpp,
+            allow_row_mpp_without_scalar=has_raster,
+        )
+
+        if (
+            not has_raster
+            and bool(getattr(state, "scale_placeholder_from_table", False))
+            and getattr(adapter, "effective_coordinate_unit", "px") == "px"
+        ):
+            state.scale_placeholder_from_table = False
+            cw = getattr(self, "control_widget", None)
+            if cw is not None and hasattr(cw, "set_scale_calibration"):
+                cw.set_scale_calibration(1.0, False, emit=False)
+            if hasattr(self, "image_svc") and hasattr(self.image_svc, "update_scale"):
+                self.image_svc.update_scale(1.0)
+            self._propagate_scale_calibration(1.0, False)
+
+        if (
+            getattr(state, "master_adata", None) is not None
+            and hasattr(state, "sync_master_anndata")
+        ):
+            state.sync_master_anndata()
+
+        has_canvas = bool(
+            getattr(state, "sample_layers_map", None)
+            or getattr(state, "mosaic_core_slots", None)
+        )
+        msvc = getattr(self, "multi_sample_svc", None)
+        if coords_changed and has_canvas and msvc is not None:
+            refresh_layout_fn = getattr(
+                msvc, "refresh_canvas_after_coordinate_reconcile", None
+            )
+            if callable(refresh_layout_fn):
+                refresh_layout_fn(has_raster=has_raster)
+            else:
+                msvc.update_phenotypes_on_canvas()
+
+        self._sync_downstream_panels(df=state.master_df)
+        return bool(coords_changed)
+
     def _on_coordinate_units_changed(self, units: str) -> None:
-        """Keep state and both coordinate-unit dropdowns synchronized."""
+        """Keep state and both coordinate-unit dropdowns synchronized and reconcile coordinates."""
         if getattr(self, "_syncing_coord_units", False):
             return
         self._syncing_coord_units = True
@@ -929,6 +1057,7 @@ class ViewerController:
                     w.set_coordinate_units(norm, emit=False)
         finally:
             self._syncing_coord_units = False
+        self._reconcile_annotation_coordinates_and_refresh()
 
     def _on_scale_factor_changed(self, scale_val: float) -> None:
         cw = getattr(self, "control_widget", None)
@@ -953,13 +1082,29 @@ class ViewerController:
         eff_val = float(scale_val) if is_cal else 1.0
         if not np.isfinite(eff_val) or eff_val <= 0.0:
             eff_val = 1.0
+        applying_placeholder = bool(
+            getattr(self.state, "_applying_table_scale_placeholder", False)
+        )
+        was_placeholder = bool(
+            getattr(self.state, "scale_placeholder_from_table", False)
+        )
+        if not applying_placeholder and hasattr(
+            self.state, "scale_placeholder_from_table"
+        ):
+            self.state.scale_placeholder_from_table = False
         key = (eff_val, is_cal)
-        if getattr(self, "_last_propagated_scale_cal", None) == key:
+        if (
+            getattr(self, "_last_propagated_scale_cal", None) == key
+            and not was_placeholder
+        ):
             return
         if hasattr(self, "image_svc") and hasattr(self.image_svc, "update_scale"):
             self.image_svc.update_scale(key[0])
         self._propagate_scale_calibration(key[0], key[1])
-        self._sync_downstream_panels()
+        if applying_placeholder:
+            self._sync_downstream_panels()
+        else:
+            self._reconcile_annotation_coordinates_and_refresh()
 
     def _propagate_scale_calibration(self, scale_val: float, calibrated: bool) -> None:
         """Broadcast active scale factor and calibration mode to state, panels, and boundaries."""
@@ -2324,6 +2469,20 @@ class ViewerController:
             cw.clearCanvasTriggered.connect(lambda: self._sync_sample_scope_bars())
         if hasattr(self, "_refresh_artifact_qc_summaries"):
             cw.clearCanvasTriggered.connect(lambda: self._refresh_artifact_qc_summaries())
+        msw = getattr(self, "multi_sample_widget", None) or cw
+        grid_sig = getattr(msw, "gridSpacingChanged", None)
+        if grid_sig is not None and hasattr(grid_sig, "connect"):
+            grid_sig.connect(self._on_grid_spacing_changed)
+
+    def _on_grid_spacing_changed(self, *_args: Any) -> None:
+        """Re-align active multi-sample TMA cores when grid spacing changes."""
+        msw = getattr(self, "multi_sample_widget", None) or getattr(
+            self, "comparison_widget", None
+        )
+        if msw is not None and hasattr(msw, "get_grid_gap"):
+            self.state.canvas_grid_gap = int(msw.get_grid_gap())
+        if len(self.state.loaded_canvas_samples) > 1:
+            self.multi_sample_svc.align_samples_on_canvas()
 
     def _bind_curation_signals(self) -> None:
         """Bind mouse drag callbacks for curation interactions."""
@@ -5572,6 +5731,13 @@ class ViewerController:
             return
         self._feature_worker = None
         self.state.features_df = df
+        if getattr(self.state, "master_df", None) is None:
+            if hasattr(self.state, "verified_celltype_source_col"):
+                self.state.verified_celltype_source_col = None
+            if hasattr(self.state, "_replaced_phenotype_cols") and isinstance(
+                self.state._replaced_phenotype_cols, set
+            ):
+                self.state._replaced_phenotype_cols.clear()
         if hasattr(self.state, "features_adata"):
             self.state.features_adata = None
         if hasattr(self.state, "sync_features_anndata"):
@@ -5753,7 +5919,12 @@ class ViewerController:
                 )
 
     def _export_updated_phenotypes(self, fmt: str = "") -> None:
-        if getattr(self.state, "master_df", None) is None or self.state.master_df.empty:
+        source_df = getattr(self.state, "master_df", None)
+        using_features_fallback = False
+        if source_df is None:
+            source_df = getattr(self.state, "features_df", None)
+            using_features_fallback = True
+        if source_df is None or source_df.empty:
             QMessageBox.warning(
                 self.control_widget, "No Annotation Data", "Load annotation data first."
             )
@@ -5772,19 +5943,38 @@ class ViewerController:
             filters,
         )
         if filepath:
-            ref_col = self.control_widget.combo_ref.currentText().strip()
-            df_export = self.state.master_df.copy()
+            ref_col = self._resolve_active_phenotype_col()
+            df_export = source_df.copy()
 
             if "Verified_CellType" in df_export.columns:
-                if ref_col and ref_col in df_export.columns:
-                    df_export[ref_col] = df_export["Verified_CellType"]
-                    if ref_col != "Verified_CellType":
-                        df_export.drop(columns=["Verified_CellType"], inplace=True)
-                else:
-                    updated_col_name = f"{ref_col}_updated" if ref_col else "phenotype_updated"
-                    df_export[updated_col_name] = df_export["Verified_CellType"]
-                    if updated_col_name != "Verified_CellType":
-                        df_export.drop(columns=["Verified_CellType"], inplace=True)
+                src_col = getattr(self.state, "verified_celltype_source_col", None)
+                replaced_cols = getattr(self.state, "_replaced_phenotype_cols", set()) or set()
+                is_derived_override = (
+                    src_col is None
+                    and ref_col in ("HITL_Ensemble_CellType", "Cluster", "Manual_Gate")
+                    and ref_col in df_export.columns
+                    and any(
+                        base_c in df_export.columns
+                        for base_c in ("cell_type", "CellType", "GROUP", "Phenotype", "Label")
+                    )
+                )
+                can_copy_verified = (
+                    src_col in (None, ref_col)
+                    and ref_col not in replaced_cols
+                    and not is_derived_override
+                )
+                if can_copy_verified:
+                    if ref_col and ref_col in df_export.columns:
+                        df_export[ref_col] = df_export["Verified_CellType"]
+                        if ref_col != "Verified_CellType":
+                            df_export.drop(columns=["Verified_CellType"], inplace=True)
+                    else:
+                        updated_col_name = (
+                            f"{ref_col}_updated" if ref_col else "phenotype_updated"
+                        )
+                        df_export[updated_col_name] = df_export["Verified_CellType"]
+                        if updated_col_name != "Verified_CellType":
+                            df_export.drop(columns=["Verified_CellType"], inplace=True)
 
             try:
                 out_path = Path(filepath)
@@ -5792,22 +5982,29 @@ class ViewerController:
                     out_path = out_path.with_suffix(".h5ad")
                 lower = str(out_path).lower()
                 if lower.endswith(".h5ad"):
-                    adata = (
-                        self.state.sync_master_anndata()
-                        if hasattr(self.state, "sync_master_anndata")
-                        else getattr(self.state, "master_adata", None)
-                    )
+                    if using_features_fallback:
+                        adata = (
+                            self.state.sync_features_anndata()
+                            if hasattr(self.state, "sync_features_anndata")
+                            else getattr(self.state, "features_adata", None)
+                        )
+                    else:
+                        adata = (
+                            self.state.sync_master_anndata()
+                            if hasattr(self.state, "sync_master_anndata")
+                            else getattr(self.state, "master_adata", None)
+                        )
                     self._write_h5ad_export(out_path, df_export, base_adata=adata)
                 elif lower.endswith(".xlsx"):
                     df_export.to_excel(str(out_path), index=False)
                 elif lower.endswith(".parquet"):
                     df_export.to_parquet(str(out_path), index=False)
                 elif lower.endswith(".tsv") or lower.endswith(".txt"):
-                    df_export.to_csv(str(out_path), sep="\t", index=False)
+                    df_export.to_csv(str(out_path), sep="\t", index=False, encoding="utf-8")
                 elif lower.endswith(".json"):
                     df_export.to_json(str(out_path), orient="records", indent=2)
                 else:
-                    df_export.to_csv(str(out_path), index=False)
+                    df_export.to_csv(str(out_path), index=False, encoding="utf-8")
                 QMessageBox.information(
                     self.control_widget,
                     "Export Complete",

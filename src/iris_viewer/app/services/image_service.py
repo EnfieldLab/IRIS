@@ -500,7 +500,10 @@ class ImageService:
         )
 
         probed_meta: Optional[Dict[str, Any]] = None
-        if not skip_dialog or not bool(getattr(ctx.state, "scale_calibrated", False)):
+        is_real_cal = bool(getattr(ctx.state, "scale_calibrated", False)) and not bool(
+            getattr(ctx.state, "scale_placeholder_from_table", False)
+        )
+        if not skip_dialog or not is_real_cal:
             probed_meta = probe_panel_metadata(
                 sources[ref_sample_name], directory=target_dir
             )
@@ -895,7 +898,9 @@ class ImageService:
         setattr(ctx.state, "raw_image_pyramid", [])
         ctx.state.current_sample_name = sample_name
         img_path = ctx.state.file_map[sample_name]
-        if not bool(getattr(ctx.state, "scale_calibrated", False)):
+        if not bool(getattr(ctx.state, "scale_calibrated", False)) or bool(
+            getattr(ctx.state, "scale_placeholder_from_table", False)
+        ):
             src_map = getattr(ctx.state, "sample_sources", {}) or {}
             probe_src = src_map.get(sample_name) or img_path
             try:
@@ -1169,18 +1174,56 @@ class ImageService:
         if boundary_path.exists():
             try:
                 import json
+
+                from iris_analyzer.density import _infer_polygon_shape_hw
+                from iris_viewer.engine.geometry import compute_viable_tissue_area
+
                 with open(boundary_path, "r", encoding="utf-8") as fh:
                     saved = json.load(fh)
-                hull_verts = np.array(saved["vertices"])
+                raw_incl = saved.get("inclusion_polygons")
+                if isinstance(raw_incl, list) and raw_incl:
+                    incl_polys = [
+                        np.asarray(p, dtype=float)
+                        for p in raw_incl
+                        if p is not None and len(p) >= 3
+                    ]
+                else:
+                    incl_polys = []
+                if not incl_polys:
+                    incl_polys = [np.asarray(saved["vertices"], dtype=float)]
+                raw_excl = saved.get("exclusion_polygons")
+                excl_polys = (
+                    [
+                        np.asarray(p, dtype=float)
+                        for p in raw_excl
+                        if p is not None and len(p) >= 3
+                    ]
+                    if isinstance(raw_excl, list)
+                    else []
+                )
+
                 lname = f"Boundary - {sample_name}"
+                saved_b_cfg = self._lookup_persistent_layer_settings(
+                    "Tissue Boundaries", case_insensitive=False
+                ) or self._lookup_persistent_layer_settings(
+                    lname, case_insensitive=False
+                )
+                init_b_vis = bool(saved_b_cfg.get("visible", False))
                 t_lyr = ctx.viewer.add_shapes(
-                    [hull_verts], shape_type="polygon", name=lname,
-                    edge_width=2, edge_color="white", face_color="white",
-                    opacity=0.5, scale=(scale_val, scale_val),
+                    incl_polys,
+                    shape_type="polygon",
+                    name=lname,
+                    edge_width=2,
+                    edge_color="white",
+                    face_color="white",
+                    opacity=float(saved_b_cfg.get("opacity", 0.5)),
+                    visible=init_b_vis,
+                    scale=(scale_val, scale_val),
                     metadata={
                         "sample_name": sample_name,
                         "layer_type": "tissue_boundary",
                         "base_name": "Tissue Boundaries",
+                        "exclusion_polygons": excl_polys,
                     },
                 )
                 ctx.legend_widget.add_ref_row(t_lyr, lname, "#FFFFFF", layer_type="shapes")
@@ -1188,25 +1231,52 @@ class ImageService:
                     ctx.state.sample_layers_map[sample_name] = []
                 ctx.state.sample_layers_map[sample_name].append(t_lyr)
 
-                if ctx.state.current_mask is not None:
-                    m_shape = ctx.state.current_mask.shape
-                    from iris_viewer.engine.geometry import recompute_area_from_vertices
-
-                    is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
-                    area_val, _ = recompute_area_from_vertices(
-                        hull_verts, m_shape, scale_val, calibrated=is_cal
+                if ctx.state.current_mask is not None and len(ctx.state.current_mask.shape) >= 2:
+                    m_shape = (
+                        int(ctx.state.current_mask.shape[-2]),
+                        int(ctx.state.current_mask.shape[-1]),
                     )
-                    ctx.state.areas_map[sample_name] = area_val
+                elif raw_image is not None and hasattr(raw_image, "shape") and len(raw_image.shape) >= 2:
+                    m_shape = (int(raw_image.shape[-2]), int(raw_image.shape[-1]))
+                else:
+                    inf_h, inf_w = _infer_polygon_shape_hw(incl_polys, excl_polys)
+                    m_shape = (inf_h + 16, inf_w + 16)
 
-                    @t_lyr.events.data.connect
-                    def _on_single_polygon_change(event):
-                        if len(t_lyr.data) > 0:
-                            s_val = self._get_effective_scale()
-                            cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
-                            new_a, _ = recompute_area_from_vertices(
-                                t_lyr.data[0], m_shape, s_val, calibrated=cal_now
-                            )
-                            ctx.state.areas_map[sample_name] = new_a
+                def _calc_loaded_boundary_area(polys_list: List[np.ndarray], s_now: float) -> float:
+                    cal_now = bool(getattr(ctx.state, "scale_calibrated", False))
+                    excl_m = (
+                        (getattr(ctx.state, "exclusion_masks", None) or {}).get(sample_name)
+                        if bool(getattr(ctx.state, "apply_artifact_exclusion", True))
+                        else None
+                    )
+                    meta_now = getattr(t_lyr, "metadata", None)
+                    ep_now = (
+                        meta_now.get("exclusion_polygons")
+                        if isinstance(meta_now, dict)
+                        else excl_polys
+                    )
+                    verts_arg: Any = polys_list[0] if len(polys_list) == 1 else polys_list
+                    a_val, _, _ = compute_viable_tissue_area(
+                        verts_arg,
+                        m_shape,
+                        excl_m,
+                        s_now,
+                        calibrated=cal_now,
+                        exclusion_polygons=ep_now or None,
+                    )
+                    return float(a_val)
+
+                ctx.state.areas_map[sample_name] = _calc_loaded_boundary_area(
+                    incl_polys, scale_val
+                )
+
+                @t_lyr.events.data.connect
+                def _on_single_polygon_change(event):
+                    if len(t_lyr.data) > 0:
+                        cur_polys = [np.asarray(p, dtype=float) for p in t_lyr.data]
+                        ctx.state.areas_map[sample_name] = _calc_loaded_boundary_area(
+                            cur_polys, self._get_effective_scale()
+                        )
             except Exception as exc:
                 log_warn("IRIS-Viewer", "Boundary", f"Failed to load boundary for {sample_name}: {exc}")
 
@@ -1229,7 +1299,14 @@ class ImageService:
             f"Loaded sample '{sample_name}' ({n_channels} ch, {w}x{h}).",
         )
 
-        if ctx.state.master_df is not None and hasattr(ctx, "multi_sample_svc"):
+        reconcile_fn = getattr(ctx, "reconcile_annotation_coordinates", None)
+        if callable(reconcile_fn) and getattr(ctx.state, "master_df", None) is not None:
+            reconcile_fn()
+
+        if (
+            ctx.state.master_df is not None
+            or getattr(ctx.state, "features_df", None) is not None
+        ) and hasattr(ctx, "multi_sample_svc"):
             ctx.multi_sample_svc.update_phenotypes_on_canvas()
         elif hasattr(ctx, "expression_widget"):
             cw = getattr(ctx, "control_widget", None)
@@ -1802,7 +1879,10 @@ class ImageService:
         """Auto-apply finite positive TIFF/OME physical pixel size when uncalibrated."""
         ctx = self.ctx
         state = getattr(ctx, "state", None)
-        if state is None or bool(getattr(state, "scale_calibrated", False)):
+        if state is None or (
+            bool(getattr(state, "scale_calibrated", False))
+            and not bool(getattr(state, "scale_placeholder_from_table", False))
+        ):
             return
         try:
             mpp = float(pixel_size_um)
@@ -1810,6 +1890,8 @@ class ImageService:
             return
         if not np.isfinite(mpp) or mpp <= 0.0:
             return
+        if hasattr(state, "scale_placeholder_from_table"):
+            state.scale_placeholder_from_table = False
         if hasattr(state, "set_scale_calibration"):
             state.set_scale_calibration(mpp, True)
         else:
@@ -1823,6 +1905,9 @@ class ImageService:
         comp = getattr(ctx, "comparison_widget", None)
         if comp is not None and hasattr(comp, "set_scale_calibration"):
             comp.set_scale_calibration(mpp, True)
+        reconcile_fn = getattr(ctx, "reconcile_annotation_coordinates", None)
+        if callable(reconcile_fn):
+            reconcile_fn()
 
     def update_scale(self, scale_val: float) -> None:
         """Apply a new physical scale (µm/px) and proportionally rescale translations."""

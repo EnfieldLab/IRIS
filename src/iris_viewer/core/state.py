@@ -230,12 +230,27 @@ class ViewerAppState:
         # Spatial Scale Calibration
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self.scale_placeholder_from_table: bool = False
+        self._applying_table_scale_placeholder: bool = False
         self.coordinate_units: str = "auto"
+
+        # Phenotype Curation Provenance
+        self.verified_celltype_source_col: Optional[str] = None
+        self._replaced_phenotype_cols: set[str] = set()
 
         # Independent Outer Segmentation Contour
         self.outer_contour_enabled: bool = False
         self.outer_contour_color: str = "#111111"
         self.outer_contour_width: int = 1
+
+    @property
+    def loaded_canvas_samples(self) -> List[str]:
+        """Return sample names currently rendered on the active canvas."""
+        if self.sample_layers_map:
+            return list(self.sample_layers_map.keys())
+        if self.mosaic_core_slots:
+            return list(self.mosaic_core_slots.keys())
+        return list(self.active_canvas_samples)
 
     # Spatial Scale Calibration
 
@@ -258,6 +273,11 @@ class ViewerAppState:
                 val = 1.0
         self.scale_factor = val
         self.scale_calibrated = is_cal
+        if not is_cal or (
+            not getattr(self, "_applying_table_scale_placeholder", False)
+            and abs(val - 1.0) > 1e-9
+        ):
+            self.scale_placeholder_from_table = False
 
     def length_unit(self) -> str:
         """Return active linear spatial unit ('µm' if calibrated, else 'px')."""

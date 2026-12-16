@@ -14,7 +14,10 @@ import pandas as pd
 from qtpy.QtWidgets import QApplication, QMessageBox
 
 from iris_common.anndata_io import _clean_sample_series as _clean_categorical_sample_series
-from iris_common.anndata_io import _transform_string_series_fast
+from iris_common.anndata_io import (
+    _has_multiblock_pixel_metadata,
+    _transform_string_series_fast,
+)
 from iris_common.logging import iris_log, log_warn
 from iris_common.schema import resolve_data_scale_calibration
 from iris_viewer.io.data_adapter import (
@@ -161,7 +164,9 @@ class AnnotationService:
         if hasattr(ctx.state, "set_coordinate_units"):
             coord_units = ctx.state.set_coordinate_units(coord_units)
 
-        is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
+        is_cal = bool(getattr(ctx.state, "scale_calibrated", False)) and not bool(
+            getattr(ctx.state, "scale_placeholder_from_table", False)
+        )
         cal_mpp: Optional[float] = None
         if is_cal:
             raw_mpp = (
@@ -231,10 +236,15 @@ class AnnotationService:
 
     def _apply_scale_metadata_from_adata(self, master_adata: Any) -> None:
         """Sync calibrated pixel scale from AnnData ``uns['iris']`` if not set yet."""
-        if bool(getattr(self.ctx.state, "scale_calibrated", False)) or master_adata is None:
+        is_real_cal = bool(getattr(self.ctx.state, "scale_calibrated", False)) and not bool(
+            getattr(self.ctx.state, "scale_placeholder_from_table", False)
+        )
+        if is_real_cal or master_adata is None:
             return
-        uns_sf, uns_cal, _ = resolve_data_scale_calibration(master_adata)
-        if uns_cal:
+        uns_sf, uns_cal, uns_unit = resolve_data_scale_calibration(master_adata)
+        if uns_cal and not (uns_unit == "um" and abs(float(uns_sf) - 1.0) <= 1e-9):
+            if hasattr(self.ctx.state, "scale_placeholder_from_table"):
+                self.ctx.state.scale_placeholder_from_table = False
             self._apply_scale_calibration_to_state(uns_sf)
 
     def _sync_single_master_anndata(self, adapter: IrisDataAdapter) -> None:
@@ -245,17 +255,32 @@ class AnnotationService:
             if hasattr(ctx.state, "master_adata"):
                 ctx.state.master_adata = master_adata
             if (
-                "Image" in ctx.state.master_df.columns
-                and hasattr(master_adata, "obs")
-                and "Image" in master_adata.obs.columns
+                hasattr(master_adata, "obs")
                 and len(master_adata.obs) == len(ctx.state.master_df)
             ):
-                img_ser = ctx.state.master_df["Image"]
-                master_adata.obs["Image"] = (
-                    img_ser.array
-                    if isinstance(img_ser.dtype, pd.CategoricalDtype)
-                    else img_ser.to_numpy()
-                )
+                if (
+                    "Image" in ctx.state.master_df.columns
+                    and "Image" in master_adata.obs.columns
+                ):
+                    img_ser = ctx.state.master_df["Image"]
+                    master_adata.obs["Image"] = (
+                        img_ser.array
+                        if isinstance(img_ser.dtype, pd.CategoricalDtype)
+                        else img_ser.to_numpy()
+                    )
+                if {"Pos_X", "Pos_Y"}.issubset(ctx.state.master_df.columns):
+                    px = pd.to_numeric(
+                        ctx.state.master_df["Pos_X"], errors="coerce"
+                    ).to_numpy(dtype=np.float64)
+                    py = pd.to_numeric(
+                        ctx.state.master_df["Pos_Y"], errors="coerce"
+                    ).to_numpy(dtype=np.float64)
+                    master_adata.obs["Pos_X"] = px
+                    master_adata.obs["Pos_Y"] = py
+                    if hasattr(master_adata, "obsm") and master_adata.obsm is not None:
+                        master_adata.obsm["spatial"] = np.column_stack([px, py]).astype(
+                            np.float64
+                        )
             uns_dict = getattr(master_adata, "uns", None)
             if isinstance(uns_dict, dict):
                 iris_uns = uns_dict.setdefault("iris", {})
@@ -264,6 +289,10 @@ class AnnotationService:
                     sf = float(getattr(ctx.state, "scale_factor", 1.0) or 1.0)
                     iris_uns["scale_factor"] = sf if is_cal else 1.0
                     iris_uns["scale_calibrated"] = is_cal
+                    df_attrs = getattr(ctx.state.master_df, "attrs", {}) or {}
+                    for k in ("coordinate_units", "coordinates_converted_from_um"):
+                        if k in df_attrs:
+                            iris_uns[k] = df_attrs[k]
             return
 
         if hasattr(ctx.state, "sync_master_anndata"):
@@ -290,16 +319,37 @@ class AnnotationService:
             getattr(ctx.state, "file_map", None)
             or getattr(ctx.state, "raw_image", None) is not None
             or getattr(ctx.state, "multi_sample_images", None)
-            or getattr(ctx.state, "sample_layers_map", None)
-            or getattr(ctx.state, "mosaic_core_slots", None)
+            or getattr(ctx.state, "current_mask", None) is not None
+            or getattr(ctx.state, "masks_map", None)
         )
         is_um_coords = (
             getattr(adapter, "effective_coordinate_unit", "px") == "um"
             and not getattr(adapter, "coordinates_converted_from_um", False)
         )
+        if (
+            is_um_coords
+            and has_raster_on_canvas
+            and hasattr(adapter, "reconcile_coordinates")
+            and _has_multiblock_pixel_metadata(
+                adapter.raw, getattr(adapter.raw, "attrs", None)
+            )
+        ):
+            coord_u, cal_mpp = self._resolve_load_params()
+            adapter.reconcile_coordinates(
+                coordinate_units=coord_u,
+                microns_per_pixel=cal_mpp,
+                allow_row_mpp_without_scalar=True,
+            )
+            is_um_coords = (
+                getattr(adapter, "effective_coordinate_unit", "px") == "um"
+                and not getattr(adapter, "coordinates_converted_from_um", False)
+            )
         if is_um_coords:
             adapter.normalised.attrs["coordinate_units"] = "um"
-            if has_raster_on_canvas and not bool(getattr(ctx.state, "scale_calibrated", False)):
+            is_real_cal_now = bool(
+                getattr(ctx.state, "scale_calibrated", False)
+            ) and not bool(getattr(ctx.state, "scale_placeholder_from_table", False))
+            if has_raster_on_canvas and not is_real_cal_now:
                 log_warn(
                     "IRIS-Viewer",
                     "Annotation",
@@ -313,22 +363,52 @@ class AnnotationService:
             except Exception:
                 ctx.state.annotation_path = Path(file_path)
 
+        if hasattr(ctx.state, "verified_celltype_source_col"):
+            ctx.state.verified_celltype_source_col = None
+        if hasattr(ctx.state, "_replaced_phenotype_cols") and isinstance(
+            ctx.state._replaced_phenotype_cols, set
+        ):
+            ctx.state._replaced_phenotype_cols.clear()
+
         ctx.state.master_df = adapter.normalised
         self._normalize_master_categoricals(ctx.state.master_df)
         ctx.state._data_adapter = adapter
 
-        if not has_raster_on_canvas and not bool(getattr(ctx.state, "scale_calibrated", False)):
+        is_real_cal = bool(getattr(ctx.state, "scale_calibrated", False)) and not bool(
+            getattr(ctx.state, "scale_placeholder_from_table", False)
+        )
+        if not has_raster_on_canvas and not is_real_cal:
             data_src = (
                 getattr(adapter, "_adata", None)
                 if getattr(adapter, "_adata", None) is not None
                 else adapter.normalised
             )
             data_sf, data_cal, _ = resolve_data_scale_calibration(data_src)
-            if is_um_coords:
+            has_real_data_mpp = bool(
+                data_cal
+                and np.isfinite(data_sf)
+                and data_sf > 0.0
+                and (not is_um_coords or abs(float(data_sf) - 1.0) > 1e-9)
+            )
+            if has_real_data_mpp:
+                if hasattr(ctx.state, "scale_placeholder_from_table"):
+                    ctx.state.scale_placeholder_from_table = False
+                self._apply_scale_calibration_to_state(data_sf)
+            elif is_um_coords:
                 adapter.normalised.attrs["scale_factor"] = 1.0
                 adapter.normalised.attrs["scale_calibrated"] = True
-                self._apply_scale_calibration_to_state(1.0)
+                if hasattr(ctx.state, "scale_placeholder_from_table"):
+                    ctx.state.scale_placeholder_from_table = True
+                setattr(ctx.state, "_applying_table_scale_placeholder", True)
+                try:
+                    self._apply_scale_calibration_to_state(1.0)
+                finally:
+                    setattr(ctx.state, "_applying_table_scale_placeholder", False)
+                if hasattr(ctx.state, "scale_placeholder_from_table"):
+                    ctx.state.scale_placeholder_from_table = True
             elif data_cal:
+                if hasattr(ctx.state, "scale_placeholder_from_table"):
+                    ctx.state.scale_placeholder_from_table = False
                 self._apply_scale_calibration_to_state(data_sf)
         else:
             self._apply_scale_metadata_from_adata(getattr(adapter, "_adata", None))

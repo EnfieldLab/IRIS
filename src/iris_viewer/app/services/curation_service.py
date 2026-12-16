@@ -218,6 +218,13 @@ class CurationService:
                 matched.append(lyr)
         return matched
 
+    def _resolve_active_source_df(self) -> Optional[pd.DataFrame]:
+        """Return ``master_df`` when loaded, falling back to ``features_df`` when ``master_df is None``."""
+        m_df = getattr(self.ctx.state, "master_df", None)
+        if m_df is not None:
+            return m_df
+        return getattr(self.ctx.state, "features_df", None)
+
     def _find_nearest_centroid_for_sample(
         self,
         sample_name: str,
@@ -231,8 +238,8 @@ class CurationService:
         s_df = None
         if hasattr(self.ctx.state, "resolved_dfs") and sample_name in self.ctx.state.resolved_dfs:
             s_df = self.ctx.state.resolved_dfs[sample_name]
-        if (s_df is None or s_df.empty) and getattr(self.ctx.state, "master_df", None) is not None:
-            m_df = self.ctx.state.master_df
+        m_df = self._resolve_active_source_df()
+        if (s_df is None or s_df.empty) and m_df is not None:
             s_df = get_sample_sub_df(m_df, sample_name)
             if s_df.empty and total_samples == 1:
                 is_single_df = True
@@ -490,8 +497,8 @@ class CurationService:
                     if pd.notna(val) and str(val).strip():
                         return str(val).strip()
 
-        # 3. Check master_df
-        m_df = getattr(self.ctx.state, "master_df", None)
+        # 3. Check master_df (falling back to features_df when master_df is None)
+        m_df = self._resolve_active_source_df()
         if m_df is not None and not m_df.empty and "ObjectNumber" in m_df.columns:
             if "Image" in m_df.columns and sample_name:
                 matched_sub = get_sample_sub_df(m_df, sample_name)
@@ -572,7 +579,7 @@ class CurationService:
         """Aggregate unique phenotype labels from active annotation dataframes, dropdowns, and canvas layers."""
         types_set = set()
 
-        m_df = getattr(self.ctx.state, "master_df", None)
+        m_df = self._resolve_active_source_df()
         if m_df is not None and not m_df.empty and ref_col in m_df.columns:
             types_set.update(str(x).strip() for x in m_df[ref_col].dropna().unique() if str(x).strip())
 
@@ -626,11 +633,44 @@ class CurationService:
                 df[ref_col] = df[ref_col].cat.add_categories([new_type])
             df.loc[target_indices, ref_col] = new_type
 
-        if 'Verified_CellType' not in df.columns:
-            df['Verified_CellType'] = df[ref_col] if ref_col in df.columns else new_type
-        if df['Verified_CellType'].dtype.name == 'category' and new_type not in df['Verified_CellType'].cat.categories:
-            df['Verified_CellType'] = df['Verified_CellType'].cat.add_categories([new_type])
-        df.loc[target_indices, 'Verified_CellType'] = new_type
+        state = getattr(self.ctx, "state", None)
+        replaced_cols = (
+            getattr(state, "_replaced_phenotype_cols", None)
+            if state is not None
+            else None
+        )
+        prev_src_col = (
+            getattr(state, "verified_celltype_source_col", None)
+            if state is not None
+            else None
+        )
+        needs_refork = "Verified_CellType" not in df.columns or (
+            bool(ref_col)
+            and ref_col != "Verified_CellType"
+            and ref_col in df.columns
+            and (
+                (prev_src_col is not None and prev_src_col != ref_col)
+                or (isinstance(replaced_cols, set) and ref_col in replaced_cols)
+            )
+        )
+        if needs_refork:
+            df["Verified_CellType"] = (
+                df[ref_col].copy() if ref_col in df.columns else new_type
+            )
+            if state is not None and hasattr(state, "verified_celltype_source_col"):
+                state.verified_celltype_source_col = (
+                    str(ref_col).strip() if ref_col else None
+                )
+            if isinstance(replaced_cols, set) and ref_col:
+                replaced_cols.discard(ref_col)
+        if (
+            df["Verified_CellType"].dtype.name == "category"
+            and new_type not in df["Verified_CellType"].cat.categories
+        ):
+            df["Verified_CellType"] = df["Verified_CellType"].cat.add_categories(
+                [new_type]
+            )
+        df.loc[target_indices, "Verified_CellType"] = new_type
 
         return old_val
 
@@ -670,8 +710,8 @@ class CurationService:
             if prev and not old_type:
                 old_type = prev
 
-        # 4. Update master_df
-        m_df = getattr(self.ctx.state, "master_df", None)
+        # 4. Update master_df (or features_df when master_df is None)
+        m_df = self._resolve_active_source_df()
         if m_df is not None:
             prev = self._update_df_row(m_df, obj_id, sample_name, new_type, ref_col)
             if prev and not old_type:
@@ -845,12 +885,10 @@ class CurationService:
             self.ctx._update_dashboard_metrics()
         if hasattr(self.ctx, "expression_widget") and hasattr(self.ctx.expression_widget, "refresh"):
             self.ctx.expression_widget.refresh()
+        src_df = self._resolve_active_source_df()
         active_df = (
-            getattr(self.ctx.state, "master_df", None)
-            if (
-                getattr(self.ctx.state, "master_df", None) is not None
-                and not self.ctx.state.master_df.empty
-            )
+            src_df
+            if (src_df is not None and not src_df.empty)
             else getattr(self.ctx.state, "current_mapped_df", None)
         )
         sync_fn = getattr(self.ctx, "sync_downstream_panels", None)
@@ -905,7 +943,7 @@ class CurationService:
         if hasattr(self.ctx.state, "resolved_dfs") and sample_name in self.ctx.state.resolved_dfs:
             candidates.append(self.ctx.state.resolved_dfs[sample_name])
         candidates.append(getattr(self.ctx.state, "current_mapped_df", None))
-        candidates.append(getattr(self.ctx.state, "master_df", None))
+        candidates.append(self._resolve_active_source_df())
 
         for df in candidates:
             if df is None or df.empty or "ObjectNumber" not in df.columns:

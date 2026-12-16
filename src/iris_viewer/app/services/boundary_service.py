@@ -360,6 +360,13 @@ class BoundaryService:
                         t_layer.metadata["exclusion_polygons"] = excl_polys
                     if bounds_layer:
                         t_layer.translate = bounds_layer.translate
+                    t_layer.visible = True
+                    if hasattr(ctx.state, "persistent_settings"):
+                        ctx.state.persistent_settings.setdefault(
+                            "Tissue Boundaries", {}
+                        )["visible"] = True
+                    if not getattr(t_layer, "_iris_boundary_event_bound", False):
+                        self._bind_boundary_change_event(t_layer, sample_name, m_shape)
                 else:
                     t_layer = ctx.viewer.add_shapes(
                         incl_polys,
@@ -369,6 +376,7 @@ class BoundaryService:
                         edge_color="white",
                         face_color="white",
                         opacity=0.5,
+                        visible=True,
                         scale=(scale_val, scale_val),
                         metadata={
                             "sample_name": sample_name,
@@ -393,13 +401,35 @@ class BoundaryService:
                         )
                     ):
                         ms_svc._register_layer(t_layer, "Tissue Boundaries")
-                        t_layer.visible = True
-                        if hasattr(ctx.state, "persistent_settings"):
-                            ctx.state.persistent_settings.setdefault(
-                                "Tissue Boundaries", {}
-                            )["visible"] = True
 
+                    t_layer.visible = True
+                    if hasattr(ctx.state, "persistent_settings"):
+                        ctx.state.persistent_settings.setdefault(
+                            "Tissue Boundaries", {}
+                        )["visible"] = True
                     self._bind_boundary_change_event(t_layer, sample_name, m_shape)
+
+                ms_svc = getattr(ctx, "multi_sample_svc", None)
+                if ms_svc is not None and callable(
+                    getattr(ms_svc, "_sync_legend_checkbox", None)
+                ):
+                    ms_svc._sync_legend_checkbox("Tissue Boundaries", True)
+                    ms_svc._sync_legend_checkbox(layer_name, True)
+                else:
+                    lw = getattr(ctx, "legend_widget", None)
+                    if lw is not None:
+                        for r_list in (
+                            getattr(lw, "seg_rows", ()),
+                            getattr(lw, "spatial_overlay_rows", ()),
+                        ):
+                            for row in r_list or ():
+                                if getattr(row, "name", "") in (
+                                    "Tissue Boundaries",
+                                    layer_name,
+                                ):
+                                    row.checkbox.blockSignals(True)
+                                    row.checkbox.setChecked(True)
+                                    row.checkbox.blockSignals(False)
 
                 if sample_name in ctx.state.sample_layers_map:
                     if t_layer not in ctx.state.sample_layers_map[sample_name]:
@@ -579,6 +609,7 @@ class BoundaryService:
 
     def _bind_boundary_change_event(self, t_layer, sample_name: str, mask_shape: tuple) -> None:
         """Connects a callback to update areas_map when the polygon is edited in napari."""
+        t_layer._iris_boundary_event_bound = True
 
         @t_layer.events.data.connect
         def _on_polygon_data_change(event):
@@ -633,7 +664,25 @@ class BoundaryService:
                 )
 
             if boundary_layer and len(boundary_layer.data) > 0:
-                vertices = np.asarray(boundary_layer.data[0]).tolist()
+                incl_list = [
+                    np.asarray(poly, dtype=float).tolist()
+                    for poly in boundary_layer.data[:]
+                    if poly is not None and len(poly) >= 3
+                ]
+                if not incl_list:
+                    continue
+                vertices = incl_list[0]
+                meta = getattr(boundary_layer, "metadata", None)
+                raw_excl = (
+                    meta.get("exclusion_polygons", [])
+                    if isinstance(meta, dict)
+                    else []
+                )
+                excl_list = [
+                    np.asarray(poly, dtype=float).tolist()
+                    for poly in (raw_excl or [])
+                    if poly is not None and len(poly) >= 3
+                ]
                 scale_val = (
                     boundary_layer.scale[0]
                     if hasattr(boundary_layer, 'scale') and len(boundary_layer.scale) > 0
@@ -659,6 +708,8 @@ class BoundaryService:
                             {
                                 "sample_name": sample_name,
                                 "vertices": vertices,
+                                "inclusion_polygons": incl_list,
+                                "exclusion_polygons": excl_list,
                                 "scale": float(scale_val),
                             },
                             f,
