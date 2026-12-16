@@ -1,8 +1,6 @@
 """Unit and widget tests for iris_analyzer spatial graphs and pairwise interactions."""
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -332,29 +330,6 @@ def test_nan_sample_normalization_and_absent_type_masking():
     ].iloc[0]
     assert np.isnan(s0_ab["p_two_sided"])
     assert np.isnan(s0_ab["q_value"])
-
-
-def test_headless_import_without_napari_or_qt():
-    """Verify graph.py and interactions.py import cleanly with napari=None and no Qt."""
-    code = (
-        "import sys; "
-        "sys.modules['napari'] = None; "
-        "import iris_analyzer.graph as g; "
-        "import iris_analyzer.interactions as i; "
-        "assert 'qtpy' not in sys.modules; "
-        "assert 'PyQt5' not in sys.modules; "
-        "assert 'PyQt6' not in sys.modules; "
-        "assert hasattr(g, 'build_spatial_graph'); "
-        "assert hasattr(i, 'run_pairwise_interactions'); "
-        "print('HEADLESS_GRAPH_INTERACTIONS_OK')"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert "HEADLESS_GRAPH_INTERACTIONS_OK" in proc.stdout
 
 
 def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):

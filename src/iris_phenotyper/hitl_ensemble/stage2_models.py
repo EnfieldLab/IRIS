@@ -45,6 +45,7 @@ from iris_common.logging import log_warn
 from .config import (
     ARCSINH_COFACTOR,
     BASE_DEFAULTS_MAP,
+    BOOSTING_MAX_ROUNDS,
     CLASS_WEIGHT_POWER,
     DEFAULT_PROTEIN_MARKERS,
     EARLY_STOPPING_ROUNDS,
@@ -2686,8 +2687,19 @@ def _select_hyperparams_for_model(
     base_defaults = dict(BASE_DEFAULTS_MAP[model_name])
     use_es = model_name != "random_forest"
     strict_det = bool(getattr(cfg, "strict_deterministic", True))
+    max_rounds = int(getattr(cfg, "boosting_max_rounds", BOOSTING_MAX_ROUNDS))
+    capped_rounds = 0 < max_rounds < BOOSTING_MAX_ROUNDS
 
     if mode == "fast_preset":
+        if capped_rounds:
+            if model_name in ("xgboost", "lightgbm"):
+                base_defaults["n_estimators"] = min(
+                    int(base_defaults.get("n_estimators", max_rounds)), max_rounds
+                )
+            elif model_name == "catboost":
+                base_defaults["iterations"] = min(
+                    int(base_defaults.get("iterations", max_rounds)), max_rounds
+                )
         return base_defaults, {
             "model": model_name,
             "Search Method": "Fast Preset",
@@ -2707,14 +2719,15 @@ def _select_hyperparams_for_model(
         groups=g_hpo, y=y_hpo, n_splits=3, random_state=cfg.random_state
     )
     search_es = min(int(cfg.early_stopping_rounds), 30)
+    search_cap = min(400, max_rounds) if capped_rounds else 400
 
     def build_for_search(params: Mapping[str, Any]) -> Any:
         """Instantiate an estimator configured with capped search boosting rounds."""
         merged = {**base_defaults, **params}
         if model_name in ("xgboost", "lightgbm"):
-            merged["n_estimators"] = min(int(merged.get("n_estimators", 400)), 400)
+            merged["n_estimators"] = min(int(merged.get("n_estimators", search_cap)), search_cap)
         elif model_name == "catboost":
-            merged["iterations"] = min(int(merged.get("iterations", 400)), 400)
+            merged["iterations"] = min(int(merged.get("iterations", search_cap)), search_cap)
             merged.setdefault("border_count", 128)
         return build_model(
             model_name,
@@ -3141,12 +3154,32 @@ def train_stage2_models(
         )
         search_rows.append(search_row)
 
+        max_rounds = int(getattr(cfg, "boosting_max_rounds", BOOSTING_MAX_ROUNDS))
+        capped_rounds = 0 < max_rounds < BOOSTING_MAX_ROUNDS
         final_params = dict(best_params)
         if mname == "xgboost":
-            final_params["n_estimators"] = max(int(final_params.get("n_estimators", 1000)), 1000)
+            if capped_rounds:
+                final_params["n_estimators"] = min(
+                    int(final_params.get("n_estimators", max_rounds)), max_rounds
+                )
+            else:
+                final_params["n_estimators"] = max(int(final_params.get("n_estimators", 1000)), 1000)
+        elif mname == "lightgbm" and capped_rounds:
+            final_params["n_estimators"] = min(
+                int(final_params.get("n_estimators", max_rounds)), max_rounds
+            )
         elif mname == "catboost":
-            final_params["iterations"] = max(int(final_params.get("iterations", 900)), 900)
-        final_es = max(int(cfg.early_stopping_rounds), 50)
+            if capped_rounds:
+                final_params["iterations"] = min(
+                    int(final_params.get("iterations", max_rounds)), max_rounds
+                )
+            else:
+                final_params["iterations"] = max(int(final_params.get("iterations", 900)), 900)
+        final_es = (
+            int(cfg.early_stopping_rounds)
+            if capped_rounds
+            else max(int(cfg.early_stopping_rounds), 50)
+        )
 
         use_es = mname != "random_forest"
         final_raw = build_model(

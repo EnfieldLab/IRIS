@@ -479,120 +479,135 @@ def _main() -> int:
         ins_backend = InstanSegBackend() if backend_key == "instanseg" else None
 
         if download_weights:
-            try:
-                if backend_key == "cellpose":
-                    import inspect
+            if diag_before.get("weights_cached"):
+                result["downloaded"] = True
+            else:
+                try:
+                    if backend_key == "cellpose":
+                        import inspect
 
-                    import torch
-                    from cellpose import models as cp_models
-                    from iris_viewer.engine.segmentation.cellpose_backend import (
-                        _resolve_torch_device,
-                    )
-
-                    sig = inspect.signature(cp_models.CellposeModel.eval)
-                    is_v4 = "channel_axis" in sig.parameters
-                    cp_backend = CellposeBackend()
-                    torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
-                        torch, eff_device
-                    )
-                    result["device"] = resolved_cp_dev
-                    default_mt = diag_before["default_model"] if is_v4 else "cyto3"
-                    try:
-                        cp_model = cp_backend._build_model(
-                            cp_models, torch_device, use_gpu, default_mt, is_v4
+                        import torch
+                        from cellpose import models as cp_models
+                        from iris_viewer.engine.segmentation.cellpose_backend import (
+                            _resolve_torch_device,
                         )
-                    except Exception:
-                        if resolved_cp_dev == "mps":
-                            torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
-                                torch, "cpu"
-                            )
-                            result["device"] = resolved_cp_dev
+
+                        sig = inspect.signature(cp_models.CellposeModel.eval)
+                        is_v4 = "channel_axis" in sig.parameters
+                        cp_backend = CellposeBackend()
+                        torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
+                            torch, eff_device
+                        )
+                        result["device"] = resolved_cp_dev
+                        default_mt = diag_before["default_model"] if is_v4 else "cyto3"
+                        try:
                             cp_model = cp_backend._build_model(
                                 cp_models, torch_device, use_gpu, default_mt, is_v4
                             )
-                        else:
-                            raise
-                    del cp_model
-                elif backend_key == "instanseg":
-                    import torch
-                    from instanseg import InstanSeg
+                        except Exception:
+                            if resolved_cp_dev == "mps":
+                                torch_device, use_gpu, resolved_cp_dev = _resolve_torch_device(
+                                    torch, "cpu"
+                                )
+                                result["device"] = resolved_cp_dev
+                                cp_model = cp_backend._build_model(
+                                    cp_models, torch_device, use_gpu, default_mt, is_v4
+                                )
+                            else:
+                                raise
+                        del cp_model
+                    elif backend_key == "instanseg":
+                        import torch
+                        from instanseg import InstanSeg
 
-                    try:
-                        ins_model = _load_instanseg_model(
-                            InstanSeg,
-                            torch,
-                            "fluorescence_nuclei_and_cells",
-                            eff_device,
-                        )
-                    except Exception:
-                        if eff_device == "mps":
-                            eff_device = "cpu"
+                        try:
                             ins_model = _load_instanseg_model(
                                 InstanSeg,
                                 torch,
                                 "fluorescence_nuclei_and_cells",
                                 eff_device,
                             )
-                        else:
-                            raise
-                    ins_backend._cached_model = ins_model
-                    ins_backend._cached_model_name = "fluorescence_nuclei_and_cells"
-                    ins_backend._cached_device = eff_device
-                    result["device"] = eff_device
-                    del ins_model
-                elif backend_key == "stardist":
-                    from iris_viewer.engine.segmentation.stardist_backend import (
-                        _load_stardist_pretrained_safe,
-                        _prepare_tensorflow_and_keras_env,
-                    )
-
-                    _prepare_tensorflow_and_keras_env()
-                    from stardist.models import StarDist2D
-
-                    sd_dev = "cpu"
-                    if eff_device.strip().lower() in ("auto", "cuda", "gpu"):
-                        tf_mod = sys.modules.get("tensorflow")
-                        tf_cfg = (
-                            getattr(tf_mod, "config", None)
-                            if tf_mod is not None
-                            else None
+                        except Exception:
+                            if eff_device == "mps":
+                                eff_device = "cpu"
+                                ins_model = _load_instanseg_model(
+                                    InstanSeg,
+                                    torch,
+                                    "fluorescence_nuclei_and_cells",
+                                    eff_device,
+                                )
+                            else:
+                                raise
+                        ins_backend._cached_model = ins_model
+                        ins_backend._cached_model_name = "fluorescence_nuclei_and_cells"
+                        ins_backend._cached_device = eff_device
+                        result["device"] = eff_device
+                        del ins_model
+                    elif backend_key == "stardist":
+                        from iris_viewer.engine.segmentation.stardist_backend import (
+                            _load_stardist_pretrained_safe,
+                            _prepare_tensorflow_and_keras_env,
                         )
-                        list_gpus = getattr(tf_cfg, "list_physical_devices", None)
-                        if callable(list_gpus):
-                            try:
-                                if list_gpus("GPU"):
-                                    sd_dev = "gpu"
-                            except Exception:
-                                pass
-                    result["device"] = sd_dev
-                    sd_model = _load_stardist_pretrained_safe(
-                        StarDist2D, "2D_versatile_fluo"
-                    )
-                    del sd_model
-                elif backend_key == "cellsam":
-                    import cellSAM
 
-                    cs_model = cellSAM.get_model()
-                    del cs_model
-                result["downloaded"] = True
-            except Exception as exc:
-                result["status"] = "error"
-                result["downloaded"] = False
-                result["download_error"] = str(exc)
-                result["error"] = str(exc)
-                result["traceback"] = traceback.format_exc()
-            finally:
-                if backend_key != "instanseg" or not verify_inference:
-                    if ins_backend is not None:
-                        ins_backend._cached_model = None
-                        ins_backend = None
-                    _cleanup_inference_memory()
+                        _prepare_tensorflow_and_keras_env()
+                        from stardist.models import StarDist2D
+
+                        sd_dev = "cpu"
+                        if eff_device.strip().lower() in ("auto", "cuda", "gpu"):
+                            tf_mod = sys.modules.get("tensorflow")
+                            tf_cfg = (
+                                getattr(tf_mod, "config", None)
+                                if tf_mod is not None
+                                else None
+                            )
+                            list_gpus = getattr(tf_cfg, "list_physical_devices", None)
+                            if callable(list_gpus):
+                                try:
+                                    if list_gpus("GPU"):
+                                        sd_dev = "gpu"
+                                except Exception:
+                                    pass
+                        result["device"] = sd_dev
+                        sd_model = _load_stardist_pretrained_safe(
+                            StarDist2D, "2D_versatile_fluo"
+                        )
+                        del sd_model
+                    elif backend_key == "cellsam":
+                        import cellSAM
+
+                        cs_model = cellSAM.get_model()
+                        del cs_model
+                    result["downloaded"] = True
+                except Exception as exc:
+                    result["status"] = "error"
+                    result["downloaded"] = False
+                    result["download_error"] = str(exc)
+                    result["error"] = str(exc)
+                    result["traceback"] = traceback.format_exc()
+                finally:
+                    if backend_key != "instanseg" or not verify_inference:
+                        if ins_backend is not None:
+                            ins_backend._cached_model = None
+                            ins_backend = None
+                        _cleanup_inference_memory()
 
         if verify_inference:
             backend = None
             res = None
             try:
                 import numpy as np
+
+                if (
+                    backend_key in ("cellpose", "instanseg")
+                    and eff_device == "cpu"
+                    and sys.platform.startswith(("win32", "linux"))
+                ):
+                    try:
+                        import torch
+
+                        torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
+                    except Exception:
+                        pass
 
                 synth_img = _make_synthetic_verification_image()
                 if backend_key == "cellpose":

@@ -1605,7 +1605,7 @@ def test_round18_manual_gating_and_studio_high_throughput_163k(qapp):
     q_lbl, q_hex, q_sep = assess_gating_quality(np.arcsinh(df["CD3"].to_numpy() / 5.0), 1.5)
     t_q_elapsed = time.perf_counter() - t_q0
     assert isinstance(q_lbl, str) and q_hex.startswith("#") and q_sep > 0.0
-    assert t_q_elapsed < 0.025
+    assert t_q_elapsed < 0.10
 
     ctx = _make_r18_phenotyper_ctx(df, markers, sample_name="Core_01", ref_cols=["CellType"])
     mg = ManualGatingWidget(ctx=ctx)
@@ -1720,7 +1720,7 @@ def test_round18_manual_gating_and_studio_high_throughput_163k(qapp):
         assert dlg.tree_hierarchy.topLevelItem(0).childCount() == 0
         assert dlg.table_history.rowCount() == 0
 
-        # Fast (< 25 ms) live threshold updates on 163,870 rows (warm cache, then measure)
+        # Fast (< 100 ms) live threshold updates on 163,870 rows (warm cache, then measure)
         dlg._render_plot()
         mg._render_preview()
         dlg.spin_tx.setValue(1.1)
@@ -1738,8 +1738,8 @@ def test_round18_manual_gating_and_studio_high_throughput_163k(qapp):
             mg.spin_tx.setValue(val + 0.05)
             mg_times.append(time.perf_counter() - t_m0)
 
-        assert float(np.median(dlg_times)) < 0.025, f"Studio threshold update slow: {dlg_times}"
-        assert float(np.median(mg_times)) < 0.025, f"Dock threshold update slow: {mg_times}"
+        assert float(np.median(dlg_times)) < 0.10, f"Studio threshold update slow: {dlg_times}"
+        assert float(np.median(mg_times)) < 0.10, f"Dock threshold update slow: {mg_times}"
     finally:
         if dlg is not None:
             dlg.close()

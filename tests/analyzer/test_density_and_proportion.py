@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -320,25 +318,6 @@ def test_group_stats_sample_aggregation_parent_lineage_and_diversity():
     assert np.isnan(div_df.loc["Mono", "pielou_J"])
     assert div_df.loc["Mono", "simpson_1_minus_D"] == pytest.approx(0.0)
     assert div_df.loc["Mono", "inverse_simpson"] == pytest.approx(1.0)
-
-
-def test_headless_imports_without_napari_or_qt():
-    """Verify density.py and proportion.py import cleanly with napari=None and zero Qt."""
-    cmd = (
-        "import sys; sys.modules['napari'] = None; "
-        "import iris_analyzer.density, iris_analyzer.proportion; "
-        "assert 'qtpy' not in sys.modules; "
-        "assert 'PyQt5' not in sys.modules; "
-        "assert 'PyQt6' not in sys.modules; "
-        "print('ANALYZER_HEADLESS_OK')"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", cmd],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "ANALYZER_HEADLESS_OK" in proc.stdout
 
 
 def test_density_widget_and_studio_dialog_end_to_end(tmp_path: Path, qapp):

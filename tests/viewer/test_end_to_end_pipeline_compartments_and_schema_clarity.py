@@ -544,7 +544,7 @@ def test_end_to_end_multisample_raw_image_to_spatial_and_session_journey(
             pixel_size_um=None,
         )
         ctrl.state.areas_map["SampleA"] = 1234.0
-        ctrl.state.exclusion_masks["SampleA"] = np.ones((8, 8), dtype=bool)
+        ctrl.state.exclusion_masks["SampleA"] = np.ones((64, 64), dtype=bool)
         orig_panel_exec = image_service_mod.ViewerPanelConfigDialog.exec
         monkeypatch.setattr(
             image_service_mod.ViewerPanelConfigDialog,

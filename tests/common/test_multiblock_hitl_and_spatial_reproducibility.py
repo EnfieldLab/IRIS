@@ -564,6 +564,8 @@ def test_multiblock_xlsx_ingestion_per_block_scale_channel_check_qupath_and_pre_
         cv_group_col="study_id",
         random_state=42,
         model_names=("xgboost", "catboost"),
+        boosting_max_rounds=60,
+        early_stopping_rounds=10,
     )
     s1_with_qc = run_stage1_seed_selection(
         unified, prior, config=cfg, enable_eb_alignment=False, build_adata=False
@@ -628,6 +630,8 @@ def test_hitl_bit_exact_determinism_patient_cv_jsd_and_composite_uid_replay(
         cv_group_col="study_id",
         random_state=42,
         model_names=("xgboost", "catboost"),
+        boosting_max_rounds=60,
+        early_stopping_rounds=10,
     )
 
     # 1. Patient-grouped CV keys and 0 cross-fold study_id leakage with isolated NaN control cores

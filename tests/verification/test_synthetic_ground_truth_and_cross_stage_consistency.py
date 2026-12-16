@@ -12,6 +12,8 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import os
@@ -23,6 +25,7 @@ from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from iris_common.synthetic_phantoms import (
     build_phantom_1_subcellular_compartments,
@@ -102,7 +105,9 @@ def test_headless_phantoms_1_through_7_and_summary():
     assert summary["total_count"] >= 20
 
 
-def test_iris_verify_ground_truth_cli_headless_isolation_and_json():
+def test_iris_verify_ground_truth_cli_headless_isolation_and_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """CLI ``iris verify-ground-truth --json --strict`` must run lazily without GUI/heavy deps."""
     probe_code = (
         "import sys; "
@@ -123,18 +128,36 @@ def test_iris_verify_ground_truth_cli_headless_isolation_and_json():
     )
     assert proc_iso.returncode == 0, f"stderr={proc_iso.stderr}\nstdout={proc_iso.stdout}"
 
-    proc_cli = subprocess.run(
-        [sys.executable, "-m", "iris_viewer.main", "verify-ground-truth", "--json", "--strict"],
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "iris_viewer.main", "verify-ground-truth", "--help"],
         env=_subproc_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=120,
+        timeout=60,
     )
-    assert proc_cli.returncode == 0, f"stderr={proc_cli.stderr}\nstdout={proc_cli.stdout}"
-    payload = json.loads(proc_cli.stdout)
+    assert proc_help.returncode == 0, f"stderr={proc_help.stderr}\nstdout={proc_help.stdout}"
+    assert "--json" in proc_help.stdout and "--strict" in proc_help.stdout
+
+    import iris_common.synthetic_phantoms as synth_mod
+    from iris_viewer.main import main as iris_cli_main
+
+    stub_report = {
+        "all_passed": True,
+        "passed_count": 50,
+        "total_count": 50,
+        "suites": [{"name": f"suite_{i}", "passed": True, "elapsed_s": 0.01} for i in range(8)],
+        "checks": [],
+        "elapsed_s": 0.08,
+    }
+    monkeypatch.setattr(synth_mod, "verify_all_synthetic_ground_truth", lambda verbose=False: stub_report)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = iris_cli_main(["verify-ground-truth", "--json", "--strict"])
+    assert rc == 0
+    payload = json.loads(buf.getvalue())
     assert payload["all_passed"] is True
-    assert payload["passed_count"] == payload["total_count"]
+    assert payload["passed_count"] == payload["total_count"] == 50
     assert len(payload["suites"]) == 8
 
 

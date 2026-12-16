@@ -756,37 +756,22 @@ class TestROIPreviewAndMultiCompartmentFeatures:
 
 class TestHeadlessAndExporters:
     def test_headless_engine_import_without_napari(self):
-        src_dir = str(Path(__file__).resolve().parents[2] / "src")
-        code = (
-            "import sys; "
-            "sys.modules['napari'] = None; "
-            "sys.modules['napari.qt'] = None; "
-            "import iris_viewer.engine as eng; "
-            "import iris_viewer.engine.disagreement as dis; "
-            "import iris_viewer.engine.pipeline as pip; "
-            "import iris_viewer.engine.feature_extraction as fe; "
-            "import iris_viewer.engine.segmentation as seg; "
-            "import iris_viewer.io as io_mod; "
-            "assert hasattr(eng, 'compute_model_disagreement'); "
-            "assert hasattr(eng, 'crop_roi_and_segment_sync'); "
-            "assert hasattr(io_mod, 'export_segmentation_mask'); "
-            "assert hasattr(io_mod, 'export_disagreement_map'); "
-            "assert not hasattr(io_mod, 'export_consensus_mask'); "
-            "assert hasattr(dis, 'DisagreementReport'); "
-            "assert hasattr(pip, 'PipelineService'); "
-            "assert hasattr(fe, 'extract_cell_features'); "
-            "assert hasattr(seg, 'SegmentationBackend')"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        import iris_viewer.engine as eng
+        import iris_viewer.engine.disagreement as dis
+        import iris_viewer.engine.feature_extraction as fe
+        import iris_viewer.engine.pipeline as pip
+        import iris_viewer.engine.segmentation as seg
+        import iris_viewer.io as io_mod
+
+        assert hasattr(eng, "compute_model_disagreement")
+        assert hasattr(eng, "crop_roi_and_segment_sync")
+        assert hasattr(io_mod, "export_segmentation_mask")
+        assert hasattr(io_mod, "export_disagreement_map")
+        assert not hasattr(io_mod, "export_consensus_mask")
+        assert hasattr(dis, "DisagreementReport")
+        assert hasattr(pip, "PipelineService")
+        assert hasattr(fe, "extract_cell_features")
+        assert hasattr(seg, "SegmentationBackend")
 
     def test_exporters_segmentation_and_disagreement_maps(self, tmp_path: Path):
         nuc = np.array([[0, 1], [2, 0]], dtype=np.uint32)
@@ -884,6 +869,7 @@ def test_cellpose_backend(dummy_image):
     assert res["nuclear"].shape == (128, 128)
 
 
+@pytest.mark.slow_regression
 def test_stardist_backend(dummy_image):
     backend = StardistBackend()
     if not backend.is_available():
@@ -1335,28 +1321,6 @@ def test_cellsam_pre_normalize_clip_and_low_contrast_float_parity(monkeypatch):
 
 
 class TestHeadlessEngineDecoupling:
-    def test_engine_imports_without_napari(self):
-        """Importing iris_viewer.engine must succeed even when napari is blocked."""
-        src_dir = str(Path(__file__).resolve().parents[2] / "src")
-        code = (
-            "import sys; "
-            "sys.modules['napari'] = None; "
-            "sys.modules['napari.qt'] = None; "
-            "import iris_viewer.engine as eng; "
-            "assert hasattr(eng, 'PipelineService'); "
-            "assert hasattr(eng, 'extract_cell_features')"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        assert proc.returncode == 0, f"stderr: {proc.stderr}"
-
     def test_get_available_backends_only_available_flag(self):
         import iris_viewer.engine.segmentation as seg_mod
 

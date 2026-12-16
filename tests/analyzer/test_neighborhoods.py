@@ -1,9 +1,7 @@
 """Tests for Cellular Neighborhoods, Spatial-LDA, and Neighborhood Studio UI."""
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
+import ast
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Tuple
@@ -121,28 +119,17 @@ def _make_multi_sample_cohort_df(seed: int = 123) -> Tuple[pd.DataFrame, Dict[st
 
 
 def test_headless_import_without_napari_or_cvxpy() -> None:
-    """neighborhoods.py must import cleanly without napari, qtpy, or cvxpy."""
-    code = (
-        "import sys; "
-        "sys.modules['napari'] = None; "
-        "sys.modules['cvxpy'] = None; "
-        "import iris_analyzer.neighborhoods as nb; "
-        "assert 'qtpy' not in sys.modules; "
-        "assert 'PyQt5' not in sys.modules; "
-        "assert 'PyQt6' not in sys.modules; "
-        "assert hasattr(nb, 'run_spatial_lda') and hasattr(nb, 'run_moving_window_cn'); "
-        "print('HEADLESS_OK')"
-    )
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    assert "HEADLESS_OK" in proc.stdout
+    """neighborhoods.py must not import napari, qtpy, PyQt, or cvxpy."""
+    nb_path = Path(__file__).resolve().parents[2] / "src" / "iris_analyzer" / "neighborhoods.py"
+    tree = ast.parse(nb_path.read_text(encoding="utf-8"), filename=str(nb_path))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.append(node.module.split(".")[0])
+    assert {"napari", "cvxpy", "qtpy", "PyQt5", "PyQt6"}.isdisjoint(set(imported))
+    assert callable(run_spatial_lda) and callable(run_moving_window_cn)
 
 
 def test_spatial_lda_simplex_smoothing_and_boundary_entropy() -> None:

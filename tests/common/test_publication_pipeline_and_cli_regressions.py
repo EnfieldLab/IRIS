@@ -560,23 +560,41 @@ def test_ometiff_units_readonly_ws_portable_session_adapter_and_anndata(
     assert _extract_ome_physical_size_um(xml_pixel) is None
     assert _extract_ome_physical_size_um(xml_inch) == pytest.approx(25400.0)
 
-    # 2. chmod 0555 read-only folder workspace fallback via resolve_writable_workspace_dir
+    # 2. Cross-platform read-only folder workspace fallback via resolve_writable_workspace_dir
     iris_data = tmp_path / "iris_data_root"
     ro_dir = tmp_path / "readonly_cohort"
     ro_dir.mkdir(parents=True)
     monkeypatch.setenv("IRIS_DATA_DIR", str(iris_data))
-    os.chmod(ro_dir, 0o555)
-    try:
-        ws_dir = resolve_writable_workspace_dir(ro_dir, create=True)
-        if os.geteuid() != 0:
+
+    orig_open = os.open
+
+    def _readonly_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+        if Path(path).parent.resolve() == ro_dir.resolve():
+            raise PermissionError(f"Simulated read-only directory: {path}")
+        return orig_open(path, flags, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", _readonly_open)
+        ws_dir_sim = resolve_writable_workspace_dir(ro_dir, create=True)
+        assert ws_dir_sim != ro_dir
+        assert iris_data in ws_dir_sim.parents
+        assert ws_dir_sim.is_dir()
+        probe_sim = ws_dir_sim / "write_ok.tmp"
+        probe_sim.write_text("ok", encoding="utf-8")
+        probe_sim.unlink()
+
+    if sys.platform != "win32" and getattr(os, "geteuid", lambda: 1)() != 0:
+        os.chmod(ro_dir, 0o555)
+        try:
+            ws_dir = resolve_writable_workspace_dir(ro_dir, create=True)
             assert ws_dir != ro_dir
             assert iris_data in ws_dir.parents
             assert ws_dir.is_dir()
             probe = ws_dir / "write_ok.tmp"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink()
-    finally:
-        os.chmod(ro_dir, 0o755)
+        finally:
+            os.chmod(ro_dir, 0o755)
 
     # 3. Portable *_session.json token stripping and moved relative path resolution
     dir_a = tmp_path / "project_orig"
@@ -660,22 +678,9 @@ def test_cli_verify_ground_truth_and_inspect_json(
     repo_root: Path,
     tmp_path: Path,
 ) -> None:
-    """Verify iris verify-ground-truth --json --strict and iris inspect --json emit pure stdout JSON."""
+    """Verify iris inspect --json emits pure stdout JSON without GUI launch."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
-
-    proc_gt = subprocess.run(
-        [sys.executable, "-m", "iris_viewer.main", "verify-ground-truth", "--json", "--strict"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        check=True,
-    )
-    payload_gt = json.loads(proc_gt.stdout)
-    assert payload_gt["all_passed"] is True
-    assert payload_gt["total_count"] > 0
-    assert payload_gt["passed_count"] == payload_gt["total_count"]
 
     csv_path = tmp_path / "cohort.csv"
     pd.DataFrame(

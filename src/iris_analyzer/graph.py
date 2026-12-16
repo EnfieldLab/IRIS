@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -17,6 +18,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import shapely
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
@@ -1655,30 +1657,87 @@ def build_bounded_voronoi_raster(
     if not np.any(active_mask):
         return raster, scale_yx, translate_yx
 
-    row_y = ty + np.arange(gh, dtype=np.float64) * sy
-    col_x = tx + np.arange(gw, dtype=np.float64) * sx
-    active_r, active_c = np.nonzero(active_mask)
+    active_rows = np.flatnonzero(np.any(active_mask, axis=1))
+    active_cols = np.flatnonzero(np.any(active_mask, axis=0))
+    r0, r1 = int(active_rows[0]), int(active_rows[-1]) + 1
+    c0, c1 = int(active_cols[0]), int(active_cols[-1]) + 1
+    if r_limit is not None:
+        pad = int(math.ceil(r_limit / min(sy, sx))) + 2
+        y0, y1 = max(0, r0 - pad), min(gh, r1 + pad)
+        x0, x1 = max(0, c0 - pad), min(gw, c1 + pad)
+    else:
+        y0, y1, x0, x1 = 0, gh, 0, gw
 
-    # Exact Euclidean nearest-seed assignment on full-res coordinates (zero sub-pixel rounding collision).
-    tree = cKDTree(valid_yx)
-    bound = (
-        float(np.nextafter(r_limit, np.inf))
-        if r_limit is not None
-        else np.inf
-    )
-    chunk_size = 500_000
-    n_query = int(active_r.size)
-    for start in range(0, n_query, chunk_size):
-        stop = min(start + chunk_size, n_query)
-        rr = active_r[start:stop]
-        cc = active_c[start:stop]
-        q_yx = np.column_stack([row_y[rr], col_x[cc]])
-        dists, nn_idx = tree.query(q_yx, k=1, distance_upper_bound=bound)
-        in_range = (nn_idx < n_valid_seeds) & (
-            (dists <= r_limit) if r_limit is not None else np.isfinite(dists)
+    gy = np.clip(np.round((valid_yx[:, 0] - ty) / sy).astype(np.int64), 0, gh - 1)
+    gx = np.clip(np.round((valid_yx[:, 1] - tx) / sx).astype(np.int64), 0, gw - 1)
+    counts = np.bincount(gy * gw + gx, minlength=gh * gw)
+    collided_grid = (counts > 1).reshape(gh, gw)
+
+    seed_idx_grid = np.zeros((gh, gw), dtype=np.int64)
+    seed_idx_grid[gy, gx] = np.arange(1, n_valid_seeds + 1, dtype=np.int64)
+
+    seed_idx_crop = seed_idx_grid[y0:y1, x0:x1]
+    if not np.any(seed_idx_crop):
+        return raster, scale_yx, translate_yx
+
+    collided_crop = collided_grid[y0:y1, x0:x1]
+    active_crop = active_mask[y0:y1, x0:x1]
+
+    if r_limit is not None:
+        dists, (nr, nc) = distance_transform_edt(
+            seed_idx_crop == 0,
+            sampling=(sy, sx),
+            return_distances=True,
+            return_indices=True,
         )
-        if np.any(in_range):
-            raster[rr[in_range], cc[in_range]] = valid_ids[nn_idx[in_range]]
+    else:
+        dists = None
+        nr, nc = distance_transform_edt(
+            seed_idx_crop == 0,
+            sampling=(sy, sx),
+            return_distances=False,
+            return_indices=True,
+        )
+
+    nearest_seed_1based = seed_idx_crop[nr, nc]
+    valid_assign = active_crop & (nearest_seed_1based > 0)
+    if dists is not None:
+        valid_assign &= dists <= r_limit
+
+    out_crop = raster[y0:y1, x0:x1]
+    if np.any(valid_assign):
+        out_crop[valid_assign] = valid_ids[nearest_seed_1based[valid_assign] - 1]
+
+    # Refine only active pixels mapped to collided grid cells (>=2 seeds rounded to one pixel).
+    if np.any(collided_crop):
+        refine_mask = active_crop & collided_crop[nr, nc]
+        if dists is not None:
+            sub_pad = (0.5 * math.hypot(sy, sx) + max(sy, sx)) if r_limit > 0.0 else 0.0
+            refine_mask &= dists <= (r_limit + sub_pad)
+        ref_r, ref_c = np.nonzero(refine_mask)
+        if ref_r.size > 0:
+            row_y = ty + np.arange(y0, y1, dtype=np.float64) * sy
+            col_x = tx + np.arange(x0, x1, dtype=np.float64) * sx
+            tree = cKDTree(valid_yx)
+            bound = (
+                float(r_limit) * (1.0 + 1e-12) + 1e-12
+                if r_limit is not None
+                else np.inf
+            )
+            chunk_size = 500_000
+            n_query = int(ref_r.size)
+            for start in range(0, n_query, chunk_size):
+                stop = min(start + chunk_size, n_query)
+                rr = ref_r[start:stop]
+                cc = ref_c[start:stop]
+                q_yx = np.column_stack([row_y[rr], col_x[cc]])
+                d_ck, nn_idx = tree.query(q_yx, k=1, distance_upper_bound=bound)
+                out_crop[rr, cc] = 0
+                in_range = (nn_idx < n_valid_seeds) & (
+                    (d_ck <= r_limit) if r_limit is not None else np.isfinite(d_ck)
+                )
+                if np.any(in_range):
+                    out_crop[rr[in_range], cc[in_range]] = valid_ids[nn_idx[in_range]]
 
     return raster, scale_yx, translate_yx
 

@@ -77,7 +77,44 @@ from iris_viewer.main import _configure_runtime_env, collect_runtime_info
 _POSIX_MODULES = frozenset(
     {"fcntl", "pwd", "grp", "resource", "termios", "pty", "posix", "posixpath"}
 )
-_POSIX_OS_ATTRS = frozenset({"uname", "fork"})
+_POSIX_OS_ATTRS = frozenset(
+    {
+        "uname",
+        "fork",
+        "geteuid",
+        "getuid",
+        "getegid",
+        "getgid",
+        "getgroups",
+        "getpgid",
+        "getpgrp",
+        "getsid",
+        "setsid",
+        "setuid",
+        "seteuid",
+        "setgid",
+        "setegid",
+        "chown",
+        "fchown",
+        "lchown",
+        "chroot",
+        "fchmod",
+        "lchmod",
+        "mkfifo",
+        "mknod",
+        "statvfs",
+        "fstatvfs",
+        "forkpty",
+        "killpg",
+        "nice",
+        "wait",
+        "wait3",
+        "wait4",
+        "WIFEXITED",
+        "WEXITSTATUS",
+        "sched_getaffinity",
+    }
+)
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _DIVIDER_RE = re.compile(r"^\s*#\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
 _UNDERLINE_RE = re.compile(r"^\s*(?:-{3,}|={3,}|~{3,}|\u2500{3,}|\u2550{3,})\s*$")
@@ -262,9 +299,12 @@ def _run_gating_clustering_hitl_pipeline(
     adapter = HITLEnsemblePhenotyper(
         prior=prior,
         mode="fast_preset",
+        run_outer_cv=False,
         model_names=("xgboost", "lightgbm", "catboost"),
         min_cells_per_type=20,
         imbalance_strategy="smote",
+        boosting_max_rounds=60,
+        early_stopping_rounds=10,
     )
     assert adapter.is_available() is True
     adapter.fit(raw_df, prior=prior)
