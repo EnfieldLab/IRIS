@@ -13,6 +13,7 @@ import pytest
 from PIL import Image
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QAction
+from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QApplication, QDockWidget, QFileDialog, QMenu, QMessageBox
 
 from iris_viewer import __version__
@@ -23,11 +24,8 @@ from iris_viewer.app.menubar import (
     apply_iris_runtime_branding,
     install_iris_menubar_and_docks,
 )
-from iris_viewer.main import (
-    build_cli_parser,
-    build_install_shortcut_parser,
-    main as iris_cli_main,
-)
+from iris_viewer.main import build_cli_parser, build_install_shortcut_parser
+from iris_viewer.main import main as iris_cli_main
 from iris_viewer.shortcut_installer import (
     generate_iris_app_icon_image,
     install_desktop_shortcut,
@@ -543,6 +541,41 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         assert len(file_calls) == 13
         assert screenshot_calls == [{"path": str(shot_out), "canvas_only": True}]
         assert "close:True" in quit_calls and "quit" in quit_calls
+
+        # Window-wide keyboard shortcuts fire from canvas/dock focus even after Napari QModelMenu rebuild
+        if hasattr(win, "file_menu") and hasattr(win.file_menu, "rebuild"):
+            win.file_menu.rebuild()
+        file_calls.clear()
+        qt.show()
+        QApplication.setActiveWindow(qt)
+        qt.activateWindow()
+        ctrl.control_widget.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(ctrl.control_widget, Qt.Key_O, Qt.ControlModifier)
+        QTest.keyClick(ctrl.control_widget, Qt.Key_S, Qt.ControlModifier)
+        assert "_on_load_file_clicked" in file_calls
+        assert "_save_session" in file_calls
+
+        # Deleted C++ qt_window guard in _quit_iris must never raise RuntimeError
+        class _DeletedQtWindow:
+            def close(self, **_kw: Any) -> bool:
+                raise RuntimeError("wrapped C/C++ object of type _QtMainWindow has been deleted")
+
+            def isVisible(self) -> bool:
+                raise RuntimeError("wrapped C/C++ object has been deleted")
+
+        orig_qt_win = menubar.qt_window
+        try:
+            menubar.qt_window = _DeletedQtWindow()
+            menubar._quit_iris()
+        finally:
+            menubar.qt_window = orig_qt_win
+
+        # Headless _cli_write must safely no-op when sys.stdout is None (Windows pythonw.exe)
+        from iris_viewer.main import _cli_write
+
+        monkeypatch.setattr(sys, "stdout", None)
+        _cli_write("pythonw_safe")
 
         # Analysis menu wiring
         studio_calls: List[str] = []

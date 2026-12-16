@@ -1824,49 +1824,8 @@ class ViewerController:
                             lw.on_viewer_layer_removed(lyr)
                         removed_layers.append(lyr)
 
-                if (
-                    lw is not None
-                    and pending_specs
-                    and hasattr(lw, "sample_group_widgets")
-                ):
-                    for spec_ref in pending_specs:
-                        if isinstance(spec_ref, dict):
-                            sn = spec_ref.get("sample_name")
-                            disp = spec_ref.get("display_name")
-                        elif isinstance(spec_ref, (tuple, list)) and len(spec_ref) >= 2:
-                            sn, disp = spec_ref[0], spec_ref[1]
-                        else:
-                            continue
-                        sg = lw.sample_group_widgets.get(sn)
-                        if sg is None:
-                            continue
-                        c_row = sg.remove_child_entry(disp)
-                        if c_row is not None:
-                            if hasattr(lw, "_discard_selected_row"):
-                                lw._discard_selected_row(c_row)
-                            sg.body_layout.removeWidget(c_row)
-                            c_row.hide()
-                            c_row.setParent(None)
-                            c_row.deleteLater()
-                        sg.child_layers.pop(disp, None)
-                        is_mosaic_only = not sg.btn_expand.isVisible()
-                        if not sg.child_rows and not is_mosaic_only:
-                            lw.sample_group_widgets.pop(sn, None)
-                            lw.sample_accordion_layout.removeWidget(sg)
-                            sg.hide()
-                            sg.setParent(None)
-                            sg.deleteLater()
-                        else:
-                            sg.refresh_master_state()
-                    lw.lbl_samples_header.setText(
-                        f"Samples ({len(lw.sample_group_widgets)})"
-                    )
-                    if not lw.sample_group_widgets:
-                        lw.sample_masks_section.hide()
-                    if hasattr(lw, "_refresh_tier1_seg_checkboxes"):
-                        lw._refresh_tier1_seg_checkboxes()
-                    if not lw.seg_rows and not lw.sample_group_widgets:
-                        lw.seg_group.hide()
+                if lw is not None and pending_specs and hasattr(lw, "remove_pending_specs"):
+                    lw.remove_pending_specs(pending_specs)
 
                 self._reconcile_state_after_layer_removal(
                     removed_layers,
@@ -1896,6 +1855,22 @@ class ViewerController:
         removed_boundary_samples: set[Optional[str]] = set()
         removed_method_comparison = False
 
+        def _extract_boundary_sample(
+            lsample: Optional[str], lname: str, lbase: str, ltype: Optional[str]
+        ) -> Tuple[bool, Optional[str]]:
+            is_bnd = (
+                ltype == "tissue_boundary"
+                or lname == "Tissue Boundary"
+                or lbase == "Tissue Boundaries"
+                or lname.startswith("Boundary - ")
+            )
+            if not is_bnd:
+                return False, None
+            b_sn = lsample
+            if not b_sn and lname.startswith("Boundary - "):
+                b_sn = lname[len("Boundary - ") :].strip() or None
+            return True, b_sn
+
         for lyr in removed_layers or ():
             if lyr is None:
                 continue
@@ -1908,15 +1883,8 @@ class ViewerController:
                 removed_method_comparison = True
             if _is_roi_preview_target(lyr, lname, ltype):
                 removed_roi_preview = True
-            if (
-                ltype == "tissue_boundary"
-                or lname == "Tissue Boundary"
-                or lbase == "Tissue Boundaries"
-                or lname.startswith("Boundary - ")
-            ):
-                b_sn = lsample
-                if not b_sn and lname.startswith("Boundary - "):
-                    b_sn = lname[len("Boundary - ") :].strip() or None
+            is_bnd, b_sn = _extract_boundary_sample(lsample, lname, lbase, ltype)
+            if is_bnd:
                 removed_boundary_samples.add(b_sn)
 
             p_name, comp = _parse_pipeline_and_compartment(lname, lyr)
@@ -1952,17 +1920,9 @@ class ViewerController:
                 lsample = get_layer_sample_name(lyr)
                 if _is_roi_preview_target(lyr, lname, ltype):
                     live_roi_preview = True
-                if (
-                    ltype == "tissue_boundary"
-                    or lname == "Tissue Boundary"
-                    or lbase == "Tissue Boundaries"
-                    or lname.startswith("Boundary - ")
-                ):
-                    b_sn = lsample
-                    if not b_sn and lname.startswith("Boundary - "):
-                        b_sn = lname[len("Boundary - ") :].strip() or None
-                    if b_sn:
-                        live_boundary_samples.add(b_sn)
+                is_bnd, b_sn = _extract_boundary_sample(lsample, lname, lbase, ltype)
+                if is_bnd and b_sn:
+                    live_boundary_samples.add(b_sn)
                 p_name, comp = _parse_pipeline_and_compartment(lname, lyr)
                 if p_name:
                     comp_key = comp or "nuclear"
@@ -1972,6 +1932,34 @@ class ViewerController:
                             p_name, set()
                         ).add(comp_key)
                         live_mask_samples.add(lsample)
+
+        sample_groups = (
+            getattr(lw, "sample_group_widgets", None) if lw is not None else None
+        )
+        if isinstance(sample_groups, dict):
+            for sg_sn, sg in sample_groups.items():
+                pending_map = getattr(sg, "_pending_specs", None)
+                if not isinstance(pending_map, dict):
+                    continue
+                for disp, spec in pending_map.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    spec_lyr = spec.get("layer")
+                    if spec_lyr is not None:
+                        continue
+                    disp_str = str(disp or "").strip()
+                    spec_type = spec.get("layer_type")
+                    if _is_roi_preview_target(None, disp_str, spec_type):
+                        live_roi_preview = True
+                    p_name, comp = _parse_pipeline_and_compartment(disp_str, None)
+                    if p_name:
+                        comp_key = comp or "nuclear"
+                        live_global_comps.setdefault(p_name, set()).add(comp_key)
+                        if sg_sn:
+                            live_by_sample_comps.setdefault(sg_sn, {}).setdefault(
+                                p_name, set()
+                            ).add(comp_key)
+                            live_mask_samples.add(sg_sn)
 
         cur_sample = getattr(state, "current_sample_name", None)
         is_multi = bool(getattr(state, "multi_sample_images", None))
@@ -2037,14 +2025,20 @@ class ViewerController:
                 or not rem_global
             )
             if should_update_seg and isinstance(seg_res, dict) and p_name in seg_res:
+                rem_for_seg = (
+                    live_by_sample_comps.get(sn, {}).get(p_name, set())
+                    if (is_multi and sn and sn == cur_sample)
+                    else rem_global
+                )
                 entry = seg_res[p_name]
-                if comp in ("nuclear", "cytoplasm") and isinstance(entry, dict):
-                    if comp not in rem_global:
-                        entry[comp] = None
+                if not rem_for_seg:
+                    seg_res.pop(p_name, None)
+                elif isinstance(entry, dict):
+                    for c_key in ("nuclear", "cytoplasm"):
+                        if c_key not in rem_for_seg:
+                            entry[c_key] = None
                     if entry.get("nuclear") is None and entry.get("cytoplasm") is None:
                         seg_res.pop(p_name, None)
-                elif not rem_global:
-                    seg_res.pop(p_name, None)
 
             target_sns = [sn] if sn else ([cur_sample] if cur_sample else [])
             for tsn in target_sns:
@@ -2053,29 +2047,26 @@ class ViewerController:
                     if (is_multi or sn)
                     else rem_global
                 )
-                if isinstance(batch_res, dict) and isinstance(batch_res.get(tsn), dict):
+                if not rem_here:
+                    _pop_pipeline_from_sample_maps(tsn, p_name)
+                elif isinstance(batch_res, dict) and isinstance(batch_res.get(tsn), dict):
                     b_entry = batch_res[tsn].get(p_name)
-                    if isinstance(b_entry, dict) and comp in ("nuclear", "cytoplasm"):
-                        if comp not in rem_here:
-                            b_entry[comp] = None
+                    if isinstance(b_entry, dict):
+                        for c_key in ("nuclear", "cytoplasm"):
+                            if c_key not in rem_here:
+                                b_entry[c_key] = None
                         if (
                             b_entry.get("nuclear") is None
                             and b_entry.get("cytoplasm") is None
-                            and not rem_here
                         ):
                             _pop_pipeline_from_sample_maps(tsn, p_name)
-                    elif not rem_here:
-                        _pop_pipeline_from_sample_maps(tsn, p_name)
-                elif not rem_here:
-                    _pop_pipeline_from_sample_maps(tsn, p_name)
 
-        if isinstance(seg_res, dict) and FINAL_CURATED_MASK_NAME not in seg_res:
-            if (
-                FINAL_CURATED_MASK_NAME in affected_pipelines
-                or getattr(state, "curated_mask_state", None) is not None
-            ):
-                if FINAL_CURATED_MASK_NAME in affected_pipelines:
-                    curated_removed = True
+        if (
+            isinstance(seg_res, dict)
+            and FINAL_CURATED_MASK_NAME not in seg_res
+            and FINAL_CURATED_MASK_NAME in affected_pipelines
+        ):
+            curated_removed = True
         elif (
             isinstance(seg_res, dict)
             and FINAL_CURATED_MASK_NAME in seg_res
@@ -2200,9 +2191,17 @@ class ViewerController:
         if isinstance(masks_map, dict):
             for sn, _p, _c in removed_pipe_events:
                 tsn = sn or cur_sample
-                if tsn and tsn not in live_mask_samples and (
-                    not isinstance(seg_res, dict) or not seg_res
-                ):
+                if not tsn or tsn in live_mask_samples:
+                    continue
+                has_batch = isinstance(batch_res, dict) and bool(batch_res.get(tsn))
+                has_saved = isinstance(saved_idx, dict) and bool(saved_idx.get(tsn))
+                has_single = (
+                    not is_multi
+                    and tsn == cur_sample
+                    and isinstance(seg_res, dict)
+                    and bool(seg_res)
+                )
+                if not has_batch and not has_saved and not has_single:
                     masks_map.pop(tsn, None)
 
         if hasattr(self, "_sync_segmentation_sources"):

@@ -98,6 +98,20 @@ def _configure_runtime_env() -> None:
             threading.stack_size(8 * 1024 * 1024)
         except (ValueError, RuntimeError):
             pass
+        conda_lib_bin = Path(sys.executable).parent / "Library" / "bin"
+        if conda_lib_bin.is_dir():
+            lib_bin_str = str(conda_lib_bin)
+            add_dll_fn = getattr(os, "add_dll_directory", None)
+            if callable(add_dll_fn):
+                try:
+                    add_dll_fn(lib_bin_str)
+                except OSError:
+                    pass
+            cur_path = os.environ.get("PATH", "")
+            if lib_bin_str.lower() not in cur_path.lower():
+                os.environ["PATH"] = (
+                    f"{lib_bin_str}{os.pathsep}{cur_path}" if cur_path else lib_bin_str
+                )
 
     if "matplotlib.pyplot" not in sys.modules:
         os.environ.setdefault("MPLBACKEND", "Agg")
@@ -161,6 +175,8 @@ def _configure_runtime_env() -> None:
 def _cli_write(text: str, *, stream: Optional[TextIO] = None) -> None:
     """Write a line to stdout or stderr without invoking bare ``print()``."""
     target = sys.stdout if stream is None else stream
+    if target is None:
+        return
     line = f"{text}\n"
     try:
         target.write(line)
@@ -2516,7 +2532,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from iris_viewer.app.controller import ViewerController
 
     controller = ViewerController()
-    install_iris_menubar_and_docks(controller)
+    if getattr(controller, "_iris_menubar", None) is None:
+        install_iris_menubar_and_docks(controller)
     apply_cli_launch_options(controller, args)
 
     napari.run()

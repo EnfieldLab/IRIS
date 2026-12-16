@@ -304,8 +304,6 @@ class IrisMenuBar:
 
         self.panel_actions: Dict[str, QAction] = {}
         self.napari_dock_actions: Dict[str, QAction] = {}
-        self._bound_dock_ids: set[int] = set()
-        self._bound_napari_dock_ids: set[int] = set()
 
         self.about_dialog: Optional[QDialog] = None
         self.diagnostics_dialog: Optional[QDialog] = None
@@ -332,8 +330,8 @@ class IrisMenuBar:
     def _shortcut_context(self) -> Qt.ShortcutContext:
         ctx_enum = getattr(Qt, "ShortcutContext", None)
         if ctx_enum is not None:
-            return ctx_enum.WidgetWithChildrenShortcut
-        return Qt.WidgetWithChildrenShortcut  # type: ignore[return-value]
+            return ctx_enum.WindowShortcut
+        return Qt.WindowShortcut  # type: ignore[return-value]
 
     def _add_menu_action(
         self,
@@ -351,6 +349,8 @@ class IrisMenuBar:
         if shortcut:
             action.setShortcut(QKeySequence(shortcut))
             action.setShortcutContext(self._shortcut_context())
+            if self.qt_window is not None and hasattr(self.qt_window, "addAction"):
+                self.qt_window.addAction(action)
         if role is not None:
             action.setMenuRole(role)
         if callback is not None:
@@ -361,18 +361,40 @@ class IrisMenuBar:
         menu.addAction(action)
         return action
 
+    @staticmethod
+    def _silence_napari_menu(napari_menu: Any) -> None:
+        """Hide a Napari QModelMenu and strip shortcuts/enabled state from its actions."""
+        menu_act = napari_menu.menuAction()
+        if menu_act is not None:
+            menu_act.setVisible(False)
+        for act in napari_menu.actions():
+            if not act.isSeparator():
+                act.setShortcut(QKeySequence())
+                act.setEnabled(False)
+
     def _hide_napari_default_menus(self) -> None:
         for attr in ("file_menu", "plugins_menu", "window_menu", "help_menu"):
             napari_menu = getattr(self.window, attr, None)
             if napari_menu is None:
                 continue
-            menu_act = napari_menu.menuAction()
-            if menu_act is not None:
-                menu_act.setVisible(False)
-            for act in napari_menu.actions():
-                if not act.isSeparator():
-                    act.setShortcut(QKeySequence())
-                    act.setEnabled(False)
+            self._silence_napari_menu(napari_menu)
+            orig_rebuild = getattr(napari_menu, "rebuild", None)
+            if callable(orig_rebuild) and not getattr(
+                napari_menu, "_iris_rebuild_wrapped", False
+            ):
+
+                def _wrapped_rebuild(
+                    *args: Any,
+                    _orig: Any = orig_rebuild,
+                    _menu: Any = napari_menu,
+                    **kwargs: Any,
+                ) -> Any:
+                    res = _orig(*args, **kwargs)
+                    self._silence_napari_menu(_menu)
+                    return res
+
+                napari_menu.rebuild = _wrapped_rebuild
+                napari_menu._iris_rebuild_wrapped = True
 
     def _build_menus(self) -> None:
         self._hide_napari_default_menus()
@@ -683,10 +705,9 @@ class IrisMenuBar:
         return dock
 
     def _connect_dock_visibility(self, dock: QDockWidget) -> None:
-        dock_id = id(dock)
-        if dock_id in self._bound_dock_ids:
+        if getattr(dock, "_iris_vis_bound", False):
             return
-        self._bound_dock_ids.add(dock_id)
+        dock._iris_vis_bound = True  # type: ignore[attr-defined]
         dock.visibilityChanged.connect(lambda _vis: self._sync_panel_actions())
 
     def bind_all_docks(self) -> Dict[str, QDockWidget]:
@@ -717,9 +738,8 @@ class IrisMenuBar:
             return None
         dock = getattr(qt_viewer, dock_attr, None)
         if isinstance(dock, QDockWidget):
-            dock_id = id(dock)
-            if dock_id not in self._bound_napari_dock_ids:
-                self._bound_napari_dock_ids.add(dock_id)
+            if not getattr(dock, "_iris_vis_bound", False):
+                dock._iris_vis_bound = True  # type: ignore[attr-defined]
                 dock.visibilityChanged.connect(lambda _vis: self._sync_napari_dock_actions())
             return dock
         return None
@@ -935,14 +955,24 @@ class IrisMenuBar:
 
     def _quit_iris(self) -> None:
         closed_res: Any = True
-        if hasattr(self.qt_window, "close"):
+        still_visible = False
+        try:
+            if hasattr(self.qt_window, "close"):
+                try:
+                    closed_res = self.qt_window.close(quit_app=True)
+                except TypeError:
+                    closed_res = self.qt_window.close()
             try:
-                closed_res = self.qt_window.close(quit_app=True)
-            except TypeError:
-                closed_res = self.qt_window.close()
+                still_visible = bool(self.qt_window.isVisible())
+            except RuntimeError:
+                still_visible = False
+        except RuntimeError:
+            closed_res = True
+            still_visible = False
+
         app = QApplication.instance()
         if app is not None and closed_res is not False and (
-            closed_res is True or not self.qt_window.isVisible()
+            closed_res is True or not still_visible
         ):
             app.quit()
 
@@ -1100,10 +1130,15 @@ class IrisMenuBar:
 
 def install_iris_menubar_and_docks(controller: Any) -> IrisMenuBar:
     """Idempotently install the pure-Qt IRIS menu bar and non-destructive dock hooks."""
-    existing = getattr(controller, "_iris_menubar", None)
+    existing = getattr(controller, "_iris_menubar", None) or getattr(
+        controller, "iris_menubar", None
+    )
     qt_win = getattr(getattr(getattr(controller, "viewer", None), "window", None), "_qt_window", None)
     if isinstance(existing, IrisMenuBar) and existing.qt_window is qt_win:
-        existing._apply_window_icon()
+        controller._iris_menubar = existing
+        controller.iris_menubar = existing
+        if qt_win is not None and qt_win.windowIcon().isNull():
+            existing._apply_window_icon()
         existing.bind_all_docks()
         existing._hide_napari_default_menus()
         existing._sync_panel_actions()
@@ -1112,6 +1147,7 @@ def install_iris_menubar_and_docks(controller: Any) -> IrisMenuBar:
 
     menubar = IrisMenuBar(controller)
     controller._iris_menubar = menubar
+    controller.iris_menubar = menubar
     if qt_win is not None:
         qt_win._iris_menubar = menubar
     return menubar

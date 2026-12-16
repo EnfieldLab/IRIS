@@ -349,28 +349,48 @@ _QC_AND_BOUNDARY_NAMES = frozenset(
 )
 
 
+def _matches_layer_target(
+    layer: Any = None,
+    name: str = "",
+    layer_type: str = "",
+    *,
+    target_types: frozenset[str],
+    exact_names: frozenset[str],
+    prefixes: Tuple[str, ...] = (),
+) -> bool:
+    """Return True when *layer*, *name*, or *layer_type* matches the supplied criteria."""
+    lt = str(layer_type or "").strip().lower()
+    if lt in target_types:
+        return True
+    if layer is not None and get_layer_type(layer) in target_types:
+        return True
+
+    candidates = [str(name or "").strip()]
+    if layer is not None:
+        candidates.append(str(getattr(layer, "name", "") or "").strip())
+        candidates.append(get_layer_base_name(layer))
+    for cand in candidates:
+        if not cand:
+            continue
+        if cand in exact_names or (prefixes and cand.startswith(prefixes)):
+            return True
+    return False
+
+
 def _is_protected_legend_target(
     layer: Any = None,
     name: str = "",
     layer_type: str = "",
 ) -> bool:
     """Return True for raw Channels and Sample Bounds that must never be removable."""
-    clean = str(name or "").strip()
-    lt = str(layer_type or "").strip().lower()
-    if lt in _PROTECTED_LEGEND_TYPES:
-        return True
-    if clean in _PROTECTED_LEGEND_NAMES or clean.startswith("Bounds - "):
-        return True
-    if layer is not None:
-        if get_layer_type(layer) in _PROTECTED_LEGEND_TYPES:
-            return True
-        lyr_name = str(getattr(layer, "name", "") or "").strip()
-        if lyr_name in _PROTECTED_LEGEND_NAMES or lyr_name.startswith("Bounds - "):
-            return True
-        lbase = get_layer_base_name(layer)
-        if lbase in _PROTECTED_LEGEND_NAMES:
-            return True
-    return False
+    return _matches_layer_target(
+        layer,
+        name,
+        layer_type,
+        target_types=_PROTECTED_LEGEND_TYPES,
+        exact_names=_PROTECTED_LEGEND_NAMES,
+        prefixes=("Bounds - ",),
+    )
 
 
 def _is_boundary_or_qc_target(
@@ -379,29 +399,14 @@ def _is_boundary_or_qc_target(
     layer_type: str = "",
 ) -> bool:
     """Return True for Tissue Boundaries, Artifact QC, and Density ROI layers."""
-    clean = str(name or "").strip()
-    lt = str(layer_type or "").strip().lower()
-    if lt in _QC_AND_BOUNDARY_TYPES:
-        return True
-    if (
-        clean in _QC_AND_BOUNDARY_NAMES
-        or clean.startswith("Boundary - ")
-        or clean.startswith(("Annotated Regions Mask", "Artifact Exclusion Mask", "Artifact QC"))
-    ):
-        return True
-    if layer is not None:
-        if get_layer_type(layer) in _QC_AND_BOUNDARY_TYPES:
-            return True
-        lyr_name = str(getattr(layer, "name", "") or "").strip()
-        lbase = get_layer_base_name(layer)
-        for cand in (lyr_name, lbase):
-            if (
-                cand in _QC_AND_BOUNDARY_NAMES
-                or cand.startswith("Boundary - ")
-                or cand.startswith(("Annotated Regions Mask", "Artifact Exclusion Mask", "Artifact QC"))
-            ):
-                return True
-    return False
+    return _matches_layer_target(
+        layer,
+        name,
+        layer_type,
+        target_types=_QC_AND_BOUNDARY_TYPES,
+        exact_names=_QC_AND_BOUNDARY_NAMES,
+        prefixes=("Boundary - ", "Annotated Regions Mask", "Artifact Exclusion Mask", "Artifact QC"),
+    )
 
 
 def _is_roi_preview_target(
@@ -410,21 +415,14 @@ def _is_roi_preview_target(
     layer_type: str = "",
 ) -> bool:
     """Return True for Segmentation ROI preview shapes or preview mask layers."""
-    clean = str(name or "").strip()
-    lt = str(layer_type or "").strip().lower()
-    if lt == "roi_preview":
-        return True
-    if clean == "Segmentation Preview ROI" or clean.startswith("ROI Preview"):
-        return True
-    if layer is not None:
-        if get_layer_type(layer) == "roi_preview":
-            return True
-        lyr_name = str(getattr(layer, "name", "") or "").strip()
-        lbase = get_layer_base_name(layer)
-        for cand in (lyr_name, lbase):
-            if cand == "Segmentation Preview ROI" or cand.startswith("ROI Preview"):
-                return True
-    return False
+    return _matches_layer_target(
+        layer,
+        name,
+        layer_type,
+        target_types=frozenset({"roi_preview"}),
+        exact_names=frozenset({"Segmentation Preview ROI"}),
+        prefixes=("ROI Preview",),
+    )
 
 
 def _parse_pipeline_and_compartment(
@@ -2545,109 +2543,121 @@ class ViewerLegendWidget(QWidget):
             return f"{pipeline_name} (Cyto)"
         return pipeline_name
 
+    def _collect_mask_targets_matching(
+        self,
+        predicate: Callable[[str, Any, str, Optional[bool]], Tuple[bool, Optional[str]]],
+        *,
+        include_viewer_layers: bool = True,
+        require_removable: bool = True,
+        initial_pipelines: Sequence[str] = (),
+    ) -> Tuple[List[Any], List[str], List[Tuple[str, str]]]:
+        """Collect matching segmentation/preview layers, pipelines, and Tier-2 pending specs."""
+        raw_layers: List[Any] = []
+        pipelines: List[str] = []
+        seen_pipes: set[str] = set()
+        pending_specs: List[Tuple[str, str]] = []
+        seen_specs: set[Tuple[str, str]] = set()
+
+        def _add_pipe(p_name: Optional[str]) -> None:
+            if p_name and p_name not in seen_pipes:
+                seen_pipes.add(p_name)
+                pipelines.append(p_name)
+
+        def _add_spec(sn: str, disp: str) -> None:
+            key = (sn, disp)
+            if key not in seen_specs:
+                seen_specs.add(key)
+                pending_specs.append(key)
+
+        for p_init in initial_pipelines:
+            _add_pipe(p_init)
+
+        for row in self.seg_rows:
+            if require_removable and not getattr(row, "removable", False):
+                continue
+            vis = row.checkbox.checkState() != Qt.Unchecked
+            hit, p_name = predicate(row.name, row._bound_layer, row._layer_type, vis)
+            if hit:
+                _add_pipe(p_name)
+                t_layers, t_specs = self._collect_targets_for_rows([row])
+                raw_layers.extend(t_layers)
+                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
+                for sp_sn, sp_disp in t_specs:
+                    _add_spec(sp_sn, sp_disp)
+
+        for sn, sg in self.sample_group_widgets.items():
+            for disp, cr in list(dict.items(sg.child_rows)):
+                if require_removable and not getattr(cr, "removable", False):
+                    continue
+                s_lyrs = sg.child_layers.get(disp, ())
+                rep = s_lyrs[0] if s_lyrs else cr._bound_layer
+                vis = cr.checkbox.checkState() != Qt.Unchecked
+                hit, p_name = predicate(disp, rep, cr._layer_type, vis)
+                if hit:
+                    _add_pipe(p_name)
+                    raw_layers.extend(self._resolve_row_target_layers(cr))
+                    raw_layers.extend(s_lyrs)
+
+            for disp, spec in list(sg._pending_specs.items()):
+                if require_removable and not spec.get("removable", True):
+                    continue
+                s_lyrs = sg.child_layers.get(disp, ())
+                rep = s_lyrs[0] if s_lyrs else spec.get("layer")
+                spec_lt = str(spec.get("layer_type", "") or "")
+                vis = (
+                    bool(getattr(rep, "visible", spec.get("initial_vis", True)))
+                    if rep is not None
+                    else bool(spec.get("initial_vis", True))
+                )
+                hit, p_name = predicate(disp, rep, spec_lt, vis)
+                if hit:
+                    _add_pipe(p_name)
+                    if rep is not None:
+                        raw_layers.append(rep)
+                    raw_layers.extend(s_lyrs)
+                    _add_spec(sn, disp)
+
+        if include_viewer_layers and self.viewer is not None and hasattr(self.viewer, "layers"):
+            for lyr in self.viewer.layers:
+                hit, p_name = predicate(
+                    getattr(lyr, "name", ""),
+                    lyr,
+                    get_layer_type(lyr) or "",
+                    bool(getattr(lyr, "visible", True)),
+                )
+                if hit:
+                    _add_pipe(p_name)
+                    raw_layers.append(lyr)
+
+        return self._dedup_removable_layers(raw_layers), pipelines, pending_specs
+
     def _collect_layers_and_specs_for_pipeline(
         self, pipeline_name: str
     ) -> Tuple[List[Any], List[Tuple[str, str]]]:
         """Collect all layers and deferred specs belonging to *pipeline_name*."""
-        raw_layers: List[Any] = []
-        pending_specs: List[Tuple[str, str]] = []
-        seen_specs: set[Tuple[str, str]] = set()
-
-        for row in self.seg_rows:
-            if _parse_pipeline_and_compartment(row.name, row._bound_layer)[0] == pipeline_name:
-                raw_layers.extend(self._resolve_row_target_layers(row))
-                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
-
-        for sn, sg in self.sample_group_widgets.items():
-            for disp in sg.iter_child_keys():
-                s_lyrs = sg.child_layers.get(disp, ())
-                rep = s_lyrs[0] if s_lyrs else None
-                if dict.__contains__(sg.child_rows, disp):
-                    cr = dict.__getitem__(sg.child_rows, disp)
-                    if rep is None:
-                        rep = cr._bound_layer
-                    if _parse_pipeline_and_compartment(disp, rep)[0] == pipeline_name:
-                        raw_layers.extend(self._resolve_row_target_layers(cr))
-                        raw_layers.extend(s_lyrs)
-                elif disp in sg._pending_specs:
-                    spec = sg._pending_specs[disp]
-                    if rep is None:
-                        rep = spec.get("layer")
-                    if _parse_pipeline_and_compartment(disp, rep)[0] == pipeline_name:
-                        if rep is not None:
-                            raw_layers.append(rep)
-                        raw_layers.extend(s_lyrs)
-                        key = (sn, disp)
-                        if key not in seen_specs:
-                            seen_specs.add(key)
-                            pending_specs.append(key)
-
-        if self.viewer is not None and hasattr(self.viewer, "layers"):
-            for lyr in self.viewer.layers:
-                if _parse_pipeline_and_compartment(getattr(lyr, "name", ""), lyr)[0] == pipeline_name:
-                    raw_layers.append(lyr)
-
-        return self._dedup_removable_layers(raw_layers), pending_specs
+        layers, _, pending_specs = self._collect_mask_targets_matching(
+            lambda name, lyr, _lt, _vis: (
+                _parse_pipeline_and_compartment(name, lyr)[0] == pipeline_name,
+                None,
+            ),
+            require_removable=False,
+        )
+        return layers, pending_specs
 
     def _collect_hidden_masks_and_previews(
         self,
     ) -> Tuple[List[Any], List[Tuple[str, str]]]:
         """Collect unchecked removable segmentation/preview layers and hidden lazy specs."""
-        raw_layers: List[Any] = []
-        pending_specs: List[Tuple[str, str]] = []
-        seen_specs: set[Tuple[str, str]] = set()
-
-        for row in self.seg_rows:
-            if not getattr(row, "removable", False):
-                continue
-            if _is_protected_legend_target(row._bound_layer, row.name, row._layer_type):
-                continue
-            if _is_boundary_or_qc_target(row._bound_layer, row.name, row._layer_type):
-                continue
-            if row.checkbox.checkState() == Qt.Unchecked:
-                t_layers, t_specs = self._collect_targets_for_rows([row])
-                raw_layers.extend(t_layers)
-                for sp in t_specs:
-                    if sp not in seen_specs:
-                        seen_specs.add(sp)
-                        pending_specs.append(sp)
-
-        for sn, sg in self.sample_group_widgets.items():
-            for disp, cr in list(dict.items(sg.child_rows)):
-                if not getattr(cr, "removable", False):
-                    continue
-                if _is_protected_legend_target(cr._bound_layer, disp, cr._layer_type):
-                    continue
-                if _is_boundary_or_qc_target(cr._bound_layer, disp, cr._layer_type):
-                    continue
-                if cr.checkbox.checkState() == Qt.Unchecked:
-                    raw_layers.extend(self._resolve_row_target_layers(cr))
-                    raw_layers.extend(sg.child_layers.get(disp, ()))
-
-            for disp, spec in list(sg._pending_specs.items()):
-                if not spec.get("removable", True):
-                    continue
-                spec_lyr = spec.get("layer")
-                spec_lt = str(spec.get("layer_type", "") or "")
-                if _is_protected_legend_target(spec_lyr, disp, spec_lt):
-                    continue
-                if _is_boundary_or_qc_target(spec_lyr, disp, spec_lt):
-                    continue
-                is_vis = (
-                    bool(getattr(spec_lyr, "visible", spec.get("initial_vis", True)))
-                    if spec_lyr is not None
-                    else bool(spec.get("initial_vis", True))
-                )
-                if not is_vis:
-                    if spec_lyr is not None:
-                        raw_layers.append(spec_lyr)
-                    raw_layers.extend(sg.child_layers.get(disp, ()))
-                    key = (sn, disp)
-                    if key not in seen_specs:
-                        seen_specs.add(key)
-                        pending_specs.append(key)
-
-        return self._dedup_removable_layers(raw_layers), pending_specs
+        layers, _, pending_specs = self._collect_mask_targets_matching(
+            lambda name, lyr, lt, vis: (
+                not bool(vis)
+                and not _is_protected_legend_target(lyr, name, lt)
+                and not _is_boundary_or_qc_target(lyr, name, lt),
+                None,
+            ),
+            include_viewer_layers=False,
+        )
+        return layers, pending_specs
 
     def _collect_keep_only_active_targets(
         self, active_pipeline: Optional[str]
@@ -2655,182 +2665,95 @@ class ViewerLegendWidget(QWidget):
         """Collect inactive trial pipelines and ROI previews while preserving active/bounds/QC."""
         if not active_pipeline:
             return [], [], []
-        raw_layers: List[Any] = []
-        pipelines: List[str] = []
-        seen_pipes: set[str] = set()
-        pending_specs: List[Tuple[str, str]] = []
-        seen_specs: set[Tuple[str, str]] = set()
+        init_pipes = [
+            p_name
+            for p_name in self._collect_loaded_pipelines().keys()
+            if p_name != active_pipeline
+        ]
 
-        def _should_drop(name: str, lyr: Any, ltype: str = "") -> Tuple[bool, Optional[str]]:
-            if _is_protected_legend_target(lyr, name, ltype):
+        def _pred(name: str, lyr: Any, lt: str, _vis: Optional[bool]) -> Tuple[bool, Optional[str]]:
+            if _is_protected_legend_target(lyr, name, lt) or _is_boundary_or_qc_target(
+                lyr, name, lt
+            ):
                 return False, None
-            if _is_boundary_or_qc_target(lyr, name, ltype):
-                return False, None
-            if _is_roi_preview_target(lyr, name, ltype):
+            if _is_roi_preview_target(lyr, name, lt):
                 return True, None
             p_name, _ = _parse_pipeline_and_compartment(name, lyr)
             if p_name and p_name != active_pipeline:
                 return True, p_name
             return False, None
 
-        for p_name in self._collect_loaded_pipelines().keys():
-            if p_name != active_pipeline and p_name not in seen_pipes:
-                seen_pipes.add(p_name)
-                pipelines.append(p_name)
-
-        for row in self.seg_rows:
-            if not getattr(row, "removable", False):
-                continue
-            drop, p_name = _should_drop(row.name, row._bound_layer, row._layer_type)
-            if drop:
-                if p_name and p_name not in seen_pipes:
-                    seen_pipes.add(p_name)
-                    pipelines.append(p_name)
-                raw_layers.extend(self._resolve_row_target_layers(row))
-                raw_layers.extend(self._global_seg_layers.get(row.name, ()))
-
-        for sn, sg in self.sample_group_widgets.items():
-            for disp, cr in list(dict.items(sg.child_rows)):
-                if not getattr(cr, "removable", False):
-                    continue
-                drop, p_name = _should_drop(disp, cr._bound_layer, cr._layer_type)
-                if drop:
-                    if p_name and p_name not in seen_pipes:
-                        seen_pipes.add(p_name)
-                        pipelines.append(p_name)
-                    raw_layers.extend(self._resolve_row_target_layers(cr))
-                    raw_layers.extend(sg.child_layers.get(disp, ()))
-            for disp, spec in list(sg._pending_specs.items()):
-                if not spec.get("removable", True):
-                    continue
-                spec_lyr = spec.get("layer")
-                spec_lt = str(spec.get("layer_type", "") or "")
-                drop, p_name = _should_drop(disp, spec_lyr, spec_lt)
-                if drop:
-                    if p_name and p_name not in seen_pipes:
-                        seen_pipes.add(p_name)
-                        pipelines.append(p_name)
-                    if spec_lyr is not None:
-                        raw_layers.append(spec_lyr)
-                    raw_layers.extend(sg.child_layers.get(disp, ()))
-                    key = (sn, disp)
-                    if key not in seen_specs:
-                        seen_specs.add(key)
-                        pending_specs.append(key)
-
-        if self.viewer is not None and hasattr(self.viewer, "layers"):
-            for lyr in self.viewer.layers:
-                drop, p_name = _should_drop(getattr(lyr, "name", ""), lyr)
-                if drop:
-                    if p_name and p_name not in seen_pipes:
-                        seen_pipes.add(p_name)
-                        pipelines.append(p_name)
-                    raw_layers.append(lyr)
-
-        return self._dedup_removable_layers(raw_layers), pipelines, pending_specs
+        return self._collect_mask_targets_matching(_pred, initial_pipelines=init_pipes)
 
     def _collect_roi_preview_targets(
         self,
     ) -> Tuple[List[Any], List[Tuple[str, str]]]:
         """Collect all ROI preview layers and specs."""
-        raw_layers: List[Any] = []
-        pending_specs: List[Tuple[str, str]] = []
-        seen_specs: set[Tuple[str, str]] = set()
-
-        for row in self.seg_rows:
-            if getattr(row, "removable", False) and _is_roi_preview_target(
-                row._bound_layer, row.name, row._layer_type
-            ):
-                t_layers, t_specs = self._collect_targets_for_rows([row])
-                raw_layers.extend(t_layers)
-                for sp in t_specs:
-                    if sp not in seen_specs:
-                        seen_specs.add(sp)
-                        pending_specs.append(sp)
-
-        if self.viewer is not None and hasattr(self.viewer, "layers"):
-            for lyr in self.viewer.layers:
-                if _is_roi_preview_target(lyr, getattr(lyr, "name", "")):
-                    raw_layers.append(lyr)
-
-        return self._dedup_removable_layers(raw_layers), pending_specs
+        layers, _, pending_specs = self._collect_mask_targets_matching(
+            lambda name, lyr, lt, _vis: (_is_roi_preview_target(lyr, name, lt), None),
+        )
+        return layers, pending_specs
 
     def _collect_all_mask_targets(
         self,
     ) -> Tuple[List[Any], List[str], List[Tuple[str, str]]]:
         """Collect all segmentation mask & preview targets, preserving bounds, boundaries, and QC."""
-        raw_layers: List[Any] = []
-        pipelines: List[str] = list(self._collect_loaded_pipelines().keys())
-        seen_pipes: set[str] = set(pipelines)
-        pending_specs: List[Tuple[str, str]] = []
-        seen_specs: set[Tuple[str, str]] = set()
+        init_pipes = list(self._collect_loaded_pipelines().keys())
 
-        def _include(name: str, lyr: Any, ltype: str = "") -> bool:
-            if _is_protected_legend_target(lyr, name, ltype):
-                return False
-            if _is_boundary_or_qc_target(lyr, name, ltype):
-                return False
-            return True
+        def _pred(name: str, lyr: Any, lt: str, _vis: Optional[bool]) -> Tuple[bool, Optional[str]]:
+            if _is_protected_legend_target(lyr, name, lt) or _is_boundary_or_qc_target(
+                lyr, name, lt
+            ):
+                return False, None
+            p_name, _ = _parse_pipeline_and_compartment(name, lyr)
+            if not p_name and not _is_roi_preview_target(lyr, name, lt):
+                # In direct viewer scan, skip non-mask non-preview layers
+                if lt not in ("", "segmentation", "roi_preview"):
+                    return False, None
+                if not p_name and lyr is not None and not _is_labels_seg_layer(lyr):
+                    return False, None
+            return True, p_name
 
-        for row in self.seg_rows:
-            if not getattr(row, "removable", False):
+        return self._collect_mask_targets_matching(_pred, initial_pipelines=init_pipes)
+
+    def remove_pending_specs(self, pending_specs: Sequence[Any]) -> None:
+        """Remove Tier-2 deferred child specs and empty sample cards cleanly."""
+        if not pending_specs or not getattr(self, "sample_group_widgets", None):
+            return
+        for spec_ref in pending_specs:
+            if isinstance(spec_ref, dict):
+                sn = spec_ref.get("sample_name")
+                disp = spec_ref.get("display_name")
+            elif isinstance(spec_ref, (tuple, list)) and len(spec_ref) >= 2:
+                sn, disp = spec_ref[0], spec_ref[1]
+            else:
                 continue
-            if not _include(row.name, row._bound_layer, row._layer_type):
+            sg = self.sample_group_widgets.get(sn)
+            if sg is None:
                 continue
-            p_name, _ = _parse_pipeline_and_compartment(row.name, row._bound_layer)
-            if p_name and p_name not in seen_pipes:
-                seen_pipes.add(p_name)
-                pipelines.append(p_name)
-            t_layers, t_specs = self._collect_targets_for_rows([row])
-            raw_layers.extend(t_layers)
-            for sp in t_specs:
-                if sp not in seen_specs:
-                    seen_specs.add(sp)
-                    pending_specs.append(sp)
-
-        for sn, sg in self.sample_group_widgets.items():
-            for disp, cr in list(dict.items(sg.child_rows)):
-                if not getattr(cr, "removable", False):
-                    continue
-                if not _include(disp, cr._bound_layer, cr._layer_type):
-                    continue
-                p_name, _ = _parse_pipeline_and_compartment(disp, cr._bound_layer)
-                if p_name and p_name not in seen_pipes:
-                    seen_pipes.add(p_name)
-                    pipelines.append(p_name)
-                raw_layers.extend(self._resolve_row_target_layers(cr))
-                raw_layers.extend(sg.child_layers.get(disp, ()))
-            for disp, spec in list(sg._pending_specs.items()):
-                if not spec.get("removable", True):
-                    continue
-                spec_lyr = spec.get("layer")
-                spec_lt = str(spec.get("layer_type", "") or "")
-                if not _include(disp, spec_lyr, spec_lt):
-                    continue
-                p_name, _ = _parse_pipeline_and_compartment(disp, spec_lyr)
-                if p_name and p_name not in seen_pipes:
-                    seen_pipes.add(p_name)
-                    pipelines.append(p_name)
-                if spec_lyr is not None:
-                    raw_layers.append(spec_lyr)
-                raw_layers.extend(sg.child_layers.get(disp, ()))
-                key = (sn, disp)
-                if key not in seen_specs:
-                    seen_specs.add(key)
-                    pending_specs.append(key)
-
-        if self.viewer is not None and hasattr(self.viewer, "layers"):
-            for lyr in self.viewer.layers:
-                if not _include(getattr(lyr, "name", ""), lyr):
-                    continue
-                p_name, _ = _parse_pipeline_and_compartment(getattr(lyr, "name", ""), lyr)
-                if p_name or _is_roi_preview_target(lyr, getattr(lyr, "name", "")):
-                    if p_name and p_name not in seen_pipes:
-                        seen_pipes.add(p_name)
-                        pipelines.append(p_name)
-                    raw_layers.append(lyr)
-
-        return self._dedup_removable_layers(raw_layers), pipelines, pending_specs
+            c_row = sg.remove_child_entry(disp)
+            if c_row is not None:
+                self._discard_selected_row(c_row)
+                sg.body_layout.removeWidget(c_row)
+                c_row.hide()
+                c_row.setParent(None)
+                c_row.deleteLater()
+            sg.child_layers.pop(disp, None)
+            is_mosaic_only = not sg.btn_expand.isVisible()
+            if not sg.child_rows and not is_mosaic_only:
+                self.sample_group_widgets.pop(sn, None)
+                self.sample_accordion_layout.removeWidget(sg)
+                sg.hide()
+                sg.setParent(None)
+                sg.deleteLater()
+            else:
+                sg.refresh_master_state()
+        self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
+        if not self.sample_group_widgets:
+            self.sample_masks_section.hide()
+        self._refresh_tier1_seg_checkboxes()
+        if not self.seg_rows and not self.sample_group_widgets:
+            self.seg_group.hide()
 
     def _collect_spatial_overlay_targets(self, *, hidden_only: bool = False) -> List[Any]:
         """Collect removable layers from the Spatial Overlays section."""
@@ -5458,6 +5381,7 @@ class ViewerLegendWidget(QWidget):
             if dict.__contains__(sg.child_rows, old_name):
                 c_row = dict.pop(sg.child_rows, old_name)
                 if dict.__contains__(sg.child_rows, new_name):
+                    self._discard_selected_row(c_row)
                     sg.body_layout.removeWidget(c_row)
                     c_row.hide()
                     c_row.setParent(None)

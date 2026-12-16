@@ -684,6 +684,33 @@ def test_controller_layer_removal_reconciliation_and_protections(
         assert ctrl.feature_panel.combo_active_mask.count() == 0
         assert ctrl.state.active_segmentation_method is None
         assert saved_sd.is_file()
+
+        # 6. Multi-sample per-sample masks_map & outer contour cleanup when SampleA masks removed while SampleB retains masks
+        ctrl.state.multi_sample_images["SampleA"] = img.copy()
+        ctrl.state.multi_sample_images["SampleB"] = img.copy()
+        ctrl.state.segmentation_results["StarDist"] = {"nuclear": nuc.copy(), "cytoplasm": cyto.copy()}
+        ctrl.state.batch_results["SampleA"] = {"StarDist": {"nuclear": nuc.copy(), "cytoplasm": cyto.copy()}}
+        ctrl.state.batch_results["SampleB"] = {"StarDist": {"nuclear": nuc.copy(), "cytoplasm": cyto.copy()}}
+        ctrl.state.masks_map["SampleA"] = nuc.copy()
+        ctrl.state.masks_map["SampleB"] = nuc.copy()
+        sa_lyr = _add_seg_labels(
+            ctrl.viewer, nuc, name="StarDist Nuclear Mask - SampleA", base_name="StarDist Nuclear Mask", sample_name="SampleA"
+        )
+        sb_lyr = _add_seg_labels(
+            ctrl.viewer, nuc, name="StarDist Nuclear Mask - SampleB", base_name="StarDist Nuclear Mask", sample_name="SampleB"
+        )
+        ctrl._refresh_outer_contour_layers()
+        qapp.processEvents()
+        assert "SampleA" in ctrl.state.masks_map and "SampleB" in ctrl.state.masks_map
+        ctrl._remove_layers_and_sync_state({"layers": [sa_lyr], "pipelines": []})
+        qapp.processEvents()
+        assert "SampleA" not in ctrl.state.masks_map
+        assert "SampleB" in ctrl.state.masks_map
+        assert sb_lyr in ctrl.viewer.layers
+        assert not any(
+            getattr(lyr, "name", "") == "Cell Outer Contour - SampleA"
+            for lyr in ctrl.viewer.layers
+        )
     finally:
         _close_controller(ctrl, qapp)
 
@@ -738,6 +765,7 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
         fast_seq = SegmentationSequence(
             steps=[SegmentationStep("FastBatchSeg", {"nuclear_channel": 0}, rule="Nuclear (Base)")]
         )
+        monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_kw: QMessageBox.Ok)
         monkeypatch.setattr(
             ctrl.batch_svc,
             "_get_pipeline_groups",
@@ -781,7 +809,6 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
             "getSaveFileName",
             lambda *_a, **_kw: (str(explicit_out), "TIFF Image (*.tiff *.tif)"),
         )
-        monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_kw: QMessageBox.Ok)
         ctrl.state.segmentation_results["FastBatchSeg"] = {"nuclear": nuc2.copy(), "cytoplasm": cyto1.copy()}
         ctrl._sync_segmentation_sources()
         ctrl._export_mask(".tiff")
