@@ -56,6 +56,8 @@ from iris_analyzer.density import (
     compute_cell_density,
     generate_concave_hull_polygon,
     generate_intensity_tissue_mask_and_polygons,
+    generate_mask_roi_polygons,
+    load_boundary_json_rois,
     load_tissue_mask_bundle,
     save_tissue_mask_bundle,
 )
@@ -90,6 +92,7 @@ from iris_common.widgets.theme import (
     COLOR_WELL_BG,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
+    apply_dark_tooltip_theme,
     configure_dark_comboboxes,
     configure_independent_window,
     create_section_card,
@@ -118,6 +121,49 @@ RENDER_GEOMETRY_CHOICES: Tuple[str, ...] = (
     GEOMETRY_CENTROID,
 )
 _NULL_TYPE_STRINGS = {"", "nan", "none", "<na>"}
+
+
+def _resolve_state_active_df(state: Any) -> Optional[pd.DataFrame]:
+    """Resolve active cohort DataFrame from *state* (master_df -> features_df -> current_mapped_df)."""
+    if state is None:
+        return None
+    fn = getattr(state, "get_active_df", None)
+    if callable(fn):
+        res = fn()
+        if res is not None:
+            return res
+    for attr in ("master_df", "features_df", "current_mapped_df"):
+        cand = getattr(state, attr, None)
+        if isinstance(cand, pd.DataFrame) and not cand.empty:
+            return cand
+    for attr in ("master_df", "features_df", "current_mapped_df"):
+        cand = getattr(state, attr, None)
+        if cand is not None:
+            return cand
+    return None
+
+
+def _resolve_state_active_adata(state: Any) -> Any:
+    """Resolve active cohort AnnData from *state* (master_adata -> features_adata)."""
+    if state is None:
+        return None
+    fn = getattr(state, "get_active_adata", None)
+    if callable(fn):
+        res = fn()
+        if res is not None:
+            return res
+    master_ad = getattr(state, "master_adata", None)
+    if master_ad is not None:
+        return master_ad
+    return getattr(state, "features_adata", None)
+
+
+def _resolve_state_active_data(state: Any) -> Any:
+    """Resolve active cohort DataFrame or AnnData fallback from *state*."""
+    df = _resolve_state_active_df(state)
+    if df is not None:
+        return df
+    return _resolve_state_active_adata(state)
 
 
 def _coerce_df_input(data: Any) -> Optional[pd.DataFrame]:
@@ -218,12 +264,7 @@ def select_best_available_geometry(
     if (eff_df is None or (isinstance(eff_df, pd.DataFrame) and eff_df.empty)) and ctx is not None:
         state = getattr(ctx, "state", None)
         if state is not None:
-            cand_df = getattr(state, "current_mapped_df", None)
-            if cand_df is None or (isinstance(cand_df, pd.DataFrame) and cand_df.empty):
-                cand_df = getattr(state, "master_df", None)
-            if cand_df is None:
-                cand_df = getattr(state, "master_adata", None)
-            cand_df = _coerce_df_input(cand_df)
+            cand_df = _coerce_df_input(_resolve_state_active_data(state))
             if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
                 eff_df = cand_df
 
@@ -339,9 +380,17 @@ class _GeometryComboBox(QComboBox):
         super().setCurrentIndex(index)
 
 
+AREA_MODE_TUTORIAL_TOOLTIP = (
+    "Choose how viable tissue area is measured: Auto Concave Hull wraps cell coordinates, "
+    "Viewer Boundary & QC Mask uses saved boundaries minus excluded artifact/necrosis masks, "
+    "Tissue QC Compartments measures each non-excluded painted or predicted region, "
+    "Auto Intensity Mask thresholds fluorescence channels, and Custom Drawn / JSON ROIs uses manual polygons."
+)
+
 AREA_MODE_CHOICES: Tuple[str, ...] = (
     "Auto Concave Hull",
     "Viewer Boundary & QC Mask",
+    "Tissue QC Compartments (Annotated Regions)",
     "Auto Intensity Mask",
     "Custom Drawn / JSON ROIs",
 )
@@ -503,9 +552,16 @@ def resolve_ctx_celltype_colors(
         if isinstance(state_map, dict):
             for k, v in state_map.items():
                 _store(k, v)
-        master_adata = getattr(state, "master_adata", None)
-        if master_adata is not None and hasattr(master_adata, "uns"):
-            uns_map = master_adata.uns if isinstance(master_adata.uns, dict) else {}
+        seen_adata_ids: set[int] = set()
+        for adata_cand in (
+            _resolve_state_active_adata(state),
+            getattr(state, "master_adata", None),
+            getattr(state, "features_adata", None),
+        ):
+            if adata_cand is None or id(adata_cand) in seen_adata_ids or not hasattr(adata_cand, "uns"):
+                continue
+            seen_adata_ids.add(id(adata_cand))
+            uns_map = adata_cand.uns if isinstance(adata_cand.uns, dict) else {}
             iris_uns = uns_map.get("iris", {})
             for cand_map in (
                 iris_uns.get("celltype_colors") if isinstance(iris_uns, dict) else None,
@@ -530,12 +586,7 @@ def resolve_ctx_celltype_colors(
 
     ordered_fallback_types: List[str] = []
     if state is not None:
-        cand_data = getattr(state, "current_mapped_df", None)
-        if cand_data is None:
-            cand_data = getattr(state, "master_df", None)
-        if cand_data is None:
-            cand_data = getattr(state, "master_adata", None)
-        cand_df = _coerce_df_input(cand_data)
+        cand_df = _coerce_df_input(_resolve_state_active_data(state))
         if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
             pref_col = str(getattr(state, "selected_phenotype_col", "") or COL_CELL_TYPE)
             ct_col = pref_col if pref_col in cand_df.columns else (
@@ -615,6 +666,194 @@ def _concave_hull_region_compat(
         points_or_df, alpha_ratio=alpha_ratio, buffer_px=buffer_px
     )
     return ([poly] if len(poly) >= 3 else []), []
+
+
+def _resolve_sample_file_entry(state: Any, sample_name: Optional[str]) -> Any:
+    """Resolve ``state.file_map`` entry for *sample_name* by exact or normalized key."""
+    if state is None or not sample_name:
+        return None
+    file_map = getattr(state, "file_map", None)
+    if not isinstance(file_map, dict) or not file_map:
+        return None
+    sname = str(sample_name).strip()
+    if sname in file_map:
+        return file_map[sname]
+    norm_s = normalize_sample_key(sname)
+    if norm_s:
+        for k, v in file_map.items():
+            if normalize_sample_key(k) == norm_s:
+                return v
+    return None
+
+
+def _extract_path_from_file_entry(entry: Any) -> Optional[Path]:
+    """Extract primary filesystem ``Path`` from a file_map entry (Path, str, or SampleImageSource)."""
+    if entry is None:
+        return None
+    if isinstance(entry, (str, Path)):
+        return Path(entry)
+    primary = getattr(entry, "primary_path", None)
+    if primary is not None:
+        return Path(primary)
+    paths = getattr(entry, "paths", None)
+    if isinstance(paths, (list, tuple)) and paths:
+        return Path(paths[0])
+    if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], (str, Path)):
+        return Path(entry[0])
+    return None
+
+
+def _resolve_sample_source_and_mask_dirs(
+    state: Any, sample_name: Optional[str]
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Return ``(image_dir, mask_root)`` for *sample_name* from *state*."""
+    if state is None:
+        return None, None
+    img_path = _extract_path_from_file_entry(_resolve_sample_file_entry(state, sample_name))
+    img_dir: Optional[Path] = None
+    if img_path is not None:
+        img_dir = img_path.parent
+    elif getattr(state, "image_dir", None):
+        img_dir = Path(state.image_dir)
+
+    mask_root: Optional[Path] = None
+    if getattr(state, "saved_masks_dir", None):
+        mask_root = Path(state.saved_masks_dir)
+    elif getattr(state, "writable_workspace_dir", None):
+        mask_root = Path(state.writable_workspace_dir) / "iris_masks"
+    return img_dir, mask_root
+
+
+def _resolve_sample_boundary_json_path(state: Any, sample_name: Optional[str]) -> Optional[Path]:
+    """Locate ``<sample>_boundary.json`` alongside the sample image or in the workspace cache."""
+    if state is None or not sample_name:
+        return None
+    sname = str(sample_name).strip()
+    nkey = normalize_sample_key(sname)
+    names = list(dict.fromkeys(x for x in (sname, nkey) if x))
+    if not names:
+        return None
+
+    img_dir, _ = _resolve_sample_source_and_mask_dirs(state, sname)
+    cand_dirs: List[Path] = []
+    for raw_d in (
+        img_dir,
+        getattr(state, "image_dir", None),
+        getattr(state, "writable_workspace_dir", None),
+        Path(state.annotation_path).parent if getattr(state, "annotation_path", None) else None,
+    ):
+        if raw_d is not None:
+            p = Path(raw_d)
+            if p not in cand_dirs:
+                cand_dirs.append(p)
+
+    try:
+        from iris_viewer.io.mask_store import resolve_sidecar_read_path
+    except ImportError:
+        resolve_sidecar_read_path = None
+
+    for cdir in cand_dirs:
+        for nm in names:
+            sidecar = f"{nm}_boundary.json"
+            if callable(resolve_sidecar_read_path):
+                found = resolve_sidecar_read_path(cdir, sidecar)
+                if found is not None and found.is_file():
+                    return found
+            direct = cdir / sidecar
+            if direct.is_file():
+                return direct
+    return None
+
+
+def _load_saved_exclusion_mask_bool(state: Any, sample_name: Optional[str]) -> Optional[np.ndarray]:
+    """Load saved boolean ``exclusion_mask.tiff`` for *sample_name* if present."""
+    if state is None or not sample_name:
+        return None
+    if not bool(getattr(state, "apply_artifact_exclusion", True)):
+        return None
+    try:
+        from iris_viewer.io.mask_store import load_exclusion_mask_for_sample
+    except ImportError:
+        return None
+    img_dir, mask_root = _resolve_sample_source_and_mask_dirs(state, sample_name)
+    if img_dir is None and mask_root is None:
+        return None
+    sname = str(sample_name).strip()
+    nkey = normalize_sample_key(sname)
+    for cand_name in dict.fromkeys(x for x in (sname, nkey) if x):
+        try:
+            excl_arr, _ = load_exclusion_mask_for_sample(img_dir, cand_name, mask_root=mask_root)
+        except Exception:
+            excl_arr = None
+        if excl_arr is not None:
+            excl_bool = np.asarray(excl_arr) > 0
+            if np.any(excl_bool):
+                return excl_bool
+    return None
+
+
+def _load_saved_annotated_region_mask(
+    state: Any, sample_name: Optional[str]
+) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]]]:
+    """Load saved ``(annotated_regions_mask, region_classes)`` for *sample_name* if present."""
+    if state is None or not sample_name:
+        return None, []
+    try:
+        from iris_viewer.io.mask_store import load_annotated_regions_mask_for_sample
+    except ImportError:
+        return None, []
+    img_dir, mask_root = _resolve_sample_source_and_mask_dirs(state, sample_name)
+    if img_dir is None and mask_root is None:
+        return None, []
+    sname = str(sample_name).strip()
+    nkey = normalize_sample_key(sname)
+    for cand_name in dict.fromkeys(x for x in (sname, nkey) if x):
+        try:
+            ann_arr, cls_list = load_annotated_regions_mask_for_sample(
+                img_dir, cand_name, mask_root=mask_root
+            )
+        except Exception:
+            ann_arr, cls_list = None, []
+        if ann_arr is not None and np.any(np.asarray(ann_arr) > 0):
+            return np.asarray(ann_arr), list(cls_list or [])
+    return None, []
+
+
+def _coerce_region_class_entries(
+    base_classes: Any,
+    extra_classes: Sequence[Any] = (),
+) -> List[Tuple[int, str, bool]]:
+    """Return ordered ``(class_id, name, is_excluded)`` specs from state and saved manifests."""
+    combined: List[Any] = []
+    if isinstance(base_classes, (list, tuple)):
+        combined.extend(base_classes)
+    if extra_classes:
+        combined.extend(extra_classes)
+    try:
+        from iris_viewer.engine.artifact_qc import coerce_region_classes
+
+        specs = coerce_region_classes(combined or None)
+        return [(int(s.class_id), str(s.name), bool(s.is_excluded)) for s in specs]
+    except ImportError:
+        pass
+
+    out: Dict[int, Tuple[int, str, bool]] = {
+        1: (1, "Valid Tissue", False),
+        2: (2, "Artifact/Fold/Bubble", True),
+        3: (3, "Necrosis", True),
+    }
+    for item in combined:
+        if isinstance(item, dict):
+            cid = int(item.get("class_id", 0) or 0)
+            nm = str(item.get("name", "") or "").strip()
+            excl = bool(item.get("is_excluded", item.get("isExcluded", False)))
+        else:
+            cid = int(getattr(item, "class_id", 0) or 0)
+            nm = str(getattr(item, "name", "") or "").strip()
+            excl = bool(getattr(item, "is_excluded", False))
+        if cid > 0 and nm:
+            out[cid] = (cid, nm, excl)
+    return [out[k] for k in sorted(out.keys())]
 
 
 def _binary_mask_to_polygons(
@@ -2938,6 +3177,7 @@ class CellDensityWidget(QWidget):
         self._bound_layers: set[int] = set()
         self._syncing_viewer: bool = False
         self._user_selected_geometry: bool = False
+        self._user_selected_area_mode: bool = False
         self._syncing_tissue_channels: bool = False
         self._tissue_channel_actions: List[QAction] = []
         self._selected_tissue_channels: List[int] = []
@@ -2967,6 +3207,8 @@ class CellDensityWidget(QWidget):
         mode_form.setSpacing(6)
         self.combo_area_mode = QComboBox()
         self.combo_area_mode.addItems(list(AREA_MODE_CHOICES))
+        self.combo_area_mode.setToolTip(AREA_MODE_TUTORIAL_TOOLTIP)
+        self.combo_area_mode.activated.connect(self._on_user_activated_area_mode)
         self.combo_area_mode.currentTextChanged.connect(self._on_area_mode_changed)
         mode_form.addRow("Tissue Area Mode:", self.combo_area_mode)
         roi_layout.addLayout(mode_form)
@@ -2988,9 +3230,15 @@ class CellDensityWidget(QWidget):
         self.spin_alpha.setSingleStep(0.05)
         self.spin_alpha.setDecimals(2)
         self.spin_alpha.setValue(0.30)
+        self.spin_alpha.setToolTip(
+            "Controls how tightly the concave hull wraps cell coordinates "
+            "(0 = tightest fit around indentations and gaps; 1 = outer convex hull). "
+            "Default 0.30 captures tissue contours without fragmenting sparse cores."
+        )
         hull_row.addWidget(self.spin_alpha)
         self.btn_auto_hull = QPushButton("Preview Hull")
         self.btn_auto_hull.setMinimumHeight(28)
+        self.btn_auto_hull.setToolTip("Preview concave-hull tissue footprint polygons on the canvas.")
         self.btn_auto_hull.clicked.connect(self.run_auto_concave_hull)
         hull_row.addWidget(self.btn_auto_hull, 1)
         self.mode_controls_stack.addWidget(hull_page)
@@ -3002,12 +3250,38 @@ class CellDensityWidget(QWidget):
         bnd_row.setSpacing(8)
         self.chk_subtract_qc = QCheckBox("Subtract QC Mask")
         self.chk_subtract_qc.setChecked(True)
+        self.chk_subtract_qc.setToolTip(
+            "Subtract excluded Tissue QC regions (artifacts, folds, necrosis) from the viable tissue boundary."
+        )
         bnd_row.addWidget(self.chk_subtract_qc)
         self.btn_sync_boundary = QPushButton("Sync Boundary & QC")
         self.btn_sync_boundary.setMinimumHeight(28)
+        self.btn_sync_boundary.setToolTip(
+            "Sync canvas and saved off-canvas tissue boundaries and Tissue QC exclusion masks."
+        )
         self.btn_sync_boundary.clicked.connect(self.sync_viewer_boundary_rois)
         bnd_row.addWidget(self.btn_sync_boundary, 1)
         self.mode_controls_stack.addWidget(bnd_page)
+
+        comp_page = QWidget()
+        comp_page.setObjectName("irisCardBody")
+        comp_row = QHBoxLayout(comp_page)
+        comp_row.setContentsMargins(0, 0, 0, 0)
+        comp_row.setSpacing(8)
+        self.chk_subtract_qc_compartments = QCheckBox("Subtract QC Mask")
+        self.chk_subtract_qc_compartments.setChecked(True)
+        self.chk_subtract_qc_compartments.setToolTip(
+            "Subtract excluded Tissue QC regions (artifacts, folds, necrosis) from compartment polygons."
+        )
+        comp_row.addWidget(self.chk_subtract_qc_compartments)
+        self.btn_sync_compartments = QPushButton("Sync QC Compartments")
+        self.btn_sync_compartments.setMinimumHeight(28)
+        self.btn_sync_compartments.setToolTip(
+            "Vectorize painted or predicted non-excluded 1. Tissue QC regions into named compartment ROIs."
+        )
+        self.btn_sync_compartments.clicked.connect(self.sync_tissue_qc_compartment_rois)
+        comp_row.addWidget(self.btn_sync_compartments, 1)
+        self.mode_controls_stack.addWidget(comp_page)
 
         int_page = QWidget()
         int_page.setObjectName("irisCardBody")
@@ -3175,6 +3449,10 @@ class CellDensityWidget(QWidget):
         self.combo_unit = QComboBox()
         for label, code in UNCALIBRATED_UNIT_CHOICES:
             self.combo_unit.addItem(label, code)
+        self.combo_unit.setToolTip(
+            "Output unit for cell density (calibrated physical area such as cells/mm² when pixel size is set, "
+            "or pixel area when uncalibrated)."
+        )
         form.addRow("Density Unit:", self.combo_unit)
         cfg_layout.addLayout(form)
 
@@ -3264,6 +3542,7 @@ class CellDensityWidget(QWidget):
 
         self._populate_channel_combo()
         configure_dark_comboboxes(self)
+        apply_dark_tooltip_theme()
 
     def _sync_mode_stack_height(self) -> None:
         if not hasattr(self, "mode_controls_stack"):
@@ -3335,6 +3614,9 @@ class CellDensityWidget(QWidget):
     def _on_intensity_params_changed(self, *_args: Any) -> None:
         self._intensity_key = None
 
+    def _on_user_activated_area_mode(self, _index: int = 0) -> None:
+        self._user_selected_area_mode = True
+
     def _select_area_mode_silent(self, mode_text: str) -> None:
         idx = self.combo_area_mode.findText(mode_text)
         if idx < 0:
@@ -3348,6 +3630,7 @@ class CellDensityWidget(QWidget):
         self._sync_mode_stack_height()
 
     def _on_area_mode_changed(self, mode_text: str) -> None:
+        self._user_selected_area_mode = True
         idx = self.combo_area_mode.findText(mode_text)
         if idx >= 0:
             self.mode_controls_stack.setCurrentIndex(idx)
@@ -3358,12 +3641,118 @@ class CellDensityWidget(QWidget):
             self._roi_source_mode = None
             if self.ctx is not None:
                 self.ctx.density_rois = []
-            if mode_text != "Viewer Boundary & QC Mask":
+            if mode_text not in (
+                "Viewer Boundary & QC Mask",
+                "Tissue QC Compartments (Annotated Regions)",
+            ):
                 self.roisChanged.emit([])
         if mode_text == "Viewer Boundary & QC Mask" and self.ctx is not None:
             self.sync_viewer_boundary_rois()
             return
+        if mode_text == "Tissue QC Compartments (Annotated Regions)" and self.ctx is not None:
+            self.sync_tissue_qc_compartment_rois()
+            return
         self._update_roi_status_label()
+
+    def _has_viewer_boundary_or_qc_for_samples(self, active_samples: Sequence[str]) -> bool:
+        """Return True if any active sample has a canvas/saved boundary or Tissue QC exclusion mask."""
+        if self.ctx is None:
+            return False
+        viewer = getattr(self.ctx, "viewer", None)
+        state = getattr(self.ctx, "state", None)
+        exact = {str(s).strip() for s in active_samples if str(s).strip()}
+        norm = {normalize_sample_key(s) for s in exact if normalize_sample_key(s)}
+
+        def _matches(sname: str) -> bool:
+            if not exact:
+                return bool(sname)
+            return sname in exact or normalize_sample_key(sname) in norm
+
+        if viewer is not None:
+            for lyr in getattr(viewer, "layers", []):
+                lname = str(getattr(lyr, "name", "") or "").strip()
+                meta = getattr(lyr, "metadata", None)
+                ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+                is_bnd = (
+                    lname.startswith("Boundary - ")
+                    or lname.endswith(" - Tissue Boundary")
+                    or lname == "Tissue Boundary"
+                    or ltype == "tissue_boundary"
+                )
+                if is_bnd:
+                    data = getattr(lyr, "data", None)
+                    if data is None or len(data) == 0:
+                        continue
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else (
+                            lname[len("Boundary - ") :].strip()
+                            if lname.startswith("Boundary - ")
+                            else (
+                                lname[: -len(" - Tissue Boundary")].strip()
+                                if lname.endswith(" - Tissue Boundary")
+                                else (next(iter(exact)) if len(exact) == 1 else "")
+                            )
+                        )
+                    )
+                    if _matches(sname) or (not sname and len(exact) <= 1):
+                        return True
+                elif lname.startswith("Artifact Exclusion Mask") or ltype == "artifact_exclusion":
+                    arr = getattr(lyr, "data", None)
+                    if arr is None or not np.any(np.asarray(arr) > 0):
+                        continue
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else lname.replace("Artifact Exclusion Mask - ", "").strip()
+                    )
+                    if _matches(sname) or (not sname and len(exact) <= 1):
+                        return True
+
+        if state is not None:
+            areas_map = getattr(state, "areas_map", None)
+            if isinstance(areas_map, dict):
+                for k, area_val in areas_map.items():
+                    try:
+                        if _matches(str(k).strip()) and float(area_val) > 0.0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+            excl_masks = getattr(state, "exclusion_masks", None)
+            if isinstance(excl_masks, dict):
+                for k, arr in excl_masks.items():
+                    if arr is not None and _matches(str(k).strip()) and np.any(np.asarray(arr) > 0):
+                        return True
+            samples_to_probe = list(exact)
+            if not samples_to_probe:
+                cur = getattr(state, "current_sample_name", None)
+                if cur and str(cur).strip():
+                    samples_to_probe = [str(cur).strip()]
+            for sname in samples_to_probe:
+                if _resolve_sample_boundary_json_path(state, sname) is not None:
+                    return True
+                if _load_saved_exclusion_mask_bool(state, sname) is not None:
+                    return True
+        return False
+
+    def _auto_select_area_mode(self) -> None:
+        """Auto-select Viewer Boundary & QC Mask when boundaries or QC masks exist unless overridden."""
+        cur_mode = self.combo_area_mode.currentText()
+        if self._user_selected_area_mode:
+            if cur_mode == "Viewer Boundary & QC Mask":
+                self.sync_viewer_boundary_rois()
+            elif cur_mode == "Tissue QC Compartments (Annotated Regions)":
+                self.sync_tissue_qc_compartment_rois()
+            return
+        if self._roi_source_mode not in (None, "Viewer Boundary & QC Mask"):
+            return
+        active = self._active_scope_samples()
+        if self._has_viewer_boundary_or_qc_for_samples(active):
+            self.sync_viewer_boundary_rois()
+        elif cur_mode == "Viewer Boundary & QC Mask":
+            self._select_area_mode_silent("Auto Concave Hull")
+            self.set_rois([], source_mode=None)
 
     def _sync_tissue_channel_button_label(self) -> None:
         selected = self.get_selected_tissue_channels()
@@ -3711,16 +4100,7 @@ class CellDensityWidget(QWidget):
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
         self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
-            state = self.ctx.state
-            df = (
-                state.current_mapped_df
-                if getattr(state, "current_mapped_df", None) is not None
-                else (
-                    getattr(state, "master_df", None)
-                    if getattr(state, "master_df", None) is not None
-                    else getattr(state, "master_adata", None)
-                )
-            )
+            df = _resolve_state_active_data(self.ctx.state)
         coerced = _coerce_df_input(df)
         self.df = (
             ensure_canonical_dataframe(coerced)
@@ -3752,6 +4132,7 @@ class CellDensityWidget(QWidget):
         self._populate_channel_combo()
         self._populate_canvas_celltype_combo()
         self.set_scale_calibration(sf, is_cal)
+        self._auto_select_area_mode()
         self._auto_select_render_geometry()
 
         new_fp = compute_dataset_fingerprint(
@@ -3820,6 +4201,8 @@ class CellDensityWidget(QWidget):
         if not self.rois:
             if mode == "Viewer Boundary & QC Mask":
                 self.lbl_roi_status.setText("Active ROIs: Syncing Viewer Boundary & QC Mask")
+            elif mode == "Tissue QC Compartments (Annotated Regions)":
+                self.lbl_roi_status.setText("Active ROIs: Syncing Tissue QC Compartments")
             elif mode == "Auto Intensity Mask":
                 ch_lbl = (
                     self.btn_tissue_channels.text()
@@ -3839,14 +4222,18 @@ class CellDensityWidget(QWidget):
         total_px = 0.0
         total_um2 = 0.0
         for roi in rois_for_area:
-            _, px_area = build_shapely_region(roi.inclusion_polygons, roi.exclusion_polygons)
-            total_px += px_area
-            sc = (
-                float(roi.microns_per_pixel)
-                if (roi.microns_per_pixel is not None and self.scale_calibrated)
-                else eff
-            )
-            total_um2 += px_area * (sc ** 2)
+            _, raw_area = build_shapely_region(roi.inclusion_polygons, roi.exclusion_polygons)
+            if str(getattr(roi, "coordinate_unit", "px")).strip().lower() == "um":
+                total_um2 += raw_area
+                total_px += raw_area / max(eff ** 2, 1e-12)
+            else:
+                total_px += raw_area
+                sc = (
+                    float(roi.microns_per_pixel)
+                    if (roi.microns_per_pixel is not None and self.scale_calibrated)
+                    else eff
+                )
+                total_um2 += raw_area * (sc ** 2)
         area_txt = (
             f"total area {total_um2 / 1e6:.4f} mm²"
             if self.scale_calibrated
@@ -4125,15 +4512,20 @@ class CellDensityWidget(QWidget):
         return new_rois
 
     def sync_viewer_boundary_rois(self) -> List[ROISpec]:
-        """Build per-sample ROIs from Viewer ``Boundary - {sample}`` and QC exclusion masks."""
+        """Build per-sample ROIs from canvas or saved ``*_boundary.json`` and QC exclusion masks."""
         viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
 
         boundary_map: Dict[str, List[np.ndarray]] = {}
         boundary_excl_map: Dict[str, List[np.ndarray]] = {}
+        boundary_unit_map: Dict[str, str] = {}
+        boundary_mpp_map: Dict[str, Optional[float]] = {}
         boundary_raw_names: Dict[str, str] = {}
         excl_mask_map: Dict[str, np.ndarray] = {}
         active_scope_list = self._active_scope_samples()
+
+        eff_scale = self._effective_scale()
+        bounds_map = _collect_viewer_sample_bounds(viewer, default_scale=eff_scale)
 
         if viewer is not None:
             for lyr in getattr(viewer, "layers", []):
@@ -4159,24 +4551,49 @@ class CellDensityWidget(QWidget):
                         sname = str(getattr(state, "current_sample_name", "") or "").strip()
                     data = getattr(lyr, "data", None)
                     if sname and data is not None and len(data) > 0:
-                        polys = [
-                            np.asarray(p, dtype=float)[:, :2]
-                            for p in data
-                            if p is not None and np.asarray(p).ndim == 2 and len(p) >= 3
-                        ]
+                        b_entry = _match_bounds_for_sample(bounds_map, sname)
+                        lyr_sc, lyr_tr = _layer_scale_and_translate(lyr, default_scale=eff_scale)
+                        s_sc = b_entry["scale"] if b_entry is not None else lyr_sc
+                        s_tr = b_entry["translate"] if b_entry is not None else lyr_tr
+                        needs_align = (
+                            b_entry is not None
+                            and (
+                                abs(lyr_tr[0] - s_tr[0]) > 1e-6
+                                or abs(lyr_tr[1] - s_tr[1]) > 1e-6
+                                or abs(lyr_sc[0] - s_sc[0]) > 1e-6
+                                or abs(lyr_sc[1] - s_sc[1]) > 1e-6
+                            )
+                        )
+
+                        def _to_local_px(raw_seq: Any) -> List[np.ndarray]:
+                            out_p: List[np.ndarray] = []
+                            for p_item in raw_seq or ():
+                                if p_item is None:
+                                    continue
+                                arr = np.asarray(p_item, dtype=float)
+                                if arr.ndim != 2 or len(arr) < 3 or arr.shape[1] < 2:
+                                    continue
+                                arr = arr[:, :2]
+                                if needs_align:
+                                    aligned = np.empty_like(arr, dtype=float)
+                                    aligned[:, 0] = (arr[:, 0] * lyr_sc[0] + lyr_tr[0] - s_tr[0]) / s_sc[0]
+                                    aligned[:, 1] = (arr[:, 1] * lyr_sc[1] + lyr_tr[1] - s_tr[1]) / s_sc[1]
+                                    out_p.append(aligned)
+                                else:
+                                    out_p.append(arr)
+                            return out_p
+
+                        polys = _to_local_px(data)
                         if polys:
                             nkey = normalize_sample_key(sname)
                             boundary_map[nkey] = polys
+                            boundary_unit_map[nkey] = "px"
+                            boundary_mpp_map[nkey] = None
                             boundary_raw_names[nkey] = sname
                             raw_excl = meta.get("exclusion_polygons") if isinstance(meta, dict) else None
-                            if raw_excl:
-                                holes = [
-                                    np.asarray(h, dtype=float)[:, :2]
-                                    for h in raw_excl
-                                    if h is not None and np.asarray(h).ndim == 2 and len(h) >= 3
-                                ]
-                                if holes:
-                                    boundary_excl_map[nkey] = holes
+                            holes = _to_local_px(raw_excl) if raw_excl else []
+                            if holes:
+                                boundary_excl_map[nkey] = holes
                 elif lname.startswith("Artifact Exclusion Mask") or ltype == "artifact_exclusion":
                     sname = (
                         str(meta.get("sample_name")).strip()
@@ -4193,9 +4610,12 @@ class CellDensityWidget(QWidget):
                     excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
 
         use_qc = bool(self.chk_subtract_qc.isChecked())
-        active_samples = active_scope_list
+        active_samples = list(active_scope_list)
         if not active_samples:
-            active_samples = list(boundary_raw_names.values())
+            if state is not None and isinstance(getattr(state, "file_map", None), dict) and state.file_map:
+                active_samples = [str(k).strip() for k in state.file_map.keys() if str(k).strip()]
+            else:
+                active_samples = list(boundary_raw_names.values())
 
         new_rois: List[ROISpec] = []
         alpha = float(self.spin_alpha.value())
@@ -4204,23 +4624,71 @@ class CellDensityWidget(QWidget):
             if self.df is not None and not self.df.empty
             else None
         )
+        coords_in_um = False
+        if self.df is not None and not self.df.empty:
+            _, _, coord_u = resolve_data_scale_calibration(self.df)
+            coords_in_um = coord_u == "um" or bool(
+                getattr(_graph_mod, "_is_canonical_xy_in_um", lambda *_: False)(self.df, self.df)
+            )
+        hull_scale = 1.0 if coords_in_um else max(float(eff_scale), 1e-6)
+        hull_buffer = 5.0 / hull_scale
 
         for sname in active_samples:
             nkey = normalize_sample_key(sname)
+            if nkey not in boundary_map and state is not None:
+                bpath = _resolve_sample_boundary_json_path(state, sname)
+                if bpath is not None:
+                    try:
+                        loaded_b = load_boundary_json_rois(bpath)
+                    except Exception:
+                        loaded_b = []
+                    if loaded_b:
+                        broi = loaded_b[0]
+                        boundary_map[nkey] = list(broi.inclusion_polygons)
+                        if broi.exclusion_polygons:
+                            boundary_excl_map[nkey] = list(broi.exclusion_polygons)
+                        boundary_unit_map[nkey] = str(getattr(broi, "coordinate_unit", "px") or "px")
+                        boundary_mpp_map[nkey] = broi.microns_per_pixel
+
+            if use_qc and nkey not in excl_mask_map and state is not None:
+                saved_excl = _load_saved_exclusion_mask_bool(state, sname)
+                if saved_excl is not None:
+                    excl_mask_map[nkey] = saved_excl
+
             incl_polys = list(boundary_map.get(nkey, []))
             excl_polys: List[np.ndarray] = list(boundary_excl_map.get(nkey, []))
-            if use_qc and nkey in excl_mask_map:
-                excl_polys.extend(_binary_mask_to_polygons(excl_mask_map[nkey]))
+            roi_unit = boundary_unit_map.get(nkey, "px")
+            roi_mpp = boundary_mpp_map.get(nkey, None)
+
+            if use_qc and nkey in excl_mask_map and np.any(excl_mask_map[nkey]):
+                qc_holes_px = _binary_mask_to_polygons(excl_mask_map[nkey])
+                if roi_unit == "um":
+                    excl_polys.extend([arr * float(eff_scale) for arr in qc_holes_px])
+                else:
+                    excl_polys.extend(qc_holes_px)
 
             if not incl_polys and excl_polys and self.df is not None and not self.df.empty:
                 if s_col and s_col in self.df.columns:
-                    sub = self.df[self.df[s_col].astype(str) == str(sname)]
+                    s_series = self.df[s_col].astype(str).str.strip()
+                    sub = self.df[
+                        (s_series == str(sname).strip())
+                        | (s_series.map(normalize_sample_key) == nkey)
+                    ]
                 else:
                     sub = self.df
                 if len(sub) >= 3:
-                    hull_incl, hull_excl = _concave_hull_region_compat(sub, alpha_ratio=alpha)
-                    incl_polys = hull_incl
-                    excl_polys = list(hull_excl) + excl_polys
+                    hull_incl, hull_excl = _concave_hull_region_compat(
+                        sub, alpha_ratio=alpha, buffer_px=hull_buffer
+                    )
+                    if coords_in_um and roi_unit == "px":
+                        inv_sc = 1.0 / max(float(eff_scale), 1e-6)
+                        incl_polys = [np.asarray(p, dtype=float) * inv_sc for p in hull_incl]
+                        excl_polys = [
+                            np.asarray(h, dtype=float) * inv_sc for h in hull_excl
+                        ] + excl_polys
+                    else:
+                        incl_polys = hull_incl
+                        excl_polys = list(hull_excl) + excl_polys
 
             if incl_polys:
                 new_rois.append(
@@ -4229,7 +4697,8 @@ class CellDensityWidget(QWidget):
                         sample=sname,
                         inclusion_polygons=incl_polys,
                         exclusion_polygons=excl_polys,
-                        microns_per_pixel=None,
+                        microns_per_pixel=roi_mpp,
+                        coordinate_unit=roi_unit,
                     )
                 )
 
@@ -4238,6 +4707,158 @@ class CellDensityWidget(QWidget):
         if not new_rois:
             self.lbl_roi_status.setText(
                 "No Viewer Boundary or QC Mask found; fallback is Auto Concave Hull."
+            )
+        return new_rois
+
+    def sync_tissue_qc_compartment_rois(self) -> List[ROISpec]:
+        """Vectorize painted or predicted non-excluded 1. Tissue QC regions into named ROIs."""
+        viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+        state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+
+        ann_mask_map: Dict[str, np.ndarray] = {}
+        ann_raw_names: Dict[str, str] = {}
+        excl_mask_map: Dict[str, np.ndarray] = {}
+        extra_classes: List[Any] = []
+        active_scope_list = self._active_scope_samples()
+
+        if viewer is not None:
+            for lyr in getattr(viewer, "layers", []):
+                lname = str(getattr(lyr, "name", "") or "").strip()
+                meta = getattr(lyr, "metadata", None)
+                ltype = meta.get("layer_type") if isinstance(meta, dict) else None
+                if ltype == "annotated_regions" or lname.lower().startswith("annotated regions"):
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else (
+                            lname.split(" - ", 1)[-1].strip()
+                            if " - " in lname
+                            else (
+                                active_scope_list[0]
+                                if len(active_scope_list) == 1
+                                else str(getattr(state, "current_sample_name", "") or "").strip()
+                            )
+                        )
+                    )
+                    arr = getattr(lyr, "data", None)
+                    if sname and arr is not None:
+                        arr_np = np.asarray(arr)
+                        if arr_np.ndim > 2:
+                            arr_np = arr_np[0]
+                        if arr_np.ndim == 2 and np.any(arr_np > 0):
+                            nkey = normalize_sample_key(sname)
+                            ann_mask_map[nkey] = arr_np
+                            ann_raw_names[nkey] = sname
+                elif lname.startswith("Artifact Exclusion Mask") or ltype == "artifact_exclusion":
+                    sname = (
+                        str(meta.get("sample_name")).strip()
+                        if isinstance(meta, dict) and meta.get("sample_name")
+                        else lname.replace("Artifact Exclusion Mask - ", "").strip()
+                    )
+                    arr = getattr(lyr, "data", None)
+                    if sname and arr is not None:
+                        excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
+
+        if state is not None:
+            state_ann = getattr(state, "annotated_region_masks", None)
+            if isinstance(state_ann, dict):
+                for sname, arr in state_ann.items():
+                    if arr is None:
+                        continue
+                    arr_np = np.asarray(arr)
+                    if arr_np.ndim > 2:
+                        arr_np = arr_np[0]
+                    if arr_np.ndim == 2 and np.any(arr_np > 0):
+                        nkey = normalize_sample_key(sname)
+                        ann_mask_map[nkey] = arr_np
+                        ann_raw_names.setdefault(nkey, str(sname))
+            state_excl = getattr(state, "exclusion_masks", None)
+            if isinstance(state_excl, dict):
+                for sname, arr in state_excl.items():
+                    if arr is not None:
+                        excl_mask_map[normalize_sample_key(sname)] = np.asarray(arr) > 0
+
+        active_samples = list(active_scope_list)
+        if not active_samples:
+            if ann_raw_names:
+                active_samples = list(ann_raw_names.values())
+            elif state is not None and isinstance(getattr(state, "file_map", None), dict) and state.file_map:
+                active_samples = [str(k).strip() for k in state.file_map.keys() if str(k).strip()]
+            elif state is not None and getattr(state, "current_sample_name", None):
+                active_samples = [str(state.current_sample_name).strip()]
+
+        use_qc = (
+            bool(self.chk_subtract_qc_compartments.isChecked())
+            if hasattr(self, "chk_subtract_qc_compartments")
+            else True
+        )
+        for sname in active_samples:
+            nkey = normalize_sample_key(sname)
+            if nkey not in ann_mask_map and state is not None:
+                saved_ann, saved_cls = _load_saved_annotated_region_mask(state, sname)
+                if saved_ann is not None:
+                    ann_mask_map[nkey] = saved_ann
+                if saved_cls:
+                    extra_classes.extend(saved_cls)
+            if use_qc and nkey not in excl_mask_map and state is not None:
+                saved_excl = _load_saved_exclusion_mask_bool(state, sname)
+                if saved_excl is not None:
+                    excl_mask_map[nkey] = saved_excl
+
+        class_entries = _coerce_region_class_entries(
+            getattr(state, "region_classes", None) if state is not None else None,
+            extra_classes,
+        )
+        known_ids = {cid for cid, _, _ in class_entries}
+
+        new_rois: List[ROISpec] = []
+        for sname in active_samples:
+            nkey = normalize_sample_key(sname)
+            ann_arr = ann_mask_map.get(nkey)
+            if ann_arr is None:
+                continue
+            present_ids = {int(v) for v in np.unique(ann_arr) if int(v) > 0}
+            if not present_ids:
+                continue
+            excl_arr = excl_mask_map.get(nkey) if use_qc else None
+            sample_specs = list(class_entries)
+            for cid in sorted(present_ids - known_ids):
+                sample_specs.append((cid, f"Region_{cid}", False))
+
+            for cid, region_name, is_excluded in sample_specs:
+                if is_excluded or cid not in present_ids:
+                    continue
+                comp_bool = ann_arr == int(cid)
+                if excl_arr is not None and excl_arr.shape == comp_bool.shape:
+                    comp_bool = comp_bool & (~excl_arr)
+                if not np.any(comp_bool):
+                    continue
+                incl, excl = generate_mask_roi_polygons(
+                    comp_bool,
+                    min_area_px=10,
+                    min_hole_area_px=10,
+                    subtract_holes=True,
+                    exclude_cell_holes=False,
+                )
+                if incl:
+                    new_rois.append(
+                        ROISpec(
+                            name=region_name,
+                            sample=sname,
+                            inclusion_polygons=incl,
+                            exclusion_polygons=excl,
+                            microns_per_pixel=None,
+                        )
+                    )
+
+        self._select_area_mode_silent("Tissue QC Compartments (Annotated Regions)")
+        self.set_rois(
+            new_rois,
+            source_mode="Tissue QC Compartments (Annotated Regions)" if new_rois else None,
+        )
+        if not new_rois:
+            self.lbl_roi_status.setText(
+                "No painted or predicted Tissue QC compartments found for active sample(s)."
             )
         return new_rois
 
@@ -4287,34 +4908,52 @@ class CellDensityWidget(QWidget):
     def run_auto_tissue_mask(self) -> List[ROISpec]:
         """Generate intensity-based tissue inclusion and strictly acellular lumen hole ROIs."""
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
-        images: Dict[str, np.ndarray] = {}
+        in_mem_images: Dict[str, Any] = {}
+        in_mem_by_norm: Dict[str, Tuple[str, Any]] = {}
         if state is not None:
             multi = getattr(state, "multi_sample_images", None) or {}
             if multi:
-                images = {str(k): v for k, v in multi.items()}
+                for k, v in multi.items():
+                    if v is not None:
+                        sk = str(k)
+                        in_mem_images[sk] = v
+                        nk = normalize_sample_key(sk)
+                        if nk and nk not in in_mem_by_norm:
+                            in_mem_by_norm[nk] = (sk, v)
             elif getattr(state, "raw_image", None) is not None:
-                s_name = getattr(state, "current_sample_name", None) or "Sample_1"
-                images = {str(s_name): state.raw_image}
+                s_name = str(getattr(state, "current_sample_name", None) or "Sample_1")
+                in_mem_images[s_name] = state.raw_image
+                nk = normalize_sample_key(s_name)
+                if nk:
+                    in_mem_by_norm[nk] = (s_name, state.raw_image)
 
-        if images and (
-            self.df is not None or self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED)
-        ):
-            if self.df is not None and isinstance(self.df, pd.DataFrame) and self.df.empty:
-                images = {}
-            elif self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) and not self._scoped_samples:
-                images = {}
+        sample_sources: List[Tuple[str, Any, Any]] = []
+        if self.df is not None and isinstance(self.df, pd.DataFrame) and self.df.empty:
+            target_samples: List[str] = []
+        elif self._scope_mode in (SCOPE_ACTIVE, SCOPE_SELECTED) and not self._scoped_samples:
+            target_samples = []
+        else:
+            active = self._active_scope_samples()
+            if active:
+                target_samples = active
+            elif state is not None and isinstance(getattr(state, "file_map", None), dict) and state.file_map:
+                target_samples = [str(k) for k in state.file_map.keys() if str(k).strip()]
             else:
-                active = self._active_scope_samples()
-                if active:
-                    exact = set(active)
-                    norm = {normalize_sample_key(s) for s in active if normalize_sample_key(s)}
-                    images = {
-                        k: v
-                        for k, v in images.items()
-                        if k in exact or normalize_sample_key(k) in norm
-                    }
+                target_samples = list(in_mem_images.keys())
 
-        if not images:
+        for sname in target_samples:
+            if sname in in_mem_images:
+                sample_sources.append((sname, in_mem_images[sname], None))
+                continue
+            nk = normalize_sample_key(sname)
+            if nk and nk in in_mem_by_norm:
+                sample_sources.append((sname, in_mem_by_norm[nk][1], None))
+                continue
+            f_entry = _resolve_sample_file_entry(state, sname)
+            if f_entry is not None:
+                sample_sources.append((sname, None, f_entry))
+
+        if not sample_sources:
             self.lbl_roi_status.setText(
                 "No raw image in state; use Auto Concave Hull or Import JSON."
             )
@@ -4335,9 +4974,30 @@ class CellDensityWidget(QWidget):
         ]
         ch_label = ", ".join(ch_names) if ch_names else ", ".join(f"Ch {i}" for i in channels)
 
-        total_imgs = max(1, len(images))
+        try:
+            from iris_viewer.io.loaders import load_multichannel_tiff as _load_mc_tiff
+        except ImportError:
+            _load_mc_tiff = None
+        import tifffile as _tifffile
+
+        total_imgs = max(1, len(sample_sources))
         new_rois: List[ROISpec] = []
-        for sample_name, img in images.items():
+        resolved_names: List[str] = []
+        for sample_name, in_mem_img, f_entry in sample_sources:
+            img = in_mem_img
+            if img is None and f_entry is not None:
+                try:
+                    if callable(_load_mc_tiff):
+                        img, _ = _load_mc_tiff(f_entry)
+                    else:
+                        fpath = _extract_path_from_file_entry(f_entry)
+                        if fpath is not None and fpath.is_file():
+                            img = _tifffile.imread(str(fpath))
+                except Exception:
+                    img = None
+            if img is None:
+                continue
+            resolved_names.append(sample_name)
             cell_mask = resolve_sample_cell_mask(
                 self.ctx, sample_name, total_candidates=total_imgs
             )
@@ -4367,7 +5027,7 @@ class CellDensityWidget(QWidget):
                         microns_per_pixel=None,
                     )
                 )
-        scope_key = tuple(sorted(self._active_scope_samples() or images.keys()))
+        scope_key = tuple(sorted(self._active_scope_samples() or resolved_names))
         self._select_area_mode_silent("Auto Intensity Mask")
         self._intensity_key = (
             tuple(channels),
@@ -4647,10 +5307,15 @@ class CellDensityWidget(QWidget):
         )
 
         area_mode = self.combo_area_mode.currentText()
+        use_fallback_unmatched = False
         if self._roi_source_mode == "explicit" and self.rois:
             effective_rois = self._filter_rois_for_scope(self.rois)
         elif area_mode == "Viewer Boundary & QC Mask":
             self.sync_viewer_boundary_rois()
+            effective_rois = self._filter_rois_for_scope(self.rois)
+            use_fallback_unmatched = True
+        elif area_mode == "Tissue QC Compartments (Annotated Regions)":
+            self.sync_tissue_qc_compartment_rois()
             effective_rois = self._filter_rois_for_scope(self.rois)
         elif area_mode == "Auto Intensity Mask":
             channels, method, t_scale, sigma_px, min_area_px, min_hole_px = (
@@ -4678,6 +5343,7 @@ class CellDensityWidget(QWidget):
             ):
                 self.run_auto_tissue_mask()
             effective_rois = self._filter_rois_for_scope(self.rois)
+            use_fallback_unmatched = True
         elif area_mode == "Custom Drawn / JSON ROIs":
             if not self.rois:
                 self._sync_rois_from_viewer()
@@ -4706,6 +5372,7 @@ class CellDensityWidget(QWidget):
                         inclusion_polygons=r.inclusion_polygons,
                         exclusion_polygons=r.exclusion_polygons,
                         microns_per_pixel=1.0,
+                        coordinate_unit=str(getattr(r, "coordinate_unit", "px") or "px"),
                     )
                     for r in effective_rois
                 ]
@@ -4736,6 +5403,7 @@ class CellDensityWidget(QWidget):
             unit=unit_code,
             alpha_ratio=eff_alpha,
             area_mode="auto_concave_hull",
+            fallback_unmatched_samples=use_fallback_unmatched,
         )
         n_rois = int(self.last_result.metadata.get("n_rois", 0))
         n_cells = int(self.last_result.metadata.get("n_cells", 0))

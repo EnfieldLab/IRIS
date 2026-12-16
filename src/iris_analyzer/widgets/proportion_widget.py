@@ -54,6 +54,7 @@ from iris_analyzer.widgets.density_widget import (
     _GeometryComboBox,
     _LegacyComboShim,
     _refresh_outer_contours_if_present,
+    _resolve_state_active_data,
     build_styled_plot_config,
     clear_canvas_overlays,
     clear_stale_studio_dialog,
@@ -99,6 +100,7 @@ from iris_common.widgets.theme import (
     COLOR_WELL_BG,
     POPOUT_BUTTON_STYLE,
     SHARED_DARK_THEME,
+    apply_dark_tooltip_theme,
     configure_independent_window,
     create_section_card,
     style_section_header,
@@ -346,6 +348,10 @@ class CellProportionStudioDialog(TabbedPublicationStudioDialog):
         h3_layout.addWidget(QLabel("Metrics:"))
         self.combo_div_metrics = QComboBox()
         self.combo_div_metrics.addItems(list(DIVERSITY_VIEW_CHOICES))
+        self.combo_div_metrics.setToolTip(
+            "Shannon diversity (H, natural log nats) weights both richness and rare cell types; "
+            "Simpson (1 - D) emphasizes dominant populations, and Pielou (J') normalizes evenness to [0, 1]."
+        )
         self.combo_div_metrics.currentIndexChanged.connect(lambda _: self._render_tab_index(3))
         h3_layout.addWidget(self.combo_div_metrics)
         h3_layout.addStretch(1)
@@ -959,6 +965,11 @@ class CellProportionWidget(QWidget):
         mode_form.setSpacing(6)
         self.combo_denominator = QComboBox()
         self.combo_denominator.addItems([lbl for lbl, _ in DENOMINATOR_MODE_CHOICES])
+        self.combo_denominator.setToolTip(
+            "Defines 100% for cell-type percentages: All Cells divides by total assigned cells in each sample, "
+            "Parent Lineage Subset divides only by checked parent populations (e.g. % of T cells), and "
+            "ROI Compartments computes composition separately inside each ROI or Tissue QC compartment."
+        )
         self.combo_denominator.currentTextChanged.connect(self._on_denominator_changed)
         mode_form.addRow("Denominator Mode:", self.combo_denominator)
 
@@ -975,7 +986,9 @@ class CellProportionWidget(QWidget):
         self.spin_pseudocount.setSingleStep(0.05)
         self.spin_pseudocount.setValue(1e-4)
         self.spin_pseudocount.setToolTip(
-            "Bayes-Laplace pseudocount epsilon for CLR log-ratio stabilization."
+            "Small Bayes-Laplace pseudocount added to zero counts before Centered Log-Ratio (CLR) transformation. "
+            "CLR converts compositional percentages into log-ratios relative to each sample's geometric mean "
+            "to prevent constant-sum statistical artifacts."
         )
         mode_form.addRow("CLR Pseudocount:", self.spin_pseudocount)
         denom_layout.addLayout(mode_form)
@@ -1103,6 +1116,7 @@ class CellProportionWidget(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
         configure_dark_comboboxes(self)
+        apply_dark_tooltip_theme()
 
     def set_sample_scope(
         self,
@@ -1245,16 +1259,7 @@ class CellProportionWidget(QWidget):
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
         self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
-            state = self.ctx.state
-            df = (
-                state.current_mapped_df
-                if getattr(state, "current_mapped_df", None) is not None
-                else (
-                    getattr(state, "master_df", None)
-                    if getattr(state, "master_df", None) is not None
-                    else getattr(state, "master_adata", None)
-                )
-            )
+            df = _resolve_state_active_data(self.ctx.state)
         self.df = _coerce_df_input(df)
         self.markers = list(markers or [])
         self.celltype_col = celltype_col or "cell_type"

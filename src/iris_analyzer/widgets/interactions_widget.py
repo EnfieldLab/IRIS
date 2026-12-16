@@ -67,6 +67,8 @@ from iris_analyzer.widgets.density_widget import (
     _GeometryComboBox,
     _layer_scale_and_translate,
     _refresh_outer_contours_if_present,
+    _resolve_state_active_data,
+    _resolve_state_active_df,
     build_styled_plot_config,
     clear_canvas_overlays,
     clear_stale_studio_dialog,
@@ -116,6 +118,7 @@ from iris_common.widgets.theme import (
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
+    apply_dark_tooltip_theme,
     configure_independent_window,
     create_section_card,
     style_section_header,
@@ -129,6 +132,79 @@ GRAPH_MODE_SPECS: Dict[str, Tuple[str, int]] = {
     "KNN + Radius (\u00b5m)": ("knn_radius", 1),
     "Fixed Radius (\u00b5m)": ("radius", 1),
 }
+
+_GRAPH_MODE_KEY_SPECS: Dict[str, Tuple[str, int]] = {
+    "delaunay_1": ("delaunay", 1),
+    "delaunay_2": ("delaunay", 2),
+    "delaunay_3": ("delaunay", 3),
+    "knn": ("knn", 1),
+    "knn_radius": ("knn_radius", 1),
+    "radius": ("radius", 1),
+}
+
+
+def _graph_mode_label_for_key(key: str, *, calibrated: bool) -> str:
+    """Format the user-facing display label for canonical graph-mode *key*."""
+    unit = "\u00b5m" if calibrated else "px"
+    labels = {
+        "delaunay_1": "Voronoi-Delaunay 1-Hop",
+        "delaunay_2": "Voronoi-Delaunay 2-Hop",
+        "delaunay_3": "Voronoi-Delaunay 3-Hop",
+        "knn": "KNN (No Radius Cutoff)",
+        "knn_radius": f"KNN + Radius ({unit})",
+        "radius": f"Fixed Radius ({unit})",
+    }
+    return labels.get(key, "Voronoi-Delaunay 1-Hop")
+
+
+def _resolve_graph_mode_key(text: Optional[str]) -> Optional[str]:
+    """Resolve canonical graph-mode key across ``(px)`` / ``(µm)`` / ``k-NN`` label variants."""
+    if not text:
+        return None
+    raw = str(text).strip()
+    if raw in _GRAPH_MODE_KEY_SPECS:
+        return raw
+    low = (
+        raw.lower()
+        .replace("\u03bc", "u")
+        .replace("\u00b5", "u")
+        .replace("k-nn", "knn")
+    )
+    if "delaunay" in low:
+        if "3" in low:
+            return "delaunay_3"
+        if "2" in low:
+            return "delaunay_2"
+        return "delaunay_1"
+    if "knn" in low and "radius" in low and "no radius" not in low:
+        return "knn_radius"
+    if "knn" in low:
+        return "knn"
+    if "radius" in low:
+        return "radius"
+    return None
+
+
+class _GraphModeComboBox(QComboBox):
+    """QComboBox matching canonical graph-mode items across ``(px)`` and ``(µm)`` suffixes."""
+
+    def findText(self, text: str, *args: Any) -> int:
+        idx = super().findText(text, *args)
+        if idx >= 0:
+            return idx
+        key = _resolve_graph_mode_key(text)
+        return self.findData(key) if key is not None else -1
+
+    def setCurrentText(self, text: str) -> None:
+        idx = super().findText(text)
+        if idx < 0:
+            key = _resolve_graph_mode_key(text)
+            if key is not None:
+                idx = self.findData(key)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
 
 ATTRACTION_EDGE_COLOR = "#FF6B6B"
 AVOIDANCE_EDGE_COLOR = "#4DABF7"
@@ -1129,8 +1205,10 @@ class PairwiseInteractionStudioDialog(TabbedPublicationStudioDialog):
             )
         state = getattr(self._ctx, "state", None) if self._ctx is not None else None
         if state is not None:
-            candidates.append((getattr(state, "current_mapped_df", None), self._celltype_col))
+            candidates.append((_resolve_state_active_df(state), self._celltype_col))
             candidates.append((getattr(state, "master_df", None), self._celltype_col))
+            candidates.append((getattr(state, "features_df", None), self._celltype_col))
+            candidates.append((getattr(state, "current_mapped_df", None), self._celltype_col))
 
         for cand_df, cand_col in candidates:
             if cand_df is not None and not cand_df.empty and len(cand_df) == target_n:
@@ -1991,17 +2069,32 @@ class PairwiseInteractionsWidget(QWidget):
         self.combo_interaction_method = QComboBox()
         self.combo_interaction_method.addItems(list(INTERACTION_METHOD_CHOICES))
         self.combo_interaction_method.setToolTip(
-            "COZI: asymmetric conditional cell-type interaction Z-score and CCR.\n"
-            "Classical: symmetric total edge-count permutation Z-score."
+            "COZI (Conditional Z-Score of Interaction) tests directional enrichment by permuting target labels "
+            "while holding source cells fixed, and reports Conditional Cell Ratio (CCR: fraction of source cells "
+            "contacting at least one target neighbor).\n"
+            "Classical / Squidpy tests symmetric total contact edge counts against random label permutations."
         )
         form.addRow("Method:", self.combo_interaction_method)
 
-        self.combo_graph_mode = QComboBox()
-        self.combo_graph_mode.addItems(list(GRAPH_MODE_SPECS.keys()))
+        self.combo_graph_mode = _GraphModeComboBox()
+        for g_key in _GRAPH_MODE_KEY_SPECS:
+            self.combo_graph_mode.addItem(
+                _graph_mode_label_for_key(g_key, calibrated=self.scale_calibrated),
+                userData=g_key,
+            )
+        self.combo_graph_mode.setToolTip(
+            "Defines which nearby cells count as spatial neighbors: Voronoi-Delaunay connects adjacent cell "
+            "territories (1, 2, or 3 hops), KNN connects each cell's k nearest neighbors, and Fixed Radius "
+            "connects all cells within the specified distance."
+        )
         form.addRow("Graph Mode:", self.combo_graph_mode)
 
         self.chk_exact_ring = QCheckBox("Exact Geodesic Ring (d = hop)")
         self.chk_exact_ring.setChecked(True)
+        self.chk_exact_ring.setToolTip(
+            "When checked, 2-hop or 3-hop graphs include only cells at exact graph distance d = hop "
+            "(a concentric shell); when unchecked, all neighbors up to distance <= hop are included."
+        )
         self.lbl_exact_ring = QLabel("Ring Mode:")
         form.addRow(self.lbl_exact_ring, self.chk_exact_ring)
 
@@ -2012,13 +2105,18 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_max_edge.setSpecialValueText("Off (None)")
         self.spin_max_edge.setValue(100.0)
         self.spin_max_edge.setSuffix(" px")
+        self.spin_max_edge.setToolTip(
+            "Prunes unusually long Delaunay triangulation edges spanning empty background, tissue gaps, "
+            "or lumens so distant cells across acellular spaces are not linked as neighbors (0 = no cutoff)."
+        )
         self.lbl_max_edge = QLabel("Max Edge (px):")
         form.addRow(self.lbl_max_edge, self.spin_max_edge)
 
         self.spin_k = QSpinBox()
         self.spin_k.setRange(1, 200)
         self.spin_k.setValue(10)
-        self.lbl_k = QLabel("K Neighbors:")
+        self.spin_k.setToolTip("Number of nearest spatial neighbors connected to each cell.")
+        self.lbl_k = QLabel("Neighbors (k):")
         form.addRow(self.lbl_k, self.spin_k)
 
         self.spin_radius = QDoubleSpinBox()
@@ -2027,6 +2125,9 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_radius.setSingleStep(5.0)
         self.spin_radius.setValue(50.0)
         self.spin_radius.setSuffix(" px")
+        self.spin_radius.setToolTip(
+            "Maximum center-to-center distance for two cells to be connected as spatial neighbors."
+        )
         self.lbl_radius = QLabel("Radius (px):")
         form.addRow(self.lbl_radius, self.spin_radius)
 
@@ -2034,6 +2135,10 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_permutations.setRange(50, 5000)
         self.spin_permutations.setSingleStep(50)
         self.spin_permutations.setValue(1000)
+        self.spin_permutations.setToolTip(
+            "Number of random cell-type label shuffles per sample used to estimate the null contact "
+            "distribution and empirical Z-score (more permutations give smoother p-values)."
+        )
         form.addRow("Permutations:", self.spin_permutations)
 
         self.spin_fdr = QDoubleSpinBox()
@@ -2041,6 +2146,10 @@ class PairwiseInteractionsWidget(QWidget):
         self.spin_fdr.setDecimals(3)
         self.spin_fdr.setSingleStep(0.01)
         self.spin_fdr.setValue(0.05)
+        self.spin_fdr.setToolTip(
+            "Benjamini-Hochberg False Discovery Rate (q-value) cutoff used to classify cell-type pairs "
+            "as statistically significant Attraction or Avoidance."
+        )
         form.addRow("FDR Threshold:", self.spin_fdr)
         self.combo_graph_mode.currentTextChanged.connect(self._sync_parameter_visibility)
 
@@ -2166,6 +2275,7 @@ class PairwiseInteractionsWidget(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
         configure_dark_comboboxes(self)
+        apply_dark_tooltip_theme()
 
     def _sync_overlay_controls(self) -> None:
         if not hasattr(self, "combo_overlay_kind"):
@@ -2201,9 +2311,17 @@ class PairwiseInteractionsWidget(QWidget):
             str(s).strip() for s in (all_samples or []) if str(s).strip()
         ]
 
+    def _current_graph_spec(self) -> Tuple[str, int]:
+        raw_key = self.combo_graph_mode.currentData()
+        if isinstance(raw_key, str) and raw_key in _GRAPH_MODE_KEY_SPECS:
+            return _GRAPH_MODE_KEY_SPECS[raw_key]
+        resolved = _resolve_graph_mode_key(self.combo_graph_mode.currentText())
+        if resolved is not None and resolved in _GRAPH_MODE_KEY_SPECS:
+            return _GRAPH_MODE_KEY_SPECS[resolved]
+        return GRAPH_MODE_SPECS.get(self.combo_graph_mode.currentText(), ("delaunay", 1))
+
     def _sync_parameter_visibility(self) -> None:
-        label = self.combo_graph_mode.currentText()
-        mode, hop = GRAPH_MODE_SPECS.get(label, ("delaunay", 1))
+        mode, hop = self._current_graph_spec()
 
         show_ring = mode == "delaunay" and hop >= 2
         show_max_edge = mode == "delaunay"
@@ -2289,6 +2407,20 @@ class PairwiseInteractionsWidget(QWidget):
         self.lbl_radius.setText(f"Radius ({unit}):")
         if hasattr(self, "lbl_voronoi_radius"):
             self.lbl_voronoi_radius.setText(f"Max Voronoi Radius ({unit}):")
+        if hasattr(self, "combo_graph_mode"):
+            cur_idx = self.combo_graph_mode.currentIndex()
+            self.combo_graph_mode.blockSignals(True)
+            try:
+                for i in range(self.combo_graph_mode.count()):
+                    g_key = self.combo_graph_mode.itemData(i)
+                    if isinstance(g_key, str) and g_key in ("knn_radius", "radius"):
+                        self.combo_graph_mode.setItemText(
+                            i, _graph_mode_label_for_key(g_key, calibrated=is_cal)
+                        )
+                if cur_idx >= 0:
+                    self.combo_graph_mode.setCurrentIndex(cur_idx)
+            finally:
+                self.combo_graph_mode.blockSignals(False)
         self.scale_factor = sf
         self.scale_calibrated = is_cal
         if scale_changed and (
@@ -2339,16 +2471,7 @@ class PairwiseInteractionsWidget(QWidget):
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
         self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self.ctx is not None and getattr(self.ctx, "state", None) is not None:
-            state = self.ctx.state
-            df = (
-                state.current_mapped_df
-                if getattr(state, "current_mapped_df", None) is not None
-                else (
-                    getattr(state, "master_df", None)
-                    if getattr(state, "master_df", None) is not None
-                    else getattr(state, "master_adata", None)
-                )
-            )
+            df = _resolve_state_active_data(self.ctx.state)
         self.df = _coerce_df_input(df)
         if markers is not None:
             self.markers = list(markers)
@@ -2424,8 +2547,7 @@ class PairwiseInteractionsWidget(QWidget):
         )
 
     def _current_graph_kwargs(self) -> Dict[str, Any]:
-        label = self.combo_graph_mode.currentText()
-        mode, hop = GRAPH_MODE_SPECS.get(label, ("delaunay", 1))
+        mode, hop = self._current_graph_spec()
         max_edge_val = float(self.spin_max_edge.value())
         max_edge_um = max_edge_val if (mode == "delaunay" and max_edge_val > 0.0) else None
         return {

@@ -62,6 +62,7 @@ from iris_analyzer.widgets.density_widget import (
     _GeometryComboBox,
     _layer_scale_and_translate,
     _refresh_outer_contours_if_present,
+    _resolve_state_active_data,
     build_styled_plot_config,
     clear_canvas_overlays,
     clear_stale_studio_dialog,
@@ -106,6 +107,7 @@ from iris_common.widgets.theme import (
     POPOUT_BUTTON_STYLE,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
+    apply_dark_tooltip_theme,
     configure_independent_window,
     create_section_card,
     style_section_header,
@@ -200,6 +202,45 @@ def _normalize_cluster_method(cluster_method: Optional[str]) -> str:
         return "K-Means"
     key = str(cluster_method).strip().lower().replace(" ", "")
     return _CLUSTER_ALIASES.get(key, "K-Means")
+
+
+class _WindowModeComboBox(QComboBox):
+    """QComboBox matching ``k-NN`` / ``KNN`` and ``Radius (px)`` / ``Radius (µm)`` aliases cleanly."""
+
+    @staticmethod
+    def _canon(text: Optional[str]) -> str:
+        low = (
+            str(text or "")
+            .strip()
+            .lower()
+            .replace("\u03bc", "u")
+            .replace("\u00b5", "u")
+            .replace("k-nn", "knn")
+        )
+        if "delaunay" in low:
+            return "delaunay"
+        if "radius" in low:
+            return "radius"
+        if "knn" in low:
+            return "knn"
+        return low
+
+    def findText(self, text: str, *args: Any) -> int:
+        idx = super().findText(text, *args)
+        if idx >= 0:
+            return idx
+        target = self._canon(text)
+        for i in range(self.count()):
+            if self._canon(self.itemText(i)) == target:
+                return i
+        return -1
+
+    def setCurrentText(self, text: str) -> None:
+        idx = self.findText(text)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentText(text)
 
 
 def _resolve_celltype_col_safe(df: Optional[pd.DataFrame], preferred: str) -> str:
@@ -1335,6 +1376,26 @@ class CellularNeighborhoodsWidget(QWidget):
             METHOD_SPATIAL_LDA,
             METHOD_COZI_NEP,
         ])
+        self.combo_method.setToolTip(
+            "Moving Window clusters each cell's local neighbor-type proportions into discrete Cellular Neighborhoods (CNs).\n"
+            "Spatial-LDA infers soft microenvironment topic probabilities smoothed across adjacent cells.\n"
+            "COZI Neighbor Preference clusters cells by their local Conditional Z-Score of Interaction profile."
+        )
+        self.combo_method.setItemData(
+            0,
+            "Count cell-type proportions in each cell's local k-NN or radius window and cluster into discrete Cellular Neighborhoods.",
+            Qt.ToolTipRole,
+        )
+        self.combo_method.setItemData(
+            1,
+            "Spatial Latent Dirichlet Allocation: models overlapping tissue microenvironments as soft topic probabilities smoothed across space.",
+            Qt.ToolTipRole,
+        )
+        self.combo_method.setItemData(
+            2,
+            "Cluster cells by their local Conditional Z-Score of Interaction (COZI) neighbor preference profile.",
+            Qt.ToolTipRole,
+        )
         self.combo_method.currentIndexChanged.connect(self._on_method_changed)
         method_row.addWidget(self.combo_method, 1)
         cfg_layout.addLayout(method_row)
@@ -1351,15 +1412,21 @@ class CellularNeighborhoodsWidget(QWidget):
         mw_form.setContentsMargins(2, 2, 2, 2)
         mw_form.setSpacing(6)
 
-        self.combo_mw_mode = QComboBox()
+        self.combo_mw_mode = _WindowModeComboBox()
         self.combo_mw_mode.addItems(["k-NN", "Radius (px)"])
+        self.combo_mw_mode.setToolTip(
+            "Defines each cell's local neighborhood window by its k nearest neighbors (k-NN) or a fixed spatial radius."
+        )
         self.combo_mw_mode.currentTextChanged.connect(self._sync_parameter_visibility)
         mw_form.addRow("Window Mode:", self.combo_mw_mode)
 
-        self.lbl_mw_k = QLabel("Window k:")
+        self.lbl_mw_k = QLabel("Neighbors (k):")
         self.spin_mw_k = QSpinBox()
         self.spin_mw_k.setRange(1, 250)
         self.spin_mw_k.setValue(10)
+        self.spin_mw_k.setToolTip(
+            "Number of nearest spatial neighbors included in each cell's local microenvironment window."
+        )
         mw_form.addRow(self.lbl_mw_k, self.spin_mw_k)
 
         self.lbl_mw_radius = QLabel("Radius (px):")
@@ -1368,10 +1435,16 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_mw_radius.setValue(50.0)
         self.spin_mw_radius.setDecimals(1)
         self.spin_mw_radius.setSuffix(" px")
+        self.spin_mw_radius.setToolTip(
+            "Spatial radius around each cell used to count neighboring cell-type composition."
+        )
         mw_form.addRow(self.lbl_mw_radius, self.spin_mw_radius)
 
         self.combo_mw_cluster = QComboBox()
         self.combo_mw_cluster.addItems(["K-Means", "Leiden"])
+        self.combo_mw_cluster.setToolTip(
+            "K-Means partitions windows into an exact Target CNs count; Leiden discovers community count automatically via Resolution."
+        )
         self.combo_mw_cluster.currentTextChanged.connect(self._sync_parameter_visibility)
         mw_form.addRow("Clustering:", self.combo_mw_cluster)
 
@@ -1379,6 +1452,9 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_mw_niches = QSpinBox()
         self.spin_mw_niches.setRange(2, 50)
         self.spin_mw_niches.setValue(10)
+        self.spin_mw_niches.setToolTip(
+            "Target number of discrete Cellular Neighborhood clusters (K) partitioned by K-Means."
+        )
         mw_form.addRow(self.lbl_mw_niches, self.spin_mw_niches)
 
         self.lbl_mw_res = QLabel("Resolution:")
@@ -1387,14 +1463,26 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_mw_resolution.setSingleStep(0.05)
         self.spin_mw_resolution.setValue(0.50)
         self.spin_mw_resolution.setDecimals(2)
+        self.spin_mw_resolution.setToolTip(
+            "Leiden community-detection resolution: higher values split microenvironments into more fine-grained "
+            "Cellular Neighborhoods, while lower values merge them into broader zones."
+        )
         mw_form.addRow(self.lbl_mw_res, self.spin_mw_resolution)
 
         self.chk_mw_include_self = QCheckBox("Include Self in Window")
         self.chk_mw_include_self.setChecked(True)
+        self.chk_mw_include_self.setToolTip(
+            "Include the center cell's own phenotype when computing its local neighborhood composition."
+        )
         mw_form.addRow("", self.chk_mw_include_self)
 
         self.chk_mw_coordination = QCheckBox("Inter-CN Coordination")
         self.chk_mw_coordination.setChecked(True)
+        self.chk_mw_coordination.setToolTip(
+            "Test whether pairs of Cellular Neighborhoods spatially border or avoid one another across tissue boundaries."
+        )
+        self.chk_mw_coordination.toggled.connect(self._on_inter_cn_coord_toggled)
+        self.chk_inter_cn_coord = self.chk_mw_coordination
         mw_form.addRow("", self.chk_mw_coordination)
 
         self.param_stack.addWidget(mw_page)
@@ -1408,6 +1496,10 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_lda_topics = QSpinBox()
         self.spin_lda_topics.setRange(2, 30)
         self.spin_lda_topics.setValue(6)
+        self.spin_lda_topics.setToolTip(
+            "Number of latent spatial microenvironment topics (K) inferred across the cohort; "
+            "each cell receives a continuous probability [0-1] for every topic."
+        )
         lda_form.addRow("Topics (K):", self.spin_lda_topics)
 
         self.spin_lda_penalty = QDoubleSpinBox()
@@ -1415,10 +1507,17 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_lda_penalty.setSingleStep(0.05)
         self.spin_lda_penalty.setValue(0.25)
         self.spin_lda_penalty.setDecimals(2)
+        self.spin_lda_penalty.setToolTip(
+            "Spatial smoothness weight penalizing sharp topic jumps between neighboring cells: "
+            "higher values produce smoother contiguous tissue zones, while lower values allow sharper boundaries."
+        )
         lda_form.addRow("Difference Penalty:", self.spin_lda_penalty)
 
-        self.combo_lda_window = QComboBox()
+        self.combo_lda_window = _WindowModeComboBox()
         self.combo_lda_window.addItems(["Radius (px)", "k-NN"])
+        self.combo_lda_window.setToolTip(
+            "Defines each cell's local neighbor count bag-of-cells either within a spatial radius or over k nearest neighbors."
+        )
         self.combo_lda_window.currentTextChanged.connect(self._sync_parameter_visibility)
         lda_form.addRow("Feature Window:", self.combo_lda_window)
 
@@ -1428,17 +1527,26 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_lda_radius.setValue(50.0)
         self.spin_lda_radius.setDecimals(1)
         self.spin_lda_radius.setSuffix(" px")
+        self.spin_lda_radius.setToolTip(
+            "Spatial radius around each cell used to gather neighbor phenotype counts for Spatial-LDA."
+        )
         lda_form.addRow(self.lbl_lda_radius, self.spin_lda_radius)
 
         self.lbl_lda_k = QLabel("Neighbors (k):")
         self.spin_lda_k = QSpinBox()
         self.spin_lda_k.setRange(1, 250)
         self.spin_lda_k.setValue(10)
+        self.spin_lda_k.setToolTip(
+            "Number of nearest spatial neighbors gathered around each cell for Spatial-LDA topic inference."
+        )
         lda_form.addRow(self.lbl_lda_k, self.spin_lda_k)
 
         self.spin_lda_iters = QSpinBox()
         self.spin_lda_iters.setRange(1, 200)
         self.spin_lda_iters.setValue(35)
+        self.spin_lda_iters.setToolTip(
+            "Maximum Expectation-Maximization (EM) optimization passes used to fit Spatial-LDA topics."
+        )
         lda_form.addRow("Max EM Iterations:", self.spin_lda_iters)
 
         self.param_stack.addWidget(lda_page)
@@ -1449,8 +1557,11 @@ class CellularNeighborhoodsWidget(QWidget):
         cozi_form.setContentsMargins(2, 2, 2, 2)
         cozi_form.setSpacing(6)
 
-        self.combo_cozi_window = QComboBox()
-        self.combo_cozi_window.addItems(["KNN", "Radius (px)", "Delaunay"])
+        self.combo_cozi_window = _WindowModeComboBox()
+        self.combo_cozi_window.addItems(["k-NN", "Radius (px)", "Delaunay"])
+        self.combo_cozi_window.setToolTip(
+            "Spatial neighbor graph used to compute local Conditional Z-Score of Interaction (COZI) enrichment per cell."
+        )
         self.combo_cozi_window.currentTextChanged.connect(self._sync_parameter_visibility)
         cozi_form.addRow("Graph Mode:", self.combo_cozi_window)
 
@@ -1458,6 +1569,9 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_cozi_k = QSpinBox()
         self.spin_cozi_k.setRange(1, 250)
         self.spin_cozi_k.setValue(15)
+        self.spin_cozi_k.setToolTip(
+            "Number of nearest spatial neighbors included in each cell's local COZI preference window."
+        )
         cozi_form.addRow(self.lbl_cozi_k, self.spin_cozi_k)
 
         self.lbl_cozi_radius = QLabel("Radius (px):")
@@ -1466,10 +1580,16 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_cozi_radius.setValue(50.0)
         self.spin_cozi_radius.setDecimals(1)
         self.spin_cozi_radius.setSuffix(" px")
+        self.spin_cozi_radius.setToolTip(
+            "Spatial radius around each cell used to compute local COZI neighbor preference."
+        )
         cozi_form.addRow(self.lbl_cozi_radius, self.spin_cozi_radius)
 
         self.combo_cozi_cluster = QComboBox()
         self.combo_cozi_cluster.addItems(["K-Means", "Leiden"])
+        self.combo_cozi_cluster.setToolTip(
+            "K-Means partitions local COZI profiles into Target CNs; Leiden discovers community count via Resolution."
+        )
         self.combo_cozi_cluster.currentTextChanged.connect(self._sync_parameter_visibility)
         cozi_form.addRow("Clustering:", self.combo_cozi_cluster)
 
@@ -1477,6 +1597,9 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_cozi_niches = QSpinBox()
         self.spin_cozi_niches.setRange(2, 50)
         self.spin_cozi_niches.setValue(10)
+        self.spin_cozi_niches.setToolTip(
+            "Target number of discrete Cellular Neighborhood clusters (K) partitioned by K-Means."
+        )
         cozi_form.addRow(self.lbl_cozi_niches, self.spin_cozi_niches)
 
         self.lbl_cozi_res = QLabel("Resolution:")
@@ -1485,6 +1608,10 @@ class CellularNeighborhoodsWidget(QWidget):
         self.spin_cozi_resolution.setSingleStep(0.05)
         self.spin_cozi_resolution.setValue(1.00)
         self.spin_cozi_resolution.setDecimals(2)
+        self.spin_cozi_resolution.setToolTip(
+            "Leiden community-detection resolution: higher values split microenvironments into more fine-grained "
+            "Cellular Neighborhoods, while lower values merge them into broader zones."
+        )
         cozi_form.addRow(self.lbl_cozi_res, self.spin_cozi_resolution)
 
         self.param_stack.addWidget(cozi_page)
@@ -1495,7 +1622,13 @@ class CellularNeighborhoodsWidget(QWidget):
         coord_row.addWidget(QLabel("Coordination:"))
         self.combo_coord_method = QComboBox()
         self.combo_coord_method.addItems(list(COORD_METHOD_CHOICES))
+        self.combo_coord_method.setToolTip(
+            "Statistical test for spatial border contact between Cellular Neighborhoods: "
+            "COZI (Conditional Z-Score of Interaction) measures directional border enrichment and "
+            "Conditional Cell Ratio (CCR), while Classical tests symmetric total border contact counts."
+        )
         self.combo_coord_method.currentIndexChanged.connect(self._on_coord_method_changed)
+        self.combo_coordination = self.combo_coord_method
         coord_row.addWidget(self.combo_coord_method, 1)
         cfg_layout.addLayout(coord_row)
 
@@ -1616,6 +1749,7 @@ class CellularNeighborhoodsWidget(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
         configure_dark_comboboxes(self)
+        apply_dark_tooltip_theme()
 
     def set_method(self, method: str) -> None:
         """Select neighborhood extraction algorithm (accepting legacy aliases)."""
@@ -1625,6 +1759,10 @@ class CellularNeighborhoodsWidget(QWidget):
     def set_cluster_method(self, cluster_method: str) -> None:
         """Select Moving Window clustering method (mapping legacy KMeans names cleanly)."""
         self.combo_mw_cluster.setCurrentText(_normalize_cluster_method(cluster_method))
+
+    def _on_inter_cn_coord_toggled(self, checked: bool) -> None:
+        if hasattr(self, "combo_coord_method"):
+            self.combo_coord_method.setEnabled(bool(checked))
 
     def _on_method_changed(self, idx: int) -> None:
         self.param_stack.setCurrentIndex(idx)
@@ -1643,15 +1781,15 @@ class CellularNeighborhoodsWidget(QWidget):
         self.lbl_mw_res.setVisible(is_leiden)
         self.spin_mw_resolution.setVisible(is_leiden)
 
-        is_lda_knn = self.combo_lda_window.currentText() == "k-NN"
+        is_lda_knn = self.combo_lda_window.currentText().strip().lower() in ("k-nn", "knn")
         self.lbl_lda_radius.setVisible(not is_lda_knn)
         self.spin_lda_radius.setVisible(not is_lda_knn)
         self.lbl_lda_k.setVisible(is_lda_knn)
         self.spin_lda_k.setVisible(is_lda_knn)
 
         if hasattr(self, "combo_cozi_window"):
-            cozi_win = self.combo_cozi_window.currentText()
-            is_cozi_knn = cozi_win == "KNN"
+            cozi_win = self.combo_cozi_window.currentText().strip()
+            is_cozi_knn = cozi_win.lower() in ("k-nn", "knn")
             is_cozi_rad = "Radius" in cozi_win
             self.lbl_cozi_k.setVisible(is_cozi_knn)
             self.spin_cozi_k.setVisible(is_cozi_knn)
@@ -1662,6 +1800,14 @@ class CellularNeighborhoodsWidget(QWidget):
             self.spin_cozi_niches.setVisible(not is_cozi_leiden)
             self.lbl_cozi_res.setVisible(is_cozi_leiden)
             self.spin_cozi_resolution.setVisible(is_cozi_leiden)
+
+        if hasattr(self, "combo_coord_method") and hasattr(self, "chk_mw_coordination"):
+            is_mw_method = (
+                _normalize_method_name(self.combo_method.currentText()) == METHOD_MOVING_WINDOW
+            )
+            self.combo_coord_method.setEnabled(
+                bool(self.chk_mw_coordination.isChecked()) if is_mw_method else True
+            )
 
         is_prob_mode = self.combo_overlay_mode.currentText() == OVERLAY_TOPIC_PROB
         self.lbl_overlay_topic.setVisible(is_prob_mode)
@@ -1839,6 +1985,12 @@ class CellularNeighborhoodsWidget(QWidget):
         )
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
         self.group_map = dict(group_map) if group_map is not None else None
+        if ctx is not None:
+            self.ctx = ctx
+        eff_ctx = ctx if ctx is not None else self.ctx
+        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
+        if df is None and ctx_state is not None:
+            df = _resolve_state_active_data(ctx_state)
         self._source_adata = (
             df
             if (df is not None and not isinstance(df, pd.DataFrame) and hasattr(df, "obs") and hasattr(df, "uns"))
@@ -1848,11 +2000,6 @@ class CellularNeighborhoodsWidget(QWidget):
         if markers is not None:
             self.markers = list(markers)
         self.celltype_col = _resolve_celltype_col_safe(self.df, celltype_col)
-        if ctx is not None:
-            self.ctx = ctx
-
-        eff_ctx = ctx if ctx is not None else self.ctx
-        ctx_state = getattr(eff_ctx, "state", None) if eff_ctx is not None else None
         sf, is_cal, _ = resolve_data_scale_calibration(
             df,
             scale_factor=scale_factor,
@@ -2049,7 +2196,7 @@ class CellularNeighborhoodsWidget(QWidget):
             win_text = (
                 self.combo_cozi_window.currentText()
                 if hasattr(self, "combo_cozi_window")
-                else "KNN"
+                else "k-NN"
             )
             if win_text.startswith("Delaunay"):
                 cozi_win_mode = "delaunay"
@@ -2173,7 +2320,7 @@ class CellularNeighborhoodsWidget(QWidget):
             win_text = (
                 self.combo_cozi_window.currentText()
                 if hasattr(self, "combo_cozi_window")
-                else "KNN"
+                else "k-NN"
             )
             win_desc = (
                 "Delaunay"
@@ -2346,19 +2493,44 @@ class CellularNeighborhoodsWidget(QWidget):
             or (c.startswith("Topic_") and c.endswith("_Prob"))
         ]
 
-        master = getattr(state, "master_df", None)
-        if master is None or len(master) == len(updated_df):
-            state.master_df = updated_df
-            state.current_mapped_df = updated_df
-        else:
-            state.current_mapped_df = updated_df
-            if sample_col and sample_col in master.columns:
+        def _merge_into_table(target_df: pd.DataFrame) -> pd.DataFrame:
+            out = target_df.copy()
+            if len(out) == len(updated_df) and out.index.equals(updated_df.index):
+                for col in new_cols:
+                    out[col] = updated_df[col].to_numpy()
+                return out
+            if len(updated_df) <= len(out) and updated_df.index.isin(out.index).all():
+                for col in new_cols:
+                    if col not in out.columns:
+                        out[col] = pd.NA
+                    out.loc[updated_df.index, col] = updated_df[col].to_numpy()
+                return out
+            if sample_col and sample_col in out.columns and sample_col in updated_df.columns:
                 for sname in updated_df[sample_col].astype(str).unique():
                     sub_new = updated_df[updated_df[sample_col].astype(str) == str(sname)]
-                    mask = master[sample_col].astype(str) == str(sname)
+                    mask = out[sample_col].astype(str) == str(sname)
                     if int(mask.sum()) == len(sub_new) and len(sub_new) > 0:
                         for col in new_cols:
-                            master.loc[mask, col] = sub_new[col].to_numpy()
+                            if col not in out.columns:
+                                out[col] = pd.NA
+                            out.loc[mask, col] = sub_new[col].to_numpy()
+            return out
+
+        master = getattr(state, "master_df", None)
+        if isinstance(master, pd.DataFrame) and not master.empty:
+            state.master_df = _merge_into_table(master)
+            if callable(getattr(state, "sync_master_anndata", None)):
+                state.sync_master_anndata()
+
+        features = getattr(state, "features_df", None)
+        if isinstance(features, pd.DataFrame) and not features.empty:
+            state.features_df = _merge_into_table(features)
+            if callable(getattr(state, "sync_features_anndata", None)):
+                state.sync_features_anndata()
+
+        mapped = getattr(state, "current_mapped_df", None)
+        if isinstance(mapped, pd.DataFrame) and not mapped.empty:
+            state.current_mapped_df = _merge_into_table(mapped)
 
         resolved_dfs = getattr(state, "resolved_dfs", None)
         if isinstance(resolved_dfs, dict) and sample_col is not None:
@@ -2369,20 +2541,26 @@ class CellularNeighborhoodsWidget(QWidget):
                         sdf[col] = sub[col].to_numpy()
 
         write_fn = getattr(result, "write_to_anndata", None)
-        if callable(write_fn):
-            for adata_attr in ("master_adata", "features_adata", "adata"):
-                ad_obj = getattr(state, adata_attr, None)
-                if ad_obj is not None and hasattr(ad_obj, "n_obs") and int(ad_obj.n_obs) == len(updated_df):
-                    try:
-                        write_fn(ad_obj)
-                    except Exception:
-                        pass
-            src_ad = getattr(self, "_source_adata", None)
-            if src_ad is not None and hasattr(src_ad, "n_obs") and int(src_ad.n_obs) == len(updated_df):
+        for adata_attr in ("master_adata", "features_adata", "adata"):
+            ad_obj = getattr(state, adata_attr, None)
+            if ad_obj is None or not hasattr(ad_obj, "obs"):
+                continue
+            if callable(write_fn) and hasattr(ad_obj, "n_obs") and int(ad_obj.n_obs) == len(updated_df):
                 try:
-                    write_fn(src_ad)
+                    write_fn(ad_obj)
                 except Exception:
                     pass
+            elif isinstance(ad_obj.obs, pd.DataFrame) and not ad_obj.obs.empty:
+                merged_obs = _merge_into_table(ad_obj.obs)
+                for col in new_cols:
+                    if col in merged_obs.columns:
+                        ad_obj.obs[col] = merged_obs[col].to_numpy()
+        src_ad = getattr(self, "_source_adata", None)
+        if callable(write_fn) and src_ad is not None and hasattr(src_ad, "n_obs") and int(src_ad.n_obs) == len(updated_df):
+            try:
+                write_fn(src_ad)
+            except Exception:
+                pass
 
     def _populate_metadata_table(self, result: NeighborhoodResult) -> None:
         comp, _, _, _ = _extract_result_matrices(result, {})

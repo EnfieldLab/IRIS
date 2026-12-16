@@ -23,10 +23,14 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import iris_common.schema as _schema_mod
 from iris_analyzer.widgets.batch_export_dialog import SpatialBatchExportDialog
 from iris_analyzer.widgets.density_widget import (
     CellDensityWidget,
     _coerce_df_input,
+    _resolve_state_active_adata,
+    _resolve_state_active_data,
+    _resolve_state_active_df,
     compute_dataset_fingerprint,
     configure_dark_comboboxes,
     resolve_spatial_canvas_context,
@@ -41,6 +45,8 @@ from iris_common.engine.statistics import infer_sample_group_map
 from iris_common.logging import iris_log
 from iris_common.schema import (
     CELL_ID_ALIASES,
+    CELL_TYPE_ALIASES,
+    SAMPLE_COL_ALIASES,
     X_COORD_ALIASES,
     Y_COORD_ALIASES,
     find_sample_column,
@@ -51,6 +57,7 @@ from iris_common.widgets.theme import (
     BUTTON_SECONDARY,
     SECTION_SUBTITLE_STYLE,
     SHARED_DARK_THEME,
+    apply_dark_tooltip_theme,
     create_section_card,
     segmented_nav_button_style,
 )
@@ -230,6 +237,7 @@ class IrisAnalyzerPanelWidget(QWidget):
         main_layout.addWidget(self.stack, 1)
         self._update_nav_styles(0)
         configure_dark_comboboxes(self)
+        apply_dark_tooltip_theme()
 
     def _switch_sub_panel(self, idx: int) -> None:
         if idx < 0 or idx >= self.stack.count():
@@ -368,24 +376,53 @@ class IrisAnalyzerPanelWidget(QWidget):
         extra_cols: List[str] = []
         if df is not None and isinstance(df, pd.DataFrame) and not df.empty:
             cols = [str(c) for c in df.columns]
-            lower_map = {c.strip().lower(): c for c in cols}
-            for alias in priority_aliases:
-                matched = lower_map.get(alias)
-                if matched and matched not in priority_cols:
-                    priority_cols.append(matched)
             s_col = (
                 self._sample_col
                 if (self._sample_col and self._sample_col in cols)
                 else find_sample_column(df)
             )
+            sample_aliases = getattr(_schema_mod, "SAMPLE_ALIASES", SAMPLE_COL_ALIASES)
+            pheno_list_fn = getattr(_schema_mod, "list_phenotype_columns", None)
+            detected_pheno_low = set()
+            if callable(pheno_list_fn):
+                try:
+                    detected_pheno_low = {
+                        str(p).strip().lower()
+                        for p in pheno_list_fn(df)
+                        if str(p).strip().lower() not in all_donor_aliases
+                    }
+                except Exception:
+                    detected_pheno_low = set()
             markers_low = {str(m).strip().lower() for m in self.markers}
+            known_pheno_low = {
+                a.lower() for a in CELL_TYPE_ALIASES if a.lower() != "group"
+            } | {
+                "manual_gate",
+                "gating_phenotype",
+                "predicted_celltype",
+                "curated_celltype",
+                "cluster",
+                "clusters",
+                "leiden",
+                "louvain",
+                "seurat_clusters",
+                "cellular_neighborhood",
+                "cellular_neighborhood_id",
+            }
             skip_low = (
                 {
-                    str(s_col or "").lower(),
-                    str(self.celltype_col or "").lower(),
+                    str(s_col or "").strip().lower(),
+                    str(self.celltype_col or "").strip().lower(),
                     "global_id",
                     "source_row_idx",
                     "cell_uid",
+                    "annotated_region",
+                    "review_notes",
+                    "reviewed_round",
+                    "round_num",
+                    "event_idx",
+                    "is_control_core",
+                    "pixel_size_um",
                     "voron_x",
                     "voron_y",
                     "voron_x_px",
@@ -398,41 +435,88 @@ class IrisAnalyzerPanelWidget(QWidget):
                     "perimeter",
                     "nuclear_area",
                     "cyto_area",
+                    "nc_area_ratio",
+                    "eccentricity",
+                    "solidity",
+                    "circularity",
+                    "elongation",
+                    "compactness",
+                    "extent",
+                    "orientation",
+                    "major_axis_length",
+                    "minor_axis_length",
+                    "equivalent_diameter_area",
                     "cellsize",
                     "cell_size",
                     "dilated_area",
                     "annular_area",
-                    "cluster",
-                    "leiden",
-                    "louvain",
-                    "cellular_neighborhood",
-                    "cellular_neighborhood_id",
-                    "qc_artifact_mask",
-                    "event_idx",
-                    "round_num",
-                    "reviewed_round",
                 }
+                | {str(a).strip().lower() for a in sample_aliases}
+                | {str(a).strip().lower() for a in SAMPLE_COL_ALIASES}
                 | {a.lower() for a in X_COORD_ALIASES}
                 | {a.lower() for a in Y_COORD_ALIASES}
                 | {a.lower() for a in CELL_ID_ALIASES}
+                | known_pheno_low
                 | markers_low
             )
-            n_rows = len(df)
-            for c in cols:
-                c_low = c.strip().lower()
-                if c in priority_cols or c_low in skip_low or c in self.markers:
+
+            list_meta_fn = getattr(_schema_mod, "list_sample_level_metadata_columns", None)
+            if callable(list_meta_fn):
+                pool_cols = [str(c) for c in list_meta_fn(df, sample_col=s_col) if str(c) in df.columns]
+            else:
+                pool_cols = cols
+
+            has_sample_col = bool(s_col and s_col in df.columns)
+            sample_groups = (
+                df.groupby(s_col, observed=True, sort=False) if has_sample_col else None
+            )
+            n_samples = int(df[s_col].dropna().nunique()) if has_sample_col else 1
+
+            valid_cols: List[str] = []
+            for c in pool_cols:
+                c_clean = c.strip()
+                c_low = c_clean.lower()
+                if (
+                    not c_clean
+                    or c_clean.startswith("_")
+                    or c_clean == "GROUP"
+                    or c_low in skip_low
+                    or c in self.markers
+                    or c_low.startswith(("hitl_", "qc_artifact_", "spatiallda_"))
+                    or (c_low.startswith("topic_") and c_low.endswith("_prob"))
+                ):
                     continue
                 ser = df[c]
-                is_low_card_int = (
-                    pd.api.types.is_integer_dtype(ser)
-                    and not pd.api.types.is_bool_dtype(ser)
-                    and 1 < int(ser.dropna().nunique()) < 0.5 * n_rows
-                )
-                if (
-                    c_low in all_donor_aliases
-                    or not pd.api.types.is_numeric_dtype(ser)
-                    or is_low_card_int
-                ):
+                if pd.api.types.is_bool_dtype(ser) or not bool(ser.notna().any()):
+                    continue
+                if not callable(list_meta_fn):
+                    if c_low in detected_pheno_low and not has_sample_col:
+                        continue
+                    is_valid_int = (
+                        pd.api.types.is_integer_dtype(ser)
+                        and int(ser.dropna().nunique()) >= (2 if n_samples > 1 else 1)
+                    )
+                    if not (
+                        c_low in all_donor_aliases
+                        or not pd.api.types.is_numeric_dtype(ser)
+                        or is_valid_int
+                    ):
+                        continue
+                if sample_groups is not None:
+                    max_per_sample = int(sample_groups[c].nunique(dropna=True).max() or 0)
+                    if max_per_sample > 1:
+                        continue
+                elif int(ser.dropna().nunique()) > 1:
+                    continue
+                valid_cols.append(c)
+
+            valid_lower = {c.strip().lower(): c for c in valid_cols}
+            for alias in priority_aliases:
+                matched = valid_lower.get(alias)
+                if matched and matched not in priority_cols:
+                    priority_cols.append(matched)
+            for c in valid_cols:
+                if c not in priority_cols:
                     extra_cols.append(c)
 
         candidates = priority_cols + extra_cols
@@ -641,26 +725,31 @@ class IrisAnalyzerPanelWidget(QWidget):
                             for col in new_cols:
                                 sdf[col] = sub_new[col].to_numpy()
 
-        if self._source_anndata is not None and hasattr(self._source_anndata, "obs"):
-            if len(self._source_anndata) == len(coerced):
+        last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
+        seen_adatas: set[int] = set()
+        for ad_cand in (
+            self._source_anndata,
+            _resolve_state_active_adata(state),
+            getattr(state, "master_adata", None) if state is not None else None,
+            getattr(state, "features_adata", None) if state is not None else None,
+        ):
+            if ad_cand is None or id(ad_cand) in seen_adatas or not hasattr(ad_cand, "obs"):
+                continue
+            seen_adatas.add(id(ad_cand))
+            if len(ad_cand) == len(coerced):
                 for col in new_cols:
-                    self._source_anndata.obs[col] = coerced[col].to_numpy()
-                last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
+                    ad_cand.obs[col] = coerced[col].to_numpy()
                 if last_cn_res is not None and callable(getattr(last_cn_res, "write_to_anndata", None)):
                     try:
-                        last_cn_res.write_to_anndata(self._source_anndata)
+                        last_cn_res.write_to_anndata(ad_cand)
                     except Exception:
                         pass
-
-        master_adata = getattr(state, "master_adata", None) if state is not None else None
-        if master_adata is not None and hasattr(master_adata, "obs"):
-            if len(master_adata) == len(coerced):
-                last_cn_res = getattr(self.neighborhoods_widget, "last_result", None)
-                if last_cn_res is not None and callable(getattr(last_cn_res, "write_to_anndata", None)):
-                    try:
-                        last_cn_res.write_to_anndata(master_adata)
-                    except Exception:
-                        pass
+            elif isinstance(ad_cand.obs, pd.DataFrame) and not ad_cand.obs.empty:
+                merged_obs = self._merge_neighborhood_columns(ad_cand.obs, coerced, new_cols)
+                if merged_obs is not None:
+                    for col in new_cols:
+                        if col in merged_obs.columns:
+                            ad_cand.obs[col] = merged_obs[col].to_numpy()
 
         meta_map = niche_metadata
         if meta_map is None and hasattr(self.neighborhoods_widget, "niche_metadata"):
@@ -704,9 +793,9 @@ class IrisAnalyzerPanelWidget(QWidget):
             expr_w = getattr(ctx, "expression_widget", None)
             if expr_w is not None and hasattr(expr_w, "set_data"):
                 expr_df = None
-                if state is not None and isinstance(getattr(state, "master_df", None), pd.DataFrame):
-                    if not state.master_df.empty:
-                        expr_df = state.master_df
+                active_state_df = _resolve_state_active_df(state)
+                if isinstance(active_state_df, pd.DataFrame) and not active_state_df.empty:
+                    expr_df = active_state_df
                 if expr_df is None:
                     expr_df = (
                         self._full_df
@@ -746,16 +835,7 @@ class IrisAnalyzerPanelWidget(QWidget):
         self._image_shapes = dict(image_shapes) if image_shapes is not None else None
         self.group_map = dict(group_map) if group_map is not None else None
         if df is None and self._ctx is not None and getattr(self._ctx, "state", None) is not None:
-            state = self._ctx.state
-            df = (
-                state.current_mapped_df
-                if getattr(state, "current_mapped_df", None) is not None
-                else (
-                    getattr(state, "master_df", None)
-                    if getattr(state, "master_df", None) is not None
-                    else getattr(state, "master_adata", None)
-                )
-            )
+            df = _resolve_state_active_data(self._ctx.state)
 
         self._source_anndata = (
             df
@@ -805,14 +885,25 @@ class IrisAnalyzerPanelWidget(QWidget):
         state = getattr(self._ctx, "state", None) if self._ctx is not None else None
         is_all_scope = self.sample_scope_bar.get_scope_mode() == SCOPE_ALL
         if is_all_scope and self._scoped_df is not None:
-            master_adata = getattr(state, "master_adata", None) if state is not None else None
+            active_adata = _resolve_state_active_adata(state)
             if (
                 self._source_anndata is not None
                 and len(self._source_anndata) == len(self._scoped_df)
             ):
                 data_for_export = self._source_anndata
-            elif master_adata is not None and len(master_adata) == len(self._scoped_df):
-                data_for_export = master_adata
+            elif active_adata is not None and len(active_adata) == len(self._scoped_df):
+                data_for_export = active_adata
+
+        if hasattr(self.density_widget, "combo_area_mode"):
+            cur_area_mode = self.density_widget.combo_area_mode.currentText()
+            if cur_area_mode == "Viewer Boundary & QC Mask" and hasattr(
+                self.density_widget, "sync_viewer_boundary_rois"
+            ):
+                self.density_widget.sync_viewer_boundary_rois()
+            elif cur_area_mode == "Tissue QC Compartments (Annotated Regions)" and hasattr(
+                self.density_widget, "sync_tissue_qc_compartment_rois"
+            ):
+                self.density_widget.sync_tissue_qc_compartment_rois()
 
         raw_rois = (
             self.density_widget.current_rois()
@@ -950,7 +1041,7 @@ class IrisAnalyzerPanelWidget(QWidget):
             win_t = (
                 self.neighborhoods_widget.combo_cozi_window.currentText()
                 if hasattr(self.neighborhoods_widget, "combo_cozi_window")
-                else "KNN"
+                else "k-NN"
             )
             if win_t.startswith("Delaunay"):
                 cn_window_mode = "delaunay"
