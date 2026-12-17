@@ -3019,12 +3019,23 @@ class PhenotyperPanelWidget(QWidget):
     def _resolve_sample_canvas_translate(
         self, sample_name: Optional[str]
     ) -> Tuple[float, float]:
-        """Extract ``(dy, dx)`` translation offset from ``sample_layers_map``."""
+        """Extract ``(dy, dx)`` translation offset from ``mosaic_core_slots`` or ``sample_layers_map``."""
         state = getattr(self.ctx, "state", None) if self.ctx is not None else None
         if state is None:
             return (0.0, 0.0)
-        smap = getattr(state, "sample_layers_map", None) or {}
         target = sample_name or getattr(state, "current_sample_name", None)
+        mosaic_slots = getattr(state, "mosaic_core_slots", None)
+        if isinstance(mosaic_slots, dict) and mosaic_slots and target is not None:
+            slot = mosaic_slots.get(str(target)) or self._lookup_dict_by_sample(
+                mosaic_slots, str(target)
+            )
+            if isinstance(slot, dict):
+                sy, sx = self._resolve_sample_canvas_scale(sample_name)
+                return (
+                    (float(slot["ty"]) - float(slot.get("origin_y", 0.0))) * sy,
+                    (float(slot["tx"]) - float(slot.get("origin_x", 0.0))) * sx,
+                )
+        smap = getattr(state, "sample_layers_map", None) or {}
         layers = (
             self._lookup_dict_by_sample(smap, str(target))
             if target is not None and smap

@@ -379,6 +379,56 @@ def _scrub_keymap_dict(
             keymap.pop(key, None)
 
 
+def _layer_keymap_scrub_specs() -> Tuple[Tuple[type, frozenset[str], frozenset[str]], ...]:
+    from napari.layers import Image, Labels, Points, Shapes
+
+    return (
+        (
+            Labels,
+            frozenset({"1", "2", "3", "4", "7", "E", "P", "F", "M"}),
+            frozenset(
+                {
+                    "activate_labels_erase_mode",
+                    "activate_labels_paint_mode",
+                    "activate_labels_polygon_mode",
+                    "activate_labels_fill_mode",
+                    "activate_labels_transform_mode",
+                    "new_label",
+                }
+            ),
+        ),
+        (
+            Points,
+            frozenset({"1", "2", "5", "P", "DELETE", "BACKSPACE"}),
+            frozenset(
+                {
+                    "activate_points_add_mode",
+                    "activate_points_transform_mode",
+                    "delete_selected_points",
+                }
+            ),
+        ),
+        (
+            Shapes,
+            frozenset({"7"}),
+            frozenset({"activate_shapes_transform_mode"}),
+        ),
+        (
+            Image,
+            frozenset({"2", "X", "Y", "Z", "O"}),
+            frozenset(
+                {
+                    "activate_image_transform_mode",
+                    "orient_plane_normal_along_x",
+                    "orient_plane_normal_along_y",
+                    "orient_plane_normal_along_z",
+                    "orient_plane_normal_along_view_direction",
+                }
+            ),
+        ),
+    )
+
+
 def _resolve_controller_widget(
     controller: Any, attr_names: Sequence[str]
 ) -> Optional[QWidget]:
@@ -746,60 +796,21 @@ class IrisMenuBar:
     def _scrub_layer_instance_keymap(self, layer: Any) -> None:
         if layer is None:
             return
-        try:
-            from napari.layers import Image, Labels, Points, Shapes
-        except Exception:
-            return
         km = getattr(layer, "keymap", None)
         if not isinstance(km, dict) or not km:
             return
-        if isinstance(layer, Labels):
-            _scrub_keymap_dict(
-                km,
-                blocked_keys_upper=frozenset({"1", "2", "3", "4", "7", "E", "P", "F", "M"}),
-                blocked_funcs=frozenset(
-                    {
-                        "activate_labels_erase_mode",
-                        "activate_labels_paint_mode",
-                        "activate_labels_polygon_mode",
-                        "activate_labels_fill_mode",
-                        "activate_labels_transform_mode",
-                        "new_label",
-                    }
-                ),
-            )
-        elif isinstance(layer, Points):
-            _scrub_keymap_dict(
-                km,
-                blocked_keys_upper=frozenset({"1", "2", "5", "P", "DELETE", "BACKSPACE"}),
-                blocked_funcs=frozenset(
-                    {
-                        "activate_points_add_mode",
-                        "activate_points_transform_mode",
-                        "delete_selected_points",
-                    }
-                ),
-            )
-        elif isinstance(layer, Shapes):
-            _scrub_keymap_dict(
-                km,
-                blocked_keys_upper=frozenset({"7"}),
-                blocked_funcs=frozenset({"activate_shapes_transform_mode"}),
-            )
-        elif isinstance(layer, Image):
-            _scrub_keymap_dict(
-                km,
-                blocked_keys_upper=frozenset({"2", "X", "Y", "Z", "O"}),
-                blocked_funcs=frozenset(
-                    {
-                        "activate_image_transform_mode",
-                        "orient_plane_normal_along_x",
-                        "orient_plane_normal_along_y",
-                        "orient_plane_normal_along_z",
-                        "orient_plane_normal_along_view_direction",
-                    }
-                ),
-            )
+        try:
+            specs = _layer_keymap_scrub_specs()
+        except Exception:
+            return
+        for layer_cls, blocked_keys, blocked_funcs in specs:
+            if isinstance(layer, layer_cls):
+                _scrub_keymap_dict(
+                    km,
+                    blocked_keys_upper=blocked_keys,
+                    blocked_funcs=blocked_funcs,
+                )
+                break
 
     def _unbind_destructive_napari_shortcuts(self) -> None:
         """Unbind 2D-breaking viewer/layer shortcuts while preserving Space, C, and Shapes ROI tools."""
@@ -869,54 +880,7 @@ class IrisMenuBar:
             pass
 
         try:
-            from napari.layers import Image, Labels, Points, Shapes
-
-            layer_specs = (
-                (
-                    Image,
-                    frozenset({"2", "X", "Y", "Z", "O"}),
-                    frozenset(
-                        {
-                            "activate_image_transform_mode",
-                            "orient_plane_normal_along_x",
-                            "orient_plane_normal_along_y",
-                            "orient_plane_normal_along_z",
-                            "orient_plane_normal_along_view_direction",
-                        }
-                    ),
-                ),
-                (
-                    Labels,
-                    frozenset({"1", "2", "3", "4", "7", "E", "P", "F", "M"}),
-                    frozenset(
-                        {
-                            "activate_labels_erase_mode",
-                            "activate_labels_paint_mode",
-                            "activate_labels_polygon_mode",
-                            "activate_labels_fill_mode",
-                            "activate_labels_transform_mode",
-                            "new_label",
-                        }
-                    ),
-                ),
-                (
-                    Points,
-                    frozenset({"1", "2", "5", "P", "DELETE", "BACKSPACE"}),
-                    frozenset(
-                        {
-                            "activate_points_add_mode",
-                            "activate_points_transform_mode",
-                            "delete_selected_points",
-                        }
-                    ),
-                ),
-                (
-                    Shapes,
-                    frozenset({"7"}),
-                    frozenset({"activate_shapes_transform_mode"}),
-                ),
-            )
-            for layer_cls, blocked_keys, blocked_funcs in layer_specs:
+            for layer_cls, blocked_keys, blocked_funcs in _layer_keymap_scrub_specs():
                 _scrub_keymap_dict(
                     layer_cls.__dict__.get("class_keymap"),
                     blocked_keys_upper=blocked_keys,

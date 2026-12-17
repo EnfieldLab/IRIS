@@ -2117,6 +2117,37 @@ class ViewerController:
         ann_prefix = f"{self._ANNOTATED_REGIONS_LAYER} - "
         excl_prefix = f"{self._ARTIFACT_EXCLUSION_LAYER} - "
 
+        def _classify_artifact_qc_layer(
+            lsample: Optional[str], lname: str, lbase: str, ltype: Optional[str]
+        ) -> Tuple[Optional[str], Optional[str]]:
+            if (
+                ltype == "artifact_annotations"
+                or lname == self._ARTIFACT_ANNOTATIONS_LAYER
+                or lbase == self._ARTIFACT_ANNOTATIONS_LAYER
+            ):
+                return "artifact_annotations", None
+            if (
+                ltype == "annotated_regions"
+                or lbase == self._ANNOTATED_REGIONS_LAYER
+                or lname == self._ANNOTATED_REGIONS_LAYER
+                or lname.startswith(ann_prefix)
+            ):
+                sn_val = lsample or (
+                    lname[len(ann_prefix) :].strip() if lname.startswith(ann_prefix) else None
+                )
+                return "annotated_regions", (sn_val or None)
+            if (
+                ltype == "artifact_exclusion"
+                or lbase == self._ARTIFACT_EXCLUSION_LAYER
+                or lname == self._ARTIFACT_EXCLUSION_LAYER
+                or lname.startswith(excl_prefix)
+            ):
+                sn_val = lsample or (
+                    lname[len(excl_prefix) :].strip() if lname.startswith(excl_prefix) else None
+                )
+                return "artifact_exclusion", (sn_val or None)
+            return None, None
+
         for lyr in removed_layers or ():
             if lyr is None:
                 continue
@@ -2139,36 +2170,13 @@ class ViewerController:
             ):
                 removed_density_roi = True
 
-            if (
-                ltype == "artifact_annotations"
-                or lname == self._ARTIFACT_ANNOTATIONS_LAYER
-                or lbase == self._ARTIFACT_ANNOTATIONS_LAYER
-            ):
+            qc_kind, qc_sn = _classify_artifact_qc_layer(lsample, lname, lbase, ltype)
+            if qc_kind == "artifact_annotations":
                 removed_artifact_annotations = True
-            if (
-                ltype == "annotated_regions"
-                or lbase == self._ANNOTATED_REGIONS_LAYER
-                or lname == self._ANNOTATED_REGIONS_LAYER
-                or lname.startswith(ann_prefix)
-            ):
-                a_sn = lsample or (
-                    lname[len(ann_prefix) :].strip()
-                    if lname.startswith(ann_prefix)
-                    else None
-                )
-                removed_annotated_samples.add(a_sn or None)
-            if (
-                ltype == "artifact_exclusion"
-                or lbase == self._ARTIFACT_EXCLUSION_LAYER
-                or lname == self._ARTIFACT_EXCLUSION_LAYER
-                or lname.startswith(excl_prefix)
-            ):
-                e_sn = lsample or (
-                    lname[len(excl_prefix) :].strip()
-                    if lname.startswith(excl_prefix)
-                    else None
-                )
-                removed_exclusion_samples.add(e_sn or None)
+            elif qc_kind == "annotated_regions":
+                removed_annotated_samples.add(qc_sn)
+            elif qc_kind == "artifact_exclusion":
+                removed_exclusion_samples.add(qc_sn)
 
             if lname == "Disagreement Heatmap" or lbase == "Disagreement Heatmap":
                 removed_heatmap = True
@@ -2225,38 +2233,13 @@ class ViewerController:
                 lsample = get_layer_sample_name(lyr)
                 if _is_roi_preview_target(lyr, lname, ltype):
                     live_roi_preview = True
-                if (
-                    ltype == "artifact_annotations"
-                    or lname == self._ARTIFACT_ANNOTATIONS_LAYER
-                    or lbase == self._ARTIFACT_ANNOTATIONS_LAYER
-                ):
+                qc_kind, qc_sn = _classify_artifact_qc_layer(lsample, lname, lbase, ltype)
+                if qc_kind == "artifact_annotations":
                     live_has_art_ann = True
-                if (
-                    ltype == "annotated_regions"
-                    or lbase == self._ANNOTATED_REGIONS_LAYER
-                    or lname == self._ANNOTATED_REGIONS_LAYER
-                    or lname.startswith(ann_prefix)
-                ):
-                    a_sn = lsample or (
-                        lname[len(ann_prefix) :].strip()
-                        if lname.startswith(ann_prefix)
-                        else None
-                    )
-                    if a_sn:
-                        live_annotated_samples.add(a_sn)
-                if (
-                    ltype == "artifact_exclusion"
-                    or lbase == self._ARTIFACT_EXCLUSION_LAYER
-                    or lname == self._ARTIFACT_EXCLUSION_LAYER
-                    or lname.startswith(excl_prefix)
-                ):
-                    e_sn = lsample or (
-                        lname[len(excl_prefix) :].strip()
-                        if lname.startswith(excl_prefix)
-                        else None
-                    )
-                    if e_sn:
-                        live_exclusion_samples.add(e_sn)
+                elif qc_kind == "annotated_regions" and qc_sn:
+                    live_annotated_samples.add(qc_sn)
+                elif qc_kind == "artifact_exclusion" and qc_sn:
+                    live_exclusion_samples.add(qc_sn)
                 if ViewerLegendWidget._is_discrete_cn_layer(lyr):
                     live_has_discrete_cn = True
                 is_bnd, b_sn = _extract_boundary_sample(lsample, lname, lbase, ltype)

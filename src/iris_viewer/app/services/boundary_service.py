@@ -345,21 +345,52 @@ class BoundaryService:
                 ctx.state.areas_map[sample_name] = float(area_val)
 
                 layer_name = f"Boundary - {sample_name}"
-                bounds_layer = next(
-                    (l for l in ctx.viewer.layers if l.name == f"Bounds - {sample_name}"), None
-                )
+                mosaic_slots = getattr(ctx.state, "mosaic_core_slots", None)
+                sample_translate: Optional[Tuple[float, float]] = None
+                layer_scale = (scale_val, scale_val)
+                if isinstance(mosaic_slots, dict) and mosaic_slots:
+                    slot = mosaic_slots.get(sample_name)
+                    if isinstance(slot, dict):
+                        sy = sx = scale_val
+                        for ref_lyr in (
+                            ctx.state.sample_layers_map.get(sample_name, ())
+                            or getattr(ctx.viewer, "layers", ())
+                        ):
+                            sc = getattr(ref_lyr, "scale", None)
+                            if isinstance(sc, (tuple, list, np.ndarray)) and len(sc) >= 2:
+                                sy_v, sx_v = float(sc[-2]), float(sc[-1])
+                                if (
+                                    np.isfinite(sy_v)
+                                    and sy_v > 0.0
+                                    and np.isfinite(sx_v)
+                                    and sx_v > 0.0
+                                ):
+                                    sy, sx = sy_v, sx_v
+                                    break
+                        layer_scale = (sy, sx)
+                        sample_translate = (
+                            (float(slot["ty"]) - float(slot.get("origin_y", 0.0))) * sy,
+                            (float(slot["tx"]) - float(slot.get("origin_x", 0.0))) * sx,
+                        )
+                if sample_translate is None:
+                    bounds_layer = next(
+                        (l for l in ctx.viewer.layers if l.name == f"Bounds - {sample_name}"),
+                        None,
+                    )
+                    if bounds_layer is not None:
+                        sample_translate = bounds_layer.translate
 
                 if layer_name in ctx.viewer.layers:
                     t_layer = ctx.viewer.layers[layer_name]
                     t_layer.data = incl_polys
-                    t_layer.scale = (scale_val, scale_val)
+                    t_layer.scale = layer_scale
                     if isinstance(getattr(t_layer, "metadata", None), dict):
                         t_layer.metadata.setdefault("sample_name", sample_name)
                         t_layer.metadata.setdefault("layer_type", "tissue_boundary")
                         t_layer.metadata["base_name"] = "Tissue Boundaries"
                         t_layer.metadata["exclusion_polygons"] = excl_polys
-                    if bounds_layer:
-                        t_layer.translate = bounds_layer.translate
+                    if sample_translate is not None:
+                        t_layer.translate = sample_translate
                     t_layer.visible = True
                     if hasattr(ctx.state, "persistent_settings"):
                         ctx.state.persistent_settings.setdefault(
@@ -377,7 +408,7 @@ class BoundaryService:
                         face_color="white",
                         opacity=0.5,
                         visible=True,
-                        scale=(scale_val, scale_val),
+                        scale=layer_scale,
                         metadata={
                             "sample_name": sample_name,
                             "layer_type": "tissue_boundary",
@@ -385,8 +416,8 @@ class BoundaryService:
                             "exclusion_polygons": excl_polys,
                         },
                     )
-                    if bounds_layer:
-                        t_layer.translate = bounds_layer.translate
+                    if sample_translate is not None:
+                        t_layer.translate = sample_translate
 
                     ctx.legend_widget.add_ref_row(
                         t_layer, layer_name, "#FFFFFF", layer_type="shapes"

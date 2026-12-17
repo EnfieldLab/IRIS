@@ -1688,5 +1688,22 @@ def test_outer_edge_tma_alignment_disjoint_sync_and_virtual_mosaic(
         v_bounds = _collect_viewer_sample_bounds(ctrl.viewer, default_scale=eff_sc)
         assert "Mos_r2c3" in v_bounds
         assert v_bounds["Mos_r2c3"]["translate"] == pytest.approx(expected_tr)
+
+        assert ctrl.phenotyper_panel.jump_to_cell_on_canvas(
+            "Mos_r2c3", 200.0, 100.0, cell_id=1
+        )
+        assert "HITL Selected Cell" in ctrl.viewer.layers
+        assert tuple(ctrl.viewer.layers["HITL Selected Cell"].translate) == pytest.approx(
+            expected_tr
+        )
+
+        ctrl.state.current_sample_name = "Mos_r2c3"
+        assert ctrl.review_svc._get_sample_translate() == pytest.approx(expected_tr)
+
+        ctrl.boundary_svc.auto_segment_boundary()
+        assert "Boundary - Mos_r2c3" in ctrl.viewer.layers
+        assert tuple(ctrl.viewer.layers["Boundary - Mos_r2c3"].translate) == pytest.approx(
+            expected_tr
+        )
     finally:
         _close_controller(qapp, ctrl)

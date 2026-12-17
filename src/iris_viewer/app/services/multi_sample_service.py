@@ -563,6 +563,42 @@ def _compute_sample_content_bounds(
     return (0.0, 0.0, rh, rw)
 
 
+def _sync_sample_bbox_vertices(
+    bbox_lyr: Any,
+    sub_df: Optional[pd.DataFrame],
+    mask_arr: Any,
+    *,
+    has_raster: bool,
+    raster_h: int,
+    raster_w: int,
+) -> bool:
+    """Update ``Bounds - {sample}`` polygon vertices when content bounds shift by >1e-4."""
+    min_y, min_x, max_y, max_x = _compute_sample_content_bounds(
+        sub_df,
+        mask_arr,
+        has_raster=has_raster,
+        raster_h=raster_h,
+        raster_w=raster_w,
+    )
+    new_verts = np.array(
+        [[min_y, min_x], [min_y, max_x], [max_y, max_x], [max_y, min_x]],
+        dtype=np.float64,
+    )
+    old_verts = (
+        np.asarray(bbox_lyr.data[0], dtype=np.float64)
+        if len(bbox_lyr.data) > 0
+        else None
+    )
+    if (
+        old_verts is None
+        or old_verts.shape != new_verts.shape
+        or not np.allclose(old_verts, new_verts, atol=1e-4)
+    ):
+        bbox_lyr.data = [new_verts]
+        return True
+    return False
+
+
 def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 5) -> List[Any]:
     """Build multiscale label pyramid via loaders helper with clean fallback."""
     if mask_arr is None:
@@ -2306,28 +2342,14 @@ class MultiSampleService:
                     )
                 if rebased_sub is not None:
                     sub = rebased_sub
-            min_y, min_x, max_y, max_x = _compute_sample_content_bounds(
+            if _sync_sample_bbox_vertices(
+                bbox_lyr,
                 sub,
                 mask if has_mask_s else None,
                 has_raster=has_rast_s,
                 raster_h=rast_h_s,
                 raster_w=rast_w_s,
-            )
-            new_verts = np.array(
-                [[min_y, min_x], [min_y, max_x], [max_y, max_x], [max_y, min_x]],
-                dtype=np.float64,
-            )
-            old_verts = (
-                np.asarray(bbox_lyr.data[0], dtype=np.float64)
-                if len(bbox_lyr.data) > 0
-                else None
-            )
-            if (
-                old_verts is None
-                or old_verts.shape != new_verts.shape
-                or not np.allclose(old_verts, new_verts, atol=1e-4)
             ):
-                bbox_lyr.data = [new_verts]
                 updated_any_bounds = True
         if updated_any_bounds and (len(ctx.state.sample_layers_map) > 1 or not has_raster):
             self.align_samples_on_canvas(list(ctx.state.sample_layers_map.keys()))
@@ -2426,30 +2448,15 @@ class MultiSampleService:
                     )
                 sub_df = rebased_df if rebased_df is not None else sub_df
 
-            if bbox_lyr is not None:
-                min_y, min_x, max_y, max_x = _compute_sample_content_bounds(
-                    sub_df,
-                    mask if has_mask else None,
-                    has_raster=has_rast_s,
-                    raster_h=img_h_s,
-                    raster_w=img_w_s,
-                )
-                new_verts = np.array(
-                    [[min_y, min_x], [min_y, max_x], [max_y, max_x], [max_y, min_x]],
-                    dtype=np.float64,
-                )
-                old_verts = (
-                    np.asarray(bbox_lyr.data[0], dtype=np.float64)
-                    if len(bbox_lyr.data) > 0
-                    else None
-                )
-                if (
-                    old_verts is None
-                    or old_verts.shape != new_verts.shape
-                    or not np.allclose(old_verts, new_verts, atol=1e-4)
-                ):
-                    bbox_lyr.data = [new_verts]
-                    updated_any_bounds = True
+            if bbox_lyr is not None and _sync_sample_bbox_vertices(
+                bbox_lyr,
+                sub_df,
+                mask if has_mask else None,
+                has_raster=has_rast_s,
+                raster_h=img_h_s,
+                raster_w=img_w_s,
+            ):
+                updated_any_bounds = True
 
             if not has_mask:
                 layers_to_remove = [

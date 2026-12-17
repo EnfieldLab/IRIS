@@ -85,8 +85,24 @@ class ReviewService:
         cur_sample = getattr(state, "current_sample_name", None)
         if not cur_sample:
             return (0.0, 0.0)
-        multi_imgs = getattr(state, "multi_sample_images", None) or {}
         sample_layers = getattr(state, "sample_layers_map", None) or {}
+        mosaic_slots = getattr(state, "mosaic_core_slots", None)
+        if isinstance(mosaic_slots, dict) and mosaic_slots:
+            slot = mosaic_slots.get(cur_sample)
+            if isinstance(slot, dict):
+                sy = sx = self._get_scale()
+                for lyr in sample_layers.get(cur_sample, ()) or getattr(viewer, "layers", ()):
+                    sc = getattr(lyr, "scale", None)
+                    if isinstance(sc, (tuple, list, np.ndarray)) and len(sc) >= 2:
+                        sy_v, sx_v = float(sc[-2]), float(sc[-1])
+                        if np.isfinite(sy_v) and sy_v > 0.0 and np.isfinite(sx_v) and sx_v > 0.0:
+                            sy, sx = sy_v, sx_v
+                            break
+                return (
+                    (float(slot["ty"]) - float(slot.get("origin_y", 0.0))) * sy,
+                    (float(slot["tx"]) - float(slot.get("origin_x", 0.0))) * sx,
+                )
+        multi_imgs = getattr(state, "multi_sample_images", None) or {}
         if not multi_imgs and len(sample_layers) <= 1:
             return (0.0, 0.0)
 
