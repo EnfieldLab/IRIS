@@ -18,6 +18,8 @@ from qtpy.QtWidgets import (
     QAction,
     QCheckBox,
     QColorDialog,
+    QComboBox,
+    QCompleter,
     QDialog,
     QDoubleSpinBox,
     QFrame,
@@ -1360,6 +1362,7 @@ class ViewerLegendWidget(QWidget):
         self._global_seg_layers: Dict[str, List[Any]] = {}
         self._bound_seg_layers: List[Tuple[Any, Callable]] = []
         self.sample_group_widgets: Dict[str, _SampleMaskGroupWidget] = {}
+        self._mosaic_sample_names: List[str] = []
         self._syncing_seg_vis = False
         self._suspend_refresh_depth: int = 0
         self._canvas_legend_dirty: bool = False
@@ -1433,6 +1436,7 @@ class ViewerLegendWidget(QWidget):
         self.main_layout.addWidget(self.scroll)
 
         # Initialize Groups
+        self._init_mosaic_samples_card()
         (
             self.channel_group,
             self.channel_layout,
@@ -1669,6 +1673,138 @@ class ViewerLegendWidget(QWidget):
         if return_vbox:
             return group, row_container, row_list, vbox
         return group, row_container, row_list
+
+    def _init_mosaic_samples_card(self) -> None:
+        """Create compact searchable sample jump bar for fused Virtual Mosaic cohorts."""
+        group, vbox = create_section_card(margins=(8, 6, 8, 8), spacing=6)
+        group.setObjectName("MosaicSamplesCard")
+        group.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred))
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(4)
+        self.lbl_mosaic_samples_header = _ElidedLegendLabel("Samples (0)")
+        self.lbl_mosaic_samples_header.setStyleSheet(SECTION_TITLE_STYLE)
+        hdr.addWidget(self.lbl_mosaic_samples_header, 1)
+
+        self.btn_fit_mosaic = QPushButton("Fit Grid")
+        self.btn_fit_mosaic.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_fit_mosaic.setFixedHeight(22)
+        self.btn_fit_mosaic.setToolTip("Fit full assembled mosaic grid in canvas view")
+        self.btn_fit_mosaic.clicked.connect(self._on_reset_view_clicked)
+        hdr.addWidget(self.btn_fit_mosaic)
+
+        self.btn_zoom_mosaic_sample = QPushButton("Zoom")
+        self.btn_zoom_mosaic_sample.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_zoom_mosaic_sample.setFixedHeight(22)
+        self.btn_zoom_mosaic_sample.setToolTip("Zoom canvas to selected sample")
+        self.btn_zoom_mosaic_sample.clicked.connect(self._zoom_current_mosaic_sample)
+        hdr.addWidget(self.btn_zoom_mosaic_sample)
+        vbox.addLayout(hdr)
+
+        nav = QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(4)
+
+        self.combo_mosaic_sample = QComboBox()
+        cfg_combo_fn = getattr(_theme_mod, "configure_dark_combobox", None)
+        if callable(cfg_combo_fn):
+            cfg_combo_fn(self.combo_mosaic_sample)
+        self.combo_mosaic_sample.setEditable(True)
+        self.combo_mosaic_sample.setInsertPolicy(QComboBox.NoInsert)
+        self.combo_mosaic_sample.setMinimumWidth(0)
+        self.combo_mosaic_sample.setSizePolicy(
+            QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        )
+        line_edit = self.combo_mosaic_sample.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText("Jump to sample...")
+            line_edit.setClearButtonEnabled(True)
+            line_edit.returnPressed.connect(self._zoom_current_mosaic_sample)
+        completer = self.combo_mosaic_sample.completer()
+        if completer is None:
+            completer = QCompleter(self.combo_mosaic_sample.model(), self.combo_mosaic_sample)
+            self.combo_mosaic_sample.setCompleter(completer)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        completer.activated.connect(self._zoom_to_mosaic_sample_text)
+        self.combo_mosaic_sample.activated.connect(self._on_mosaic_combo_activated)
+        nav.addWidget(self.combo_mosaic_sample, 1)
+
+        self.btn_prev_mosaic_sample = QPushButton("\u25c0")
+        self.btn_prev_mosaic_sample.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_prev_mosaic_sample.setFixedSize(22, 22)
+        self.btn_prev_mosaic_sample.setToolTip("Previous sample in mosaic")
+        self.btn_prev_mosaic_sample.clicked.connect(lambda: self._step_mosaic_sample(-1))
+        nav.addWidget(self.btn_prev_mosaic_sample)
+
+        self.btn_next_mosaic_sample = QPushButton("\u25b6")
+        self.btn_next_mosaic_sample.setStyleSheet(_COMPACT_LEGEND_BTN_STYLE)
+        self.btn_next_mosaic_sample.setFixedSize(22, 22)
+        self.btn_next_mosaic_sample.setToolTip("Next sample in mosaic")
+        self.btn_next_mosaic_sample.clicked.connect(lambda: self._step_mosaic_sample(1))
+        nav.addWidget(self.btn_next_mosaic_sample)
+        vbox.addLayout(nav)
+
+        self.mosaic_samples_group = group
+        self.content_layout.addWidget(self.mosaic_samples_group)
+        self.mosaic_samples_group.hide()
+
+    def _resolve_mosaic_sample_match(self, raw_text: str) -> Optional[str]:
+        query = str(raw_text or "").strip()
+        if not query or not self._mosaic_sample_names:
+            return None
+        if query in self._mosaic_sample_names:
+            return query
+        q_low = query.lower()
+        for name in self._mosaic_sample_names:
+            if name.lower() == q_low:
+                return name
+        for name in self._mosaic_sample_names:
+            if q_low in name.lower():
+                return name
+        return None
+
+    def _zoom_to_mosaic_sample_text(self, text: Any) -> None:
+        matched = self._resolve_mosaic_sample_match(str(text or ""))
+        if matched is None:
+            return
+        idx = self._mosaic_sample_names.index(matched)
+        self.combo_mosaic_sample.blockSignals(True)
+        self.combo_mosaic_sample.setCurrentIndex(idx)
+        self.combo_mosaic_sample.setEditText(matched)
+        self.combo_mosaic_sample.blockSignals(False)
+        self.sampleZoomRequested.emit(matched)
+
+    def _on_mosaic_combo_activated(self, index: int) -> None:
+        if 0 <= int(index) < len(self._mosaic_sample_names):
+            self.sampleZoomRequested.emit(self._mosaic_sample_names[int(index)])
+        else:
+            self._zoom_current_mosaic_sample()
+
+    def _zoom_current_mosaic_sample(self) -> None:
+        self._zoom_to_mosaic_sample_text(self.combo_mosaic_sample.currentText())
+
+    def _step_mosaic_sample(self, delta: int) -> None:
+        n = len(self._mosaic_sample_names)
+        if n <= 0:
+            return
+        cur_match = self._resolve_mosaic_sample_match(
+            self.combo_mosaic_sample.currentText()
+        )
+        cur_idx = (
+            self._mosaic_sample_names.index(cur_match)
+            if cur_match in self._mosaic_sample_names
+            else max(0, self.combo_mosaic_sample.currentIndex())
+        )
+        next_idx = (cur_idx + int(delta)) % n
+        target = self._mosaic_sample_names[next_idx]
+        self.combo_mosaic_sample.blockSignals(True)
+        self.combo_mosaic_sample.setCurrentIndex(next_idx)
+        self.combo_mosaic_sample.setEditText(target)
+        self.combo_mosaic_sample.blockSignals(False)
+        self.sampleZoomRequested.emit(target)
 
     def _init_channel_controls(self, card_vbox: QVBoxLayout) -> None:
         """Insert the persistent channel search / Active / + Group bar into Channels card."""
@@ -3009,8 +3145,7 @@ class ViewerLegendWidget(QWidget):
                 c_row.setParent(None)
                 c_row.deleteLater()
             sg.child_layers.pop(disp, None)
-            is_mosaic_only = not sg.btn_expand.isVisible()
-            if not sg.child_rows and not is_mosaic_only:
+            if not sg.child_rows:
                 self.sample_group_widgets.pop(sn, None)
                 self.sample_accordion_layout.removeWidget(sg)
                 sg.hide()
@@ -4763,26 +4898,36 @@ class ViewerLegendWidget(QWidget):
         sg.refresh_master_state()
         self._refresh_tier1_seg_checkboxes(only_name=global_name)
 
+    def set_mosaic_samples(self, sample_names: Sequence[str]) -> None:
+        """Populate the compact top-level Samples navigator for Virtual Mosaic cohorts."""
+        cleaned = _unique_ordered(
+            [str(sn or "").strip() for sn in (sample_names or ()) if str(sn or "").strip()]
+        )
+        prev_sel = self.combo_mosaic_sample.currentText().strip()
+        self._mosaic_sample_names = cleaned
+        self.combo_mosaic_sample.blockSignals(True)
+        try:
+            self.combo_mosaic_sample.clear()
+            if cleaned:
+                self.combo_mosaic_sample.addItems(cleaned)
+                idx = cleaned.index(prev_sel) if prev_sel in cleaned else 0
+                self.combo_mosaic_sample.setCurrentIndex(idx)
+        finally:
+            self.combo_mosaic_sample.blockSignals(False)
+        n = len(cleaned)
+        self.lbl_mosaic_samples_header.setText(f"Samples ({n})")
+        self.btn_prev_mosaic_sample.setEnabled(n > 1)
+        self.btn_next_mosaic_sample.setEnabled(n > 1)
+        self.btn_zoom_mosaic_sample.setEnabled(n > 0)
+        self.mosaic_samples_group.setVisible(n > 0)
+
     def register_mosaic_sample(self, sample_name: str) -> None:
-        """Add a lightweight zoom-capable sample header for Virtual Mosaic TMA cores."""
+        """Register a Virtual Mosaic sample in the compact Samples navigator card."""
         clean_sample = str(sample_name or "").strip()
         if not clean_sample:
             return
-        self.seg_group.show()
-        self.sample_masks_section.show()
-        if clean_sample not in self.sample_group_widgets:
-            sg = _SampleMaskGroupWidget(
-                clean_sample,
-                on_zoom=self.sampleZoomRequested.emit,
-                on_master_toggle=self._on_sample_master_toggled,
-            )
-            sg.master_checkbox.setEnabled(False)
-            sg.master_checkbox.setCheckState(Qt.Checked)
-            sg.btn_expand.setVisible(False)
-            self.sample_group_widgets[clean_sample] = sg
-            self.sample_accordion_layout.addWidget(sg)
-            self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
-            self._filter_sample_groups(self.txt_sample_search.text())
+        if clean_sample not in self._mosaic_sample_names:
+            self.set_mosaic_samples([*self._mosaic_sample_names, clean_sample])
 
     def _collapse_all_samples(self) -> None:
         for sg in self.sample_group_widgets.values():
@@ -5850,12 +5995,7 @@ class ViewerLegendWidget(QWidget):
                         c_row.setParent(None)
                         c_row.deleteLater()
 
-            is_mosaic_only = not sg.btn_expand.isVisible()
-            should_drop_sg = (
-                (not sg.child_rows and not is_mosaic_only)
-                or (is_mosaic_only and has_viewer_layers and sn not in live_samples_on_canvas and not live_layers)
-            )
-            if should_drop_sg:
+            if not sg.child_rows:
                 self.sample_group_widgets.pop(sn, None)
                 self.sample_accordion_layout.removeWidget(sg)
                 sg.hide()
@@ -5867,6 +6007,14 @@ class ViewerLegendWidget(QWidget):
         self.lbl_samples_header.setText(f"Samples ({len(self.sample_group_widgets)})")
         if not self.sample_group_widgets:
             self.sample_masks_section.hide()
+
+        if self._mosaic_sample_names and has_viewer_layers:
+            has_live_mosaic = any(
+                bool((getattr(lyr, "metadata", None) or {}).get("mosaic"))
+                for lyr in live_layers
+            )
+            if not has_live_mosaic:
+                self.set_mosaic_samples(())
 
         for g_name in list(self._global_seg_layers.keys()):
             self._global_seg_layers[g_name] = [
@@ -6107,6 +6255,7 @@ class ViewerLegendWidget(QWidget):
         self.seg_rows.clear()
         self._global_seg_layers.clear()
         _clear_layout(self.seg_layout)
+        self.set_mosaic_samples(())
         self.sample_group_widgets.clear()
         _clear_layout(self.sample_accordion_layout)
         self.txt_sample_search.clear()

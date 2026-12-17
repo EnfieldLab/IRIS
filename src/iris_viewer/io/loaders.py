@@ -1638,7 +1638,7 @@ def _load_pyramid_levels_internal(
 
 def load_multichannel_tiff_pyramid(
     path: Union[Path, str, SampleImageSource, Sequence[Union[Path, str]]],
-    max_virtual_levels: int = 5,
+    max_virtual_levels: int = 10,
     *,
     preserve_rgb: bool = False,
     return_contrast_limits: bool = False,
@@ -1729,7 +1729,7 @@ def load_multichannel_tiff(
 
 def build_multiscale_labels_pyramid(
     mask: Union[np.ndarray, da.Array],
-    max_levels: int = 5,
+    max_levels: int = 10,
 ) -> List[da.Array]:
     """Build a compact lazy Dask multiscale labels pyramid preserving ``uint16`` when possible."""
     arr: Any = mask

@@ -240,25 +240,28 @@ def select_best_available_geometry(
     samples = resolve_scoped_samples(coerced_df, scoped_samples, ctx=ctx)
     total_cands = max(1, len(samples))
     if ctx is not None:
+        state = getattr(ctx, "state", None)
+        mosaic_slots = getattr(state, "mosaic_core_slots", None) if state is not None else None
+        if isinstance(mosaic_slots, dict) and mosaic_slots:
+            check_names = samples if samples else list(mosaic_slots.keys())
+            for sname in check_names:
+                slot = mosaic_slots.get(sname)
+                if isinstance(slot, dict) and int(slot.get("max_local_id", 0)) > 0:
+                    return GEOMETRY_MASK
         if samples:
             for sname in samples:
-                if (
-                    resolve_sample_nuclear_mask(ctx, sname, total_candidates=total_cands)
-                    is not None
-                ):
+                if _sample_has_nuclear_mask_fast(ctx, sname, total_candidates=total_cands):
                     return GEOMETRY_MASK
-        elif resolve_sample_nuclear_mask(ctx, None, total_candidates=1) is not None:
+        elif _sample_has_nuclear_mask_fast(ctx, None, total_candidates=1):
             return GEOMETRY_MASK
-        else:
-            state = getattr(ctx, "state", None)
-            if state is not None:
-                if _coerce_positive_mask_2d(getattr(state, "current_mask", None)) is not None:
-                    return GEOMETRY_MASK
-                masks_map = getattr(state, "masks_map", None)
-                if isinstance(masks_map, dict):
-                    for marr in masks_map.values():
-                        if _coerce_positive_mask_2d(marr) is not None:
-                            return GEOMETRY_MASK
+        elif state is not None:
+            if _has_positive_mask_fast(getattr(state, "current_mask", None)):
+                return GEOMETRY_MASK
+            masks_map = getattr(state, "masks_map", None)
+            if isinstance(masks_map, dict):
+                for marr in masks_map.values():
+                    if _has_positive_mask_fast(marr):
+                        return GEOMETRY_MASK
 
     eff_df = coerced_df
     if (eff_df is None or (isinstance(eff_df, pd.DataFrame) and eff_df.empty)) and ctx is not None:
@@ -1555,6 +1558,78 @@ def hex_colors_to_rgba(colors: Sequence[str], *, alpha: float = 0.68) -> np.ndar
         except (ValueError, TypeError):
             out[i] = (0.55, 0.55, 0.55, a)
     return out
+
+
+def _has_positive_mask_fast(mask: Any) -> bool:
+    """Return True when *mask* has positive labels without materializing large Dask WSIs."""
+    if mask is None:
+        return False
+    cur = mask[-1] if isinstance(mask, (list, tuple)) and mask else mask
+    if hasattr(cur, "levels") or (
+        hasattr(cur, "__len__")
+        and not isinstance(cur, np.ndarray)
+        and not hasattr(cur, "compute")
+        and hasattr(cur, "__getitem__")
+    ):
+        try:
+            if len(cur) > 0:
+                cur = cur[-1]
+        except Exception:
+            pass
+    while cur is not None and hasattr(cur, "ndim") and cur.ndim > 2:
+        cur = cur[0] if cur.shape[0] <= cur.shape[-1] else cur[..., 0]
+    if cur is None or not hasattr(cur, "shape") or len(cur.shape) != 2:
+        return False
+    h, w = int(cur.shape[0]), int(cur.shape[1])
+    if h <= 0 or w <= 0:
+        return False
+    if hasattr(cur, "compute") and hasattr(cur, "chunks"):
+        if max(h, w) > 8192:
+            return True
+        try:
+            return bool((cur > 0).any().compute())
+        except Exception:
+            return False
+    return _coerce_positive_mask_2d(cur) is not None
+
+
+def _sample_has_nuclear_mask_fast(
+    ctx: Any,
+    sample_name: Optional[str],
+    total_candidates: int = 1,
+) -> bool:
+    """Fast non-materializing check matching ``resolve_sample_nuclear_mask`` precedence."""
+    if ctx is None:
+        return False
+    state = getattr(ctx, "state", None)
+    sname = str(sample_name).strip() if sample_name is not None else ""
+    norm_s = normalize_sample_key(sname)
+    masks_map = getattr(state, "masks_map", None) if state is not None else None
+    if isinstance(masks_map, dict) and masks_map:
+        if sname and sname in masks_map and _has_positive_mask_fast(masks_map[sname]):
+            return True
+        if norm_s:
+            for mk, marr in masks_map.items():
+                if normalize_sample_key(mk) == norm_s and _has_positive_mask_fast(marr):
+                    return True
+        if int(total_candidates) <= 1 and len(masks_map) == 1:
+            if _has_positive_mask_fast(next(iter(masks_map.values()))):
+                return True
+    if state is not None and (
+        hasattr(state, "current_mask")
+        and hasattr(state.current_mask, "compute")
+        and hasattr(state.current_mask, "chunks")
+    ):
+        cur_raw = getattr(state, "current_sample_name", None)
+        cur_name = str(cur_raw).strip() if cur_raw else ""
+        if (
+            not cur_name
+            or sname == cur_name
+            or (bool(norm_s) and normalize_sample_key(cur_name) == norm_s)
+            or (int(total_candidates) <= 1 and not masks_map)
+        ) and _has_positive_mask_fast(state.current_mask):
+            return True
+    return resolve_sample_nuclear_mask(ctx, sample_name, total_candidates=total_candidates) is not None
 
 
 def _coerce_positive_mask_2d(mask: Any) -> Optional[np.ndarray]:

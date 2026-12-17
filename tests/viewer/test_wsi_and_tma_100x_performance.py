@@ -834,3 +834,94 @@ def test_companion_mask_read_once_and_preferred_pipeline_only(tmp_path: Path, mo
     )
     assert requested and requested[0] == ["Final Curated Mask"]
     assert "Cellpose" not in lazy_pipes
+
+
+def test_many_large_slides_gl_safe_pyramid_and_compact_mosaic_samples_legend(qapp: Any):
+    """Many large slides (>262k px span) stay <=2048 px at coarsest level and use compact Legend Samples navigator."""
+    import napari
+
+    from iris_viewer.widgets.legend import ViewerLegendWidget
+
+    # 16 large slides (4x4 grid, each 75,000 x 75,000 lazy Dask -> >300,000 px mosaic span, exceeding 16384*16)
+    side = 75_000
+    names = [f"WSI_Slide_{i:02d}" for i in range(16)]
+    loaded = []
+    for idx, sname in enumerate(names):
+        dt = np.float64 if idx == 0 else np.uint16
+        lvl0 = da.zeros((2, side, side), chunks=(1, 1024, 1024), dtype=dt)
+        # Non-dyadic 4x QPTIFF-style native level (75000 -> 18750) to verify ratio matching
+        lvl_4x = da.zeros((2, side // 4, side // 4), chunks=(1, 1024, 1024), dtype=dt)
+        mask = da.zeros((side, side), chunks=(1024, 1024), dtype=np.uint32)
+        sub_df = pd.DataFrame(
+            {
+                "Image": [sname, sname],
+                "ObjectNumber": [1, 2],
+                "Pos_X": [50.0, float(side - 50)],
+                "Pos_Y": [50.0, float(side - 50)],
+                "cell_type": ["Tumor", "Stroma"],
+            }
+        )
+        img_data = [
+            ("DAPI", [lvl0[0], lvl_4x[0]], [0.0, 1000.0]),
+            ("PanCK", [lvl0[1], lvl_4x[1]], [0.0, 1000.0]),
+        ]
+        loaded.append(
+            (
+                sname,
+                img_data,
+                [],
+                sub_df,
+                "cell_type",
+                lvl0,
+                {"Default": mask},
+                None,
+                None,
+                {"image_pyramid": [lvl0, lvl_4x]},
+            )
+        )
+
+    viewer = napari.Viewer(show=False)
+    legend = ViewerLegendWidget(viewer)
+    try:
+        svc, state = _mosaic_svc(viewer)
+        svc.ctx.legend_widget = legend
+        legend.ctx = svc.ctx
+        legend.sampleZoomRequested.connect(svc.zoom_to_sample)
+
+        svc._on_samples_loaded(loaded, names, scale_val=1.0)
+        qapp.processEvents()
+
+        by_name = {lyr.name: lyr for lyr in viewer.layers}
+        assert "DAPI" in by_name and "Nuclear Mask" in by_name
+        # Coarsest pyramid level must be <=2048 px (never >16384 GL_MAX_TEXTURE_SIZE) & float64 promoted to float32
+        assert max(by_name["DAPI"].data[-1].shape) <= 2048
+        assert max(by_name["Nuclear Mask"].data[-1].shape) <= 2048
+        assert by_name["DAPI"].data[0].dtype == np.float32
+
+        # Compact Virtual Mosaic Samples card populated; zero per-sample accordion bloat inside Segmentation Masks
+        assert not legend.mosaic_samples_group.isHidden()
+        assert legend.lbl_mosaic_samples_header.text() == "Samples (16)"
+        assert legend.combo_mosaic_sample.count() == 16
+        assert legend.sample_group_widgets == {}
+        assert legend.sample_masks_section.isHidden()
+
+        # Stepping & substring jump emit sampleZoomRequested and move camera to target slide slot
+        legend._zoom_to_mosaic_sample_text("Slide_05")
+        slot5 = state.mosaic_core_slots["WSI_Slide_05"]
+        cy5 = float(slot5["ty"]) + float(slot5["h"]) / 2.0
+        cx5 = float(slot5["tx"]) + float(slot5["w"]) / 2.0
+        assert np.isclose(viewer.camera.center[-2], cy5, rtol=1e-3)
+        assert np.isclose(viewer.camera.center[-1], cx5, rtol=1e-3)
+
+        legend.btn_next_mosaic_sample.click()
+        assert legend.combo_mosaic_sample.currentText() == "WSI_Slide_06"
+
+        # Cache reset & clear_canvas isolate subsequent cohorts and hide the mosaic Samples card
+        svc.clear_canvas()
+        assert legend.mosaic_samples_group.isHidden()
+        assert legend.combo_mosaic_sample.count() == 0
+        assert state.mosaic_core_slots == {}
+    finally:
+        legend.close()
+        viewer.close()
+        qapp.processEvents()

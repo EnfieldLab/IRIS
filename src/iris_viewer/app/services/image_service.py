@@ -282,6 +282,26 @@ def _can_reuse_existing_standardized_target(
     return True
 
 
+def _resolve_reusable_standardized_target(
+    sample_name: str,
+    src: SampleImageSource,
+    sel_list: Optional[List[int]],
+    marker_names: Optional[Sequence[str]],
+) -> Tuple[Path, Optional[Path]]:
+    """Return ``(write_target_path, reusable_existing_path_or_None)`` for *src*."""
+    target_path = _resolve_standardization_target_path(
+        sample_name, src, is_subset=_is_subset_selection(src, sel_list)
+    )
+    if _can_reuse_existing_standardized_target(src, target_path, sel_list, marker_names):
+        return target_path, target_path
+    legacy_std = Path(src.standardized_image_path)
+    if legacy_std != target_path and _can_reuse_existing_standardized_target(
+        src, legacy_std, sel_list, marker_names
+    ):
+        return target_path, legacy_std
+    return target_path, None
+
+
 def _is_subset_selection(src: SampleImageSource, sel_list: Optional[Sequence[int]]) -> bool:
     """Return True when *sel_list* selects fewer channels than *src* provides."""
     return sel_list is not None and len(sel_list) < _sample_channel_count(src)
@@ -305,13 +325,11 @@ def standardize_directory_samples(
 
     for sample_name, src in sources.items():
         if _sample_needs_standardization(src, sel_list):
-            target_path = _resolve_standardization_target_path(
-                sample_name, src, is_subset=_is_subset_selection(src, sel_list)
+            target_path, reusable = _resolve_reusable_standardized_target(
+                sample_name, src, sel_list, marker_list
             )
-            if _can_reuse_existing_standardized_target(
-                src, target_path, sel_list, marker_list
-            ):
-                out_paths[sample_name] = target_path
+            if reusable is not None:
+                out_paths[sample_name] = reusable
             else:
                 to_convert.append((sample_name, src, target_path, sel_list))
         else:
@@ -522,6 +540,9 @@ class ImageService:
         sl_map = getattr(state, "sample_layers_map", None)
         if isinstance(sl_map, dict):
             sl_map.clear()
+        ms_svc = getattr(ctx, "multi_sample_svc", None)
+        if ms_svc is not None and callable(getattr(ms_svc, "reset_mosaic_cache", None)):
+            ms_svc.reset_mosaic_cache(cancel_in_flight=True)
         fp = getattr(ctx, "feature_panel", None)
         if fp is not None and hasattr(fp, "clear_sample_state") and callable(fp.clear_sample_state):
             fp.clear_sample_state()
@@ -647,14 +668,10 @@ class ImageService:
         sel_list = [int(i) for i in sel_indices] if sel_indices is not None else None
         needs_conversion = any(
             _sample_needs_standardization(src, sel_list)
-            and not _can_reuse_existing_standardized_target(
-                src,
-                _resolve_standardization_target_path(
-                    sn, src, is_subset=_is_subset_selection(src, sel_list)
-                ),
-                sel_list,
-                resolved_markers,
-            )
+            and _resolve_reusable_standardized_target(
+                sn, src, sel_list, resolved_markers
+            )[1]
+            is None
             for sn, src in sources.items()
         )
         progress_dlg = None
@@ -987,6 +1004,8 @@ class ImageService:
                 )
                 if has_anno_sample:
                     self._sample_load_seq += 1
+                    if callable(getattr(ctx.multi_sample_svc, "reset_mosaic_cache", None)):
+                        ctx.multi_sample_svc.reset_mosaic_cache(cancel_in_flight=True)
                     ctx.viewer.layers.clear()
                     ctx.legend_widget.clear()
                     ctx.added_legend_entries.clear()
@@ -1004,6 +1023,10 @@ class ImageService:
 
         load_seq = self._sample_load_seq + 1
         self._sample_load_seq = load_seq
+        if hasattr(ctx, "multi_sample_svc") and callable(
+            getattr(ctx.multi_sample_svc, "reset_mosaic_cache", None)
+        ):
+            ctx.multi_sample_svc.reset_mosaic_cache(cancel_in_flight=True)
 
         ctx.viewer.layers.clear()
         ctx.legend_widget.clear()

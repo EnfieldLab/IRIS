@@ -4998,9 +4998,29 @@ class ViewerController:
         cell_counts = {}
         for m in methods:
             m_nuc, m_cyto = _unpack_mask_entry(self.state.segmentation_results[m])
-            cell_counts[m] = _count_labels(
-                m_nuc if _has_positive_labels(m_nuc) else m_cyto
-            )
+            cand_m = m_nuc if m_nuc is not None else m_cyto
+            if (
+                cand_m is not None
+                and hasattr(cand_m, "compute")
+                and hasattr(cand_m, "chunks")
+                and len(getattr(cand_m, "shape", ())) >= 2
+                and max(int(cand_m.shape[-2]), int(cand_m.shape[-1])) > 8192
+            ):
+                slot_max = int(
+                    (getattr(self.state, "mosaic_core_slots", {}) or {})
+                    .get(str(cur_sample or ""), {})
+                    .get("max_local_id", 0)
+                )
+                sub_res = (getattr(self.state, "resolved_dfs", {}) or {}).get(
+                    str(cur_sample or "")
+                )
+                cell_counts[m] = (
+                    len(sub_res) if sub_res is not None else max(0, slot_max)
+                )
+            else:
+                cell_counts[m] = _count_labels(
+                    m_nuc if _has_positive_labels(m_nuc) else m_cyto
+                )
 
         active = self.state.active_segmentation_method
         if not active or active not in methods:

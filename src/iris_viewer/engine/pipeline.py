@@ -99,14 +99,30 @@ def _resolve_sequence_fallback(
 
 def _count_labels(mask: Optional[np.ndarray]) -> int:
     """Count distinct positive instance labels in *mask*."""
-    if mask is None or mask.size == 0:
+    if mask is None or getattr(mask, "size", 0) == 0:
         return 0
-    return int((np.unique(mask) > 0).sum())
+    if hasattr(mask, "compute") and hasattr(mask, "chunks"):
+        import dask.array as da
+
+        return int((da.unique(mask).compute() > 0).sum())
+    arr = np.asarray(mask)
+    if arr.dtype.kind in "iu":
+        max_v = int(arr.max())
+        if max_v <= 0:
+            return 0
+        min_v = int(arr.min())
+        if min_v >= 0 and max_v <= 2_000_000:
+            return int((np.bincount(arr.ravel())[1:] > 0).sum())
+    return int((np.unique(arr) > 0).sum())
 
 
 def _has_positive_labels(mask: Optional[np.ndarray]) -> bool:
     """Return True when *mask* contains at least one positive instance label."""
-    return mask is not None and bool(np.any(np.asarray(mask) > 0))
+    if mask is None:
+        return False
+    if hasattr(mask, "compute") and hasattr(mask, "chunks"):
+        return bool((mask > 0).any().compute())
+    return bool(np.any(np.asarray(mask) > 0))
 
 
 def _normalize_exclusion_mask(

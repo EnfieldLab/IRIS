@@ -1048,7 +1048,10 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
 
             sources = discover_sample_sources(ds_dir)
             assert len(sources) == expected_n
-            assert all(src.is_standardized for src in sources.values())
+            assert all(
+                src.is_standardized or Path(src.standardized_image_path).is_file()
+                for src in sources.values()
+            )
             first_src = sources[sorted(sources.keys())[0]]
             meta = probe_panel_metadata(first_src, directory=ds_dir)
             n_ch = int(meta.get("num_channels") or 0)
@@ -1058,6 +1061,7 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
             markers = deduplicate_marker_names(
                 raw_names[:10] if len(raw_names) > 10 else raw_names
             )
+            sel_idx = list(range(len(markers))) if len(markers) < n_ch else None
 
             modal_errors.clear()
             async_errors.clear()
@@ -1069,7 +1073,11 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
             ctrl.state.saved_mask_index.clear()
             ctrl.state.saved_masks_dir = None
 
-            ctrl.image_svc.on_load_directory(str(ds_dir), markers_override=markers)
+            ctrl.image_svc.on_load_directory(
+                str(ds_dir),
+                selected_indices=sel_idx,
+                markers_override=markers,
+            )
             _pump_until(
                 qapp,
                 lambda: ctrl.state.raw_image is not None and len(ctrl._active_workers) == 0,

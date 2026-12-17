@@ -14,9 +14,10 @@ import uuid
 import weakref
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import dask.array as da
 import matplotlib.colors as mcolors
@@ -303,6 +304,54 @@ def _downcast_label_mask(arr: Any) -> Any:
     return arr
 
 
+def _resolve_gl_safe_image_dtype(dtypes: Sequence[Any]) -> np.dtype:
+    """Promote image dtypes to an OpenGL-native scalar texture dtype (uint8, uint16, float32)."""
+    if not dtypes:
+        return np.dtype(np.uint16)
+    has_u16 = False
+    has_u8 = False
+    for raw_dt in dtypes:
+        dt = np.dtype(raw_dt)
+        if dt.kind == "f" or (dt.kind in "iu" and (dt.kind == "i" or dt.itemsize > 2)):
+            return np.dtype(np.float32)
+        if dt == np.uint16:
+            has_u16 = True
+        elif dt in (np.uint8, np.bool_):
+            has_u8 = True
+        else:
+            return np.dtype(np.float32)
+    if has_u16:
+        return np.dtype(np.uint16)
+    if has_u8:
+        return np.dtype(np.uint8)
+    return np.dtype(np.uint16)
+
+
+@contextmanager
+def _suspend_canvas_draws(viewer: Any) -> Iterator[None]:
+    """Coalesce OpenGL paintGL repaints while clearing and populating multi-slide layers."""
+    canvas_native = None
+    was_enabled = True
+    try:
+        qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+        canvas_native = getattr(getattr(qt_viewer, "canvas", None), "native", None)
+        if canvas_native is not None and callable(getattr(canvas_native, "updatesEnabled", None)):
+            was_enabled = bool(canvas_native.updatesEnabled())
+            if was_enabled:
+                canvas_native.setUpdatesEnabled(False)
+    except Exception:
+        canvas_native = None
+    try:
+        yield
+    finally:
+        if canvas_native is not None and was_enabled:
+            try:
+                canvas_native.setUpdatesEnabled(True)
+                canvas_native.update()
+            except Exception:
+                pass
+
+
 def _centroid_object_ids(df: pd.DataFrame, valid: np.ndarray) -> List[int]:
     """Per-point local ``ObjectNumber`` (row order + 1 fallback) for centroid metadata."""
     fallback = np.arange(1, len(df) + 1, dtype=np.float64)
@@ -447,8 +496,80 @@ def _apply_lut_block(block: np.ndarray, lut: np.ndarray) -> np.ndarray:
 MosaicCell = Tuple[int, int, Any, int]
 
 
+class _DeferredTileSource:
+    """Zero-graph-cost 2D crop + stride view over a 2D or 3D Dask/NumPy array."""
+
+    __slots__ = ("_arr", "_ch", "_y0", "_x0", "_step", "shape")
+
+    def __init__(
+        self,
+        arr: Any,
+        *,
+        ch: Optional[int],
+        y0: int,
+        y1: int,
+        x0: int,
+        x1: int,
+        step: int,
+    ) -> None:
+        self._arr = arr
+        self._ch = ch
+        self._y0 = max(0, int(y0))
+        self._x0 = max(0, int(x0))
+        self._step = max(1, int(step))
+        ey1 = min(int(arr.shape[-2]), max(self._y0, int(y1)))
+        ex1 = min(int(arr.shape[-1]), max(self._x0, int(x1)))
+        self.shape = (
+            max(0, (ey1 - self._y0 + self._step - 1) // self._step),
+            max(0, (ex1 - self._x0 + self._step - 1) // self._step),
+        )
+
+    def clamp_shape(self, max_h: int, max_w: int) -> "_DeferredTileSource":
+        h = min(max(0, int(max_h)), self.shape[0])
+        w = min(max(0, int(max_w)), self.shape[1])
+        if (h, w) == self.shape:
+            return self
+        clone = _DeferredTileSource.__new__(_DeferredTileSource)
+        clone._arr = self._arr
+        clone._ch = self._ch
+        clone._y0 = self._y0
+        clone._x0 = self._x0
+        clone._step = self._step
+        clone.shape = (h, w)
+        return clone
+
+    @property
+    def is_dask(self) -> bool:
+        return _is_dask_array(self._arr)
+
+    @property
+    def plane_partitions(self) -> int:
+        if not _is_dask_array(self._arr):
+            return 1
+        n_parts = int(getattr(self._arr, "npartitions", 1))
+        if self._ch is not None and getattr(self._arr, "ndim", 2) >= 3:
+            c_blocks = len(self._arr.chunks[0]) if getattr(self._arr, "chunks", None) else 1
+            return max(1, n_parts // max(1, c_blocks))
+        return n_parts
+
+    def slice_2d(self, sy0: int, sy1: int, sx0: int, sx1: int) -> Any:
+        if sy1 <= sy0 or sx1 <= sx0:
+            return np.empty((max(0, sy1 - sy0), max(0, sx1 - sx0)), dtype=self._arr.dtype)
+        ay0 = self._y0 + sy0 * self._step
+        ay1 = self._y0 + (sy1 - 1) * self._step + 1
+        ax0 = self._x0 + sx0 * self._step
+        ax1 = self._x0 + (sx1 - 1) * self._step + 1
+        ys = slice(ay0, ay1, self._step) if self._step > 1 else slice(ay0, ay1)
+        xs = slice(ax0, ax1, self._step) if self._step > 1 else slice(ax0, ax1)
+        if self._ch is not None:
+            return self._arr[self._ch, ys, xs]
+        return self._arr[ys, xs]
+
+
 def _read_patch(src: Any, dtype: Any, offset: int = 0) -> np.ndarray:
     """Materialize a 2D source slice as *dtype*, shifting positive label IDs by *offset*."""
+    if isinstance(src, _DeferredTileSource):
+        src = src.slice_2d(0, src.shape[0], 0, src.shape[1])
     if _is_dask_array(src):
         src = src.compute(scheduler="synchronous")
     out = np.asarray(src).astype(dtype, copy=bool(offset))
@@ -457,31 +578,97 @@ def _read_patch(src: Any, dtype: Any, offset: int = 0) -> np.ndarray:
     return out
 
 
-def _route_mosaic_block(
-    row_tops: List[int],
-    col_lefts: List[int],
-    cell_map: Dict[Tuple[int, int], MosaicCell],
-    dtype: Any,
-    block_info: Any = None,
+def _read_patch_window(
+    src: Any, sy0: int, sy1: int, sx0: int, sx1: int, dtype: Any, offset: int = 0
 ) -> np.ndarray:
-    """Fill one output tile from only the core sources whose grid cells intersect it."""
-    (by0, by1), (bx0, bx1) = block_info[None]["array-location"]
-    out = np.zeros((by1 - by0, bx1 - bx0), dtype=dtype)
-    r_lo = max(0, bisect_right(row_tops, by0) - 1)
-    c_lo = max(0, bisect_right(col_lefts, bx0) - 1)
-    for ri in range(r_lo, bisect_right(row_tops, by1 - 1)):
-        for ci in range(c_lo, bisect_right(col_lefts, bx1 - 1)):
-            cell = cell_map.get((ri, ci))
-            if cell is None:
-                continue
-            py0, px0, src, offset = cell
-            y0, y1 = max(by0, py0), min(by1, py0 + int(src.shape[-2]))
-            x0, x1 = max(bx0, px0), min(bx1, px0 + int(src.shape[-1]))
-            if y1 > y0 and x1 > x0:
-                out[y0 - by0 : y1 - by0, x0 - bx0 : x1 - bx0] = _read_patch(
-                    src[y0 - py0 : y1 - py0, x0 - px0 : x1 - px0], dtype, offset
-                )
-    return out
+    if isinstance(src, _DeferredTileSource):
+        return _read_patch(src.slice_2d(sy0, sy1, sx0, sx1), dtype, offset)
+    return _read_patch(src[sy0:sy1, sx0:sx1], dtype, offset)
+
+
+class _MosaicSliceRouter:
+    """O(1)-constructed 2D sliceable router backing ``da.from_array`` ``Blockwise`` graphs."""
+
+    ndim = 2
+
+    def __init__(
+        self,
+        shape: Tuple[int, int],
+        dtype: Any,
+        row_tops: List[int],
+        col_lefts: List[int],
+        cell_map: Dict[Tuple[int, int], MosaicCell],
+    ) -> None:
+        self.shape = (int(shape[0]), int(shape[1]))
+        self.dtype = np.dtype(dtype)
+        self._row_tops = list(row_tops)
+        self._col_lefts = list(col_lefts)
+        self._cell_map = dict(cell_map)
+
+    def _fill_rect(self, by0: int, by1: int, bx0: int, bx1: int) -> np.ndarray:
+        out = np.zeros((max(0, by1 - by0), max(0, bx1 - bx0)), dtype=self.dtype)
+        if out.size == 0:
+            return out
+        r_lo = max(0, bisect_right(self._row_tops, by0) - 1)
+        c_lo = max(0, bisect_right(self._col_lefts, bx0) - 1)
+        for ri in range(r_lo, bisect_right(self._row_tops, by1 - 1)):
+            for ci in range(c_lo, bisect_right(self._col_lefts, bx1 - 1)):
+                cell = self._cell_map.get((ri, ci))
+                if cell is None:
+                    continue
+                py0, px0, src, offset = cell
+                y0, y1 = max(by0, py0), min(by1, py0 + int(src.shape[-2]))
+                x0, x1 = max(bx0, px0), min(bx1, px0 + int(src.shape[-1]))
+                if y1 > y0 and x1 > x0:
+                    out[y0 - by0 : y1 - by0, x0 - bx0 : x1 - bx0] = _read_patch_window(
+                        src,
+                        y0 - py0,
+                        y1 - py0,
+                        x0 - px0,
+                        x1 - px0,
+                        self.dtype,
+                        offset,
+                    )
+        return out
+
+    def __getitem__(self, key: Any) -> Any:
+        if not isinstance(key, tuple):
+            key = (key, slice(None))
+        elif len(key) == 0:
+            return self._fill_rect(0, self.shape[0], 0, self.shape[1])
+        elif len(key) == 1:
+            key = (key[0], slice(None))
+        ky, kx = key[0], key[1]
+        squeeze_y = isinstance(ky, (int, np.integer))
+        squeeze_x = isinstance(kx, (int, np.integer))
+        if squeeze_y:
+            iy = int(ky) + (self.shape[0] if int(ky) < 0 else 0)
+            sy = slice(iy, iy + 1, 1)
+        else:
+            sy = ky
+        if squeeze_x:
+            ix = int(kx) + (self.shape[1] if int(kx) < 0 else 0)
+            sx = slice(ix, ix + 1, 1)
+        else:
+            sx = kx
+        y_idx = range(*sy.indices(self.shape[0]))
+        x_idx = range(*sx.indices(self.shape[1]))
+        if not y_idx or not x_idx:
+            res = np.zeros((len(y_idx), len(x_idx)), dtype=self.dtype)
+        elif sy.step in (None, 1) and sx.step in (None, 1):
+            res = self._fill_rect(y_idx[0], y_idx[-1] + 1, x_idx[0], x_idx[-1] + 1)
+        else:
+            by0, by1 = min(y_idx[0], y_idx[-1]), max(y_idx[0], y_idx[-1]) + 1
+            bx0, bx1 = min(x_idx[0], x_idx[-1]), max(x_idx[0], x_idx[-1]) + 1
+            rect = self._fill_rect(by0, by1, bx0, bx1)
+            res = rect[np.ix_([i - by0 for i in y_idx], [j - bx0 for j in x_idx])]
+        if squeeze_y and squeeze_x:
+            return res[0, 0]
+        if squeeze_y:
+            return res[0]
+        if squeeze_x:
+            return res[:, 0]
+        return res
 
 
 def _build_mosaic_router(
@@ -491,16 +678,15 @@ def _build_mosaic_router(
     col_lefts: List[int],
     cell_map: Dict[Tuple[int, int], MosaicCell],
 ) -> da.Array:
-    """Lazy 2D mosaic level with one task per 1024x1024 tile (no per-core pad/block graph)."""
-    chunks = tuple(
-        tuple(min(_MOSAIC_TILE, n - i) for i in range(0, n, _MOSAIC_TILE)) for n in shape
-    )
-    fn = partial(_route_mosaic_block, list(row_tops), list(col_lefts), dict(cell_map), np.dtype(dtype))
-    return da.map_blocks(
-        fn,
-        chunks=chunks,
-        dtype=dtype,
-        meta=np.empty((0, 0), dtype=dtype),
+    """Lazy 2D mosaic level with O(1) Blockwise graph and 1024x1024 tile routing."""
+    dt = np.dtype(dtype)
+    router = _MosaicSliceRouter(shape, dt, row_tops, col_lefts, cell_map)
+    return da.from_array(
+        router,
+        chunks=(min(_MOSAIC_TILE, max(1, int(shape[0]))), min(_MOSAIC_TILE, max(1, int(shape[1])))),
+        asarray=False,
+        fancy=False,
+        meta=np.empty((0, 0), dtype=dt),
         name=f"iris-mosaic-{uuid.uuid4().hex}",
     )
 
@@ -514,7 +700,9 @@ def _blit_mosaic_level(
         h = min(int(src.shape[-2]), shape[0] - py0)
         w = min(int(src.shape[-1]), shape[1] - px0)
         if h > 0 and w > 0:
-            canvas[py0 : py0 + h, px0 : px0 + w] = _read_patch(src[:h, :w], dtype, offset)
+            canvas[py0 : py0 + h, px0 : px0 + w] = _read_patch_window(
+                src, 0, h, 0, w, dtype, offset
+            )
     return canvas
 
 
@@ -532,6 +720,8 @@ def _compute_fast_mask_max_id(mask_arr: Any, sub_df: Optional[pd.DataFrame] = No
         # Verify mask doesn't contain IDs beyond sub_df quickly when non-Dask or small
         if not _is_dask_array(mask_arr):
             return max(max_df, int(np.asarray(mask_arr).max()))
+        if max(int(mask_arr.shape[-2]), int(mask_arr.shape[-1])) > 8192:
+            return max_df
         raw_max = mask_arr.max().compute()
         return max(max_df, int(raw_max))
     raw_max = mask_arr.max()
@@ -625,6 +815,24 @@ def _fast_mask_nonzero_bounds(mask_arr: Any, pad: int = 40) -> Tuple[int, int, i
     return 0, 0, h, w
 
 
+def _is_large_lazy_mask(mask_arr: Any, max_eager_dim: int = 8192) -> bool:
+    """Return True when *mask_arr* is a lazy Dask array too large for eager UI-thread scans."""
+    arr = mask_arr[0] if isinstance(mask_arr, (list, tuple)) and mask_arr else mask_arr
+    while arr is not None and hasattr(arr, "ndim") and arr.ndim > 2:
+        arr = arr[0]
+    if not _is_dask_array(arr) or not hasattr(arr, "shape") or len(arr.shape) < 2:
+        return False
+    return max(int(arr.shape[-2]), int(arr.shape[-1])) > max_eager_dim
+
+
+def _has_positive_or_large_lazy_mask(mask_arr: Any) -> bool:
+    if mask_arr is None:
+        return False
+    if _is_large_lazy_mask(mask_arr):
+        return True
+    return _mask_nonzero_bounds_if_positive(mask_arr, pad=0) is not None
+
+
 def _compute_sample_content_bounds(
     sub_df: Optional[pd.DataFrame],
     mask_arr: Any,
@@ -642,10 +850,18 @@ def _compute_sample_content_bounds(
     mb_parts = [
         b
         for b in (
-            _mask_nonzero_bounds_if_positive(mask_arr, pad=pad) if mask_arr is not None else None,
+            (
+                _mask_nonzero_bounds_if_positive(mask_arr, pad=pad)
+                if mask_arr is not None and not _is_large_lazy_mask(mask_arr)
+                else None
+            ),
             (
                 _mask_nonzero_bounds_if_positive(cyto_mask_arr, pad=pad)
-                if cyto_mask_arr is not None and cyto_mask_arr is not mask_arr
+                if (
+                    cyto_mask_arr is not None
+                    and cyto_mask_arr is not mask_arr
+                    and not _is_large_lazy_mask(cyto_mask_arr)
+                )
                 else None
             ),
         )
@@ -736,27 +952,31 @@ def _sync_sample_bbox_vertices(
     return False
 
 
-def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 5) -> List[Any]:
+def _build_label_pyramid_levels(mask_arr: Any, num_levels: int = 10) -> List[Any]:
     """Build multiscale label pyramid via loaders helper with clean fallback."""
     if mask_arr is None:
         return []
     if isinstance(mask_arr, (list, tuple)):
         return list(mask_arr)
+    h, w = int(mask_arr.shape[-2]), int(mask_arr.shape[-1])
+    eff_levels = max(
+        int(num_levels),
+        (int(math.ceil(math.log2(max(h, w) / 2048.0))) + 1) if max(h, w) > 2048 else 1,
+    )
     pyr_fn = getattr(_iris_loaders, "build_multiscale_labels_pyramid", None)
     if callable(pyr_fn):
         try:
-            pyr = pyr_fn(mask_arr, num_levels=num_levels)
+            pyr = pyr_fn(mask_arr, max_levels=eff_levels)
             if pyr:
                 return list(pyr)
         except Exception:
             pass
-    h, w = int(mask_arr.shape[-2]), int(mask_arr.shape[-1])
-    if max(h, w) <= 2048 or num_levels <= 1:
+    if max(h, w) <= 2048 or eff_levels <= 1:
         return [mask_arr]
     levels: List[Any] = [mask_arr]
     cur = mask_arr
-    for _ in range(1, num_levels):
-        if min(int(cur.shape[-2]), int(cur.shape[-1])) <= 256:
+    for _ in range(1, eff_levels):
+        if max(int(cur.shape[-2]), int(cur.shape[-1])) <= 2048 or min(int(cur.shape[-2]), int(cur.shape[-1])) < 2:
             break
         cur = cur[::2, ::2]
         levels.append(cur)
@@ -1556,6 +1776,23 @@ class MultiSampleService:
             getattr(ctx.state, "centroid_point_size", 6),
         )
 
+    def reset_mosaic_cache(self, *, cancel_in_flight: bool = False) -> None:
+        """Clear cached Virtual Mosaic cores and slot geometry when switching datasets or modes."""
+        if cancel_in_flight:
+            self._multi_load_seq += 1
+        self._mosaic_row_tops.clear()
+        self._mosaic_col_lefts.clear()
+        self._mosaic_slot_grid.clear()
+        self._mosaic_slot_count = 0
+        if hasattr(self, "_mosaic_cached_cores"):
+            self._mosaic_cached_cores.clear()
+        state = getattr(self.ctx, "state", None)
+        if state is not None:
+            if hasattr(state, "mosaic_core_slots"):
+                state.mosaic_core_slots.clear()
+            if hasattr(state, "mosaic_id_ranges"):
+                state.mosaic_id_ranges.clear()
+
     def _should_use_virtual_mosaic(
         self,
         total_samples: int,
@@ -1845,23 +2082,24 @@ class MultiSampleService:
     def _compute_mosaic_n_levels_and_step(
         core_list: List[Dict[str, Any]],
     ) -> Tuple[int, int]:
-        """Return ``(n_levels, align_step)`` for Virtual Dask Mosaic assembly."""
+        """Return initial ``(n_levels, align_step)`` before grid layout."""
         avail_pyrs = [len(c["img_pyr"]) for c in core_list if c.get("img_pyr")]
         max_core_dim = max(
             max(int(c.get("full_h", c.get("h", 1))), int(c.get("full_w", c.get("w", 1))))
             for c in core_list
         )
         if avail_pyrs and min(avail_pyrs) > 1 and max_core_dim > 256:
-            n_levels = min(5, min(avail_pyrs))
+            n_levels = min(12, min(avail_pyrs))
         elif max_core_dim > 2048:
-            n_levels = min(5, max(1, int(math.floor(math.log2(max_core_dim))) - 7))
+            n_levels = min(12, max(1, int(math.ceil(math.log2(max_core_dim / 2048.0))) + 1))
         else:
             n_levels = 1
-        # Whole-grid size also needs a pyramid so zoomed-out views never hit lvl0.
+        # Whole-grid size also needs enough levels so coarsest overview stays <=2048 px.
         grid_dim = max_core_dim * int(math.ceil(math.sqrt(len(core_list))))
         if grid_dim > 2048:
-            n_levels = max(n_levels, min(5, int(math.ceil(math.log2(grid_dim / 2048.0))) + 1))
-        align_step = 1 << max(0, n_levels - 1)
+            n_levels = max(n_levels, min(12, int(math.ceil(math.log2(grid_dim / 2048.0))) + 1))
+        # Cap crop alignment step at 64 px so deep pyramids never over-pad small cores.
+        align_step = min(64, 1 << max(0, n_levels - 1))
         return n_levels, align_step
 
     @staticmethod
@@ -2174,10 +2412,7 @@ class MultiSampleService:
                     if c_entry.get("nuc_mask") is not None
                     else c_entry.get("cyto_mask")
                 )
-                has_pos_c = bool(
-                    pm_c is not None
-                    and _mask_nonzero_bounds_if_positive(pm_c, pad=0) is not None
-                )
+                has_pos_c = _has_positive_or_large_lazy_mask(pm_c)
                 if not has_pos_c and not sub_chk.empty:
                     reb_chk, th_c, tw_c, off_yc, off_xc = _rebase_maskless_core_df_and_shape(
                         sub_chk,
@@ -2438,10 +2673,7 @@ class MultiSampleService:
                     if c_entry.get("nuc_mask") is not None
                     else c_entry.get("cyto_mask")
                 )
-                has_m = bool(
-                    pm is not None
-                    and _mask_nonzero_bounds_if_positive(pm, pad=0) is not None
-                )
+                has_m = _has_positive_or_large_lazy_mask(pm)
                 full_h_c = int(c_entry.get("full_h", c_entry.get("h", 2000)))
                 full_w_c = int(c_entry.get("full_w", c_entry.get("w", 2000)))
                 rebased_sub, th, tw, off_yc, off_xc = _rebase_maskless_core_df_and_shape(
@@ -2475,7 +2707,7 @@ class MultiSampleService:
             mask = ctx.state.masks_map.get(sn)
             if mask is None and sn == getattr(ctx.state, "current_sample_name", None):
                 mask = getattr(ctx.state, "current_mask", None)
-            has_mask_s = _has_positive_labels(mask)
+            has_mask_s = _has_positive_or_large_lazy_mask(mask)
             has_rast_s, rast_h_s, rast_w_s, has_img_s = self._resolve_sample_raster_info(
                 sn, s_layers, mask
             )
@@ -2545,7 +2777,7 @@ class MultiSampleService:
             mask = ctx.state.masks_map.get(sample_name)
             if mask is None and sample_name == getattr(ctx.state, "current_sample_name", None):
                 mask = getattr(ctx.state, "current_mask", None)
-            has_mask = _has_positive_labels(mask)
+            has_mask = _has_positive_or_large_lazy_mask(mask)
             has_rast_s, img_h_s, img_w_s, has_img_for_sample = self._resolve_sample_raster_info(
                 sample_name, sample_layers, mask
             )
@@ -2882,6 +3114,11 @@ class MultiSampleService:
                 _show_source_conflict_warning(ctx, conflict)
                 return
 
+        # Cancel any in-flight single-sample worker before assembling multi-sample canvas
+        img_svc_pre = getattr(ctx, "image_svc", None)
+        if img_svc_pre is not None and hasattr(img_svc_pre, "_sample_load_seq"):
+            img_svc_pre._sample_load_seq += 1
+
         # Transition cleanly from Single-Sample browse mode into Multi-Sample TMA mode
         if transitioning_from_single:
             ctx.viewer.layers.clear()
@@ -2897,12 +3134,7 @@ class MultiSampleService:
             ctx.state.preview_roi_bbox = None
             ctx.state.raw_image = None
             ctx.state.raw_image_pyramid.clear()
-            ctx.state.mosaic_core_slots.clear()
-            ctx.state.mosaic_id_ranges.clear()
-            self._mosaic_row_tops.clear()
-            self._mosaic_col_lefts.clear()
-            self._mosaic_slot_grid.clear()
-            self._mosaic_slot_count = 0
+            self.reset_mosaic_cache(cancel_in_flight=False)
             ctx.state.current_mask = None
             ctx.state.cytoplasm_mask = None
 
@@ -3034,7 +3266,8 @@ class MultiSampleService:
                             try:
                                 pyr, _ch_names = pyr_loader_fn(
                                     img_path,
-                                    max_virtual_levels=5,
+                                    max_virtual_levels=10,
+                                    preserve_rgb=False,
                                     compute_contrast=False,
                                     selected_channels=sample_sel,
                                     materialize_overviews=False,
@@ -3042,7 +3275,7 @@ class MultiSampleService:
                                 )
                             except TypeError:
                                 pyr, _ch_names = pyr_loader_fn(
-                                    img_path, max_virtual_levels=5
+                                    img_path, max_virtual_levels=10
                                 )
                                 if sample_sel is not None and pyr:
                                     orig_stores = list(
@@ -3548,8 +3781,8 @@ class MultiSampleService:
         if chosen_name is not None:
             chosen = merged_pipelines[chosen_name]
             nuc_c, cyto_c = _unpack_mask_entry(chosen)
-            has_nuc = _has_positive_labels(nuc_c)
-            has_cyto = _has_positive_labels(cyto_c)
+            has_nuc = _has_positive_or_large_lazy_mask(nuc_c)
+            has_cyto = _has_positive_or_large_lazy_mask(cyto_c)
             if has_nuc:
                 mask_channels.append(nuc_c)
                 if has_cyto:
@@ -3777,8 +4010,8 @@ class MultiSampleService:
             if chosen_name is not None:
                 entry = saved_seg_dict[chosen_name]
                 raw_nuc, raw_cyto = _unpack_mask_entry(entry)
-                has_nuc = _has_positive_labels(raw_nuc)
-                has_cyto = _has_positive_labels(raw_cyto)
+                has_nuc = _has_positive_or_large_lazy_mask(raw_nuc)
+                has_cyto = _has_positive_or_large_lazy_mask(raw_cyto)
                 active_nuc = raw_nuc if has_nuc else (raw_cyto if has_cyto else raw_nuc)
                 active_cyto = raw_cyto if has_nuc else None
                 m_list: list = []
@@ -3945,6 +4178,31 @@ class MultiSampleService:
             small = small.compute()
         layer.contrast_limits = compute_channel_contrast_limits(np.asarray(small))
 
+    def _preset_camera_for_extent(self, world_h: float, world_w: float) -> None:
+        """Pre-fit unlocked camera zoom/center to *(world_h, world_w)* before adding multiscale layers."""
+        viewer = getattr(self.ctx, "viewer", None)
+        cam = getattr(viewer, "camera", None)
+        if cam is None or not bool(getattr(cam, "mouse_zoom", True)):
+            return
+        span = max(1.0, float(world_h), float(world_w))
+        canvas_px = 1024.0
+        try:
+            qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+            cnv = getattr(getattr(qt_viewer, "canvas", None), "native", None)
+            if cnv is not None:
+                cw, ch = int(cnv.width()), int(cnv.height())
+                if cw > 32 and ch > 32:
+                    canvas_px = float(min(cw, ch))
+        except Exception:
+            pass
+        try:
+            cur_center = tuple(getattr(cam, "center", (0.0, 0.0)))
+            cy, cx = 0.5 * float(world_h), 0.5 * float(world_w)
+            cam.center = (*cur_center[:-2], cy, cx) if len(cur_center) >= 2 else (cy, cx)
+            cam.zoom = max(1e-6, 0.9 * canvas_px / span)
+        except Exception:
+            pass
+
     def _on_samples_loaded_virtual_mosaic(
         self,
         unpacked_items: List[tuple],
@@ -4005,10 +4263,7 @@ class MultiSampleService:
                 full_h, full_w = int(active_cyto.shape[-2]), int(active_cyto.shape[-1])
 
             primary_m_raw = active_nuc if active_nuc is not None else active_cyto
-            has_pos_m = bool(
-                primary_m_raw is not None
-                and _mask_nonzero_bounds_if_positive(primary_m_raw, pad=0) is not None
-            )
+            has_pos_m = _has_positive_or_large_lazy_mask(primary_m_raw)
             sub_df, tile_h, tile_w, off_y, off_x = _rebase_maskless_core_df_and_shape(
                 sub_df,
                 has_image=bool(img_pyr),
@@ -4057,12 +4312,8 @@ class MultiSampleService:
         if not core_list:
             return
 
-        # Clear canvas before building unified mosaic layers
-        ctx.viewer.layers.clear()
+        is_fresh_load = bool(unpacked_items)
         lw = getattr(ctx, "legend_widget", None)
-        self._clear_legend_entries()
-        ctx.state.sample_layers_map.clear()
-
         gap = self._get_comparison_gap()
 
         # Determine unified multiscale pyramid depth & power-of-2 cell alignment
@@ -4080,6 +4331,11 @@ class MultiSampleService:
         slots, row_tops, col_lefts, slot_grid, _tot_h, _tot_w = self._compute_grid_slots_from_dims(
             core_dims, gap=gap, align_step=align_step, integer_grid=True
         )
+        # Ensure coarsest overview level never exceeds 2048 px (well below GL_MAX_TEXTURE_SIZE).
+        max_mosaic_dim = max(1, int(_tot_h), int(_tot_w))
+        while n_levels < 12 and (max_mosaic_dim >> (n_levels - 1)) > 2048:
+            n_levels += 1
+
         self._mosaic_row_tops = row_tops
         self._mosaic_col_lefts = col_lefts
         self._mosaic_slot_grid = slot_grid
@@ -4138,17 +4394,22 @@ class MultiSampleService:
                         ctx.state.current_mask = primary_m
                         ctx.state.cytoplasm_mask = cyto_m if cyto_m is not None else primary_m
 
-        # Determine channel metadata from cores with image data
-        rep_core = next((c for c in core_list if c["img_data"]), None)
+        # Determine channel metadata and OpenGL-safe dtype across all cores with image data
+        rep_core = max(
+            (c for c in core_list if c["img_data"]),
+            key=lambda c: len(c["img_data"]),
+            default=None,
+        )
         marker_meta: List[Tuple[str, Any]] = []
         if rep_core is not None:
             marker_meta = [(m, clims) for m, _c_data, clims in rep_core["img_data"]]
-            ref_pyr_0 = rep_core["img_pyr"][0]
-            n_ch = int(ref_pyr_0.shape[0])
-            ref_dtype = ref_pyr_0.dtype
+            n_ch = len(marker_meta)
+            ref_dtype = _resolve_gl_safe_image_dtype(
+                [c["img_pyr"][0].dtype for c in core_list if c.get("img_pyr")]
+            )
         else:
             n_ch = 0
-            ref_dtype = np.uint16
+            ref_dtype = np.dtype(np.uint16)
 
         # Per-level canvas geometry; row/col tops and pads are align_step multiples.
         level_shapes = [
@@ -4159,20 +4420,32 @@ class MultiSampleService:
             lvl: int, src_fn: Callable[[Dict[str, Any], int], Any], with_offset: bool
         ) -> Dict[Tuple[int, int], MosaicCell]:
             cells: Dict[Tuple[int, int], MosaicCell] = {}
+            shp_h, shp_w = level_shapes[lvl]
             for (ri, ci), s_name in slot_grid.items():
                 src = src_fn(cores_by_name[s_name], lvl)
                 if src is None:
                     continue
                 slot = slots[s_name]
-                avail_h = (int(slot["cell_h"]) >> lvl) - (int(slot["pad_top"]) >> lvl)
-                avail_w = (int(slot["cell_w"]) >> lvl) - (int(slot["pad_left"]) >> lvl)
+                ty_l = int(slot["ty"]) >> lvl
+                tx_l = int(slot["tx"]) >> lvl
+                next_y_l = (int(row_tops[ri + 1]) >> lvl) if (ri + 1 < n_rows) else shp_h
+                next_x_l = (int(col_lefts[ci + 1]) >> lvl) if (ci + 1 < n_cols) else shp_w
+                avail_h = max(0, min(next_y_l - ty_l, (int(slot["cell_h"]) >> lvl) - (int(slot["pad_top"]) >> lvl)))
+                avail_w = max(0, min(next_x_l - tx_l, (int(slot["cell_w"]) >> lvl) - (int(slot["pad_left"]) >> lvl)))
+                if avail_h <= 0 or avail_w <= 0:
+                    continue
                 off = (
                     int(ctx.state.mosaic_core_slots[s_name]["id_offset"]) if with_offset else 0
                 )
+                clamped_src = (
+                    src.clamp_shape(avail_h, avail_w)
+                    if isinstance(src, _DeferredTileSource)
+                    else src[:avail_h, :avail_w]
+                )
                 cells[(ri, ci)] = (
-                    int(slot["ty"]) >> lvl,
-                    int(slot["tx"]) >> lvl,
-                    src[:avail_h, :avail_w],
+                    ty_l,
+                    tx_l,
+                    clamped_src,
                     off,
                 )
             return cells
@@ -4202,13 +4475,12 @@ class MultiSampleService:
                 pyr = core["img_pyr"]
                 if not pyr or c_idx >= int(pyr[0].shape[0]):
                     return None
+                h0_p, w0_p = int(pyr[0].shape[-2]), int(pyr[0].shape[-1])
                 cy0, cx0, cy1, cx1 = crop_meta_by_name[core["name"]][4] or (
-                    0, 0, int(pyr[0].shape[-2]), int(pyr[0].shape[-1])
+                    0, 0, h0_p, w0_p
                 )
                 ov = (core.get("overview_2x") or {}).get(c_idx)
-                ov_box = core.get("overview_2x_box") or (
-                    0, 0, int(pyr[0].shape[-2]), int(pyr[0].shape[-1])
-                )
+                ov_box = core.get("overview_2x_box") or (0, 0, h0_p, w0_p)
                 if (
                     lvl >= 1
                     and ov is not None
@@ -4219,15 +4491,45 @@ class MultiSampleService:
                 ):
                     dy0, dx0 = cy0 - ov_box[0], cx0 - ov_box[1]
                     dy1, dx1 = cy1 - ov_box[0], cx1 - ov_box[1]
-                    src = ov[dy0 // 2 : -(-dy1 // 2), dx0 // 2 : -(-dx1 // 2)]
-                    step = 1 << (lvl - 1)
-                    return src[::step, ::step] if step > 1 else src
-                k = min(lvl, len(pyr) - 1)
-                src = pyr[k][c_idx]
-                s_k = 1 << k
-                src = src[cy0 // s_k : -(-cy1 // s_k), cx0 // s_k : -(-cx1 // s_k)]
-                step = 1 << (lvl - k)
-                return src[::step, ::step] if step > 1 else src
+                    return _DeferredTileSource(
+                        ov,
+                        ch=None,
+                        y0=dy0 // 2,
+                        y1=-(-dy1 // 2),
+                        x0=dx0 // 2,
+                        x1=-(-dx1 // 2),
+                        step=1 << (lvl - 1),
+                    )
+                target_ds = 1 << lvl
+                best_k = 0
+                best_s = 1
+                for cand_k in range(1, len(pyr)):
+                    cand_lvl = pyr[cand_k]
+                    if c_idx >= int(cand_lvl.shape[0]):
+                        continue
+                    ph, pw = int(cand_lvl.shape[-2]), int(cand_lvl.shape[-1])
+                    if ph <= 0 or pw <= 0:
+                        continue
+                    ratio_h = h0_p / float(ph)
+                    exp_p = int(round(math.log2(max(1.0, ratio_h))))
+                    cand_s = 1 << exp_p
+                    if (
+                        1 < cand_s <= target_ds
+                        and abs(ph - h0_p / float(cand_s)) <= 2.0
+                        and abs(pw - w0_p / float(cand_s)) <= 2.0
+                        and cand_s > best_s
+                    ):
+                        best_k = cand_k
+                        best_s = cand_s
+                return _DeferredTileSource(
+                    pyr[best_k],
+                    ch=c_idx,
+                    y0=cy0 // best_s,
+                    y1=-(-cy1 // best_s),
+                    x0=cx0 // best_s,
+                    x1=-(-cx1 // best_s),
+                    step=target_ds // best_s,
+                )
 
             return _src
 
@@ -4236,11 +4538,18 @@ class MultiSampleService:
                 m_arr = core[mask_key]
                 if m_arr is None:
                     return None
-                m_2d = m_arr[0] if getattr(m_arr, "ndim", 2) > 2 else m_arr
-                c_box = crop_meta_by_name[core["name"]][4]
-                if c_box is not None:
-                    m_2d = m_2d[c_box[0] : c_box[2], c_box[1] : c_box[3]]
-                return m_2d[:: 1 << lvl, :: 1 << lvl] if lvl else m_2d
+                has_ch_axis = getattr(m_arr, "ndim", 2) > 2
+                h_m, w_m = int(m_arr.shape[-2]), int(m_arr.shape[-1])
+                cy0, cx0, cy1, cx1 = crop_meta_by_name[core["name"]][4] or (0, 0, h_m, w_m)
+                return _DeferredTileSource(
+                    m_arr,
+                    ch=0 if has_ch_axis else None,
+                    y0=cy0,
+                    y1=cy1,
+                    x0=cx0,
+                    x1=cx1,
+                    step=1 << lvl,
+                )
 
             return _src
 
@@ -4255,13 +4564,70 @@ class MultiSampleService:
             else []
         )
 
+        def _can_blit_cells_in_ram(cells: Dict[Tuple[int, int], MosaicCell]) -> bool:
+            total_parts = 0
+            for _py, _px, src_p, _off in cells.values():
+                if isinstance(src_p, _DeferredTileSource):
+                    if src_p.is_dask:
+                        total_parts += src_p.plane_partitions
+                        if total_parts > 512:
+                            return False
+                elif _is_dask_array(src_p):
+                    total_parts += int(getattr(src_p, "npartitions", 1))
+                    if total_parts > 512:
+                        return False
+            return True
+
+        def _build_cascaded_ram_levels(
+            lvl0_router: da.Array,
+            src_fn: Callable[[Dict[str, Any], int], Any],
+            dtype: Any,
+            *,
+            with_offset: bool = False,
+        ) -> List[Any]:
+            levels_out: List[Any] = [lvl0_router]
+            ram_base_lvl: Optional[int] = None
+            ram_patches: Dict[Tuple[int, int], np.ndarray] = {}
+            for lvl in range(1, n_levels):
+                shp = level_shapes[lvl]
+                cells = _level_cells(lvl, src_fn, with_offset)
+                if shp[0] * shp[1] <= _MOSAIC_RAM_LEVEL_MAX_PIXELS:
+                    if ram_base_lvl is not None:
+                        step = 1 << (lvl - ram_base_lvl)
+                        cascaded_cells: List[MosaicCell] = []
+                        for key, (py0, px0, cur_src, _off) in cells.items():
+                            base_p = ram_patches.get(key)
+                            if base_p is not None:
+                                sub_p = base_p[::step, ::step][: int(cur_src.shape[-2]), : int(cur_src.shape[-1])]
+                                cascaded_cells.append((py0, px0, sub_p, 0))
+                        levels_out.append(_blit_mosaic_level(shp, dtype, cascaded_cells))
+                        continue
+                    if _can_blit_cells_in_ram(cells):
+                        ram_base_lvl = lvl
+                        materialized_cells: List[MosaicCell] = []
+                        for key, (py0, px0, cur_src, off) in cells.items():
+                            p_arr = _read_patch(cur_src, dtype, off)
+                            ram_patches[key] = p_arr
+                            materialized_cells.append((py0, px0, p_arr, 0))
+                        levels_out.append(_blit_mosaic_level(shp, dtype, materialized_cells))
+                        continue
+                levels_out.append(
+                    _build_mosaic_router(
+                        shp,
+                        dtype,
+                        [int(t) >> lvl for t in row_tops],
+                        [int(t) >> lvl for t in col_lefts],
+                        cells,
+                    )
+                )
+            return levels_out
+
         def _chan_levels(c_idx: int, with_ram: bool) -> List[Any]:
             if not with_ram:
                 return list(chan_routers[c_idx])
-            return [chan_routers[c_idx][0]] + [
-                _mosaic_level(lvl, _chan_src_fn(c_idx), ref_dtype, ram=True)
-                for lvl in range(1, n_levels)
-            ]
+            return _build_cascaded_ram_levels(
+                chan_routers[c_idx][0], _chan_src_fn(c_idx), ref_dtype, with_offset=False
+            )
 
         def _hydrate_mosaic_channel(layer: Any, c_idx: int) -> None:
             if n_levels > 1 and not layer.metadata.get("mosaic_ram_overviews"):
@@ -4270,10 +4636,10 @@ class MultiSampleService:
             self._hydrate_pending_contrast(layer)
 
         def _label_mosaic_pyr(mask_key: str) -> List[Any]:
-            return [
-                _mosaic_level(lvl, _mask_src_fn(mask_key), np.uint32, ram=True, with_offset=True)
-                for lvl in range(n_levels)
-            ]
+            lvl0_m = _mosaic_level(0, _mask_src_fn(mask_key), np.uint32, ram=False, with_offset=True)
+            return _build_cascaded_ram_levels(
+                lvl0_m, _mask_src_fn(mask_key), np.uint32, with_offset=True
+            )
 
         global_layers: List[Any] = []
         nuc_mosaic_pyr = _label_mosaic_pyr("nuc_mask") if any_nuc_mask else []
@@ -4535,7 +4901,7 @@ class MultiSampleService:
                             lw.add_ref_ct_row(c_lyr, ct_name, hex_c, layers=[c_lyr])
                             self._added_master_legends.add(ct_name)
 
-            # 4. Single global Sample Bounds Shapes layer + lightweight Zoom headers
+            # 4. Single global Sample Bounds Shapes layer + compact mosaic sample navigator
             bounds_polys: List[np.ndarray] = []
             bounds_names: List[str] = []
             for s_name, m_slot in ctx.state.mosaic_core_slots.items():
@@ -4545,8 +4911,6 @@ class MultiSampleService:
                     np.array([[ty, tx], [ty, tx + w], [ty + h, tx + w], [ty + h, tx]], dtype=np.float64)
                 )
                 bounds_names.append(s_name)
-                if lw is not None and hasattr(lw, "register_mosaic_sample"):
-                    lw.register_mosaic_sample(s_name)
                 c_full = cores_by_name.get(s_name, {})
                 full_hw = (
                     int(c_full.get("full_h", round(h))),
@@ -4555,6 +4919,12 @@ class MultiSampleService:
                 self._load_mosaic_saved_boundary_area(
                     s_name, full_hw, scale_val
                 )
+            if lw is not None:
+                if hasattr(lw, "set_mosaic_samples"):
+                    lw.set_mosaic_samples(bounds_names)
+                elif hasattr(lw, "register_mosaic_sample"):
+                    for s_name in bounds_names:
+                        lw.register_mosaic_sample(s_name)
 
             if bounds_polys:
                 bounds_lyr = ctx.viewer.add_shapes(
@@ -4585,18 +4955,34 @@ class MultiSampleService:
                 for s_name in ctx.state.mosaic_core_slots.keys():
                     ctx.state.sample_layers_map[s_name] = []
 
-        if lw is not None and hasattr(lw, "suspend_refresh"):
-            with lw.suspend_refresh():
+        with _suspend_canvas_draws(ctx.viewer):
+            ctx.viewer.layers.clear()
+            self._clear_legend_entries()
+            ctx.state.sample_layers_map.clear()
+            if is_fresh_load:
+                self._preset_camera_for_extent(
+                    float(_tot_h) * float(scale_val),
+                    float(_tot_w) * float(scale_val),
+                )
+            if lw is not None and hasattr(lw, "suspend_refresh"):
+                with lw.suspend_refresh():
+                    _add_mosaic_layers_impl()
+            else:
                 _add_mosaic_layers_impl()
-        else:
-            _add_mosaic_layers_impl()
 
-        if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(lw, "set_channel_groups"):
-            lw.set_channel_groups(ctx.state.channel_groups, emit=False)
+            if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(lw, "set_channel_groups"):
+                lw.set_channel_groups(ctx.state.channel_groups, emit=False)
 
-        self._finalize_canvas(target_sample_names, skip_align=True)
-        self._sync_centroid_legend_mode()
-        self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
+            self._finalize_canvas(target_sample_names, skip_align=True)
+            if is_fresh_load and hasattr(ctx.viewer, "reset_view"):
+                cam = getattr(ctx.viewer, "camera", None)
+                if cam is None or bool(getattr(cam, "mouse_zoom", True)):
+                    try:
+                        ctx.viewer.reset_view()
+                    except Exception:
+                        pass
+            self._sync_centroid_legend_mode()
+            self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
         iris_log(
             "IRIS-Viewer",
             "TMA",
@@ -4673,10 +5059,7 @@ class MultiSampleService:
                 sh, sw = int(pm0.shape[-2]), int(pm0.shape[-1])
             max_dim = max(max_dim, sh, sw)
 
-            has_pos_m_it = bool(
-                primary_m_it is not None
-                and _mask_nonzero_bounds_if_positive(primary_m_it, pad=0) is not None
-            )
+            has_pos_m_it = _has_positive_or_large_lazy_mask(primary_m_it)
             eff_df = it_df
             if not has_pos_m_it:
                 reb_it, sh, sw, off_yi, off_xi = _rebase_maskless_core_df_and_shape(
@@ -4724,7 +5107,14 @@ class MultiSampleService:
 
         if can_prealign:
             gap = self._get_comparison_gap()
-            pre_slots, *_rest = self._compute_grid_slots_from_dims(core_dims, gap=gap, align_step=1)
+            pre_slots, _rt_p, _cl_p, _sg_p, pre_tot_h, pre_tot_w = (
+                self._compute_grid_slots_from_dims(core_dims, gap=gap, align_step=1)
+            )
+            if max_dim > 2048:
+                self._preset_camera_for_extent(
+                    float(pre_tot_h) * float(scale_val),
+                    float(pre_tot_w) * float(scale_val),
+                )
 
         lazy_inactive = len(prepared_items) > 4 or max_dim > 2048
         all_created_pheno_layers: List[Any] = []
@@ -5302,48 +5692,49 @@ class MultiSampleService:
                     merged_pheno_hex_map,
                 )
 
-        if lw is not None and hasattr(lw, "suspend_refresh"):
-            with lw.suspend_refresh():
+        with _suspend_canvas_draws(ctx.viewer):
+            if lw is not None and hasattr(lw, "suspend_refresh"):
+                with lw.suspend_refresh():
+                    _render_per_sample_items()
+            else:
                 _render_per_sample_items()
-        else:
-            _render_per_sample_items()
 
-        if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(
-            lw, "set_channel_groups"
-        ):
-            lw.set_channel_groups(ctx.state.channel_groups, emit=False)
+            if getattr(ctx.state, "channel_groups", None) and lw is not None and hasattr(
+                lw, "set_channel_groups"
+            ):
+                lw.set_channel_groups(ctx.state.channel_groups, emit=False)
 
-        # Refresh region & exclusion colormaps across all samples using final merged region_classes
-        final_region_classes = getattr(ctx.state, "region_classes", None)
-        final_ann_cmap = _build_annotated_regions_colormap(final_region_classes)
-        final_excl_cmap = _build_artifact_exclusion_colormap(final_region_classes)
-        for lyr in getattr(ctx.viewer, "layers", []):
-            ltype = get_layer_type(lyr)
-            lbase = get_layer_base_name(lyr)
-            if ltype == "annotated_regions" or lbase == "Annotated Regions Mask":
-                try:
-                    lyr.colormap = final_ann_cmap
-                except Exception:
-                    pass
-                try:
-                    lyr.visible = False
-                except Exception:
-                    pass
-            elif ltype == "artifact_exclusion" or lbase == "Artifact Exclusion Mask":
-                try:
-                    lyr.colormap = final_excl_cmap
-                except Exception:
-                    pass
+            # Refresh region & exclusion colormaps across all samples using final merged region_classes
+            final_region_classes = getattr(ctx.state, "region_classes", None)
+            final_ann_cmap = _build_annotated_regions_colormap(final_region_classes)
+            final_excl_cmap = _build_artifact_exclusion_colormap(final_region_classes)
+            for lyr in getattr(ctx.viewer, "layers", []):
+                ltype = get_layer_type(lyr)
+                lbase = get_layer_base_name(lyr)
+                if ltype == "annotated_regions" or lbase == "Annotated Regions Mask":
+                    try:
+                        lyr.colormap = final_ann_cmap
+                    except Exception:
+                        pass
+                    try:
+                        lyr.visible = False
+                    except Exception:
+                        pass
+                elif ltype == "artifact_exclusion" or lbase == "Artifact Exclusion Mask":
+                    try:
+                        lyr.colormap = final_excl_cmap
+                    except Exception:
+                        pass
 
-        # Finalise without triggering redundant post-hoc align redraws when pre-aligned
-        self._finalize_canvas(target_sample_names, skip_align=can_prealign)
-        self._sync_centroid_legend_mode()
-        if getattr(ctx.state, "outer_contour_enabled", False) and callable(
-            getattr(ctx, "refresh_outer_contours", None)
-        ):
-            ctx.refresh_outer_contours()
+            # Finalise without triggering redundant post-hoc align redraws when pre-aligned
+            self._finalize_canvas(target_sample_names, skip_align=can_prealign)
+            self._sync_centroid_legend_mode()
+            if getattr(ctx.state, "outer_contour_enabled", False) and callable(
+                getattr(ctx, "refresh_outer_contours", None)
+            ):
+                ctx.refresh_outer_contours()
 
-        self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
+            self._sync_loaded_pipeline_panels(loaded_pipeline_samples)
         iris_log(
             "IRIS-Viewer",
             "TMA",
@@ -5451,15 +5842,14 @@ class MultiSampleService:
         """Remove all layers and legend entries, then reset per-sample state."""
         ctx = self.ctx
         self._multi_load_seq += 1
-        ctx.viewer.layers.clear()
-        self._clear_legend_entries()
-        self._mosaic_row_tops.clear()
-        self._mosaic_col_lefts.clear()
-        self._mosaic_slot_grid.clear()
-        self._mosaic_slot_count = 0
-        if hasattr(self, "_mosaic_cached_cores"):
-            self._mosaic_cached_cores.clear()
-        ctx.state.sample_layers_map.clear()
+        img_svc = getattr(ctx, "image_svc", None)
+        if img_svc is not None and hasattr(img_svc, "_sample_load_seq"):
+            img_svc._sample_load_seq += 1
+        with _suspend_canvas_draws(ctx.viewer):
+            ctx.viewer.layers.clear()
+            self._clear_legend_entries()
+            self.reset_mosaic_cache(cancel_in_flight=False)
+            ctx.state.sample_layers_map.clear()
         if hasattr(ctx.state, "multi_sample_images"):
             ctx.state.multi_sample_images.clear()
         ctx.state.reset_sample_state()
