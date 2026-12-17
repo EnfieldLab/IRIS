@@ -8,13 +8,19 @@ from typing import Any, List, Sequence
 
 import napari
 import numpy as np
+import pandas as pd
 import tifffile
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QPoint, Qt
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QFileDialog, QLabel, QMessageBox, QPushButton
 
 from iris_viewer.app.controller import ViewerController
 from iris_viewer.app.services.review_service import FINAL_CURATED_MASK_NAME
+from iris_viewer.core.layers import (
+    hex_to_rgba_tuple,
+    refresh_consolidated_centroid_layer,
+    update_phenotype_labels_colormap,
+)
 from iris_viewer.engine.disagreement import compute_model_disagreement
 from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
 from iris_viewer.engine.segmentation.base import SegmentationBackend
@@ -25,7 +31,12 @@ from iris_viewer.io.mask_store import (
     save_pipeline_mask_for_sample,
 )
 from iris_viewer.widgets.canvas_legend import CanvasLegendOverlay
-from iris_viewer.widgets.legend import ViewerLegendRow, ViewerLegendWidget
+from iris_viewer.widgets.legend import (
+    ViewerLegendRow,
+    ViewerLegendWidget,
+    _ChannelGroupDialog,
+    _is_roi_preview_target,
+)
 
 
 def _pump_until(qapp: Any, predicate: Any, timeout_s: float = 20.0) -> None:
@@ -155,13 +166,16 @@ def test_legend_removal_protections_and_row_button_semantics(qapp: Any) -> None:
         assert bnd_child.removable is False
         assert bnd_child.btn_remove is None
 
-        # Protected: Phenotypes category sub-rows
+        # Universal inline x on Phenotypes category sub-rows
         pheno_lyr = viewer.add_points(np.array([[4.0, 4.0]]), name="Phenotypes")
         legend.add_ref_ct_row(pheno_lyr, "CD8+ T", "#00CC66")
-        assert legend.ref_ct_rows[0].removable is False
-        assert legend.ref_ct_rows[0].btn_remove is None
+        assert legend.ref_ct_rows[0].removable is True
+        assert (
+            legend.ref_ct_rows[0].btn_remove is not None
+            and legend.ref_ct_rows[0].btn_remove.text() == "\u00d7"
+        )
 
-        # Protected: Disagreement QC virtual method rows
+        # Universal inline x on Disagreement QC virtual method rows
         hm_lyr = viewer.add_image(
             blank.astype(np.float32),
             name="Disagreement Heatmap",
@@ -171,18 +185,21 @@ def test_legend_removal_protections_and_row_button_semantics(qapp: Any) -> None:
         legend.sync_disagreement_method_rows(hm_lyr, {"StarDist": "#FFAA00"})
         assert legend.disagreement_rows[0].removable is True
         assert isinstance(legend.disagreement_rows[0].btn_remove, QPushButton)
-        assert legend.disagreement_method_rows[0].removable is False
-        assert legend.disagreement_method_rows[0].btn_remove is None
+        assert legend.disagreement_method_rows[0].removable is True
+        assert (
+            legend.disagreement_method_rows[0].btn_remove is not None
+            and legend.disagreement_method_rows[0].btn_remove.text() == "\u00d7"
+        )
 
-        # Protected discrete Neighborhoods row (cn_id is not None) vs removable continuous row (cn_id is None)
+        # Universal inline x on discrete AND continuous Neighborhoods rows
         cn_lyr = viewer.add_labels(labels, name="Neighborhoods")
         legend.add_cn_row(cn_lyr, "CN-0", "#3366FF", layer_type="niche", cn_id=0)
         lda_lyr = viewer.add_image(blank, name="Spatial-LDA Topic 1", metadata={"_iris_overlay": True})
         legend.add_cn_row(lda_lyr, "Spatial-LDA Topic 1", "#44AAFF", layer_type="spatial_overlay", cn_id=None)
         cn_disc = next(r for r in legend.cn_rows if r.name == "CN-0")
         cn_cont = next(r for r in legend.cn_rows if r.name == "Spatial-LDA Topic 1")
-        assert cn_disc.removable is False
-        assert cn_disc.btn_remove is None
+        assert cn_disc.removable is True
+        assert cn_disc.btn_remove is not None and cn_disc.btn_remove.text() == "\u00d7"
         assert cn_cont.removable is True
         assert cn_cont.btn_remove is not None and cn_cont.btn_remove.text() == "\u00d7"
 
@@ -283,11 +300,21 @@ def test_legend_removal_protections_and_row_button_semantics(qapp: Any) -> None:
         assert legend.spatial_overlay_rows[0].removable is True
         assert legend.spatial_overlay_rows[0].btn_remove is not None
 
-        # Protected rows never enter multi-selection even on Ctrl+click
+        # Protected rows never enter multi-selection and always clear existing removable selection even with Ctrl/Shift
+        star_for_sel = _find_tier1_row(legend, "StarDist Nuclear Mask")
+        legend._on_row_selection_clicked(star_for_sel, Qt.NoModifier)
+        assert star_for_sel in legend._selected_removable_rows
         legend._on_row_selection_clicked(ch_row, Qt.ControlModifier)
-        legend._on_row_selection_clicked(bnd_row, Qt.ControlModifier)
+        assert legend._selected_removable_rows == set()
+        legend._on_row_selection_clicked(star_for_sel, Qt.NoModifier)
+        legend._on_row_selection_clicked(bnd_row, Qt.ShiftModifier)
+        assert legend._selected_removable_rows == set()
         assert ch_row not in legend._selected_removable_rows
         assert bnd_row not in legend._selected_removable_rows
+
+        # Density ROIs are guarded from _is_roi_preview_target even if layer_type='roi_preview'
+        assert _is_roi_preview_target(dens_lyr, "Density Inclusion ROIs", "roi_preview") is False
+        assert _is_roi_preview_target(None, "Density Exclusion Holes", "roi_preview") is False
 
         # Clicking btn_remove triggers removeRequested / layersRemoveRequested without triggering layerClicked or layerDoubleClicked
         star_row = _find_tier1_row(legend, "StarDist Nuclear Mask")
@@ -380,13 +407,14 @@ def test_legend_multiselect_delete_shortcut_and_context_menu(qapp: Any) -> None:
         assert len(requests) == 2
         assert requests[-1]["mode"] == "selected"
 
-        # Context menu actions on pipeline row
+        # Context menu actions on pipeline row (Clear Hidden Masks & Previews removed)
         menu = legend._build_removable_row_context_menu(r1)
         texts = [a.text() for a in menu.actions() if not a.isSeparator()]
-        assert "Remove Layer" in texts
-        assert 'Remove Pipeline "StarDist"' in texts
-        assert "Remove Selected (2)" in texts
-        assert "Clear Hidden Masks & Previews" in texts
+        assert texts == [
+            "Remove Layer",
+            'Remove Pipeline "StarDist"',
+            "Remove Selected (2)",
+        ]
 
         act_pipe = next(a for a in menu.actions() if a.text() == 'Remove Pipeline "StarDist"')
         act_pipe.trigger()
@@ -462,37 +490,65 @@ def test_legend_header_remove_menus_seg_and_spatial(qapp: Any) -> None:
         legend.add_spatial_overlay_row(sp_vis, "Overlay Vis", "#44AAFF", layer_type="spatial_overlay")
         legend.add_spatial_overlay_row(sp_hid, "Overlay Hidden", "#FF66AA", layer_type="spatial_overlay")
 
-        assert legend.btn_seg_remove_menu is not None
-        assert legend.btn_seg_remove_menu.text() == "Remove \u25be"
-        assert legend.btn_spatial_remove_menu is not None
-        assert legend.btn_spatial_remove_menu.text() == "Remove \u25be"
+        # Dead menu helpers must not exist
+        assert not hasattr(legend, "_resolve_active_pipeline_name")
+        assert not hasattr(legend, "_collect_keep_only_active_targets")
+        assert not hasattr(legend, "_collect_hidden_masks_and_previews")
+
+        dens_inc = viewer.add_shapes(
+            [np.array([[2, 2], [2, 8], [8, 8], [8, 2]], dtype=float)],
+            name="Density Inclusion ROIs",
+        )
+        dens_exc = viewer.add_shapes(
+            [np.array([[3, 3], [3, 6], [6, 6], [6, 3]], dtype=float)],
+            name="Density Exclusion Holes",
+        )
+        legend.add_segmentation_row(dens_inc, "Density Inclusion ROIs", "#55BBFF", layer_type="shapes")
+        legend.add_segmentation_row(dens_exc, "Density Exclusion Holes", "#FF6655", layer_type="shapes")
+
+        qc_hm = viewer.add_image(
+            lbl.astype(np.float32),
+            name="Disagreement Heatmap",
+            metadata={"layer_type": "disagreement"},
+        )
+        legend.add_disagreement_row(qc_hm, "Disagreement Heatmap", "#FF3B30")
+        pheno_pts = viewer.add_points(
+            np.array([[4.0, 4.0]]),
+            name="Phenotypes",
+            metadata={"layer_type": "phenotype"},
+        )
+        legend.add_ref_ct_row(pheno_pts, "CD8+ T", "#00CC66")
+        cn_lbl = viewer.add_labels(
+            lbl,
+            name="CN Labels",
+            metadata={"iris_neighborhood_overlay": True, "niche_colors": {"CN 0": "#3366FF"}},
+        )
+        legend.add_cn_row(cn_lbl, "CN 0", "#3366FF", layer_type="labels", cn_id=0)
+
+        for btn_attr in (
+            "btn_seg_remove_menu",
+            "btn_disagreement_remove_menu",
+            "btn_ref_ct_remove_menu",
+            "btn_cn_remove_menu",
+            "btn_spatial_remove_menu",
+        ):
+            btn = getattr(legend, btn_attr)
+            assert btn is not None
+            assert btn.text() == "Remove \u25be"
 
         emitted: List[dict] = []
         legend.layersRemoveRequested.connect(emitted.append)
 
         seg_menu = legend._build_seg_remove_menu()
+        seg_texts = [a.text() for a in seg_menu.actions() if not a.isSeparator()]
+        assert seg_texts == [
+            "Remove Selected (0)",
+            "Remove Pipeline",
+            "Clear ROI Previews",
+            "Remove All Masks",
+        ]
         seg_actions = {a.text(): a for a in seg_menu.actions() if not a.isSeparator()}
         assert seg_actions["Remove Selected (0)"].isEnabled() is False
-
-        seg_actions["Clear Hidden Masks & Previews"].trigger()
-        assert emitted[-1]["mode"] == "clear_hidden_masks"
-        hid_set = set(emitted[-1]["layers"])
-        assert sd_cyto_hidden in hid_set
-        assert cp_cyto_hidden in hid_set
-        assert roi_prev in hid_set
-        assert ("S2", "StarDist Cyto Mask") in emitted[-1]["pending_specs"]
-        assert bnd not in hid_set
-        assert tb not in hid_set
-        assert aqc not in hid_set
-        assert sd_nuc not in hid_set
-
-        seg_actions["Keep Only Active Mask"].trigger()
-        assert emitted[-1]["mode"] == "keep_only_active"
-        keep_set = set(emitted[-1]["layers"])
-        assert emitted[-1]["pipelines"] == ["Cellpose"]
-        assert cp_nuc in keep_set and cp_cyto_hidden in keep_set and roi_prev in keep_set
-        assert sd_nuc not in keep_set and sd_cyto_hidden not in keep_set
-        assert bnd not in keep_set and tb not in keep_set and aqc not in keep_set
 
         pipe_sub = seg_actions["Remove Pipeline"].menu()
         sub_labels = [a.text() for a in pipe_sub.actions()]
@@ -506,20 +562,41 @@ def test_legend_header_remove_menus_seg_and_spatial(qapp: Any) -> None:
         seg_actions["Clear ROI Previews"].trigger()
         assert emitted[-1]["mode"] == "clear_roi_previews"
         assert emitted[-1]["layers"] == [roi_prev]
+        assert dens_inc not in emitted[-1]["layers"] and dens_exc not in emitted[-1]["layers"]
 
         seg_actions["Remove All Masks"].trigger()
         assert emitted[-1]["mode"] == "remove_all_masks"
         all_set = set(emitted[-1]["layers"])
         assert {sd_nuc, sd_cyto_hidden, cp_nuc, cp_cyto_hidden, roi_prev}.issubset(all_set)
+        assert ("S2", "StarDist Cyto Mask") in emitted[-1]["pending_specs"]
         assert bnd not in all_set and tb not in all_set and aqc not in all_set
+        assert dens_inc not in all_set and dens_exc not in all_set
+
+        qc_menu = legend._build_disagreement_remove_menu()
+        qc_texts = [a.text() for a in qc_menu.actions() if not a.isSeparator()]
+        assert qc_texts == ["Remove Selected (0)", "Clear All QC Overlays"]
+        next(a for a in qc_menu.actions() if a.text() == "Clear All QC Overlays").trigger()
+        assert emitted[-1]["mode"] == "clear_all_qc"
+        assert qc_hm in emitted[-1]["layers"]
+
+        pheno_menu = legend._build_ref_ct_remove_menu()
+        pheno_texts = [a.text() for a in pheno_menu.actions() if not a.isSeparator()]
+        assert pheno_texts == ["Remove Selected (0)", "Clear All Phenotypes"]
+        next(a for a in pheno_menu.actions() if a.text() == "Clear All Phenotypes").trigger()
+        assert emitted[-1]["mode"] == "clear_all_phenotypes"
+        assert pheno_pts in emitted[-1]["layers"]
+
+        cn_menu = legend._build_cn_remove_menu()
+        cn_texts = [a.text() for a in cn_menu.actions() if not a.isSeparator()]
+        assert cn_texts == ["Remove Selected (0)", "Clear All Neighborhoods"]
+        next(a for a in cn_menu.actions() if a.text() == "Clear All Neighborhoods").trigger()
+        assert emitted[-1]["mode"] == "clear_all_cn"
+        assert cn_lbl in emitted[-1]["layers"]
 
         sp_menu = legend._build_spatial_remove_menu()
-        sp_actions = {a.text(): a for a in sp_menu.actions() if not a.isSeparator()}
-        sp_actions["Clear Hidden Overlays"].trigger()
-        assert emitted[-1]["mode"] == "clear_hidden_overlays"
-        assert emitted[-1]["layers"] == [sp_hid]
-
-        sp_actions["Clear All Spatial Overlays"].trigger()
+        sp_texts = [a.text() for a in sp_menu.actions() if not a.isSeparator()]
+        assert sp_texts == ["Remove Selected (0)", "Clear All Spatial Overlays"]
+        next(a for a in sp_menu.actions() if a.text() == "Clear All Spatial Overlays").trigger()
         assert emitted[-1]["mode"] == "clear_all_overlays"
         assert set(emitted[-1]["layers"]) == {sp_vis, sp_hid}
     finally:
@@ -919,5 +996,473 @@ def test_reset_cohort_dataset_state_clears_stale_qc_before_scale_emit(
             "ann_len": 0,
             "ann_notes_len": 0,
         }
+    finally:
+        _close_controller(ctrl, qapp)
+
+
+def test_single_click_checkbox_row_selection_and_channel_group_dialog(
+    qapp: Any,
+    tmp_path: Path,
+) -> None:
+    """Verify full-width _TriStateCheckBox hit-box, userToggled activation, highlight persistence, and _ChannelGroupDialog."""
+    img, _nuc, _cyto = _make_sample_image_and_masks((48, 48))
+    img_dir = tmp_path / "single_click_ux"
+    img_dir.mkdir()
+    _write_ome_sample(img_dir / "SampleA_image.tiff", img, ["DAPI", "PanCK", "CD8"])
+
+    ctrl = ViewerController()
+    try:
+        ctrl.image_svc.on_load_directory(
+            str(img_dir),
+            markers_override=["DAPI", "PanCK", "CD8"],
+        )
+        _pump_until(
+            qapp,
+            lambda: ctrl.state.raw_image is not None and len(ctrl._active_workers) == 0,
+        )
+        lw = ctrl.legend_widget
+        lw.show()
+        lw.resize(300, 640)
+        qapp.processEvents()
+
+        dapi_lyr = ctrl.viewer.layers["DAPI"]
+        panck_lyr = ctrl.viewer.layers["PanCK"]
+        cd8_lyr = ctrl.viewer.layers["CD8"]
+        panck_lyr.visible = False
+        cd8_lyr.visible = False
+        qapp.processEvents()
+
+        # 1. Full 18x18 hit-box & userToggled(True) single-click channel activation
+        panck_row = next(r for r in lw.channel_rows if r.name == "PanCK")
+        assert panck_row.checkbox.width() == 18
+        assert panck_row.checkbox.height() == 18
+        right_edge_pt = QPoint(16, 9)
+        assert panck_row.checkbox.hitButton(right_edge_pt) is True
+        assert panck_row.label.cursor().shape() == Qt.PointingHandCursor
+
+        seg_lyr = _add_seg_labels(
+            ctrl.viewer,
+            np.ones((48, 48), dtype=np.int32),
+            name="Trial Nuclear Mask",
+            base_name="Trial Nuclear Mask",
+            sample_name="SampleA",
+        )
+        lw.add_segmentation_row(seg_lyr, "Trial Nuclear Mask", "#44AAFF")
+        trial_row = _find_tier1_row(lw, "Trial Nuclear Mask")
+        lw._on_row_selection_clicked(trial_row, Qt.NoModifier)
+        assert trial_row in lw._selected_removable_rows
+
+        ctrl.viewer.layers.selection.active = dapi_lyr
+        lw.set_active_layer(dapi_lyr)
+        qapp.processEvents()
+
+        # Click right edge of PanCK checkbox -> checks ON, clears removable selection, and selects PanCK in 1 click
+        QTest.mouseClick(panck_row.checkbox, Qt.LeftButton, Qt.NoModifier, right_edge_pt)
+        qapp.processEvents()
+        assert panck_lyr.visible is True
+        assert lw._selected_removable_rows == set()
+        assert ctrl.viewer.layers.selection.active is panck_lyr
+        assert panck_row._is_active_row is True
+        assert "border: 1px solid rgba(91, 155, 213, 0.65)" in panck_row.styleSheet()
+
+        # Unchecking PanCK via interactive click does NOT switch active layer away if another layer is active
+        ctrl.viewer.layers.selection.active = dapi_lyr
+        lw.set_active_layer(dapi_lyr)
+        QTest.mouseClick(panck_row.checkbox, Qt.LeftButton, Qt.NoModifier, right_edge_pt)
+        qapp.processEvents()
+        assert panck_lyr.visible is False
+        assert ctrl.viewer.layers.selection.active is dapi_lyr
+
+        # Programmatic setChecked / group master / Show All must NOT emit userToggled or steal active layer
+        user_toggles: List[bool] = []
+        cd8_row = next(r for r in lw.channel_rows if r.name == "CD8")
+        cd8_row.checkbox.userToggled.connect(user_toggles.append)
+        cd8_row.checkbox.setChecked(True)
+        cd8_row.checkbox.setCheckState(Qt.Unchecked)
+        lw._toggle_group(lw.channel_rows, True)
+        qapp.processEvents()
+        assert user_toggles == []
+        assert ctrl.viewer.layers.selection.active is dapi_lyr
+
+        # 2. Active highlight persists across add_channel_row() and _rebuild_channel_panel() (custom groups)
+        ctrl.viewer.layers.selection.active = cd8_lyr
+        lw.set_active_layer(cd8_lyr)
+        lw.create_channel_group("Immune", ["CD8", "DAPI"])
+        qapp.processEvents()
+        cd8_mirrors = lw._channel_row_mirrors["CD8"]
+        assert len(cd8_mirrors) == 2
+        assert all(r._is_active_row for r in cd8_mirrors)
+        lw.add_channel_row(cd8_lyr, "CD8", "#00FFAA")
+        assert all(r._is_active_row for r in lw._channel_row_mirrors["CD8"])
+
+        # 3. Unified single-click row selection across non-channel rows & multi-sample active sample preference
+        QTest.mouseClick(trial_row.label, Qt.LeftButton)
+        qapp.processEvents()
+        assert ctrl.viewer.layers.selection.active is seg_lyr
+        assert trial_row._is_active_row is True
+
+        dapi_b = ctrl.viewer.add_image(
+            np.zeros((48, 48), dtype=np.uint16),
+            name="DAPI - SampleB",
+            metadata={"layer_type": "channel", "base_name": "DAPI", "sample_name": "SampleB"},
+        )
+        lw.add_channel_row(dapi_b, "DAPI", "#0088FF")
+        ctrl.state.current_sample_name = "SampleB"
+        dapi_mirror = lw._channel_row_mirrors["DAPI"][0]
+        QTest.mouseClick(dapi_mirror.label, Qt.LeftButton)
+        qapp.processEvents()
+        assert ctrl.viewer.layers.selection.active is dapi_b
+
+        # 4. _ChannelGroupDialog strips ItemIsSelectable and toggles on full-row text click without double-toggle
+        dlg = _ChannelGroupDialog(
+            markers=["DAPI", "PanCK", "CD8"],
+            initial_name="Tumor",
+            selected_markers=["DAPI"],
+        )
+        try:
+            dlg.show()
+            dlg.resize(340, 420)
+            qapp.processEvents()
+            for idx in range(dlg.list_markers.count()):
+                it = dlg.list_markers.item(idx)
+                assert not bool(it.flags() & Qt.ItemIsSelectable)
+            panck_item = dlg.list_markers.item(1)
+            assert panck_item.text() == "PanCK"
+            assert panck_item.checkState() == Qt.Unchecked
+            item_rect = dlg.list_markers.visualItemRect(panck_item)
+            # Click on row text well right of indicator box
+            QTest.mouseClick(
+                dlg.list_markers.viewport(),
+                Qt.LeftButton,
+                Qt.NoModifier,
+                item_rect.center(),
+            )
+            qapp.processEvents()
+            assert panck_item.checkState() == Qt.Checked
+            assert panck_item.isSelected() is False
+            # Click on indicator box on left -> toggles back once without double-toggling
+            QTest.mouseClick(
+                dlg.list_markers.viewport(),
+                Qt.LeftButton,
+                Qt.NoModifier,
+                QPoint(item_rect.left() + 8, item_rect.center().y()),
+            )
+            qapp.processEvents()
+            assert panck_item.checkState() == Qt.Unchecked
+        finally:
+            dlg.close()
+    finally:
+        _close_controller(ctrl, qapp)
+
+
+def test_partial_and_full_inline_removal_across_all_overlays(
+    qapp: Any,
+    tmp_path: Path,
+) -> None:
+    """Verify partial + full inline x removal and state sync across Phenotypes, CNs, QC, Artifact QC, Density, and HITL."""
+    img, nuc, cyto = _make_sample_image_and_masks((64, 64))
+    cp_nuc = np.roll(nuc, shift=2, axis=1)
+    img_dir = tmp_path / "universal_inline_remove"
+    img_dir.mkdir()
+    _write_ome_sample(img_dir / "SampleA_image.tiff", img, ["DAPI", "PanCK", "CD8"])
+
+    ctrl = ViewerController()
+    try:
+        ctrl.image_svc.on_load_directory(
+            str(img_dir),
+            markers_override=["DAPI", "PanCK", "CD8"],
+        )
+        _pump_until(
+            qapp,
+            lambda: ctrl.state.raw_image is not None and len(ctrl._active_workers) == 0,
+        )
+        lw = ctrl.legend_widget
+        lw.show()
+        qapp.processEvents()
+
+        # Seed immutable features_df / master_df to confirm phenotype layer removal never mutates DataFrames
+        base_df = pd.DataFrame(
+            {
+                "Image": ["SampleA", "SampleA"],
+                "ObjectNumber": [1, 2],
+                "Location_Center_X": [12.0, 36.0],
+                "Location_Center_Y": [12.0, 12.0],
+                "phenotype": ["CD8+ T", "B cells"],
+            }
+        )
+        ctrl.state.features_df = base_df.copy()
+        ctrl.state.master_df = base_df.copy()
+
+        # 1. Shared Phenotypes (consolidated Labels + consolidated Centroids) partial -> full removal
+        pheno_meta = {
+            "layer_kind": "phenotype_labels",
+            "layer_type": "phenotype",
+            "id_mode": "direct",
+            "cell_to_type": {1: "CD8+ T", 2: "B cells"},
+            "type_to_rgba": {
+                "CD8+ T": hex_to_rgba_tuple("#00CC66"),
+                "B cells": hex_to_rgba_tuple("#3388FF"),
+            },
+            "phenotype_visible": {"CD8+ T": True, "B cells": True},
+        }
+        pheno_lbl = ctrl.viewer.add_labels(nuc.copy(), name="Phenotypes", metadata=pheno_meta)
+        update_phenotype_labels_colormap(pheno_lbl, sync_visibility=True)
+
+        cent_meta = {
+            "layer_type": "centroids",
+            "cell_phenotypes": np.array(["CD8+ T", "B cells"], dtype=object),
+            "_iris_phenotype_legend": {"CD8+ T": "#00CC66", "B cells": "#3388FF"},
+            "phenotype_visible": {"CD8+ T": True, "B cells": True},
+        }
+        cent_pts = ctrl.viewer.add_points(
+            np.array([[12.0, 12.0], [12.0, 36.0]], dtype=float),
+            name="Centroids",
+            metadata=cent_meta,
+        )
+        refresh_consolidated_centroid_layer(cent_pts, sync_visibility=True)
+        ctrl.state.sample_layers_map.setdefault("SampleA", []).extend([pheno_lbl, cent_pts])
+        ctrl.multi_sample_svc._sync_centroid_legend_mode()
+        assert lw._centroid_mode_active is True
+
+        lw.add_ref_ct_row(pheno_lbl, "CD8+ T", "#00CC66", layers=[pheno_lbl, cent_pts])
+        lw.add_ref_ct_row(pheno_lbl, "B cells", "#3388FF", layers=[pheno_lbl, cent_pts])
+        assert len(lw.ref_ct_rows) == 2
+
+        # Partial inline x on "CD8+ T" keeps backing layers, makes CD8+ T transparent, preserves DataFrames
+        cd8_ct_row = next(r for r in lw.ref_ct_rows if r.name == "CD8+ T")
+        QTest.mouseClick(cd8_ct_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Phenotypes" in ctrl.viewer.layers
+        assert "Centroids" in ctrl.viewer.layers
+        assert [r.name for r in lw.ref_ct_rows] == ["B cells"]
+        assert "CD8+ T" not in pheno_lbl.metadata["type_to_rgba"]
+        assert pheno_lbl.metadata["phenotype_visible"]["CD8+ T"] is False
+        assert "CD8+ T" not in cent_pts.metadata["_iris_phenotype_legend"]
+        assert cent_pts.metadata["phenotype_visible"]["CD8+ T"] is False
+        assert float(np.asarray(cent_pts.face_color)[0, 3]) == 0.0
+        assert float(np.asarray(cent_pts.face_color)[1, 3]) > 0.0
+        pd.testing.assert_frame_equal(ctrl.state.features_df, base_df)
+        pd.testing.assert_frame_equal(ctrl.state.master_df, base_df)
+
+        # Full inline x on last category ("B cells") deletes backing layers and turns off centroid spinbox
+        b_ct_row = lw.ref_ct_rows[0]
+        QTest.mouseClick(b_ct_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Phenotypes" not in ctrl.viewer.layers
+        assert "Centroids" not in ctrl.viewer.layers
+        assert lw.ref_ct_rows == []
+        assert lw._centroid_mode_active is False
+
+        # 2. Discrete & Continuous Cellular Neighborhoods partial -> full removal
+        nw = ctrl.analyzer_panel.neighborhoods_widget
+        nw._hidden_cn_ids.clear()
+        cn_lbl_data = np.zeros((64, 64), dtype=np.int32)
+        cn_lbl_data[4:10, 4:10] = 1
+        cn_lbl_data[20:26, 20:26] = 2
+        cn_disc_meta = {
+            "iris_neighborhood_overlay": True,
+            "overlay_mode": "Discrete CNs (Moving Window / Leiden)",
+            "niche_colors": {"CN 0": "#3366FF", "CN 1": "#FF6633"},
+        }
+        cn_labels_lyr = ctrl.viewer.add_labels(
+            cn_lbl_data,
+            name="CN Labels - SampleA",
+            metadata={**cn_disc_meta, "base_name": "CN Labels"},
+        )
+        cn_vor_lyr = ctrl.viewer.add_shapes(
+            [np.array([[4, 4], [4, 10], [10, 10], [10, 4]], dtype=float)],
+            name="CN Voronoi - SampleA",
+            metadata={
+                **cn_disc_meta,
+                "base_name": "CN Voronoi",
+                "iris_neighborhood_voronoi": True,
+                "cell_cn_ids": np.array([0], dtype=int),
+            },
+        )
+        cn_pts_lyr = ctrl.viewer.add_points(
+            np.array([[7.0, 7.0], [23.0, 23.0]], dtype=float),
+            name="CN Centroids - SampleA",
+            face_color=np.array([[0.2, 0.4, 1.0, 0.9], [1.0, 0.4, 0.2, 0.9]], dtype=np.float32),
+            metadata={
+                **cn_disc_meta,
+                "base_name": "CN Centroids",
+                "iris_neighborhood_points": True,
+                "cell_cn_ids": np.array([0, 1], dtype=int),
+            },
+        )
+        lda_cont_lyr = ctrl.viewer.add_image(
+            np.zeros((64, 64), dtype=np.float32),
+            name="Topic 0 Probability",
+            metadata={"iris_neighborhood_overlay": True, "overlay_mode": "Topic Probability"},
+        )
+        shared_cn = [cn_labels_lyr, cn_vor_lyr, cn_pts_lyr]
+        lw.add_cn_row(cn_labels_lyr, "CN 0", "#3366FF", layer_type="labels", layers=shared_cn, cn_id=0)
+        lw.add_cn_row(cn_labels_lyr, "CN 1", "#FF6633", layer_type="labels", layers=shared_cn, cn_id=1)
+        lw.add_cn_row(lda_cont_lyr, "Topic 0 Probability", "#22CCAA", layer_type="image", cn_id=None)
+        assert len(lw.cn_rows) == 3
+
+        # Continuous CN inline x deletes only continuous layer
+        cont_row = next(r for r in lw.cn_rows if r.name == "Topic 0 Probability")
+        QTest.mouseClick(cont_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert lda_cont_lyr not in ctrl.viewer.layers
+        assert cn_labels_lyr in ctrl.viewer.layers
+
+        # Partial discrete CN inline x on CN 0 keeps discrete CN layers, records _hidden_cn_ids={0}, sets transparent RGBA on cid+1
+        cn0_row = next(r for r in lw.cn_rows if r.name == "CN 0")
+        QTest.mouseClick(cn0_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert cn_labels_lyr in ctrl.viewer.layers
+        assert cn_vor_lyr in ctrl.viewer.layers
+        assert cn_pts_lyr in ctrl.viewer.layers
+        assert [r.name for r in lw.cn_rows] == ["CN 1"]
+        assert 0 in nw._hidden_cn_ids
+        assert tuple(float(x) for x in cn_labels_lyr.colormap.color_dict[1]) == (0.0, 0.0, 0.0, 0.0)
+        assert float(np.asarray(cn_pts_lyr.face_color)[0, 3]) == 0.0
+        assert float(np.asarray(cn_pts_lyr.face_color)[1, 3]) > 0.0
+
+        # Full discrete CN inline x on last discrete row (CN 1) deletes all discrete CN layers and clears _hidden_cn_ids
+        cn1_row = lw.cn_rows[0]
+        QTest.mouseClick(cn1_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert cn_labels_lyr not in ctrl.viewer.layers
+        assert cn_vor_lyr not in ctrl.viewer.layers
+        assert cn_pts_lyr not in ctrl.viewer.layers
+        assert lw.cn_rows == []
+        assert nw._hidden_cn_ids == set()
+
+        # 3. Disagreement & QC: Review BBox registration + partial/full Method Comparison Overlay + Clear All QC
+        ctrl.state.segmentation_results["StarDist"] = {"nuclear": nuc.copy(), "cytoplasm": cyto.copy()}
+        ctrl.state.segmentation_results["Cellpose"] = {"nuclear": cp_nuc.copy(), "cytoplasm": cyto.copy()}
+        sd_mask_lyr = _add_seg_labels(
+            ctrl.viewer, nuc, name="StarDist Nuclear Mask", base_name="StarDist Nuclear Mask", sample_name="SampleA"
+        )
+        _add_seg_labels(
+            ctrl.viewer, cp_nuc, name="Cellpose Nuclear Mask", base_name="Cellpose Nuclear Mask", sample_name="SampleA"
+        )
+        ctrl._sync_segmentation_sources()
+        ctrl.state.active_segmentation_method = "StarDist"
+        ctrl.disagreement_panel.chk_show_heatmap.setChecked(True)
+        ctrl.disagreement_panel.chk_show_contours.setChecked(True)
+        rep = compute_model_disagreement(
+            ctrl.state.segmentation_results,
+            compare_mode="Nuclear Masks",
+            reference_method="StarDist",
+        )
+        ctrl.review_svc.render_disagreement_overlays(rep, show_heatmap=True, show_contours=True)
+        assert len(lw.disagreement_rows) == 2
+        assert len(lw.disagreement_method_rows) == 2
+        assert sd_mask_lyr.visible is False
+
+        ctrl.review_svc.next_issue()
+        qapp.processEvents()
+        assert "Review BBox" in ctrl.viewer.layers
+        bbox_row = next(r for r in lw.disagreement_rows if r.name == "Review BBox")
+        assert bbox_row.removable is True
+        QTest.mouseClick(bbox_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Review BBox" not in ctrl.viewer.layers
+        assert not any(r.name == "Review BBox" for r in lw.disagreement_rows)
+
+        # Partial inline x on "StarDist" method row keeps Method Comparison Overlay, records _dismissed_qc_methods, unchecks in panel
+        sd_qc_row = next(r for r in lw.disagreement_method_rows if r.name == "StarDist")
+        QTest.mouseClick(sd_qc_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Method Comparison Overlay" in ctrl.viewer.layers
+        assert "StarDist" in ctrl.review_svc._dismissed_qc_methods
+        assert [r.name for r in lw.disagreement_method_rows] == ["Cellpose"]
+        assert "StarDist" not in ctrl.disagreement_panel.get_selected_methods()
+        assert "StarDist" not in ctrl.viewer.layers["Method Comparison Overlay"].metadata["method_colors"]
+
+        # Full inline x on last method row ("Cellpose") deletes Method Comparison Overlay and unchecks chk_show_contours
+        cp_qc_row = lw.disagreement_method_rows[0]
+        QTest.mouseClick(cp_qc_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Method Comparison Overlay" not in ctrl.viewer.layers
+        assert lw.disagreement_method_rows == []
+        assert ctrl.disagreement_panel.chk_show_contours.isChecked() is False
+
+        # Clear All QC Overlays removes remaining Heatmap & Contours, unchecks chk_show_heatmap, and restores filled mask visibility
+        qc_clear_menu = lw._build_disagreement_remove_menu()
+        next(a for a in qc_clear_menu.actions() if a.text() == "Clear All QC Overlays").trigger()
+        qapp.processEvents()
+        assert "Disagreement Heatmap" not in ctrl.viewer.layers
+        assert "Disagreement Contours" not in ctrl.viewer.layers
+        assert ctrl.disagreement_panel.chk_show_heatmap.isChecked() is False
+        assert sd_mask_lyr.visible is True
+
+        # New _compute_disagreement clears _dismissed_qc_methods
+        ctrl.review_svc._dismissed_qc_methods.add("StarDist")
+        ctrl.disagreement_panel.set_method_checked("Cellpose", True, emit=False)
+        ctrl._compute_disagreement()
+        _pump_until(
+            qapp,
+            lambda: getattr(ctrl, "_disagreement_worker", None) is None,
+        )
+        assert ctrl.review_svc._dismissed_qc_methods == set()
+
+        # 4. Artifact QC Annotations + Annotated Regions + Exclusion Mask + Density ROIs + Spatial Overlays + HITL Selected Cell
+        art_lyr = ctrl._get_or_create_artifact_annotations_layer(focus=True)
+        ctrl.state.artifact_annotations["SampleA"] = [{"qc_class": "Fold", "polygon_yx": [[2, 2], [2, 10], [10, 10]]}]
+        ann_mask = np.ones((64, 64), dtype=np.uint8)
+        ctrl.state.annotated_region_masks["SampleA"] = ann_mask
+        ctrl._upsert_annotated_regions_layer("SampleA", ann_mask, default_visible=True)
+        excl_mask = np.ones((64, 64), dtype=bool)
+        cls_map = np.full((64, 64), 2, dtype=np.uint8)
+        ctrl.state.exclusion_masks["SampleA"] = excl_mask
+        ctrl.state.artifact_class_maps["SampleA"] = cls_map
+        ctrl._upsert_artifact_exclusion_layer("SampleA", cls_map, excl_mask, default_visible=True)
+        qapp.processEvents()
+
+        assert id(art_lyr) in ctrl._bound_artifact_shapes_layers
+        for aqc_name in ("Artifact QC Annotations", "Annotated Regions Mask", "Artifact Exclusion Mask"):
+            aqc_row = _find_tier1_row(lw, aqc_name)
+            assert aqc_row.removable is True
+            QTest.mouseClick(aqc_row.btn_remove, Qt.LeftButton)
+            qapp.processEvents()
+
+        assert id(art_lyr) not in ctrl._bound_artifact_shapes_layers
+        assert "SampleA" not in ctrl.state.artifact_annotations
+        assert "SampleA" not in ctrl.state.annotated_region_masks
+        assert "SampleA" not in ctrl.state.exclusion_masks
+        assert "SampleA" not in ctrl.state.artifact_class_maps
+
+        # Density Inclusion ROIs sync on removal
+        dw = ctrl.analyzer_panel.density_widget
+        dens_roi_lyr = dw.draw_inclusion_polygon()
+        dens_roi_lyr.add_polygons([np.array([[4.0, 4.0], [4.0, 20.0], [20.0, 20.0], [20.0, 4.0]])])
+        lw.add_segmentation_row(dens_roi_lyr, "Density Inclusion ROIs", "#55BBFF", layer_type="shapes")
+        qapp.processEvents()
+        assert id(dens_roi_lyr) in dw._bound_layers
+        assert len(dw.rois) >= 1
+        dens_row = _find_tier1_row(lw, "Density Inclusion ROIs")
+        QTest.mouseClick(dens_row.btn_remove, Qt.LeftButton)
+        qapp.processEvents()
+        assert "Density Inclusion ROIs" not in ctrl.viewer.layers
+        assert id(dens_roi_lyr) not in dw._bound_layers
+        assert dw.rois == []
+
+        # Spatial Overlay + HITL Selected Cell registration and inline x removal
+        sp_lyr = ctrl.viewer.add_image(
+            np.zeros((64, 64), dtype=np.float32),
+            name="CD8 KDE Density",
+            metadata={"_iris_overlay": True, "layer_type": "spatial_overlay"},
+        )
+        lw.add_spatial_overlay_row(sp_lyr, "CD8 KDE Density", "#44AAFF", layer_type="spatial_overlay")
+        assert ctrl.phenotyper_panel.jump_to_cell_on_canvas("SampleA", 12.0, 12.0, cell_id=1) is True
+        qapp.processEvents()
+        assert "HITL Selected Cell" in ctrl.viewer.layers
+        sp_names = [r.name for r in lw.spatial_overlay_rows]
+        assert "CD8 KDE Density" in sp_names
+        assert "HITL Selected Cell" in sp_names
+
+        for sp_row in list(lw.spatial_overlay_rows):
+            assert sp_row.removable is True
+            QTest.mouseClick(sp_row.btn_remove, Qt.LeftButton)
+            qapp.processEvents()
+        assert "CD8 KDE Density" not in ctrl.viewer.layers
+        assert "HITL Selected Cell" not in ctrl.viewer.layers
+        assert lw.spatial_overlay_rows == []
+        assert lw.spatial_overlay_group.isHidden() is True
     finally:
         _close_controller(ctrl, qapp)

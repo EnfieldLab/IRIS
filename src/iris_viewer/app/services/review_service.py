@@ -64,6 +64,7 @@ class ReviewService:
         self._active_flicker_method: Optional[str] = None
         self._curated_states: Dict[str, CuratedMaskState] = {}
         self._updating_threshold: bool = False
+        self._dismissed_qc_methods: set[str] = set()
 
     def _get_scale(self) -> float:
         cw = getattr(self.ctx, "control_widget", None)
@@ -142,7 +143,11 @@ class ReviewService:
         entries = getattr(self.ctx, "added_legend_entries", None)
         if legend is None:
             return
-        if entries is not None and name in entries:
+        has_row = any(
+            getattr(r, "name", "") == name
+            for r in (getattr(legend, "disagreement_rows", None) or ())
+        )
+        if entries is not None and name in entries and has_row:
             return
         if hasattr(legend, "add_disagreement_row"):
             legend.add_disagreement_row(layer, name, color_hex, layer_type=layer_type)
@@ -261,6 +266,10 @@ class ReviewService:
                 m for m in state.segmentation_results.keys() if m != FINAL_CURATED_MASK_NAME
             ]
 
+        dismissed = set(getattr(self, "_dismissed_qc_methods", ()) or ())
+        if selected_methods is not None:
+            selected_methods = [m for m in selected_methods if m not in dismissed]
+
         method_colors = (
             dp.get_method_colors()
             if dp is not None and hasattr(dp, "get_method_colors")
@@ -319,10 +328,13 @@ class ReviewService:
         legend = getattr(ctx, "legend_widget", None)
         if legend is not None and hasattr(legend, "sync_disagreement_method_rows"):
             if by_method:
-                all_colors = dict(method_colors or {})
-                all_colors.update(resolved_colors)
+                all_colors = {
+                    m: c
+                    for m, c in {**(method_colors or {}), **resolved_colors}.items()
+                    if m not in dismissed
+                }
                 checked_list = (
-                    list(selected_methods)
+                    [m for m in selected_methods if m in all_colors]
                     if selected_methods is not None
                     else list(all_colors.keys())
                 )
@@ -512,28 +524,28 @@ class ReviewService:
         ctx = self.ctx
         dp = getattr(ctx, "disagreement_panel", None)
         state = getattr(ctx, "state", None)
-        if dp is None or state is None:
+        if state is None:
             return
 
         show_heatmap = (
             bool(dp.chk_show_heatmap.isChecked())
-            if hasattr(dp, "chk_show_heatmap")
+            if dp is not None and hasattr(dp, "chk_show_heatmap")
             else False
         )
         show_contours = (
             bool(dp.chk_show_contours.isChecked())
-            if hasattr(dp, "chk_show_contours")
+            if dp is not None and hasattr(dp, "chk_show_contours")
             else True
         )
         overlay_mode = (
             dp.get_overlay_color_mode()
-            if hasattr(dp, "get_overlay_color_mode")
+            if dp is not None and hasattr(dp, "get_overlay_color_mode")
             else "Color by Method"
         )
         by_method = overlay_mode == "Color by Method"
         compare_mode = (
             dp.combo_compare.currentText()
-            if hasattr(dp, "combo_compare")
+            if dp is not None and hasattr(dp, "combo_compare")
             else "Nuclear Masks"
         )
         report = getattr(state, "disagreement_report", None)
@@ -717,22 +729,27 @@ class ReviewService:
             )
 
             if "Review BBox" in viewer.layers:
-                viewer.layers["Review BBox"].data = [bbox_poly]
-                viewer.layers["Review BBox"].visible = True
+                bbox_lyr = viewer.layers["Review BBox"]
+                bbox_lyr.data = [bbox_poly]
+                bbox_lyr.visible = True
                 self._apply_layer_position(
-                    viewer.layers["Review BBox"], scale_val, sample_translate
+                    bbox_lyr, scale_val, sample_translate
                 )
             else:
-                viewer.add_shapes(
+                bbox_lyr = viewer.add_shapes(
                     [bbox_poly],
                     shape_type="polygon",
-                    edge_color="red",
+                    edge_color="#FF0000",
                     face_color="transparent",
                     edge_width=3,
                     name="Review BBox",
                     scale=(scale_val, scale_val),
                     translate=sample_translate,
+                    metadata={"layer_type": "review_bbox", "base_name": "Review BBox"},
                 )
+            self._add_legend_disagreement_row(
+                bbox_lyr, "Review BBox", "#FF0000", layer_type="shapes"
+            )
 
         if dp is not None and hasattr(dp, "show_region_review"):
             if getattr(dp, "ctx", None) is None:

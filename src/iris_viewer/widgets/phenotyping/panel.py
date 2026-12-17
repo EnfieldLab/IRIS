@@ -3225,6 +3225,7 @@ class PhenotyperPanelWidget(QWidget):
         coords = np.array([[y_val, x_val]], dtype=float)
         layer_name = "HITL Selected Cell"
         layers = getattr(viewer, "layers", None)
+        lyr = None
         if layers is not None and layer_name in layers:
             try:
                 lyr = layers[layer_name]
@@ -3235,8 +3236,13 @@ class PhenotyperPanelWidget(QWidget):
             except Exception:
                 pass
         elif hasattr(viewer, "add_points"):
+            hitl_meta = {
+                "_iris_overlay": True,
+                "layer_type": "spatial_overlay",
+                "base_name": layer_name,
+            }
             try:
-                viewer.add_points(
+                lyr = viewer.add_points(
                     coords,
                     name=layer_name,
                     size=24,
@@ -3245,10 +3251,11 @@ class PhenotyperPanelWidget(QWidget):
                     symbol="ring",
                     scale=(sy, sx),
                     translate=(dy, dx),
+                    metadata=hitl_meta,
                 )
             except TypeError:
                 try:
-                    viewer.add_points(
+                    lyr = viewer.add_points(
                         coords,
                         name=layer_name,
                         size=24,
@@ -3259,7 +3266,17 @@ class PhenotyperPanelWidget(QWidget):
                         translate=(dy, dx),
                     )
                 except TypeError:
-                    viewer.add_points(coords, name=layer_name)
+                    lyr = viewer.add_points(coords, name=layer_name)
+
+        legend_widget = getattr(self.ctx, "legend_widget", None)
+        if (
+            lyr is not None
+            and legend_widget is not None
+            and hasattr(legend_widget, "add_spatial_overlay_row")
+        ):
+            legend_widget.add_spatial_overlay_row(
+                lyr, layer_name, "#00E5FF", layer_type="points"
+            )
 
         cid_txt = f"cell_id={cell_id}" if cell_id is not None else "cell"
         iris_log(

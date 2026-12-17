@@ -1765,6 +1765,82 @@ class ViewerController:
         ):
             self._reconcile_state_after_layer_removal([layer])
 
+    @staticmethod
+    def _apply_standalone_cn_category_removal(
+        shared_layers: Sequence[Any],
+        removed_cids: set[int],
+        removed_cnames: set[str],
+    ) -> None:
+        """Set transparent RGBA on *removed_cids* across shared discrete CN layers."""
+        transparent = (0.0, 0.0, 0.0, 0.0)
+        for lyr in shared_layers:
+            if lyr is None:
+                continue
+            meta = getattr(lyr, "metadata", None)
+            prev_sync = getattr(lyr, "_iris_prop_syncing", False)
+            lyr._iris_prop_syncing = True
+            try:
+                if isinstance(meta, dict) and isinstance(meta.get("niche_colors"), dict):
+                    for cname in removed_cnames:
+                        meta["niche_colors"].pop(cname, None)
+                if (
+                    isinstance(meta, dict)
+                    and "cell_cn_ids" in meta
+                    and hasattr(lyr, "face_color")
+                ):
+                    try:
+                        fc = np.asarray(lyr.face_color, dtype=np.float32).copy()
+                        cell_cids = np.asarray(meta["cell_cn_ids"], dtype=int)
+                        if fc.ndim == 2 and fc.shape[0] == cell_cids.shape[0] and fc.shape[1] >= 4:
+                            fc[np.isin(cell_cids, list(removed_cids)), 3] = 0.0
+                            lyr.face_color = fc
+                    except Exception:
+                        pass
+                elif (
+                    isinstance(meta, dict)
+                    and meta.get("iris_neighborhood_voronoi_raster")
+                    and "seed_cn_ids" in meta
+                    and DirectLabelColormap is not None
+                    and hasattr(lyr, "colormap")
+                ):
+                    seed_cids = np.asarray(meta["seed_cn_ids"], dtype=int)
+                    cur_cd = getattr(getattr(lyr, "colormap", None), "color_dict", None)
+                    cd = (
+                        dict(cur_cd)
+                        if isinstance(cur_cd, dict)
+                        else {0: transparent, None: transparent}
+                    )
+                    for idx, scid in enumerate(seed_cids):
+                        if int(scid) in removed_cids:
+                            cd[idx + 1] = transparent
+                    lyr.colormap = DirectLabelColormap(color_dict=cd)
+                elif (
+                    hasattr(lyr, "colormap")
+                    and DirectLabelColormap is not None
+                    and not hasattr(lyr, "contrast_limits")
+                ):
+                    cur_cd = getattr(getattr(lyr, "colormap", None), "color_dict", None)
+                    if isinstance(cur_cd, dict):
+                        cd = dict(cur_cd)
+                    else:
+                        cd = {0: transparent, None: transparent}
+                        data = getattr(lyr, "data", None)
+                        if data is not None and hasattr(lyr, "get_color"):
+                            arr = data[0] if isinstance(data, (list, tuple)) and data else data
+                            for lbl in np.unique(np.asarray(arr)):
+                                lbl_i = int(lbl)
+                                if lbl_i > 0:
+                                    rgba = lyr.get_color(lbl_i)
+                                    if rgba is not None:
+                                        cd[lbl_i] = tuple(float(x) for x in rgba)
+                    for cid in removed_cids:
+                        cd[int(cid) + 1] = transparent
+                    if len(cd) <= 2:
+                        cd[1] = transparent
+                    lyr.colormap = DirectLabelColormap(color_dict=cd)
+            finally:
+                lyr._iris_prop_syncing = prev_sync
+
     def _remove_layers_and_sync_state(self, payload: Any) -> None:
         """Remove requested non-protected layers from Napari and reconcile IRIS state."""
         if isinstance(payload, dict):
@@ -1775,10 +1851,22 @@ class ViewerController:
                 if str(p).strip()
             ]
             pending_specs = list(payload.get("pending_specs") or ())
+            phenotype_categories = list(payload.get("phenotype_categories") or ())
+            cn_categories = list(payload.get("cn_categories") or ())
+            qc_methods = [
+                str(m).strip()
+                for m in (payload.get("qc_methods") or ())
+                if str(m).strip()
+            ]
+            mode = str(payload.get("mode") or "single")
         elif isinstance(payload, (list, tuple, set)):
             req_layers = list(payload)
             explicit_pipelines = []
             pending_specs = []
+            phenotype_categories = []
+            cn_categories = []
+            qc_methods = []
+            mode = "single"
         else:
             return
 
@@ -1827,10 +1915,146 @@ class ViewerController:
                 if lw is not None and pending_specs and hasattr(lw, "remove_pending_specs"):
                     lw.remove_pending_specs(pending_specs)
 
+                if phenotype_categories:
+                    dirty_pheno_labels: List[Any] = []
+                    dirty_centroid_layers: List[Any] = []
+                    for cat_name, shared_layers in phenotype_categories:
+                        for s_lyr in shared_layers or ():
+                            if (
+                                viewer is not None
+                                and hasattr(viewer, "layers")
+                                and s_lyr not in viewer.layers
+                            ):
+                                continue
+                            meta = getattr(s_lyr, "metadata", None)
+                            if is_phenotype_labels_layer(s_lyr) and isinstance(meta, dict):
+                                if isinstance(meta.get("type_to_rgba"), dict):
+                                    meta["type_to_rgba"].pop(cat_name, None)
+                                meta.setdefault("phenotype_visible", {})[cat_name] = False
+                                if all(x is not s_lyr for x in dirty_pheno_labels):
+                                    dirty_pheno_labels.append(s_lyr)
+                            elif is_consolidated_centroid_layer(s_lyr) and isinstance(
+                                meta, dict
+                            ):
+                                leg = meta.get("_iris_phenotype_legend")
+                                if isinstance(leg, dict):
+                                    leg.pop(cat_name, None)
+                                elif isinstance(leg, list):
+                                    meta["_iris_phenotype_legend"] = [
+                                        it
+                                        for it in leg
+                                        if not (
+                                            (
+                                                isinstance(it, dict)
+                                                and (
+                                                    it.get("label") == cat_name
+                                                    or it.get("name") == cat_name
+                                                )
+                                            )
+                                            or (
+                                                isinstance(it, (list, tuple))
+                                                and len(it) >= 1
+                                                and it[0] == cat_name
+                                            )
+                                        )
+                                    ]
+                                meta.setdefault("phenotype_visible", {})[cat_name] = False
+                                if all(x is not s_lyr for x in dirty_centroid_layers):
+                                    dirty_centroid_layers.append(s_lyr)
+                        if lw is not None and hasattr(lw, "remove_category_row"):
+                            lw.remove_category_row("ref_ct", cat_name)
+                    for p_lyr in dirty_pheno_labels:
+                        update_phenotype_labels_colormap(p_lyr, sync_visibility=True)
+                    for c_lyr in dirty_centroid_layers:
+                        refresh_consolidated_centroid_layer(c_lyr, sync_visibility=True)
+                if (
+                    mode == "clear_all_phenotypes"
+                    and lw is not None
+                    and hasattr(lw, "remove_category_row")
+                ):
+                    lw.remove_category_row("ref_ct")
+
+                if cn_categories:
+                    nw = getattr(
+                        getattr(self, "analyzer_panel", None),
+                        "neighborhoods_widget",
+                        None,
+                    )
+                    removed_cids: set[int] = set()
+                    removed_cnames: set[str] = set()
+                    cn_shared_layers: List[Any] = []
+                    for cid, cname, shared_layers in cn_categories:
+                        removed_cids.add(int(cid))
+                        removed_cnames.add(str(cname))
+                        for s_lyr in shared_layers or ():
+                            if s_lyr is None:
+                                continue
+                            if (
+                                viewer is not None
+                                and hasattr(viewer, "layers")
+                                and s_lyr not in viewer.layers
+                            ):
+                                continue
+                            if all(x is not s_lyr for x in cn_shared_layers):
+                                cn_shared_layers.append(s_lyr)
+                        if lw is not None and hasattr(lw, "remove_category_row"):
+                            lw.remove_category_row("cn", cname, cn_id=int(cid))
+                        if nw is not None and isinstance(
+                            getattr(nw, "_hidden_cn_ids", None), set
+                        ):
+                            nw._hidden_cn_ids.add(int(cid))
+                    if removed_cids:
+                        if (
+                            nw is not None
+                            and hasattr(nw, "_refresh_discrete_label_colormaps")
+                            and getattr(nw, "niche_metadata", None)
+                        ):
+                            nw._refresh_discrete_label_colormaps()
+                        else:
+                            self._apply_standalone_cn_category_removal(
+                                cn_shared_layers, removed_cids, removed_cnames
+                            )
+                if (
+                    mode == "clear_all_cn"
+                    and lw is not None
+                    and hasattr(lw, "remove_category_row")
+                ):
+                    lw.remove_category_row("cn")
+
+                if qc_methods:
+                    rsvc = getattr(self, "review_svc", None)
+                    dp = getattr(self, "disagreement_panel", None)
+                    for m_name in qc_methods:
+                        if lw is not None and hasattr(lw, "remove_category_row"):
+                            lw.remove_category_row("qc_method", m_name)
+                        if rsvc is not None:
+                            if not isinstance(
+                                getattr(rsvc, "_dismissed_qc_methods", None), set
+                            ):
+                                rsvc._dismissed_qc_methods = set()
+                            rsvc._dismissed_qc_methods.add(m_name)
+                        if dp is not None and hasattr(dp, "set_method_checked"):
+                            dp.set_method_checked(m_name, False, emit=False)
+                    if (
+                        rsvc is not None
+                        and hasattr(rsvc, "refresh_contour_style")
+                        and viewer is not None
+                        and hasattr(viewer, "layers")
+                        and "Method Comparison Overlay" in viewer.layers
+                    ):
+                        rsvc.refresh_contour_style()
+                if (
+                    mode == "clear_all_qc"
+                    and lw is not None
+                    and hasattr(lw, "remove_category_row")
+                ):
+                    lw.remove_category_row("qc_method")
+
                 self._reconcile_state_after_layer_removal(
                     removed_layers,
                     explicit_pipelines=explicit_pipelines,
                     pending_specs=pending_specs,
+                    clear_all_cn=(mode == "clear_all_cn"),
                 )
         finally:
             self._bulk_removing_layers = prev_bulk
@@ -1841,6 +2065,7 @@ class ViewerController:
         explicit_pipelines: Sequence[str] = (),
         *,
         pending_specs: Sequence[Any] = (),
+        clear_all_cn: bool = False,
     ) -> None:
         """Synchronize app state, panels, outer contours, and overlays after layer deletion."""
         state = getattr(self, "state", None)
@@ -1854,6 +2079,24 @@ class ViewerController:
         removed_roi_preview = False
         removed_boundary_samples: set[Optional[str]] = set()
         removed_method_comparison = False
+        removed_heatmap = False
+        removed_contours = False
+        removed_discrete_cn = False
+        removed_density_roi = False
+        removed_artifact_annotations = False
+        removed_annotated_samples: set[Optional[str]] = set()
+        removed_exclusion_samples: set[Optional[str]] = set()
+
+        dw = getattr(getattr(self, "analyzer_panel", None), "density_widget", None)
+        sample_layers_map = getattr(state, "sample_layers_map", None)
+        removed_ids = {id(lyr) for lyr in (removed_layers or ()) if lyr is not None}
+        if removed_ids and isinstance(sample_layers_map, dict):
+            for sn_k in list(sample_layers_map.keys()):
+                cur_list = sample_layers_map.get(sn_k)
+                if isinstance(cur_list, list):
+                    sample_layers_map[sn_k] = [
+                        x for x in cur_list if id(x) not in removed_ids
+                    ]
 
         def _extract_boundary_sample(
             lsample: Optional[str], lname: str, lbase: str, ltype: Optional[str]
@@ -1871,6 +2114,9 @@ class ViewerController:
                 b_sn = lname[len("Boundary - ") :].strip() or None
             return True, b_sn
 
+        ann_prefix = f"{self._ANNOTATED_REGIONS_LAYER} - "
+        excl_prefix = f"{self._ARTIFACT_EXCLUSION_LAYER} - "
+
         for lyr in removed_layers or ():
             if lyr is None:
                 continue
@@ -1879,8 +2125,63 @@ class ViewerController:
             ltype = get_layer_type(lyr)
             lsample = get_layer_sample_name(lyr)
 
-            if ltype == "disagreement_method_overlay" or lbase == "Method Comparison Overlay" or lname == "Method Comparison Overlay":
+            self._bound_artifact_shapes_layers.discard(id(lyr))
+            if dw is not None and isinstance(getattr(dw, "_bound_layers", None), set):
+                if id(lyr) in dw._bound_layers:
+                    dw._bound_layers.discard(id(lyr))
+                    removed_density_roi = True
+            if lname in (
+                "Density Inclusion ROIs",
+                "Density Exclusion Holes",
+            ) or lbase in (
+                "Density Inclusion ROIs",
+                "Density Exclusion Holes",
+            ):
+                removed_density_roi = True
+
+            if (
+                ltype == "artifact_annotations"
+                or lname == self._ARTIFACT_ANNOTATIONS_LAYER
+                or lbase == self._ARTIFACT_ANNOTATIONS_LAYER
+            ):
+                removed_artifact_annotations = True
+            if (
+                ltype == "annotated_regions"
+                or lbase == self._ANNOTATED_REGIONS_LAYER
+                or lname == self._ANNOTATED_REGIONS_LAYER
+                or lname.startswith(ann_prefix)
+            ):
+                a_sn = lsample or (
+                    lname[len(ann_prefix) :].strip()
+                    if lname.startswith(ann_prefix)
+                    else None
+                )
+                removed_annotated_samples.add(a_sn or None)
+            if (
+                ltype == "artifact_exclusion"
+                or lbase == self._ARTIFACT_EXCLUSION_LAYER
+                or lname == self._ARTIFACT_EXCLUSION_LAYER
+                or lname.startswith(excl_prefix)
+            ):
+                e_sn = lsample or (
+                    lname[len(excl_prefix) :].strip()
+                    if lname.startswith(excl_prefix)
+                    else None
+                )
+                removed_exclusion_samples.add(e_sn or None)
+
+            if lname == "Disagreement Heatmap" or lbase == "Disagreement Heatmap":
+                removed_heatmap = True
+            if lname == "Disagreement Contours" or lbase == "Disagreement Contours":
+                removed_contours = True
+            if (
+                ltype == "disagreement_method_overlay"
+                or lbase == "Method Comparison Overlay"
+                or lname == "Method Comparison Overlay"
+            ):
                 removed_method_comparison = True
+            if ViewerLegendWidget._is_discrete_cn_layer(lyr):
+                removed_discrete_cn = True
             if _is_roi_preview_target(lyr, lname, ltype):
                 removed_roi_preview = True
             is_bnd, b_sn = _extract_boundary_sample(lsample, lname, lbase, ltype)
@@ -1911,6 +2212,10 @@ class ViewerController:
         live_boundary_samples: set[str] = set()
         live_roi_preview = False
         live_mask_samples: set[str] = set()
+        live_has_art_ann = False
+        live_annotated_samples: set[str] = set()
+        live_exclusion_samples: set[str] = set()
+        live_has_discrete_cn = False
 
         if viewer is not None and hasattr(viewer, "layers"):
             for lyr in viewer.layers:
@@ -1920,6 +2225,40 @@ class ViewerController:
                 lsample = get_layer_sample_name(lyr)
                 if _is_roi_preview_target(lyr, lname, ltype):
                     live_roi_preview = True
+                if (
+                    ltype == "artifact_annotations"
+                    or lname == self._ARTIFACT_ANNOTATIONS_LAYER
+                    or lbase == self._ARTIFACT_ANNOTATIONS_LAYER
+                ):
+                    live_has_art_ann = True
+                if (
+                    ltype == "annotated_regions"
+                    or lbase == self._ANNOTATED_REGIONS_LAYER
+                    or lname == self._ANNOTATED_REGIONS_LAYER
+                    or lname.startswith(ann_prefix)
+                ):
+                    a_sn = lsample or (
+                        lname[len(ann_prefix) :].strip()
+                        if lname.startswith(ann_prefix)
+                        else None
+                    )
+                    if a_sn:
+                        live_annotated_samples.add(a_sn)
+                if (
+                    ltype == "artifact_exclusion"
+                    or lbase == self._ARTIFACT_EXCLUSION_LAYER
+                    or lname == self._ARTIFACT_EXCLUSION_LAYER
+                    or lname.startswith(excl_prefix)
+                ):
+                    e_sn = lsample or (
+                        lname[len(excl_prefix) :].strip()
+                        if lname.startswith(excl_prefix)
+                        else None
+                    )
+                    if e_sn:
+                        live_exclusion_samples.add(e_sn)
+                if ViewerLegendWidget._is_discrete_cn_layer(lyr):
+                    live_has_discrete_cn = True
                 is_bnd, b_sn = _extract_boundary_sample(lsample, lname, lbase, ltype)
                 if is_bnd and b_sn:
                     live_boundary_samples.add(b_sn)
@@ -2111,8 +2450,80 @@ class ViewerController:
                 if target_bsn and target_bsn not in live_boundary_samples:
                     state.areas_map.pop(target_bsn, None)
 
-        if removed_method_comparison and lw is not None and hasattr(lw, "sync_disagreement_method_rows"):
-            lw.sync_disagreement_method_rows(None, {})
+        if removed_method_comparison:
+            if lw is not None and hasattr(lw, "sync_disagreement_method_rows"):
+                lw.sync_disagreement_method_rows(None, {})
+            rsvc = getattr(self, "review_svc", None)
+            if rsvc is not None and isinstance(
+                getattr(rsvc, "_dismissed_qc_methods", None), set
+            ):
+                rsvc._dismissed_qc_methods.clear()
+
+        if (removed_discrete_cn or clear_all_cn) and not live_has_discrete_cn:
+            nw = getattr(
+                getattr(self, "analyzer_panel", None), "neighborhoods_widget", None
+            )
+            if nw is not None and isinstance(getattr(nw, "_hidden_cn_ids", None), set):
+                nw._hidden_cn_ids.clear()
+
+        if (
+            removed_artifact_annotations
+            or removed_annotated_samples
+            or removed_exclusion_samples
+        ):
+            if (
+                removed_artifact_annotations
+                and not live_has_art_ann
+                and isinstance(getattr(state, "artifact_annotations", None), dict)
+            ):
+                active_qc_sns = self._resolve_active_qc_samples()
+                if active_qc_sns:
+                    for q_sn in active_qc_sns:
+                        state.artifact_annotations.pop(q_sn, None)
+                else:
+                    state.artifact_annotations.clear()
+
+            if removed_annotated_samples and isinstance(
+                getattr(state, "annotated_region_masks", None), dict
+            ):
+                for a_sn in removed_annotated_samples:
+                    target_asn = a_sn or cur_sample
+                    if target_asn:
+                        if target_asn not in live_annotated_samples:
+                            state.annotated_region_masks.pop(target_asn, None)
+                    elif not live_annotated_samples:
+                        state.annotated_region_masks.clear()
+
+            if removed_exclusion_samples:
+                recompute_sns: List[str] = []
+                excl_map = getattr(state, "exclusion_masks", None)
+                cls_map = getattr(state, "artifact_class_maps", None)
+                for e_sn in removed_exclusion_samples:
+                    target_esn = e_sn or cur_sample
+                    if target_esn:
+                        if target_esn not in live_exclusion_samples:
+                            if isinstance(excl_map, dict):
+                                excl_map.pop(target_esn, None)
+                            if isinstance(cls_map, dict):
+                                cls_map.pop(target_esn, None)
+                            recompute_sns.append(target_esn)
+                    elif not live_exclusion_samples:
+                        if isinstance(excl_map, dict):
+                            excl_map.clear()
+                        if isinstance(cls_map, dict):
+                            cls_map.clear()
+                if hasattr(self, "boundary_svc") and hasattr(
+                    self.boundary_svc, "recompute_sample_viable_areas"
+                ):
+                    self.boundary_svc.recompute_sample_viable_areas(
+                        recompute_sns or None
+                    )
+
+            if hasattr(self, "_refresh_artifact_qc_summaries"):
+                self._refresh_artifact_qc_summaries()
+
+        if removed_density_roi and dw is not None and hasattr(dw, "_sync_rois_from_viewer"):
+            dw._sync_rois_from_viewer()
 
         report = getattr(state, "disagreement_report", None)
         if report is not None and affected_pipelines:
@@ -2165,6 +2576,11 @@ class ViewerController:
 
                 if lw is not None and hasattr(lw, "sync_disagreement_method_rows"):
                     lw.sync_disagreement_method_rows(None, {})
+                rsvc = getattr(self, "review_svc", None)
+                if rsvc is not None and isinstance(
+                    getattr(rsvc, "_dismissed_qc_methods", None), set
+                ):
+                    rsvc._dismissed_qc_methods.clear()
 
                 dp = getattr(self, "disagreement_panel", None)
                 if dp is not None:
@@ -2221,6 +2637,78 @@ class ViewerController:
                 popup, "refresh_data"
             ):
                 popup.refresh_data()
+
+        if removed_heatmap or removed_contours or removed_method_comparison:
+            dp = getattr(self, "disagreement_panel", None)
+            has_hm = (
+                viewer is not None
+                and hasattr(viewer, "layers")
+                and "Disagreement Heatmap" in viewer.layers
+            )
+            has_cnt = (
+                viewer is not None
+                and hasattr(viewer, "layers")
+                and "Disagreement Contours" in viewer.layers
+            )
+            has_mc = (
+                viewer is not None
+                and hasattr(viewer, "layers")
+                and "Method Comparison Overlay" in viewer.layers
+            )
+            if (
+                removed_heatmap
+                and not has_hm
+                and dp is not None
+                and hasattr(dp, "chk_show_heatmap")
+                and dp.chk_show_heatmap.isChecked()
+            ):
+                dp.chk_show_heatmap.blockSignals(True)
+                dp.chk_show_heatmap.setChecked(False)
+                dp.chk_show_heatmap.blockSignals(False)
+
+            by_method = (
+                dp.get_overlay_color_mode() == "Color by Method"
+                if (dp is not None and hasattr(dp, "get_overlay_color_mode"))
+                else True
+            )
+            should_uncheck_contours = (
+                removed_contours and not has_cnt and (not by_method or not has_mc)
+            ) or (
+                removed_method_comparison and not has_mc and (by_method or not has_cnt)
+            )
+            if (
+                should_uncheck_contours
+                and dp is not None
+                and hasattr(dp, "chk_show_contours")
+                and dp.chk_show_contours.isChecked()
+            ):
+                dp.chk_show_contours.blockSignals(True)
+                dp.chk_show_contours.setChecked(False)
+                dp.chk_show_contours.blockSignals(False)
+
+            any_qc_active = (
+                viewer is not None
+                and hasattr(viewer, "layers")
+                and any(
+                    ov_n in viewer.layers
+                    and bool(getattr(viewer.layers[ov_n], "visible", False))
+                    for ov_n in (
+                        "Disagreement Heatmap",
+                        "Disagreement Contours",
+                        "Method Comparison Overlay",
+                    )
+                )
+            )
+            if not any_qc_active:
+                rsvc = getattr(self, "review_svc", None)
+                if rsvc is not None and hasattr(
+                    rsvc, "_sync_filled_mask_visibility_for_qc"
+                ):
+                    rsvc._sync_filled_mask_visibility_for_qc(False)
+
+        ms_svc = getattr(self, "multi_sample_svc", None)
+        if ms_svc is not None and hasattr(ms_svc, "_sync_centroid_legend_mode"):
+            ms_svc._sync_centroid_legend_mode()
 
         if hasattr(self, "_refresh_outer_contour_layers"):
             self._refresh_outer_contour_layers()
@@ -3378,27 +3866,28 @@ class ViewerController:
         if not live:
             return None
 
-        sel = getattr(viewer.layers, "selection", None)
-        if sel is not None:
-            try:
-                if hasattr(sel, "clear"):
-                    sel.clear()
-                if hasattr(sel, "add"):
-                    for lyr in live:
-                        sel.add(lyr)
-            except Exception:
-                pass
-
+        cur_sample = getattr(getattr(self, "state", None), "current_sample_name", None)
         chosen = (
             active_layer
             if (active_layer is not None and active_layer in live)
-            else live[0]
+            else next(
+                (
+                    lyr
+                    for lyr in live
+                    if cur_sample and get_layer_sample_name(lyr) == cur_sample
+                ),
+                live[0],
+            )
         )
+        sel = getattr(viewer.layers, "selection", None)
         if sel is not None:
             try:
                 sel.active = chosen
             except Exception:
                 pass
+        lw = getattr(self, "legend_widget", None)
+        if lw is not None and hasattr(lw, "set_active_layer"):
+            lw.set_active_layer(chosen)
 
         if layer_name in (
             "Segmentation Preview ROI",
@@ -3426,23 +3915,22 @@ class ViewerController:
                         p_meta = getattr(p_lyr, "metadata", None) or {}
                         if layer_name in (p_meta.get("type_to_rgba") or {}):
                             matched.append(p_lyr)
-                            break
         if not matched:
             for layer in self.viewer.layers:
                 base = get_layer_base_name(layer)
                 if base == layer_name or getattr(layer, "name", "") == layer_name:
                     matched.append(layer)
-                    break
 
         if not matched:
             matched, _ = self._resolve_legend_row_targets(layer_name)
 
         if matched:
-            self._activate_selection_for_layers(
-                matched, active_layer=matched[0], layer_name=layer_name
-            )
+            self._activate_selection_for_layers(matched, layer_name=layer_name)
         else:
             self.viewer.layers.selection.clear()
+            lw = getattr(self, "legend_widget", None)
+            if lw is not None and hasattr(lw, "set_active_layer"):
+                lw.set_active_layer(None)
 
     def _open_layer_controls_for_legend_payload(self, payload: Any) -> None:
         """Select double-clicked legend target(s), focus active label, and show Napari controls."""
@@ -5450,6 +5938,12 @@ class ViewerController:
                 except Exception:
                     pass
 
+        rsvc = getattr(self, "review_svc", None)
+        if rsvc is not None and isinstance(
+            getattr(rsvc, "_dismissed_qc_methods", None), set
+        ):
+            rsvc._dismissed_qc_methods.clear()
+
         dp = getattr(self, "disagreement_panel", None)
         if dp is not None:
             if hasattr(dp, "clear_sample_state") and callable(dp.clear_sample_state):
@@ -5787,6 +6281,11 @@ class ViewerController:
             sp.popup_dialog.refresh_data()
 
     def _compute_disagreement(self) -> None:
+        rsvc = getattr(self, "review_svc", None)
+        if rsvc is not None and isinstance(
+            getattr(rsvc, "_dismissed_qc_methods", None), set
+        ):
+            rsvc._dismissed_qc_methods.clear()
         dp = self.disagreement_panel
         compare_mode = dp.combo_compare.currentText()
         ref_method = dp.get_reference_method() or None
@@ -8065,13 +8564,28 @@ class ViewerController:
                 self._bound_artifact_shapes_layers.add(id(lyr))
 
         self._apply_artifact_shapes_active_class(lyr, active_cls)
+        lw = getattr(self, "legend_widget", None)
+        if lw is not None and hasattr(lw, "add_segmentation_row"):
+            color_map = {s.name: s.color for s in specs}
+            hex_c = color_map.get(
+                active_cls, QC_CLASS_COLORS.get(active_cls, "#FF9F0A")
+            )
+            lw.add_segmentation_row(
+                lyr,
+                self._ARTIFACT_ANNOTATIONS_LAYER,
+                hex_c,
+                layer_type="shapes",
+            )
+            if isinstance(getattr(self, "added_legend_entries", None), set):
+                self.added_legend_entries.add(self._ARTIFACT_ANNOTATIONS_LAYER)
         if focus:
             lyr.visible = True
             try:
-                viewer.layers.selection.clear()
-                viewer.layers.selection.add(lyr)
+                viewer.layers.selection.active = lyr
             except Exception:
                 pass
+            if lw is not None and hasattr(lw, "set_active_layer"):
+                lw.set_active_layer(lyr)
         return lyr
 
     def _apply_artifact_shapes_active_class(self, lyr: Any, qc_class: str) -> None:
