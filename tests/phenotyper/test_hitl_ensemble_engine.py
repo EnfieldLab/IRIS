@@ -2477,3 +2477,127 @@ def test_umbrella_hierarchy_rare_gmm_wildcard_precedence_and_stage3_router() -> 
     )
     assert rev_amb_pan.loc[4, "final_phenotype"] == "Unassigned"
 
+
+def test_bimodal_valley_guard_umbrella_coexpression_and_moderate_retention() -> None:
+    """Verify clean bimodal valley guard, umbrella/conjunctive co-expression dominance, and Stage 3 moderate retention."""
+    rng = np.random.default_rng(20261217)
+    nan = np.nan
+    prior = pd.DataFrame(
+        {
+            "CD45": [0.0, nan, nan, nan, nan, 1.0],
+            "CD3": [0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            "CD4": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            "CD20": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            "CD56": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            "CD11c": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "CD68": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "CK": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        index=pd.Index(
+            [
+                "Epithelial cells",
+                "B cells",
+                "CD56+ cells",
+                "CD4+ T cells",
+                "Other T cells",
+                "Other Immune cells",
+            ],
+            name="CellTypes",
+        ),
+    )
+    prior.loc["CD11c+ cells"] = [nan, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    prior.loc["Macrophages"] = [nan, 0.0, nan, 0.0, 0.0, nan, 1.0, 0.0]
+
+    # 1. Clean abundant bimodal marker (20% positive with broad skewed mode) stays at the bimodal
+    # valley rather than having a 3-GMM split the positive mode in half.
+    abundant_pool = np.concatenate(
+        [
+            rng.uniform(0.0, 0.05, 1600),
+            rng.normal(0.55, 0.14, 700),
+            rng.normal(2.20, 0.45, 450),
+            rng.normal(3.35, 0.25, 250),
+        ]
+    )
+    tau_ab = _fit_2comp_threshold(abundant_pool, np.random.RandomState(42), 42)
+    assert 0.90 <= tau_ab <= 1.85
+
+    # 2. Umbrella dominance (CK+ CD56+ CD45- -> Epithelial, while CD45-dim NK with mild CK bleed
+    # below excl_CK stays CD56+) + conjunctive 2-marker CD4+ T dominance over 1-marker CD11c+
+    # + moderate single-lineage retention (0.85 * tau_CK, zero competing markers, high consensus -> LOW Epithelial).
+    cal_df = pd.DataFrame(
+        {
+            "marker": list(prior.columns),
+            "final_pos_threshold_z": [1.4, 1.3, 1.6, 1.5, 1.4, 1.5, 1.8, 1.4],
+            "soft_excl_anchor_z": [1.5, 1.5, 1.8, 1.8, 1.4, 1.7, 1.8, 2.0],
+            "scale_z": [1.0, 1.0, 0.9, 1.0, 0.9, 0.9, 1.0, 1.2],
+            "pct_positive": [20.0, 18.0, 12.0, 9.0, 1.0, 4.0, 3.5, 36.0],
+            "cofactor": [5.0] * len(prior.columns),
+        }
+    )
+    def _to_raw(z: float) -> float:
+        return float(np.sinh(z) * 5.0)
+
+    probes = pd.DataFrame(
+        [
+            # 0: Neuroendocrine tumor CK >> excl_CK, CD56 >> tau_CD56, CD45 absent -> Epithelial cells
+            {"cell_id": 10, "CK": _to_raw(2.9), "CD56": _to_raw(2.7), "CD45": _to_raw(0.1)},
+            # 1: Tumor-infiltrating NK: CD56 bright, CD45 dim (0.8*tau), mild CK bleed (< excl_CK) -> CD56+ cells
+            {"cell_id": 11, "CK": _to_raw(1.6), "CD56": _to_raw(2.8), "CD45": _to_raw(1.1)},
+            # 2: CD3+ CD4+ T cell with CD11c spillover, mis-scored as CD11c+ -> routed to CD4+ T cells
+            {"cell_id": 12, "CD45": _to_raw(2.2), "CD3": _to_raw(2.4), "CD4": _to_raw(2.5), "CD11c": _to_raw(1.9)},
+            # 3: Moderate unconflicted Epithelial cell (Z_CK = 0.85 * tau_CK = 1.19), zero competing markers -> retained LOW
+            {"cell_id": 13, "CK": _to_raw(1.19)},
+            # 4: Moderate rare CD56 (Z_CD56 = 0.85 * tau_CD56 = 1.19, pct_positive=1.0%) -> NOT retained, routed Unassigned
+            {"cell_id": 14, "CD56": _to_raw(1.19)},
+        ]
+    )
+    for mk in prior.columns:
+        if mk not in probes.columns:
+            probes[mk] = 0.05
+    probes = probes.fillna(0.05)
+
+    cal_res = apply_prior_calibrator(
+        probes,
+        {
+            "markers": list(prior.columns),
+            "cofactor": 5.0,
+            "tau_z": dict(zip(cal_df["marker"], cal_df["final_pos_threshold_z"])),
+            "excl_z": dict(zip(cal_df["marker"], cal_df["soft_excl_anchor_z"])),
+            "scale_z": dict(zip(cal_df["marker"], cal_df["scale_z"])),
+            "calibration_df": cal_df,
+        },
+    )
+    _, valid_s1 = compute_prior_similarity_scores(cal_res, prior)
+    assert bool(valid_s1.loc[0, "Epithelial cells"]) and not bool(valid_s1.loc[0, "CD56+ cells"])
+    assert bool(valid_s1.loc[1, "CD56+ cells"])
+    assert bool(valid_s1.loc[2, "CD4+ T cells"]) and not bool(valid_s1.loc[2, "CD11c+ cells"])
+
+    cls_names = sorted(str(c) for c in prior.index)
+    le = LabelEncoder()
+    le.classes_ = np.asarray(cls_names, dtype=object)
+    top_preds = ["CD56+ cells", "CD56+ cells", "CD11c+ cells", "Epithelial cells", "CD56+ cells"]
+    probs = np.full((len(probes), len(cls_names)), 0.02, dtype=float)
+    for r_i, t_cls in enumerate(top_preds):
+        probs[r_i, cls_names.index(t_cls)] = 0.86
+    probs = probs / probs.sum(axis=1, keepdims=True)
+    models = {"m1": _DeterministicMockModel(probs), "m2": _DeterministicMockModel(probs)}
+    les = {k: le for k in models}
+    fmap = {k: list(prior.columns) for k in models}
+
+    out_df, _, _ = predict_ensemble_with_triage(
+        probes, models, les, fmap, cal_thresh_df=cal_df, prior=prior
+    )
+    assert list(out_df["ensemble_label"]) == [
+        "Epithelial cells",
+        "CD56+ cells",
+        "CD4+ T cells",
+        "Epithelial cells",
+        "Unassigned",
+    ]
+    assert out_df.loc[3, "confidence_level"] == "LOW"
+    assert "subthreshold_weak_support" in str(out_df.loc[3, "triage_flags"])
+    rev_df = initialize_review_table(out_df, config=HITLEnsembleConfig())
+    assert rev_df.loc[3, "final_phenotype"] == "Epithelial cells"
+    assert rev_df.loc[4, "final_phenotype"] == "Unassigned"
+
+

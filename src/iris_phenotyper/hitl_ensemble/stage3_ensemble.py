@@ -221,10 +221,15 @@ def _verify_and_route(
     strong = Z >= np.maximum(excl + float(conflict_thresh) * scale, tau)[None, :]
 
     pos_ok = np.zeros((n_cells, len(cts)), dtype=bool)
+    exceed_mean = np.zeros((n_cells, len(cts)), dtype=float)
+    exceed_min = np.zeros((n_cells, len(cts)), dtype=float)
+    z_exceed = (Z - tau[None, :]) / np.maximum(scale[None, :], 1e-6)
     for k in range(len(cts)):
         pm = P[k] == 1
         if pm.any():
             pos_ok[:, k] = above[:, pm].all(axis=1)
+            exceed_mean[:, k] = z_exceed[:, pm].mean(axis=1)
+            exceed_min[:, k] = z_exceed[:, pm].min(axis=1)
     hierarchy = _infer_prior_hierarchy(prior)
     # To back a conflict against a class c that explicitly forbids an umbrella parent p's markers,
     # an umbrella child k must also satisfy p's positivity (so CD45- CD56+ cannot veto CK+ CD45-).
@@ -250,6 +255,84 @@ def _verify_and_route(
             backed_c[:, P[k_other] == 1] |= ok_other
         no_viol[:, k_c] = ~(strong[:, forbid_c] & backed_c[:, forbid_c]).any(axis=1)
     admissible = pos_ok & no_viol
+
+    # 1a. Umbrella compartment dominance: when an umbrella child's implicit umbrella marker is
+    # truly absent (< 0.65 * tau) while a mutually-exclusive non-umbrella class is admissible
+    # above its lateral spillover anchor, clear the unconfirmed umbrella child.
+    above_spill = Z >= np.maximum(excl + 0.30 * scale, tau + 0.45 * scale)[None, :]
+    umb_absent = Z < (0.50 * tau)[None, :]
+    for child, parent_list in hierarchy.items():
+        k_child = ct_idx[str(child)]
+        pm_child = P[k_child] == 1
+        fm_child = P[k_child] == 0
+        if not pm_child.any():
+            continue
+        for parent in parent_list:
+            k_umb = ct_idx[str(parent)]
+            pm_umb = P[k_umb] == 1
+            fm_umb = P[k_umb] == 0
+            umb_only = pm_umb & ~pm_child
+            if not umb_only.any():
+                continue
+            umb_abs_mask = umb_absent[:, umb_only].all(axis=1)
+            for k_non in range(len(cts)):
+                if k_non == k_child:
+                    continue
+                pm_non = P[k_non] == 1
+                fm_non = P[k_non] == 0
+                if (
+                    pm_non.any()
+                    and bool((umb_only & ~fm_non).sum() == 0)
+                    and bool((pm_non & ~(fm_umb & fm_child)).sum() == 0)
+                ):
+                    strong_non = above_spill[:, pm_non].all(axis=1)
+                    admissible[:, k_child] &= ~(
+                        admissible[:, k_non]
+                        & strong_non
+                        & umb_abs_mask
+                        & (exceed_mean[:, k_non] >= 0.80 * exceed_mean[:, k_child])
+                    )
+
+    # 1b. Asymmetric wildcard & symmetric co-expression dominance among admissible classes.
+    base_adm = admissible.copy()
+    for k_a in range(len(cts)):
+        pm_a = P[k_a] == 1
+        fm_a = P[k_a] == 0
+        unk_a = np.isnan(P[k_a])
+        n_a = int(pm_a.sum())
+        if n_a == 0:
+            continue
+        p_list_a = hierarchy.get(prior.index[k_a], ())
+        for k_b in range(len(cts)):
+            if k_b == k_a:
+                continue
+            pm_b = P[k_b] == 1
+            fm_b = P[k_b] == 0
+            n_b = int(pm_b.sum())
+            if n_b == 0:
+                continue
+            # Asymmetric wildcard: A tolerates B's markers (NaN) while B forbids A's (0).
+            if bool((pm_b & ~unk_a).sum() == 0) and bool((pm_a & ~fm_b).sum() == 0):
+                admissible[:, k_b] &= ~(base_adm[:, k_a] & pos_ok[:, k_b])
+                continue
+            # Symmetric mutual exclusion: A forbids B's markers and B forbids A's markers.
+            if bool((pm_a & ~fm_b).sum() == 0) and bool((pm_b & ~fm_a).sum() == 0):
+                forbids_umb = any(
+                    bool(((P[ct_idx[str(p)]] == 1) & fm_b).any()) for p in p_list_a
+                )
+                ok_a = (base_adm[:, k_a] & parent_confirmed[:, k_a]) if forbids_umb else base_adm[:, k_a]
+                co_adm = ok_a & base_adm[:, k_b]
+                if not co_adm.any():
+                    continue
+                if n_a > n_b:
+                    dom = co_adm & (exceed_min[:, k_a] >= 0.20) & (
+                        exceed_mean[:, k_a] >= 0.50 * exceed_mean[:, k_b]
+                    )
+                    admissible[:, k_b] &= ~dom
+                elif n_a == n_b:
+                    dom = co_adm & (exceed_mean[:, k_a] > exceed_mean[:, k_b] + 0.65)
+                    admissible[:, k_b] &= ~dom
+
     specific = admissible.copy()
     for child, parent_list in hierarchy.items():
         for parent in parent_list:
@@ -756,6 +839,69 @@ def predict_ensemble_with_triage(
 
         # Dim cells explicitly graduated by Stage 4 Active Learning (~subthresh_mask & ~is_pan_neg)
         graduated_dim = (decay_c < 0.999) & (~pos_ok_pred) & (~subthresh_mask) & (~is_pan_neg)
+
+        # Unconflicted moderate single-lineage retention on abundant primary/parent lineages
+        # (Z_m >= 0.80 * tau_m, all non-umbrella competing markers strictly background, high consensus).
+        moderate_keep = np.zeros(n_cells, dtype=bool)
+        hierarchy_mod = _infer_prior_hierarchy(prior)
+        mod_ratio_floor = min(float(pan_neg_ratio), 0.80)
+        mod_prob_floor = max(float(min_prob), 0.50)
+        Z_p_arr = Z_prior[p_markers].to_numpy(dtype=float)
+        tau_p_vec = np.array([max(float(tau_prior[m]), 1e-6) for m in p_markers], dtype=float)
+        ratio_p_mat = Z_p_arr / tau_p_vec[None, :]
+        m_idx_map = {m: j for j, m in enumerate(p_markers)}
+        for ct in prior.index:
+            pos_m = [m for m in p_markers if prior.loc[ct, m] == 1]
+            if len(pos_m) != 1:
+                continue
+            pm = pos_m[0]
+            neg_c = {m for m in p_markers if prior.loc[ct, m] == 0}
+            # Exclude single-marker classes wildcard-subordinate to a sibling (e.g. DC under Mac)
+            is_wc_sub = any(
+                other != ct
+                and pd.isna(prior.loc[other, pm])
+                and any(prior.loc[other, q] == 1 for q in neg_c)
+                and all(
+                    q in neg_c for q in p_markers if prior.loc[other, q] == 1
+                )
+                for other in prior.index
+            )
+            if is_wc_sub:
+                continue
+            if has_pct_col and pm in cal_idx_df.index:
+                abundant_ok = float(cal_idx_df.loc[pm, "pct_positive"]) >= 2.5
+            else:
+                c_pos = ref_classes.index(str(ct)) if str(ct) in ref_classes else -1
+                abundant_ok = c_pos >= 0 and float(mean_probs[:, c_pos].mean()) >= 0.025
+            if not abundant_ok:
+                continue
+            rows_ct = np.where((top_labels == ct) & (~pos_ok_pred))[0]
+            if len(rows_ct) == 0:
+                continue
+            umb_ms = {
+                m
+                for p_ct in hierarchy_mod.get(ct, ())
+                for m in p_markers
+                if prior.loc[p_ct, m] == 1
+            }
+            comp_cols = [
+                m_idx_map[m] for m in p_markers if m != pm and m not in umb_ms
+            ]
+            no_comp = (
+                (ratio_p_mat[np.ix_(rows_ct, comp_cols)].max(axis=1) < 0.75)
+                if comp_cols
+                else np.ones(len(rows_ct), dtype=bool)
+            )
+            pm_col = m_idx_map[pm]
+            ok_mod = (
+                (ratio_p_mat[rows_ct, pm_col] >= mod_ratio_floor)
+                & no_comp
+                & (max_conflict_score[rows_ct] <= 0.0)
+                & (consensus_prob[rows_ct] >= mod_prob_floor)
+                & (top2_prob_margin[rows_ct] >= float(min_prob_margin))
+            )
+            moderate_keep[rows_ct[ok_mod]] = True
+
         routed_label, bio_ok, re_routed_bio = _verify_and_route(
             cal_res,
             prior,
@@ -766,22 +912,23 @@ def predict_ensemble_with_triage(
             top_labels,
             auto_assign_pan_negative=auto_assign_pan_negative,
             conflict_thresh=conflict_thresh,
-            graduated_subthresh_ok=graduated_dim,
+            graduated_subthresh_ok=(graduated_dim | moderate_keep),
         )
     else:
         prior_sim_margin = np.ones(n_cells, dtype=float)
         prior_tie = np.zeros(n_cells, dtype=bool)
         wildcard_tie = np.zeros(n_cells, dtype=bool)
         borderline_single = np.zeros(n_cells, dtype=bool)
+        moderate_keep = np.zeros(n_cells, dtype=bool)
 
-    pan_mask = is_pan_neg & (top_labels != "Unassigned")
+    pan_mask = is_pan_neg & (~moderate_keep) & (top_labels != "Unassigned")
     conflict_mask = (max_conflict_score > conflict_thresh) & (top_labels != "Unassigned")
     unverified_unass = (
         (routed_label == "Unassigned") & ~is_pan_neg & (top_labels != "Unassigned")
         if routed_label is not None
         else np.zeros(n_cells, dtype=bool)
     )
-    subthresh_mask = (subthresh_mask | borderline_single | unverified_unass) & (
+    subthresh_mask = (subthresh_mask | borderline_single | unverified_unass | moderate_keep) & (
         top_labels != "Unassigned"
     )
     high_jsd = epistemic_jsd > float(max_epistemic_jsd)
@@ -838,7 +985,14 @@ def predict_ensemble_with_triage(
     if routed_label is not None:
         use_routed = re_routed_bio | ((routed_label == "Unassigned") & bool(auto_assign_pan_negative))
         ensemble_label = np.where(use_routed, routed_label, ensemble_label)
-    ensemble_label[(auto_pan_mask | low_prob) & ~re_routed_bio] = "Unassigned"
+    bio_clear_winner = (
+        bio_ok
+        & (~moderate_keep)
+        & (~conflict_mask)
+        & (top2_prob_margin >= min(float(min_prob_margin), 0.12))
+        & (consensus_prob >= min(float(min_prob), 0.32))
+    )
+    ensemble_label[(auto_pan_mask | (low_prob & ~bio_clear_winner)) & ~re_routed_bio] = "Unassigned"
     if eff_policy != "candidate":
         low_unrev = confidence_level == "LOW"
         if eff_policy == "unassigned":

@@ -464,24 +464,101 @@ def _gmm_midpoint_1d(
         return float(np.quantile(values, 0.75))
 
 
-def _fit_2comp_threshold(
+def _nonzero_bimodal_stats(
+    pool: np.ndarray,
+    random_state: int,
+) -> Tuple[np.ndarray, float, float, float, float]:
+    """Inspect 2-component ``full`` GMM separation and density valley on above-zero *pool*."""
+    n_total = max(len(pool), 1)
+    p_min = float(np.min(pool))
+    if p_min >= -1e-6:
+        nz = pool[pool > max(p_min + 0.12, 0.15)]
+    else:
+        nz = pool
+    nz_frac = float(len(nz)) / float(n_total)
+    if len(nz) < 60 or np.unique(nz).size < 3 or float(np.std(nz)) < 1e-8:
+        return nz, nz_frac, 0.0, 0.0, 1.0
+
+    sub_rng = np.random.RandomState(random_state)
+    sub = (
+        nz[sub_rng.choice(len(nz), size=40000, replace=False)] if len(nz) > 40000 else nz
+    ).reshape(-1, 1)
+    try:
+        gmm = GaussianMixture(
+            n_components=2,
+            covariance_type="full",
+            random_state=random_state,
+            n_init=5,
+            reg_covar=1e-4,
+        ).fit(sub)
+    except (ValueError, RuntimeError):
+        return nz, nz_frac, 0.0, 0.0, 1.0
+
+    order = np.argsort(gmm.means_.ravel())
+    mu = gmm.means_.ravel()[order]
+    sd = np.sqrt(gmm.covariances_.ravel())[order]
+    w = gmm.weights_.ravel()[order]
+    if abs(float(mu[1] - mu[0])) < 1e-8:
+        return nz, nz_frac, 0.0, 0.0, 1.0
+    d2 = float((mu[1] - mu[0]) / np.sqrt(0.5 * (sd[0] ** 2 + sd[1] ** 2)))
+    w_tot = float(w[1]) * nz_frac
+    grid = np.linspace(float(mu[0]), float(mu[1]), 256).reshape(-1, 1)
+    dens = np.exp(gmm.score_samples(grid))
+    d_end = max(min(float(dens[0]), float(dens[-1])), 1e-12)
+    r_valley = float(np.min(dens) / d_end)
+    return nz, nz_frac, w_tot, d2, r_valley
+
+
+def _fit_marker_threshold_1d(
     pool: np.ndarray,
     rng: np.random.RandomState,
     random_state: int,
-) -> float:
-    """Fit zero-aware 1D Otsu + 2/3-component GMM threshold with safe edge fallbacks."""
+) -> Tuple[float, bool]:
+    """Fit 1D marker positivity threshold and report whether a clean abundant bimodal valley holds."""
     if len(pool) == 0:
-        return 0.0
+        return 0.0, False
     if len(pool) < 10 or np.unique(pool).size < 2 or float(np.std(pool)) < 1e-8:
-        return float(np.quantile(pool, 0.75))
+        return float(np.quantile(pool, 0.75)), False
 
+    n_total = len(pool)
     gmm_t = _gmm_midpoint_1d(pool, rng, random_state, covariance_type="tied")
     otsu_full = _otsu_threshold_1d(pool)
-    tau = max(gmm_t, otsu_full)
+    base_tau = max(gmm_t, otsu_full)
+    cap = float(np.quantile(pool, max(1.0 - 15.0 / max(n_total, 100), 0.999)))
 
-    # Minority foreground search (full pool, then above-baseline pool for zero-inflated channels).
-    n_total = len(pool)
-    fg_tau, abundant = _foreground_gmm_threshold(pool, n_total, rng, random_state)
+    nz, nz_frac, w_tot, d2, r_valley = _nonzero_bimodal_stats(pool, random_state)
+    clean_bimodal = d2 >= 1.95 and w_tot >= 0.15 and r_valley < 0.76
+    if clean_bimodal:
+        tau = base_tau
+        if r_valley < 0.50 and len(nz) >= 60:
+            tau = max(tau, _otsu_threshold_1d(nz))
+        # Heavy zero-inflation (>65% zeros) with a moderate upper mode (<20%) pulls the full-pool
+        # tied variance toward zero; re-anchor on the above-zero bimodal distribution.
+        elif (1.0 - nz_frac) >= 0.65 and w_tot < 0.20 and len(nz) >= 60:
+            sub_rng = np.random.RandomState(random_state)
+            g2_nz = _gmm_midpoint_1d(nz, sub_rng, random_state, covariance_type="tied")
+            otsu_nz = _otsu_threshold_1d(nz)
+            tau = max(tau, 0.35 * otsu_nz + 0.65 * g2_nz)
+        return float(min(tau, cap)), True
+
+    # Non-zero-inflated conditional pools with a composite spillover shoulder (e.g. child markers
+    # inside crowded parent zones) carry up to ~50% true positives in their upper 3-GMM mode.
+    non_zi_shoulder = (1.0 - nz_frac) < 0.20 and r_valley >= 0.90
+    max_ab_frac = 0.55 if non_zi_shoulder else 0.22
+    min_d = 1.90 if non_zi_shoulder else 2.0
+    min_adj_d3 = 1.90 if non_zi_shoulder else 1.80
+
+    tau = base_tau
+    fg_tau, abundant = _foreground_gmm_threshold(
+        pool,
+        n_total,
+        rng,
+        random_state,
+        min_abundant_tau=base_tau,
+        max_abundant_frac=max_ab_frac,
+        min_ashman_d=min_d,
+        min_adj_d_3comp=min_adj_d3,
+    )
     if fg_tau is not None and fg_tau > tau:
         tau = fg_tau
     elif not abundant:
@@ -489,12 +566,27 @@ def _fit_2comp_threshold(
         mad = float(np.median(np.abs(pool - med)) * 1.4826)
         nz_mask = pool > max(0.25, med + 1.5 * mad)
         if float(np.mean(~nz_mask)) >= 0.10 and int(nz_mask.sum()) >= 100:
-            nz_tau, _ = _foreground_gmm_threshold(pool[nz_mask], n_total, rng, random_state)
+            nz_tau, _ = _foreground_gmm_threshold(
+                pool[nz_mask],
+                n_total,
+                rng,
+                random_state,
+                min_abundant_tau=base_tau,
+            )
             if nz_tau is not None:
                 tau = max(tau, nz_tau)
 
-    cap = float(np.quantile(pool, max(1.0 - 15.0 / max(n_total, 100), 0.999)))
-    return float(min(tau, cap))
+    return float(min(tau, cap)), False
+
+
+def _fit_2comp_threshold(
+    pool: np.ndarray,
+    rng: np.random.RandomState,
+    random_state: int,
+) -> float:
+    """Fit zero-aware 1D Otsu + 2/3-component GMM threshold with safe edge fallbacks."""
+    tau, _ = _fit_marker_threshold_1d(pool, rng, random_state)
+    return tau
 
 
 def _foreground_gmm_threshold(
@@ -502,14 +594,20 @@ def _foreground_gmm_threshold(
     n_total: int,
     rng: np.random.RandomState,
     random_state: int,
+    *,
+    min_abundant_tau: float = 0.0,
+    max_abundant_frac: float = 0.22,
+    min_ashman_d: float = 2.0,
+    min_adj_d_3comp: float = 1.80,
 ) -> Tuple[Optional[float], bool]:
-    """Bayes posterior-0.5 threshold of a separated rare foreground against composite background.
+    """Bayes posterior-0.5 threshold of a separated foreground against composite background.
 
     Fits 2- and 3-component ``covariance_type='full'`` GMMs, treating the highest-mean component as
     foreground and lower components as a possibly skewed composite background ``(mu_bg, var_bg)``.
-    When Ashman's ``D > 2`` and ``mu_pos - mu_lo >= 0.45``, an abundant upper mode (``> 22%`` of
-    *n_total*) stops further splitting; a minority mode with expected count ``>= 20`` places
-    ``tau`` at the Bayes decision boundary above ``mu_bg``.
+    When Ashman's ``D > min_ashman_d`` and ``mu_pos - mu_lo >= 0.45``, an abundant upper mode
+    (``> max_abundant_frac`` of *n_total*) whose boundary lies near/above *min_abundant_tau* stops
+    further splitting; a minority mode with expected count ``>= 20`` places ``tau`` at the Bayes
+    decision boundary above ``mu_bg``.
     """
     if len(pool) < 100 or np.unique(pool).size < 3 or float(np.std(pool)) < 1e-8:
         return None, False
@@ -543,16 +641,26 @@ def _foreground_gmm_threshold(
         mu_pos, var_pos, w_pos = float(mu[-1]), float(sd[-1] ** 2), float(w[-1])
         est_n = w_pos * len(pool)
         ashman_d = (mu_pos - mu_bg) / np.sqrt(0.5 * (var_pos + var_bg))
+        adj_d = (mu_pos - float(mu[-2])) / np.sqrt(0.5 * (var_pos + float(sd[-2] ** 2)))
         adj_sep = mu_pos - float(mu[-2])
-        if ashman_d > 2.0 and adj_sep >= 0.45:
-            if est_n > 0.22 * n_total:
-                saw_abundant = True
+        soft_shoulder = (
+            n_comp == 3
+            and min_adj_d_3comp <= 1.85
+            and 1.50 <= adj_d < min_adj_d_3comp
+        )
+        adj_ok = True if n_comp == 2 else (adj_d >= min_adj_d_3comp or soft_shoulder)
+        if ashman_d > min_ashman_d and adj_ok and adj_sep >= 0.45:
+            grid = np.linspace(float(mu[-2]), mu_pos, 512)
+            post = gmm.predict_proba(grid.reshape(-1, 1))[:, order[-1]]
+            cross = np.flatnonzero(post >= 0.5)
+            cand = float(grid[cross[0]] if len(cross) else mu_pos)
+            if soft_shoulder and min_abundant_tau > 0.0:
+                cand = 0.5 * (min_abundant_tau + cand)
+            if est_n > max_abundant_frac * n_total:
+                if cand >= 0.85 * min_abundant_tau:
+                    saw_abundant = True
                 continue
             if est_n >= 20.0:
-                grid = np.linspace(float(mu[-2]), mu_pos, 512)
-                post = gmm.predict_proba(grid.reshape(-1, 1))[:, order[-1]]
-                cross = np.flatnonzero(post >= 0.5)
-                cand = float(grid[cross[0]] if len(cross) else mu_pos)
                 best_tau = cand if best_tau is None else max(best_tau, cand)
     return best_tau, saw_abundant
 
@@ -601,6 +709,7 @@ def fit_prior_calibrator(
 
     rng = np.random.RandomState(random_state)
     gmm_tau: Dict[str, float] = {}
+    clean_bimodal_map: Dict[str, bool] = {}
     group_col = _resolve_sample_col(df_fit)
     core_indices = (
         df_fit.groupby(group_col, sort=False).indices
@@ -624,7 +733,7 @@ def fit_prior_calibrator(
             pool = vals[cond] if int(cond.sum()) >= min_cond else vals
         else:
             pool = vals
-        gmm_tau[m] = _fit_2comp_threshold(pool, rng, random_state)
+        gmm_tau[m], clean_bimodal_map[m] = _fit_marker_threshold_1d(pool, rng, random_state)
 
     tau_z: Dict[str, float] = {}
     excl_z: Dict[str, float] = {}
@@ -659,7 +768,10 @@ def fit_prior_calibrator(
             ctrl_vals = vals[ctrl_mask]
             ctrl_med = float(np.median(ctrl_vals))
             ctrl_mad = float(np.median(np.abs(ctrl_vals - ctrl_med)) * 1.4826)
-            bg_floor = max(ctrl_med + 3.5 * ctrl_mad, float(np.quantile(ctrl_vals, 0.985)))
+            ctrl_q = 0.975 if clean_bimodal_map.get(m, False) else 0.985
+            bg_floor = max(ctrl_med + 3.5 * ctrl_mad, float(np.quantile(ctrl_vals, ctrl_q)))
+            if clean_bimodal_map.get(m, False):
+                bg_floor = min(bg_floor, gmm_tau[m])
             # Exclusion anchor tolerates neighbour spillover, so it uses non-isolated clean controls.
             spillover_val = float(np.quantile(vals[spill_mask], 0.98))
         else:
@@ -1500,20 +1612,48 @@ def compute_prior_similarity_scores(
     conj_valid: Dict[Any, np.ndarray] = {}
     pos_sets_ct: Dict[Any, List[str]] = {}
     neg_sets_ct: Dict[Any, set] = {}
+    pos_ok_map: Dict[Any, np.ndarray] = {}
     no_viol_map: Dict[Any, np.ndarray] = {}
+    exceed_mean_map: Dict[Any, np.ndarray] = {}
+    exceed_min_map: Dict[Any, np.ndarray] = {}
 
     def _all_pos(ms: Sequence[str]) -> np.ndarray:
         cols = list(ms)
         thr = np.array([tau_z[m] for m in cols], dtype=float)
         return (Z[cols].to_numpy(dtype=float) >= thr[None, :]).all(axis=1)
 
+    hierarchy = _infer_prior_hierarchy(prior)
     for ct in prior.index:
         sig = prior.loc[ct]
         pos_m = [m for m in sig[sig == 1].index.tolist() if m in avail]
         neg_m = [m for m in sig[sig == 0].index.tolist() if m in avail]
         pos_sets_ct[ct] = pos_m
         neg_sets_ct[ct] = set(neg_m)
+        pos_ok_map[ct] = _all_pos(pos_m) if pos_m else np.zeros(n_cells, dtype=bool)
+        if pos_m:
+            ex_cols = np.column_stack(
+                [(Z[m].to_numpy(dtype=float) - tau_z[m]) / max(scale_z[m], 1e-6) for m in pos_m]
+            )
+            exceed_mean_map[ct] = ex_cols.mean(axis=1)
+            exceed_min_map[ct] = ex_cols.min(axis=1)
+        else:
+            exceed_mean_map[ct] = np.zeros(n_cells, dtype=float)
+            exceed_min_map[ct] = np.zeros(n_cells, dtype=float)
 
+    parent_confirmed: Dict[Any, np.ndarray] = {
+        ct: pos_ok_map[ct].copy() for ct in prior.index
+    }
+    for ct_child, parent_list in hierarchy.items():
+        for ct_p in parent_list:
+            parent_confirmed[ct_child] &= pos_ok_map[ct_p]
+
+    pos_owners: Dict[str, List[Any]] = {
+        m: [ct for ct in prior.index if m in pos_sets_ct[ct]] for m in avail
+    }
+
+    for ct in prior.index:
+        pos_m = pos_sets_ct[ct]
+        neg_m = list(neg_sets_ct[ct])
         if not pos_m:
             scores[ct] = np.zeros(n_cells, dtype=float)
             conj_valid[ct] = np.zeros(n_cells, dtype=bool)
@@ -1530,14 +1670,22 @@ def compute_prior_similarity_scores(
             else np.zeros(n_cells, dtype=float)
         )
         scores[ct] = s_pos * (1.0 - lambda_excl * s_neg)
-        pos_ok = _all_pos(pos_m)
+        pos_ok = pos_ok_map[ct]
         if neg_m and conflict_thresh is not None:
-            max_viol = np.column_stack(
-                [
-                    (Z[m].to_numpy() - excl_z[m]) / max(scale_z[m], 1e-6)
-                    for m in neg_m
-                ]
-            ).max(axis=1)
+            viol_cols: List[np.ndarray] = []
+            for m in neg_m:
+                v_m = (Z[m].to_numpy(dtype=float) - excl_z[m]) / max(scale_z[m], 1e-6)
+                owners = [o for o in pos_owners.get(m, ()) if o != ct]
+                if owners and all(
+                    any(bool(set(pos_sets_ct[p]) & neg_sets_ct[ct]) for p in hierarchy.get(o, ()))
+                    for o in owners
+                ):
+                    backed = np.zeros(n_cells, dtype=bool)
+                    for o in owners:
+                        backed |= parent_confirmed[o]
+                    v_m = np.where(backed, v_m, -np.inf)
+                viol_cols.append(v_m)
+            max_viol = np.column_stack(viol_cols).max(axis=1)
             no_viol = max_viol <= conflict_thresh
             conj_valid[ct] = pos_ok & no_viol
             no_viol_map[ct] = no_viol
@@ -1554,12 +1702,49 @@ def compute_prior_similarity_scores(
 
     # Residual/umbrella complement P(p \ c) = P(p)(1 - P(c | p)): clear the parent as soon as the
     # differentiating child markers D = M+(c) - M+(p) cross tau and the child is not violated.
-    hierarchy = _infer_prior_hierarchy(prior)
     for ct_child, parent_list in hierarchy.items():
         for ct_parent in parent_list:
             diff = [m for m in pos_sets_ct[ct_child] if m not in pos_sets_ct[ct_parent]]
             if diff:
                 _clear(ct_parent, _all_pos(diff) & no_viol_map[ct_child], diff)
+
+    # Umbrella compartment dominance: when an umbrella child's implicit umbrella marker is truly
+    # absent (< 0.65 * tau) while a mutually-exclusive non-umbrella lineage is strongly positive
+    # above its lateral spillover anchor, the non-umbrella compartment dominates.
+    above_spill_map: Dict[str, np.ndarray] = {
+        m: Z[m].to_numpy(dtype=float)
+        >= max(float(excl_z[m]) + 0.30 * float(scale_z[m]), float(tau_z[m]) + 0.45 * float(scale_z[m]))
+        for m in avail
+    }
+    umb_absent_map: Dict[str, np.ndarray] = {
+        m: Z[m].to_numpy(dtype=float) < 0.50 * float(tau_z[m]) for m in avail
+    }
+    for ct_child, parent_list in hierarchy.items():
+        pos_c = set(pos_sets_ct[ct_child])
+        if not pos_c:
+            continue
+        for ct_umb in parent_list:
+            umb_only = [m for m in pos_sets_ct[ct_umb] if m not in pos_c]
+            if not umb_only:
+                continue
+            umb_abs = np.logical_and.reduce([umb_absent_map[m] for m in umb_only])
+            for ct_non in prior.index:
+                pos_non = pos_sets_ct[ct_non]
+                if (
+                    ct_non == ct_child
+                    or not pos_non
+                    or not (set(umb_only) <= neg_sets_ct[ct_non])
+                    or not (set(pos_non) <= (neg_sets_ct[ct_umb] & neg_sets_ct[ct_child]))
+                ):
+                    continue
+                strong_non = np.logical_and.reduce([above_spill_map[m] for m in pos_non])
+                dom_umb = (
+                    strong_non
+                    & no_viol_map[ct_non]
+                    & umb_abs
+                    & (exceed_mean_map[ct_non] >= 0.80 * exceed_mean_map[ct_child])
+                )
+                _clear(ct_child, dom_umb, pos_non)
 
     # Asymmetric wildcard co-expression: A tolerates B's markers (NaN) while B forbids A's (0),
     # so a cell expressing both resolves to A (e.g. CD68+ CD11c+ -> macrophage, not DC).
@@ -1575,6 +1760,37 @@ def compute_prior_similarity_scores(
             if set(pos_b) <= unk_a and set(pos_a) <= neg_sets_ct[ct_b]:
                 both = list(dict.fromkeys([*pos_a, *pos_b]))
                 _clear(ct_b, _all_pos(both) & no_viol_map[ct_a], pos_a)
+
+    # Symmetric mutually-exclusive co-expression dominance: multi-marker conjunctive classes
+    # dominate 1-marker spillover siblings, and stronger calibrated exceedance dominates equal-rank
+    # spillover ties so doublets/bleed never contaminate subordinate training seeds.
+    for ct_a in prior.index:
+        pos_a = pos_sets_ct[ct_a]
+        if not pos_a:
+            continue
+        for ct_b in prior.index:
+            pos_b = pos_sets_ct[ct_b]
+            if (
+                ct_b == ct_a
+                or not pos_b
+                or not (set(pos_a) <= neg_sets_ct[ct_b] and set(pos_b) <= neg_sets_ct[ct_a])
+            ):
+                continue
+            forbids_umb = any(
+                bool(set(pos_sets_ct[p]) & neg_sets_ct[ct_b]) for p in hierarchy.get(ct_a, ())
+            )
+            ok_a = parent_confirmed[ct_a] if forbids_umb else pos_ok_map[ct_a]
+            co_pos = ok_a & no_viol_map[ct_a] & pos_ok_map[ct_b]
+            if not np.any(co_pos):
+                continue
+            if len(pos_a) > len(pos_b):
+                dom = co_pos & (exceed_min_map[ct_a] >= 0.20) & (
+                    exceed_mean_map[ct_a] >= 0.50 * exceed_mean_map[ct_b]
+                )
+                _clear(ct_b, dom, pos_a)
+            elif len(pos_a) == len(pos_b):
+                dom = co_pos & (exceed_mean_map[ct_a] > exceed_mean_map[ct_b] + 0.25)
+                _clear(ct_b, dom, pos_a)
 
     return pd.DataFrame(scores, index=Z.index), pd.DataFrame(conj_valid, index=Z.index)
 
@@ -1616,7 +1832,7 @@ def _select_stratified_candidates(
         b_idx = cand_idx[(bins == b).to_numpy()]
         if len(b_idx) == 0:
             continue
-        pool_n = min(len(b_idx), max(per_bin, int(0.60 * len(b_idx))))
+        pool_n = min(len(b_idx), max(per_bin, int(0.85 * len(b_idx))))
         top_pool = cand.loc[b_idx].nlargest(pool_n).index
         pick_n = min(per_bin, len(top_pool))
         if pick_n > 0:
