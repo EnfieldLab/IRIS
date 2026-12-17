@@ -2073,6 +2073,22 @@ def _compute_effective_train_priors(
     return pri / pri.sum()
 
 
+def _resolve_cohort_target_priors(
+    df_full: Optional[pd.DataFrame],
+    hc_df: Optional[pd.DataFrame],
+    class_names: Sequence[str],
+    fallback: np.ndarray,
+    alpha: float = 1e-3,
+) -> np.ndarray:
+    """Map Stage 1 ``attrs['cohort_lineage_prior']`` onto *class_names* with a Dirichlet floor."""
+    for src_df in (df_full, hc_df):
+        cohort = (getattr(src_df, "attrs", None) or {}).get("cohort_lineage_prior")
+        if cohort:
+            pi = np.array([float(cohort.get(str(c), 0.0)) for c in class_names]) + float(alpha)
+            return pi / pi.sum()
+    return np.asarray(fallback, dtype=np.float64).copy()
+
+
 class TemperatureCalibrator(BaseEstimator, ClassifierMixin):
     """Regularized 1-parameter temperature scaling with optional EM prior shift correction."""
 
@@ -2814,6 +2830,22 @@ def _select_hyperparams_for_model(
     return best_params, search_row
 
 
+def resolve_stage2_cal_thresh_df(
+    df: pd.DataFrame,
+    cal_thresh_df: Optional[pd.DataFrame],
+    *,
+    config: Optional[HITLEnsembleConfig] = None,
+) -> Optional[pd.DataFrame]:
+    """Shared fold-safe rule: reuse Stage 1 thresholds only with < 3 effective CV groups.
+
+    With >= 3 replicate/core groups Stage 2 refits thresholds on its training groups instead.
+    """
+    cv_col = config.cv_group_col if config is not None else None
+    groups = build_effective_cv_groups(df, group_col=GROUP_COL, cv_group_col=cv_col)
+    n_groups = int(len(pd.unique(groups))) if len(groups) > 0 else 1
+    return None if n_groups >= 3 else cal_thresh_df
+
+
 def train_stage2_models(
     hc_df: pd.DataFrame,
     *,
@@ -3064,6 +3096,7 @@ def train_stage2_models(
         max_weight=cfg.max_class_weight,
     )
     use_em_prior_shift = bool(getattr(cfg, "enable_em_prior_shift", False))
+    cohort_priors = _resolve_cohort_target_priors(df_full, hc_df, class_names, train_priors)
     X_full_em: Optional[pd.DataFrame] = None
     if (
         use_em_prior_shift
@@ -3073,6 +3106,11 @@ def train_stage2_models(
     ):
         qc_full = _extract_qc_mask(df_full)
         df_em_src = df_full.loc[~qc_full] if (qc_full is not None and bool((~qc_full).any())) else df_full
+        if "sim_any_valid" in df_em_src.columns:
+            # Closed-world EM only over lineage-positive S+; pan-negative cells are not modeled classes.
+            lin_pos = df_em_src["sim_any_valid"].fillna(False).astype(bool).to_numpy()
+            if lin_pos.any():
+                df_em_src = df_em_src.loc[lin_pos]
         if len(df_em_src) > 0:
             try:
                 X_full_em, full_em_cols = prepare_features(
@@ -3264,10 +3302,10 @@ def train_stage2_models(
             target_priors = estimate_target_priors_em(
                 cal_full_probs, train_priors, max_iter=25, tol=1e-6, eps=1e-6
             )
-            cal_model.set_prior_adjustment(train_priors, target_priors)
         else:
-            target_priors = train_priors.copy()
-            cal_model.set_prior_adjustment(None, None)
+            target_priors = cohort_priors.copy()
+        # Exact Bayes correction from class-weighted seed priors to the cohort lineage prior.
+        cal_model.set_prior_adjustment(train_priors, target_priors)
 
         oof_metrics: Dict[str, Any] = {"model": mname}
         if run_outer_cv and outer_splits:
@@ -3643,5 +3681,6 @@ __all__ = [
     "split_subtrain_es_calibration",
     "split_train_test",
     "summarize_search_results",
+    "resolve_stage2_cal_thresh_df",
     "train_stage2_models",
 ]

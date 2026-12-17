@@ -22,6 +22,7 @@ from .config import (
     CONFLICT_VIOLATION_THRESHOLD,
     COSINE_SIM_TOP_PERCENTILE,
     DEFAULT_PROTEIN_MARKERS,
+    EB_NEIGHBOR_RADIUS_MULT,
     GROUP_COL,
     MIN_CELLS_PER_TYPE,
     MIN_CELLS_RARE_BOOST,
@@ -31,6 +32,7 @@ from .config import (
     SOFT_EXCLUSION_WEIGHT,
     SPILLOVER_QUANTILE,
     HITLEnsembleConfig,
+    extract_cal_cofactor,
     extract_cal_is_arcsinh,
 )
 from .schema_bridge import (
@@ -78,6 +80,118 @@ def _resolve_cofactor(
         )
     )
     return max(float(raw), 1e-4)
+
+
+def _adapt_low_range_cofactor(
+    df: pd.DataFrame,
+    markers: Sequence[str],
+    cofactor: float,
+    already_arcsinh: Optional[bool] = None,
+) -> float:
+    """Shrink a linear-photon cofactor for raw data pre-normalized to a tiny dynamic range."""
+    cols = [str(m) for m in markers if str(m) in df.columns]
+    if cofactor < 5.0 or not cols or len(df) == 0:
+        return float(cofactor)
+    mat = df[cols].astype(float)
+    if _is_already_arcsinh(mat, already_arcsinh=already_arcsinh):
+        return float(cofactor)
+    q99 = mat.clip(lower=0.0).quantile(0.99).to_numpy(dtype=float)
+    q99 = q99[np.isfinite(q99)]
+    med_q99 = float(np.median(q99)) if q99.size else 0.0
+    if med_q99 >= 5.0:
+        return float(cofactor)
+    return float(min(cofactor, max(0.2, 0.25 * med_q99)))
+
+
+def _prior_sign_sets(
+    prior: pd.DataFrame,
+) -> Tuple[Dict[Any, set], Dict[Any, set], Dict[Any, set]]:
+    """Return per-class ``(M+, M-, M?)`` marker sets of a ``{1, 0, NaN}`` prior matrix."""
+    cols = [str(m) for m in prior.columns]
+    vals = prior.to_numpy(dtype=float)
+    pos = {ct: {cols[j] for j in np.flatnonzero(vals[i] == 1)} for i, ct in enumerate(prior.index)}
+    neg = {ct: {cols[j] for j in np.flatnonzero(vals[i] == 0)} for i, ct in enumerate(prior.index)}
+    unk = {ct: {cols[j] for j in np.flatnonzero(np.isnan(vals[i]))} for i, ct in enumerate(prior.index)}
+    return pos, neg, unk
+
+
+def _infer_prior_hierarchy(prior: pd.DataFrame) -> Dict[Any, List[Any]]:
+    """Infer ``{child: [parents]}`` from explicit subset and implicit wildcard umbrella parents.
+
+    Explicit parent ``p < c``: ``0 < |M+(p)| < |M+(c)|``, ``M+(p) < M+(c)``, ``M-(c) & M+(p) = {}``.
+    Implicit umbrella ``p < c``: ``M+(p) <= M+(c) | M?(c)``, ``M+(c) - M+(p) <= M-(p)``,
+    ``M+(c) !<= M+(p)`` and ``M-(p) & M-(c) != {}``, kept only when ``p`` covers >= 2 children
+    (e.g. a ``CD45=1`` catch-all over lineages that leave ``CD45 = NaN``).
+    """
+    pos, neg, unk = _prior_sign_sets(prior)
+    cts = list(prior.index)
+    parents: Dict[Any, List[Any]] = {ct: [] for ct in cts}
+    for p in cts:
+        if not pos[p]:
+            continue
+        explicit = [c for c in cts if c != p and pos[p] < pos[c] and not (neg[c] & pos[p])]
+        implicit = [
+            c
+            for c in cts
+            if c != p
+            and c not in explicit
+            and pos[c]
+            and pos[p] <= (pos[c] | unk[c])
+            and not pos[c] <= pos[p]
+            and (pos[c] - pos[p]) <= neg[p]
+            and bool(neg[p] & neg[c])
+        ]
+        for c in explicit + (implicit if len(implicit) >= 2 else []):
+            parents[c].append(p)
+    return parents
+
+
+def _symmetric_neg_ctrls(prior: pd.DataFrame, markers: Sequence[str]) -> Dict[str, List[str]]:
+    """Map marker ``m`` to internal negative-control markers ``k`` that are mutually exclusive.
+
+    ``pos~(k)`` adds every child of a ``k``-positive parent, and ``k`` controls ``m`` only when
+    ``pos~(k) <= M-classes(m)`` and ``pos~(m) <= M-classes(k)``.
+    """
+    hierarchy = _infer_prior_hierarchy(prior)
+    pos_eff = {m: set(prior.index[prior[m] == 1]) for m in markers}
+    for child, parent_list in hierarchy.items():
+        for p in parent_list:
+            for m in markers:
+                if prior.loc[p, m] == 1:
+                    pos_eff[m].add(child)
+    neg_cls = {m: set(prior.index[prior[m] == 0]) for m in markers}
+    return {
+        m: [
+            k
+            for k in markers
+            if k != m and pos_eff[k] and pos_eff[k] <= neg_cls[m] and pos_eff[m] <= neg_cls[k]
+        ]
+        for m in markers
+    }
+
+
+def estimate_cohort_lineage_prior(
+    scores_df: pd.DataFrame,
+    valid_df: pd.DataFrame,
+    alpha: float = 1e-3,
+) -> Dict[str, float]:
+    """Estimate cohort lineage prior over lineage-positive cells from normalized prior scores."""
+    cols = [str(c) for c in scores_df.columns]
+    if len(cols) == 0:
+        return {}
+    valid = valid_df.reindex(columns=scores_df.columns).fillna(False).to_numpy(dtype=bool)
+    s = np.clip(scores_df.to_numpy(dtype=float), 0.0, None) * valid
+    lin_pos = valid.any(axis=1)
+    pi = np.zeros(len(cols), dtype=float)
+    if lin_pos.any():
+        rows = s[lin_pos]
+        tot = rows.sum(axis=1, keepdims=True)
+        # Valid cells sitting exactly at threshold carry zero score: fall back to uniform over valid.
+        fallback = valid[lin_pos] / np.maximum(valid[lin_pos].sum(axis=1, keepdims=True), 1)
+        rows = np.where(tot > 1e-12, rows / np.maximum(tot, 1e-12), fallback)
+        pi = rows.mean(axis=0)
+    pi = (pi + float(alpha)) / (pi.sum() + len(cols) * float(alpha))
+    return {c: float(v) for c, v in zip(cols, pi)}
 
 
 def _resolve_sample_col(
@@ -365,46 +479,82 @@ def _fit_2comp_threshold(
     otsu_full = _otsu_threshold_1d(pool)
     tau = max(gmm_t, otsu_full)
 
-    nz_mask = pool > 0.25
-    if float(np.mean(~nz_mask)) >= 0.10 and int(nz_mask.sum()) >= 150:
-        pool_nz = pool[nz_mask]
-        if np.unique(pool_nz).size >= 2 and float(np.std(pool_nz)) >= 1e-8:
-            gmm_nz = _gmm_midpoint_1d(pool_nz, rng, random_state, covariance_type="tied")
-            otsu_nz = _otsu_threshold_1d(pool_nz)
-            tau = max(tau, gmm_nz, otsu_nz)
+    # Minority foreground search (full pool, then above-baseline pool for zero-inflated channels).
+    n_total = len(pool)
+    fg_tau, abundant = _foreground_gmm_threshold(pool, n_total, rng, random_state)
+    if fg_tau is not None and fg_tau > tau:
+        tau = fg_tau
+    elif not abundant:
+        med = float(np.median(pool))
+        mad = float(np.median(np.abs(pool - med)) * 1.4826)
+        nz_mask = pool > max(0.25, med + 1.5 * mad)
+        if float(np.mean(~nz_mask)) >= 0.10 and int(nz_mask.sum()) >= 100:
+            nz_tau, _ = _foreground_gmm_threshold(pool[nz_mask], n_total, rng, random_state)
+            if nz_tau is not None:
+                tau = max(tau, nz_tau)
 
-    if len(pool) >= 300:
-        sample_n = min(40000, len(pool))
-        sub = (
-            pool[rng.choice(len(pool), size=sample_n, replace=False)]
-            if len(pool) > sample_n
-            else pool
-        ).reshape(-1, 1)
-        for cov_type in ("full", "tied"):
-            try:
-                gmm3 = GaussianMixture(
-                    n_components=3,
-                    covariance_type=cov_type,
-                    random_state=random_state,
-                    n_init=5,
-                    reg_covar=1e-4,
-                ).fit(sub)
-                order = np.argsort(gmm3.means_.ravel())
-                _m0, m1, m2 = [float(gmm3.means_.ravel()[i]) for i in order]
-                _w0, _w1, w2 = [float(gmm3.weights_.ravel()[i]) for i in order]
-                if m1 <= 2.35 and (m2 - m1) >= 0.75 and w2 >= 0.003:
-                    grid = np.linspace(m1, m2, 500)
-                    probs = gmm3.predict_proba(grid.reshape(-1, 1))
-                    p2 = probs[:, order[2]] / np.maximum(
-                        probs[:, order[1]] + probs[:, order[2]], 1e-12
-                    )
-                    tau3 = float(grid[min(int(np.searchsorted(p2, 0.5)), 499)])
-                    tau = max(tau, tau3)
-            except (ValueError, RuntimeError):
-                continue
-
-    cap = float(np.quantile(pool, 0.993))
+    cap = float(np.quantile(pool, max(1.0 - 15.0 / max(n_total, 100), 0.999)))
     return float(min(tau, cap))
+
+
+def _foreground_gmm_threshold(
+    pool: np.ndarray,
+    n_total: int,
+    rng: np.random.RandomState,
+    random_state: int,
+) -> Tuple[Optional[float], bool]:
+    """Bayes posterior-0.5 threshold of a separated rare foreground against composite background.
+
+    Fits 2- and 3-component ``covariance_type='full'`` GMMs, treating the highest-mean component as
+    foreground and lower components as a possibly skewed composite background ``(mu_bg, var_bg)``.
+    When Ashman's ``D > 2`` and ``mu_pos - mu_lo >= 0.45``, an abundant upper mode (``> 22%`` of
+    *n_total*) stops further splitting; a minority mode with expected count ``>= 20`` places
+    ``tau`` at the Bayes decision boundary above ``mu_bg``.
+    """
+    if len(pool) < 100 or np.unique(pool).size < 3 or float(np.std(pool)) < 1e-8:
+        return None, False
+    sample_n = min(40000, len(pool))
+    sub = (
+        pool[rng.choice(len(pool), size=sample_n, replace=False)] if len(pool) > sample_n else pool
+    ).reshape(-1, 1)
+    best_tau: Optional[float] = None
+    saw_abundant = False
+    for n_comp in (2, 3):
+        try:
+            gmm = GaussianMixture(
+                n_components=n_comp,
+                covariance_type="full",
+                random_state=random_state,
+                n_init=3,
+                reg_covar=1e-4,
+            ).fit(sub)
+        except (ValueError, RuntimeError):
+            continue
+        order = np.argsort(gmm.means_.ravel())
+        mu = gmm.means_.ravel()[order]
+        sd = np.sqrt(gmm.covariances_.ravel())[order]
+        w = gmm.weights_.ravel()[order]
+        w_bg = float(np.sum(w[:-1]))
+        if w_bg <= 1e-9:
+            continue
+        wb = w[:-1] / w_bg
+        mu_bg = float(np.sum(wb * mu[:-1]))
+        var_bg = float(np.sum(wb * (sd[:-1] ** 2 + (mu[:-1] - mu_bg) ** 2)))
+        mu_pos, var_pos, w_pos = float(mu[-1]), float(sd[-1] ** 2), float(w[-1])
+        est_n = w_pos * len(pool)
+        ashman_d = (mu_pos - mu_bg) / np.sqrt(0.5 * (var_pos + var_bg))
+        adj_sep = mu_pos - float(mu[-2])
+        if ashman_d > 2.0 and adj_sep >= 0.45:
+            if est_n > 0.22 * n_total:
+                saw_abundant = True
+                continue
+            if est_n >= 20.0:
+                grid = np.linspace(float(mu[-2]), mu_pos, 512)
+                post = gmm.predict_proba(grid.reshape(-1, 1))[:, order[-1]]
+                cross = np.flatnonzero(post >= 0.5)
+                cand = float(grid[cross[0]] if len(cross) else mu_pos)
+                best_tau = cand if best_tau is None else max(best_tau, cand)
+    return best_tau, saw_abundant
 
 
 def fit_prior_calibrator(
@@ -432,6 +582,7 @@ def fit_prior_calibrator(
     qc_mask = _extract_qc_mask(df_fit)
     if qc_mask is not None and bool((~qc_mask).any()):
         df_fit = df_fit.loc[~qc_mask]
+    eff_cf = _adapt_low_range_cofactor(df_fit, markers, eff_cf, already_arcsinh=eff_already)
     Z, is_asinh = _to_arcsinh_frame(df_fit, markers, eff_cf, already_arcsinh=eff_already)
     cofactor = eff_cf
     random_state = eff_seed
@@ -441,15 +592,28 @@ def fit_prior_calibrator(
     min_pos_tail = 50 if n_fit >= 2000 else 10
 
     pos_sets = {m: set(prior.index[prior[m] == 1]) for m in markers}
-    neg_sets = {m: set(prior.index[prior[m] == 0]) for m in markers}
     parents = {
         m: [p for p in markers if p != m and pos_sets[m] and pos_sets[m] < pos_sets[p]]
         for m in markers
     }
+    neg_ctrls_map = _symmetric_neg_ctrls(prior, markers)
     ordered_cal = sorted(markers, key=lambda m: len(parents[m]))
 
     rng = np.random.RandomState(random_state)
     gmm_tau: Dict[str, float] = {}
+    group_col = _resolve_sample_col(df_fit)
+    core_indices = (
+        df_fit.groupby(group_col, sort=False).indices
+        if group_col in df_fit.columns
+        else {"Sample_1": np.arange(n_fit)}
+    )
+    coords = (
+        df_fit[["voron_x", "voron_y"]].to_numpy(dtype=float)
+        if {"voron_x", "voron_y"}.issubset(df_fit.columns)
+        else None
+    )
+    radius_mult = float(getattr(config, "eb_neighbor_radius_mult", EB_NEIGHBOR_RADIUS_MULT))
+    r_iso = radius_mult * _median_1nn_dist(coords, core_indices) if coords is not None else 0.0
 
     for m in ordered_cal:
         vals = Z[m].to_numpy(dtype=float)
@@ -467,54 +631,50 @@ def fit_prior_calibrator(
     scale_z: Dict[str, float] = {}
     cal_rows: List[Dict[str, Any]] = []
 
+    pos_ctrl = {k: Z[k].to_numpy(dtype=float) > gmm_tau[k] + 0.25 for k in markers}
     for m in ordered_cal:
         vals = Z[m].to_numpy(dtype=float)
-        neg_ctrls = [
-            k for k in markers if k != m and pos_sets[k] and pos_sets[k].issubset(neg_sets[m])
-        ]
+        neg_ctrls = neg_ctrls_map[m]
         ctrl_mask = np.zeros(n_fit, dtype=bool)
+        doublet = np.zeros(n_fit, dtype=bool)
         for k in neg_ctrls:
-            ctrl_mask |= Z[k].to_numpy(dtype=float) > gmm_tau[k] + 0.25
+            ctrl_mask |= pos_ctrl[k]
+            # Multi-lineage boundary-overlap doublets: control cells also positive for a lineage
+            # mutually exclusive with the control's own lineage.
+            for j in neg_ctrls_map[k]:
+                if j != m:
+                    doublet |= pos_ctrl[k] & pos_ctrl[j]
+        ctrl_mask &= ~doublet
         for p in parents[m]:
             ctrl_mask &= Z[p].to_numpy(dtype=float) < gmm_tau[p]
+        spill_mask = ctrl_mask.copy()
+        if coords is not None and r_iso > 0.0:
+            # Boundary-overlap spillover: drop only controls adjacent to unambiguously bright m+ cells
+            # (gmm_tau + 0.5), preserving high-autofluorescence controls on rare markers.
+            ctrl_mask = _drop_spatial_neighbors(
+                ctrl_mask, vals > gmm_tau[m] + 0.5, coords, core_indices, r_iso
+            )
 
         if int(ctrl_mask.sum()) >= min_ctrl:
             ctrl_vals = vals[ctrl_mask]
-            clean_ctrl = ctrl_vals[ctrl_vals <= np.quantile(ctrl_vals, 0.85)]
-            if len(clean_ctrl) == 0:
-                clean_ctrl = ctrl_vals
             ctrl_med = float(np.median(ctrl_vals))
-            raw_mad = float(np.median(np.abs(clean_ctrl - np.median(clean_ctrl))) * 1.4826)
-            ctrl_mad = max(raw_mad, 0.15)
-            bg_floor = ctrl_med + 2.5 * ctrl_mad
-            if ctrl_med < 0.05 and raw_mad < 0.05:
-                zi_floor = min(
-                    float(np.quantile(ctrl_vals, 0.90)),
-                    float(np.quantile(vals, 0.975)),
-                )
-                bg_floor = max(bg_floor, zi_floor)
-            spillover_val = float(np.quantile(ctrl_vals, spillover_q))
-            per_ctrl_q: List[float] = []
-            min_each = max(50, min_ctrl // 5)
-            for k in neg_ctrls:
-                ck_m = Z[k].to_numpy(dtype=float) > gmm_tau[k] + 0.25
-                for p in parents[m]:
-                    ck_m &= Z[p].to_numpy(dtype=float) < gmm_tau[p]
-                if int(ck_m.sum()) >= min_each:
-                    per_ctrl_q.append(float(np.quantile(vals[ck_m], 0.85)))
-            if per_ctrl_q:
-                spillover_val = max(spillover_val, max(per_ctrl_q))
+            ctrl_mad = float(np.median(np.abs(ctrl_vals - ctrl_med)) * 1.4826)
+            bg_floor = max(ctrl_med + 3.5 * ctrl_mad, float(np.quantile(ctrl_vals, 0.985)))
+            # Exclusion anchor tolerates neighbour spillover, so it uses non-isolated clean controls.
+            spillover_val = float(np.quantile(vals[spill_mask], 0.98))
         else:
             bg_floor, spillover_val = gmm_tau[m], gmm_tau[m]
+            below = vals[vals < gmm_tau[m]]
+            ctrl_med = float(np.median(below)) if len(below) else float(gmm_tau[m])
 
         final_tau = max(gmm_tau[m], bg_floor)
         pos_tail = vals[vals > final_tau]
-        sc = (
-            max(float(np.quantile(pos_tail, 0.65) - final_tau), 0.35)
-            if len(pos_tail) > min_pos_tail
-            else 0.5
+        tail_span = (
+            float(np.quantile(pos_tail, 0.75) - final_tau) if len(pos_tail) > min_pos_tail else 0.0
         )
-        final_excl = min(max(final_tau, spillover_val), final_tau + 1.25 * sc)
+        # Rare markers must not get a narrower scale (and thus a stricter exclusion) than abundant ones.
+        sc = max(tail_span, 0.50 * (final_tau - ctrl_med), 0.45)
+        final_excl = min(max(final_tau, spillover_val), final_tau + 0.35 * sc)
 
         tau_z[m], excl_z[m], scale_z[m] = final_tau, final_excl, sc
         cal_rows.append(
@@ -536,6 +696,7 @@ def fit_prior_calibrator(
 
     cal_df = pd.DataFrame(cal_rows).set_index("marker").reindex(markers).reset_index()
     cal_df["is_arcsinh"] = bool(is_asinh)
+    cal_df["cofactor"] = float(cofactor)
     return {
         "markers": markers,
         "cofactor": float(cofactor),
@@ -722,6 +883,38 @@ def _has_spatial_variation(coords: np.ndarray) -> bool:
     return bool(np.ptp(coords[:, 0]) > 1e-6 or np.ptp(coords[:, 1]) > 1e-6)
 
 
+def _median_1nn_dist(coords: np.ndarray, core_indices: Dict[Any, np.ndarray]) -> float:
+    """Median non-zero nearest-neighbour distance pooled over cores (20.0 when undefined)."""
+    nn1_dists: List[np.ndarray] = []
+    for pos_rows in core_indices.values():
+        c_xy = coords[pos_rows]
+        if _has_spatial_variation(c_xy):
+            d, _ = cKDTree(c_xy).query(c_xy, k=2)
+            if np.any(d[:, 1] > 0):
+                nn1_dists.append(d[:, 1])
+    med = float(np.median(np.concatenate(nn1_dists))) if nn1_dists else 20.0
+    return med if med > 1e-6 else 20.0
+
+
+def _drop_spatial_neighbors(
+    cand: np.ndarray,
+    pos: np.ndarray,
+    coords: np.ndarray,
+    core_indices: Dict[Any, np.ndarray],
+    r_iso: float,
+) -> np.ndarray:
+    """Clear *cand* cells lying within ``r_iso`` of a *pos* cell of the same core."""
+    out = cand.copy()
+    for pos_rows in core_indices.values():
+        rows = np.asarray(pos_rows, dtype=int)
+        p_idx, c_idx = rows[pos[rows]], rows[out[rows]]
+        if len(p_idx) == 0 or len(c_idx) == 0:
+            continue
+        hits = cKDTree(coords[p_idx]).query_ball_point(coords[c_idx], r=r_iso, return_length=True)
+        out[c_idx[np.asarray(hits) > 0]] = False
+    return out
+
+
 def _extract_isolated_neg_ctrl_core(
     Z_c: pd.DataFrame,
     coords: np.ndarray,
@@ -812,15 +1005,12 @@ def fit_eb_core_aligner(
         config=cfg,
     )
     markers = list(cal_ref["markers"])
-    cofactor_val = eff_cf
+    # Thresholds are bound to the calibrator's (possibly low-range adapted) cofactor.
+    cofactor_val = _resolve_cofactor(cal_ref.get("cofactor", eff_cf))
     tau_z = cal_ref["tau_z"]
 
     pos_sets = {m: set(prior.index[prior[m] == 1]) for m in markers}
-    neg_sets = {m: set(prior.index[prior[m] == 0]) for m in markers}
-    neg_ctrls_map = {
-        m: [k for k in markers if k != m and pos_sets[k] and pos_sets[k].issubset(neg_sets[m])]
-        for m in markers
-    }
+    neg_ctrls_map = _symmetric_neg_ctrls(prior, markers)
     raw_parents = cal_ref.get("parents")
     if isinstance(raw_parents, dict):
         parents_map = {
@@ -834,24 +1024,16 @@ def fit_eb_core_aligner(
     host_parents_map: Dict[str, List[str]] = {m: list(parents_map[m]) for m in markers}
 
     has_coords = "voron_x" in df_fit.columns and "voron_y" in df_fit.columns
-    nn1_dists: List[np.ndarray] = []
     core_indices = (
         df_fit.groupby(group_col, sort=False).indices
         if group_col in df_fit.columns
         else {"Sample_1": np.arange(len(df_fit))}
     )
-    if has_coords:
-        for _, pos_rows in core_indices.items():
-            coords = df_fit.iloc[pos_rows][["voron_x", "voron_y"]].to_numpy(dtype=float)
-            if _has_spatial_variation(coords):
-                d, _ = cKDTree(coords).query(coords, k=2)
-                nz = d[:, 1]
-                if np.any(nz > 0):
-                    nn1_dists.append(nz)
-
-    median_1nn_dist = float(np.median(np.concatenate(nn1_dists))) if nn1_dists else 20.0
-    if median_1nn_dist <= 1e-6:
-        median_1nn_dist = 20.0
+    median_1nn_dist = (
+        _median_1nn_dist(df_fit[["voron_x", "voron_y"]].to_numpy(dtype=float), core_indices)
+        if has_coords
+        else 20.0
+    )
     r_iso = float(cfg.eb_neighbor_radius_mult) * median_1nn_dist
 
     eff_flag = eff_already if eff_already is not None else cal_ref.get("is_arcsinh")
@@ -979,10 +1161,12 @@ def apply_eb_core_aligner(
     cfg = config or HITLEnsembleConfig()
     group_col = _resolve_sample_col(df_target, group_col=group_col, sample_col=sample_col)
     markers = list(aligner["markers"])
-    eff_cf = _resolve_cofactor(
-        cofactor if cofactor is not None else aligner.get("cofactor"),
-        arcsinh_cofactor=arcsinh_cofactor,
-        config=cfg,
+    # Fitted backgrounds/thresholds are bound to the aligner's own cofactor.
+    stored_cf = aligner.get("cofactor")
+    eff_cf = (
+        _resolve_cofactor(stored_cf)
+        if stored_cf is not None
+        else _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor, config=cfg)
     )
     tau_z = aligner["tau_z"]
     neg_ctrls_map = aligner["neg_ctrls_map"]
@@ -1145,17 +1329,15 @@ def apply_eb_core_aligner(
             max_r = 5.0 if is_global_overexp else 1.0
             eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
             gain = 1.0 / float(np.clip(eb_r, min_r, max_r))
-            X_g_stat = Xc_lin * gain
-            Z_g = np.arcsinh(X_g_stat.clip(lower=0.0) / eff_cf)
-            X_g = Xc_lin_full * gain
         else:
             med_r = float(np.median(present_z_ratios)) if present_z_ratios else 1.0
             eff_kappa = float(cfg.eb_gain_shrinkage_kappa)
             eb_r = (n_c / (n_c + eff_kappa)) * med_r + (eff_kappa / (n_c + eff_kappa)) * 1.0
             gain = 1.0 / float(np.clip(eb_r, min(min_r, 0.74), 1.0))
-            Z_g = Zc * gain
-            Z_full_c = Z_all.iloc[pos_arr] * gain
-            X_g = np.sinh(Z_full_c.clip(lower=0.0)) * eff_cf
+        # Same symmetric linear-photon gain in both regimes: decompress, scale, re-compress
+        # (never Z * gain, which is a power-law X^gain distortion in linear space).
+        Z_g = np.arcsinh((Xc_lin * gain).clip(lower=0.0) / eff_cf)
+        X_g = Xc_lin_full * gain
         X_eb = X_g.copy()
 
         # Isolated negative-control background subtraction in linear space.
@@ -1297,7 +1479,13 @@ def compute_prior_similarity_scores(
     lambda_excl: float = SOFT_EXCLUSION_WEIGHT,
     conflict_thresh: Optional[float] = CONFLICT_VIOLATION_THRESHOLD,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute masked signed cosine similarity gated by conjunctive positivity and conflict gate."""
+    """Compute magnitude-aware conjunctive prior scores gated by positivity and conflict gate.
+
+    ``score_c = s_pos * (1 - lambda_excl * s_neg)`` with ``s_pos`` the mean rectified positive
+    activation times the weakest-marker posterior over ``M+(c)`` (no single-marker cosine bias)
+    and ``s_neg`` the maximal forbidden-marker excess over ``M-(c)``. Umbrella/residual parents
+    and wildcard-dominated classes are then cleared where a more specific class is confirmed.
+    """
     Z = cal_result["Z"]
     act_pos = cal_result["act_pos"]
     act_neg_excess = cal_result["act_neg_excess"]
@@ -1307,39 +1495,42 @@ def compute_prior_similarity_scores(
     scale_z = cal_result["scale_z"]
 
     avail = set(Z.columns)
+    n_cells = len(Z)
     scores: Dict[Any, np.ndarray] = {}
     conj_valid: Dict[Any, np.ndarray] = {}
-    pos_sets_ct: Dict[Any, set] = {}
+    pos_sets_ct: Dict[Any, List[str]] = {}
     neg_sets_ct: Dict[Any, set] = {}
     no_viol_map: Dict[Any, np.ndarray] = {}
+
+    def _all_pos(ms: Sequence[str]) -> np.ndarray:
+        cols = list(ms)
+        thr = np.array([tau_z[m] for m in cols], dtype=float)
+        return (Z[cols].to_numpy(dtype=float) >= thr[None, :]).all(axis=1)
 
     for ct in prior.index:
         sig = prior.loc[ct]
         pos_m = [m for m in sig[sig == 1].index.tolist() if m in avail]
         neg_m = [m for m in sig[sig == 0].index.tolist() if m in avail]
-        pos_sets_ct[ct] = set(pos_m)
+        pos_sets_ct[ct] = pos_m
         neg_sets_ct[ct] = set(neg_m)
 
         if not pos_m:
-            scores[ct] = np.zeros(len(Z), dtype=float)
-            conj_valid[ct] = np.zeros(len(Z), dtype=bool)
-            no_viol_map[ct] = np.zeros(len(Z), dtype=bool)
+            scores[ct] = np.zeros(n_cells, dtype=float)
+            conj_valid[ct] = np.zeros(n_cells, dtype=bool)
+            no_viol_map[ct] = np.zeros(n_cells, dtype=bool)
             continue
 
-        w_pos = np.full(len(pos_m), 1.0 / np.sqrt(len(pos_m)))
-        w_neg = np.full(len(neg_m), -lambda_excl / np.sqrt(len(neg_m))) if neg_m else np.array([])
-        w = np.concatenate([w_pos, w_neg])
-
-        X_ct = (
-            np.hstack([act_pos[pos_m].to_numpy(), act_neg_excess[neg_m].to_numpy()])
-            if neg_m
-            else act_pos[pos_m].to_numpy()
+        s_pos = (
+            np.clip(act_pos[pos_m].to_numpy(dtype=float), 0.0, None).mean(axis=1)
+            * prob_pos[pos_m].min(axis=1).to_numpy(dtype=float)
         )
-        x_norm = np.maximum(np.linalg.norm(X_ct, axis=1), 1e-6)
-        cos_sim = (X_ct @ w) / (x_norm * np.linalg.norm(w))
-
-        scores[ct] = cos_sim * prob_pos[pos_m].min(axis=1).to_numpy()
-        pos_ok = Z[pos_m].ge(pd.Series({m: tau_z[m] for m in pos_m})).all(axis=1).to_numpy()
+        s_neg = (
+            act_neg_excess[neg_m].to_numpy(dtype=float).max(axis=1)
+            if neg_m
+            else np.zeros(n_cells, dtype=float)
+        )
+        scores[ct] = s_pos * (1.0 - lambda_excl * s_neg)
+        pos_ok = _all_pos(pos_m)
         if neg_m and conflict_thresh is not None:
             max_viol = np.column_stack(
                 [
@@ -1352,59 +1543,38 @@ def compute_prior_similarity_scores(
             no_viol_map[ct] = no_viol
         else:
             conj_valid[ct] = pos_ok
-            no_viol_map[ct] = np.ones(len(Z), dtype=bool)
+            no_viol_map[ct] = np.ones(n_cells, dtype=bool)
 
-    # Hierarchical wildcard and residual complement subtype specificity P(p \ c) = P(p)(1 - P(c | p)):
-    # attenuate parent score and clear conjunctive validity when a more specific child subtype matches.
-    base_conj_valid = {ct: arr.copy() for ct, arr in conj_valid.items()}
-    ct_list = list(prior.index)
-    for ct_parent in ct_list:
-        pos_p = pos_sets_ct[ct_parent]
-        neg_p = neg_sets_ct[ct_parent]
-        if not pos_p:
+    def _clear(target: Any, mask: np.ndarray, evidence: Sequence[str]) -> None:
+        if not np.any(mask):
+            return
+        min_prob = prob_pos[list(evidence)].min(axis=1).to_numpy(dtype=float)
+        scores[target] = np.where(mask, scores[target] * (1.0 - min_prob), scores[target])
+        conj_valid[target] = conj_valid[target] & ~mask
+
+    # Residual/umbrella complement P(p \ c) = P(p)(1 - P(c | p)): clear the parent as soon as the
+    # differentiating child markers D = M+(c) - M+(p) cross tau and the child is not violated.
+    hierarchy = _infer_prior_hierarchy(prior)
+    for ct_child, parent_list in hierarchy.items():
+        for ct_parent in parent_list:
+            diff = [m for m in pos_sets_ct[ct_child] if m not in pos_sets_ct[ct_parent]]
+            if diff:
+                _clear(ct_parent, _all_pos(diff) & no_viol_map[ct_child], diff)
+
+    # Asymmetric wildcard co-expression: A tolerates B's markers (NaN) while B forbids A's (0),
+    # so a cell expressing both resolves to A (e.g. CD68+ CD11c+ -> macrophage, not DC).
+    for ct_a in prior.index:
+        pos_a = pos_sets_ct[ct_a]
+        if not pos_a:
             continue
-        for ct_child in ct_list:
-            if ct_child == ct_parent:
+        unk_a = {m for m in avail if pd.isna(prior.loc[ct_a, m])}
+        for ct_b in prior.index:
+            pos_b = pos_sets_ct[ct_b]
+            if ct_b == ct_a or not pos_b:
                 continue
-            pos_c = pos_sets_ct[ct_child]
-            if not (0 < len(pos_p) < len(pos_c) and pos_p < pos_c):
-                continue
-            diff_m = pos_c - pos_p
-            diff_list = sorted(diff_m)
-
-            if all(pd.isna(prior.loc[ct_parent, m]) for m in diff_m) and neg_p.isdisjoint(pos_c):
-                tau_diff = np.array([tau_z[m] for m in diff_list], dtype=float)
-                pos_ok_diff = (Z[diff_list].to_numpy(dtype=float) >= tau_diff[None, :]).all(axis=1)
-                min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
-
-                atten_mask = no_viol_map[ct_child] & pos_ok_diff
-                if np.any(atten_mask):
-                    scores[ct_parent] = np.where(
-                        atten_mask,
-                        scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
-                        scores[ct_parent],
-                    )
-                clear_mask = pos_ok_diff & base_conj_valid[ct_child]
-                if np.any(clear_mask):
-                    conj_valid[ct_parent] = conj_valid[ct_parent] & (~clear_mask)
-            elif any(prior.loc[ct_parent, m] == 0 for m in diff_m) and neg_sets_ct[
-                ct_child
-            ].isdisjoint(pos_p):
-                strong_diff_thr = np.array(
-                    [tau_z[m] + 0.85 * scale_z[m] for m in diff_list], dtype=float
-                )
-                strong_diff_ok = (
-                    Z[diff_list].to_numpy(dtype=float) >= strong_diff_thr[None, :]
-                ).all(axis=1)
-                sub_mask = base_conj_valid[ct_child] & strong_diff_ok
-                if np.any(sub_mask):
-                    min_prob_diff = prob_pos[diff_list].min(axis=1).to_numpy(dtype=float)
-                    scores[ct_parent] = np.where(
-                        sub_mask,
-                        scores[ct_parent] * (1.0 - 0.55 * min_prob_diff),
-                        scores[ct_parent],
-                    )
-                    conj_valid[ct_parent] = conj_valid[ct_parent] & (~sub_mask)
+            if set(pos_b) <= unk_a and set(pos_a) <= neg_sets_ct[ct_b]:
+                both = list(dict.fromkeys([*pos_a, *pos_b]))
+                _clear(ct_b, _all_pos(both) & no_viol_map[ct_a], pos_a)
 
     return pd.DataFrame(scores, index=Z.index), pd.DataFrame(conj_valid, index=Z.index)
 
@@ -1747,6 +1917,7 @@ def compute_prior_derived_features(
         return {}, []
 
     cal_idx_df = cal_thresh_df.drop_duplicates(subset=["marker"], keep="last").copy()
+    eff_cf = extract_cal_cofactor(cal_thresh_df) or eff_cf
     cal_idx_df["marker"] = cal_idx_df["marker"].astype(str)
     cal_idx_df = cal_idx_df.set_index("marker")
     p_markers = [
@@ -1903,6 +2074,7 @@ def run_stage1_seed_selection(
         already_arcsinh=eff_already,
         config=cfg,
     )
+    eff_cf = float(cal_ref["cofactor"])
 
     if enable_eb_alignment and cfg.enable_eb_alignment:
         eb_aligner: Optional[Dict[str, Any]] = fit_eb_core_aligner(
@@ -1974,7 +2146,10 @@ def run_stage1_seed_selection(
     df_eb["sim_best_type"] = best_type
     df_eb["sim_best_score"] = scores_df.max(axis=1) if len(scores_df.columns) > 0 else 0.0
     df_eb["sim_margin"] = margin
-    if bool(getattr(cfg, "include_prior_features", True)):
+    df_eb["sim_any_valid"] = valid_df.any(axis=1).to_numpy(dtype=bool)
+    cohort_prior = estimate_cohort_lineage_prior(scores_df, valid_df)
+    df_eb.attrs["cohort_lineage_prior"] = cohort_prior
+    if bool(getattr(cfg, "include_prior_features", False)):
         derived_cols, ordered_derived = compute_prior_derived_features(
             df_eb,
             prior_clean,
@@ -2018,6 +2193,8 @@ def run_stage1_seed_selection(
         "class_counts": {str(k): int(v) for k, v in class_counts.items()},
         "n_cores": int(df_eb[eff_group_col].nunique()) if eff_group_col in df_eb.columns else 1,
         "eb_enabled": bool(eb_aligner is not None),
+        "arcsinh_cofactor": eff_cf,
+        "cohort_lineage_prior": cohort_prior,
     }
 
     return Stage1Result(
@@ -2053,6 +2230,7 @@ __all__ = [
     "clean_cell_features",
     "compute_prior_derived_features",
     "compute_prior_similarity_scores",
+    "estimate_cohort_lineage_prior",
     "fit_eb_core_aligner",
     "fit_prior_calibrator",
     "is_derived_prior_feature",

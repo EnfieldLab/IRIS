@@ -27,7 +27,9 @@ from .config import (
     SUBTHRESH_ALL_PROB_FLOOR,
     SUBTHRESH_CONFLICT_MAX,
     SUBTHRESH_TERM_PROB_FLOOR,
+    UNREVIEWED_LOW_POLICIES,
     HITLEnsembleConfig,
+    extract_cal_cofactor,
     extract_cal_is_arcsinh,
     normalize_al_pair_counts,
 )
@@ -38,6 +40,7 @@ from .evaluation import (
     evaluate_per_core_concordance,
 )
 from .stage1_seeds import (
+    _infer_prior_hierarchy,
     _is_already_arcsinh,
     _resolve_cofactor,
     apply_prior_calibrator,
@@ -106,11 +109,12 @@ def _build_prior_cal_dict(
     cofactor: float = ARCSINH_COFACTOR,
 ) -> Dict[str, Any]:
     """Build calibrator dictionary from a calibration thresholds DataFrame."""
+    eff_cf = extract_cal_cofactor(cal_thresh_df) or float(cofactor)
     cal_idx_df = cal_thresh_df.set_index("marker")
     markers = list(p_markers)
     cal_dict: Dict[str, Any] = {
         "markers": markers,
-        "cofactor": float(cofactor),
+        "cofactor": float(eff_cf),
         "tau_z": cal_idx_df.loc[markers, "final_pos_threshold_z"].to_dict(),
         "excl_z": cal_idx_df.loc[markers, "soft_excl_anchor_z"].to_dict(),
         "scale_z": cal_idx_df.loc[markers, "scale_z"].to_dict(),
@@ -179,6 +183,121 @@ def _compute_terminal_markers(prior: pd.DataFrame) -> Dict[Any, List[str]]:
     return term_map
 
 
+def _verify_and_route(
+    cal_res: Mapping[str, Any],
+    prior: pd.DataFrame,
+    p_markers: Sequence[str],
+    p_scores_df: pd.DataFrame,
+    mean_probs: np.ndarray,
+    ref_classes: Sequence[str],
+    top_labels: np.ndarray,
+    *,
+    auto_assign_pan_negative: bool = True,
+    prior_sim_weight: float = 0.15,
+    conflict_thresh: float = CONFLICT_VIOLATION_THRESHOLD,
+    graduated_subthresh_ok: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Verify canonical positivity of the top class and route failures to the specific admissible set.
+
+    A class ``c`` is admissible when ``Z_m >= tau_m`` for all ``m in M+(c)`` and no forbidden
+    ``q in M-(c)`` passes the Stage 1 conflict gate (``Z_q >= max(excl_q + t * scale_q, tau_q)``)
+    while backed by a positivity-confirmed competing class having ``q in M+``. Failing top classes
+    go to the most specific admissible class (no admissible child) maximizing
+    ``consensus + 0.15 * prior_sim``, else ``Unassigned`` when ``auto_assign_pan_negative``
+    (preserving Active-Learning graduated dim phenotypes when ``V(x) = {}`` and non-violating).
+
+    Returns ``(routed_label, bio_ok, re_routed_bio)``.
+    """
+    n_cells = len(top_labels)
+    cts = [str(c) for c in prior.index]
+    ct_idx = {c: k for k, c in enumerate(cts)}
+    marks = list(p_markers)
+    Z = cal_res["Z"][marks].to_numpy(dtype=float)
+    tau = np.array([float(cal_res["tau_z"][m]) for m in marks], dtype=float)
+    excl = np.array([float(cal_res["excl_z"][m]) for m in marks], dtype=float)
+    scale = np.array([float(cal_res["scale_z"][m]) for m in marks], dtype=float)
+    P = prior[marks].to_numpy(dtype=float)
+    above = Z >= tau[None, :]
+    strong = Z >= np.maximum(excl + float(conflict_thresh) * scale, tau)[None, :]
+
+    pos_ok = np.zeros((n_cells, len(cts)), dtype=bool)
+    for k in range(len(cts)):
+        pm = P[k] == 1
+        if pm.any():
+            pos_ok[:, k] = above[:, pm].all(axis=1)
+    hierarchy = _infer_prior_hierarchy(prior)
+    # To back a conflict against a class c that explicitly forbids an umbrella parent p's markers,
+    # an umbrella child k must also satisfy p's positivity (so CD45- CD56+ cannot veto CK+ CD45-).
+    parent_confirmed = pos_ok.copy()
+    for child, parent_list in hierarchy.items():
+        k_c = ct_idx[str(child)]
+        for parent in parent_list:
+            parent_confirmed[:, k_c] &= pos_ok[:, ct_idx[str(parent)]]
+    no_viol = np.ones((n_cells, len(cts)), dtype=bool)
+    for k_c in range(len(cts)):
+        forbid_c = P[k_c] == 0
+        if not forbid_c.any():
+            continue
+        backed_c = np.zeros_like(strong)
+        for k_other in range(len(cts)):
+            if k_other == k_c:
+                continue
+            p_list = hierarchy.get(prior.index[k_other], ())
+            forbids_umbrella = any(
+                bool(((P[ct_idx[str(p)]] == 1) & forbid_c).any()) for p in p_list
+            )
+            ok_other = parent_confirmed[:, [k_other]] if forbids_umbrella else pos_ok[:, [k_other]]
+            backed_c[:, P[k_other] == 1] |= ok_other
+        no_viol[:, k_c] = ~(strong[:, forbid_c] & backed_c[:, forbid_c]).any(axis=1)
+    admissible = pos_ok & no_viol
+    specific = admissible.copy()
+    for child, parent_list in hierarchy.items():
+        for parent in parent_list:
+            specific[:, ct_idx[str(parent)]] &= ~admissible[:, ct_idx[str(child)]]
+
+    ref_pos = {str(c): j for j, c in enumerate(ref_classes)}
+    route_cols = [k for k, c in enumerate(cts) if c in ref_pos]
+    top_k = np.array([ct_idx.get(str(t), -1) for t in top_labels], dtype=int)
+    in_prior = top_k >= 0
+    rows = np.arange(n_cells)
+    verified = in_prior & admissible[rows, np.maximum(top_k, 0)]
+
+    routed = np.asarray(top_labels, dtype=object).copy()
+    bio_ok = verified.copy()
+    re_routed_bio = np.zeros(n_cells, dtype=bool)
+    grad_keep = (
+        graduated_subthresh_ok & no_viol[rows, np.maximum(top_k, 0)]
+        if graduated_subthresh_ok is not None
+        else np.zeros(n_cells, dtype=bool)
+    )
+    need = np.flatnonzero(in_prior & ~verified)
+    if len(need) == 0 or not route_cols:
+        if len(need) and auto_assign_pan_negative:
+            unass_rows = need[~grad_keep[need]]
+            routed[unass_rows] = "Unassigned"
+        bio_ok[need[grad_keep[need]]] = True
+        return routed, bio_ok, re_routed_bio
+
+    sim = p_scores_df.reindex(columns=prior.index).to_numpy(dtype=float)
+    cons = np.zeros((n_cells, len(cts)), dtype=float)
+    for k in route_cols:
+        cons[:, k] = mean_probs[:, ref_pos[cts[k]]]
+    cand = specific[np.ix_(need, route_cols)]
+    util = cons[np.ix_(need, route_cols)] + prior_sim_weight * sim[np.ix_(need, route_cols)]
+    best = np.argmax(np.where(cand, util, -np.inf), axis=1)
+    has_v = cand.any(axis=1)
+    cts_arr = np.asarray(cts, dtype=object)
+    routed[need[has_v]] = cts_arr[np.asarray(route_cols)[best[has_v]]]
+    bio_ok[need[has_v]] = True
+    re_routed_bio[need[has_v]] = True
+    empty_rows = need[~has_v]
+    keep_grad = grad_keep[empty_rows]
+    bio_ok[empty_rows[keep_grad]] = True
+    if auto_assign_pan_negative:
+        routed[empty_rows[~keep_grad]] = "Unassigned"
+    return routed, bio_ok, re_routed_bio
+
+
 def predict_ensemble_with_triage(
     df: pd.DataFrame,
     models: Mapping[str, Any],
@@ -205,12 +324,20 @@ def predict_ensemble_with_triage(
     al_pair_decay_n0: float = AL_PAIR_DECAY_N0,
     al_dim_class_decay_n0: float = AL_DIM_CLASS_DECAY_N0,
     unanimous_prior_tie_relief: bool = False,
+    auto_assign_pan_negative: bool = True,
+    unreviewed_low_policy: str = "candidate",
 ) -> Tuple[pd.DataFrame, List[str], List[str]]:
     """Vectorized ensemble prediction with diversity-weighted opinion pooling and 6-bit triage."""
     if not models:
         raise ValueError("models mapping must contain at least one model.")
+    eff_policy = str(unreviewed_low_policy or "candidate").strip().lower()
+    if eff_policy not in UNREVIEWED_LOW_POLICIES:
+        raise ValueError(
+            f"Unsupported unreviewed_low_policy {unreviewed_low_policy!r}; expected one of {UNREVIEWED_LOW_POLICIES}."
+        )
     eff_cf = _resolve_cofactor(cofactor, arcsinh_cofactor=arcsinh_cofactor)
-    cofactor = eff_cf
+    # Calibrated thresholds are bound to the cofactor they were fitted with.
+    cofactor = extract_cal_cofactor(cal_thresh_df) or eff_cf
 
     model_names = list(models.keys())
     ref_classes = [str(c) for c in label_encoders[model_names[0]].classes_]
@@ -474,6 +601,9 @@ def predict_ensemble_with_triage(
     prior_list = [str(x) for x in prior.index] if prior is not None else []
     in_prior = np.isin(top_labels, prior_list) if prior_list else np.zeros(n_cells, dtype=bool)
     subthresh_mask = np.zeros(n_cells, dtype=bool)
+    bio_ok = np.zeros(n_cells, dtype=bool)
+    re_routed_bio = np.zeros(n_cells, dtype=bool)
+    routed_label: Optional[np.ndarray] = None
 
     if (
         cal_thresh_df is not None
@@ -623,6 +753,21 @@ def predict_ensemble_with_triage(
                 & (max_conflict_score <= conflict_thresh)
             )
             prior_tie = prior_tie & (~relief_mask)
+
+        # Dim cells explicitly graduated by Stage 4 Active Learning (~subthresh_mask & ~is_pan_neg)
+        graduated_dim = (decay_c < 0.999) & (~pos_ok_pred) & (~subthresh_mask) & (~is_pan_neg)
+        routed_label, bio_ok, re_routed_bio = _verify_and_route(
+            cal_res,
+            prior,
+            p_markers,
+            p_scores_df,
+            mean_probs,
+            ref_classes,
+            top_labels,
+            auto_assign_pan_negative=auto_assign_pan_negative,
+            conflict_thresh=conflict_thresh,
+            graduated_subthresh_ok=graduated_dim,
+        )
     else:
         prior_sim_margin = np.ones(n_cells, dtype=float)
         prior_tie = np.zeros(n_cells, dtype=bool)
@@ -631,7 +776,14 @@ def predict_ensemble_with_triage(
 
     pan_mask = is_pan_neg & (top_labels != "Unassigned")
     conflict_mask = (max_conflict_score > conflict_thresh) & (top_labels != "Unassigned")
-    subthresh_mask = (subthresh_mask | borderline_single) & (top_labels != "Unassigned")
+    unverified_unass = (
+        (routed_label == "Unassigned") & ~is_pan_neg & (top_labels != "Unassigned")
+        if routed_label is not None
+        else np.zeros(n_cells, dtype=bool)
+    )
+    subthresh_mask = (subthresh_mask | borderline_single | unverified_unass) & (
+        top_labels != "Unassigned"
+    )
     high_jsd = epistemic_jsd > float(max_epistemic_jsd)
     low_agree = (agreement < agreement_thresh) | high_jsd
     narrow_margin = ((top2_prob_margin < min_prob_margin) | prior_tie | wildcard_tie) & (
@@ -682,7 +834,22 @@ def predict_ensemble_with_triage(
     triage_reason = reason_lut[flag_codes]
     triage_category = cat_lut[flag_codes]
 
-    ensemble_label[pan_mask | low_prob] = "Unassigned"
+    auto_pan_mask = pan_mask if auto_assign_pan_negative else np.zeros(n_cells, dtype=bool)
+    if routed_label is not None:
+        use_routed = re_routed_bio | ((routed_label == "Unassigned") & bool(auto_assign_pan_negative))
+        ensemble_label = np.where(use_routed, routed_label, ensemble_label)
+    ensemble_label[(auto_pan_mask | low_prob) & ~re_routed_bio] = "Unassigned"
+    if eff_policy != "candidate":
+        low_unrev = confidence_level == "LOW"
+        if eff_policy == "unassigned":
+            ensemble_label = np.where(low_unrev, "Unassigned", ensemble_label)
+        elif eff_policy == "ambiguous":
+            already_unass = ensemble_label == "Unassigned"
+            ensemble_label = np.where(
+                low_unrev & ~auto_pan_mask & ~already_unass,
+                "Ambiguous",
+                np.where(low_unrev, "Unassigned", ensemble_label),
+            )
 
     if ver_human_id_map or (ver_human_uid_map and cell_uids is not None):
         cid_ints = np.asarray(cell_ids, dtype=np.int64)
@@ -737,6 +904,8 @@ def predict_ensemble_with_triage(
         candidate_label = np.where(non_bio_top, bio_top_labels, top_labels)
     else:
         candidate_label = top_labels
+    if routed_label is not None:
+        candidate_label = np.where(bio_ok, routed_label, candidate_label)
 
     if "qc_artifact_mask" in out.columns:
         qc_mask = (
@@ -812,6 +981,7 @@ def run_stage3_ensemble(
 
     eff_cal_thresh = cal_thresh_df if cal_thresh_df is not None else stage2_res.cal_thresh_df
     eff_prior = prior if prior is not None else stage2_res.prior
+    eff_cf = extract_cal_cofactor(eff_cal_thresh) or eff_cf
 
     df_pred, class_names, feature_names = predict_ensemble_with_triage(
         df,
@@ -837,6 +1007,8 @@ def run_stage3_ensemble(
         al_pair_decay_n0=cfg.al_pair_decay_n0,
         al_dim_class_decay_n0=cfg.al_dim_class_decay_n0,
         unanimous_prior_tie_relief=bool(getattr(cfg, "unanimous_prior_tie_relief", True)),
+        auto_assign_pan_negative=bool(getattr(cfg, "auto_assign_pan_negative", True)),
+        unreviewed_low_policy=str(getattr(cfg, "unreviewed_low_policy", "candidate")),
     )
 
     ensemble_weights = dict(df_pred.attrs["ensemble_weights"])

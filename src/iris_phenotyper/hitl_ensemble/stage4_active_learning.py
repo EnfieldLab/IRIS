@@ -34,6 +34,7 @@ from .config import (
     TOP2_PARSE_RE,
     UNREVIEWED_LOW_POLICIES,
     HITLEnsembleConfig,
+    extract_cal_cofactor,
     normalize_al_pair_counts,
 )
 from .schema_bridge import (
@@ -495,7 +496,7 @@ def initialize_review_table(
     eff_auto_pan = (
         bool(auto_assign_pan_negative)
         if auto_assign_pan_negative is not None
-        else (bool(getattr(config, "auto_assign_pan_negative", False)) if config is not None else False)
+        else (bool(getattr(config, "auto_assign_pan_negative", True)) if config is not None else False)
     )
     raw_policy = (
         unreviewed_low_policy
@@ -607,6 +608,23 @@ def initialize_review_table(
 
     if eff_auto_pan:
         out = apply_pan_negative_auto_unassign(out, enabled=True)
+    elif (
+        (auto_assign_pan_negative is False or (config is not None and not eff_auto_pan))
+        and eff_policy == "candidate"
+        and "candidate_label" in out.columns
+    ):
+        rev_s = out["review_status"].fillna("").astype(str).str.strip().str.lower()
+        cat_s = out["triage_category"].fillna("").astype(str).str.strip()
+        low_prob_m = (
+            out["triage_flags"].fillna("").astype(str).str.contains("low_probability", case=False, regex=False)
+            if "triage_flags" in out.columns
+            else pd.Series(False, index=out.index)
+        )
+        restore_pan = is_low & (cat_s == "Pan-Negative Unstained") & (rev_s == "pending") & (~low_prob_m)
+        if restore_pan.any():
+            out.loc[restore_pan, "final_phenotype"] = (
+                out.loc[restore_pan, "candidate_label"].fillna("Unassigned").astype(str)
+            )
 
     rev_now = out["review_status"].fillna("").astype(str).str.strip().str.lower()
     unrev_low = is_low & (rev_now != "reviewed")
@@ -628,8 +646,13 @@ def initialize_review_table(
                 .astype(str)
                 .str.contains("pan_negative_or_artefact", case=False, regex=False)
             )
-        out.loc[unrev_low & (~is_pan_neg), "final_phenotype"] = "Ambiguous"
-        out.loc[unrev_low & is_pan_neg, "final_phenotype"] = "Unassigned"
+        auto_pan = is_pan_neg & bool(eff_auto_pan)
+        if bool(eff_auto_pan) and "ensemble_label" in out.columns:
+            auto_pan = auto_pan | (
+                out["ensemble_label"].fillna("").astype(str).str.strip() == "Unassigned"
+            )
+        out.loc[unrev_low & (~auto_pan), "final_phenotype"] = "Ambiguous"
+        out.loc[unrev_low & auto_pan, "final_phenotype"] = "Unassigned"
     elif eff_policy == "unassigned" and unrev_low.any():
         out.loc[unrev_low, "final_phenotype"] = "Unassigned"
 
@@ -733,7 +756,7 @@ def _compute_marker_z_matrix(
     if not avail_markers:
         return np.empty((len(df_working), 0), dtype=float)
 
-    eff_cofactor = max(float(cofactor), 1e-6)
+    eff_cofactor = max(float(extract_cal_cofactor(cal_thresh_df) or cofactor), 1e-6)
     raw_vals = (
         df_working[list(avail_markers)]
         .apply(pd.to_numeric, errors="coerce")

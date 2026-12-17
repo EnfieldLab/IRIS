@@ -32,6 +32,7 @@ from iris_common.schema import (
 from iris_phenotyper.hitl_ensemble import (
     ADJUDICATION_LOG_COLUMNS,
     HITLEnsembleConfig,
+    HITLEnsemblePhenotyper,
     apply_adjudication_log,
     build_effective_cv_groups,
     build_initial_cohort_adata,
@@ -55,6 +56,7 @@ from iris_phenotyper.hitl_ensemble import (
 )
 from iris_phenotyper.hitl_ensemble.stage2_models import (
     encode_labels,
+    resolve_stage2_cal_thresh_df,
     split_subtrain_es_calibration,
 )
 from iris_viewer.io.data_adapter import IrisDataAdapter
@@ -1168,3 +1170,95 @@ def test_curated_boundary_rois_nan_replicate_exclusion_and_order_invariant_leide
         )
         == 0.0
     )
+
+
+def test_multiblock_umbrella_bayes_prior_and_catchall_routing_reproducibility() -> None:
+    """Verify multiblock umbrella hierarchy, Bayes prior calibration, and fold-safe cal_thresh."""
+    nan = np.nan
+    prior = pd.DataFrame(
+        {
+            "CD45": [0.0, nan, nan, nan, nan, 1.0],
+            "CD3": [0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            "CD4": [0.0, 0.0, nan, 1.0, 0.0, 0.0],
+            "CD20": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            "CD11c": [0.0, 0.0, nan, 0.0, 0.0, 0.0],
+            "CD68": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            "CK": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        index=pd.Index(
+            [
+                "Epithelial cells",
+                "B cells",
+                "Macrophages",
+                "CD4+ T cells",
+                "Other T cells",
+                "Other Immune cells",
+            ],
+            name="CellTypes",
+        ),
+    )
+    rng = np.random.default_rng(7711)
+    rows: List[Dict[str, Any]] = []
+    cid = 0
+    for blk_idx, blk in enumerate(("Block_A", "Block_B", "Block_C")):
+        gain = (1.0, 1.35, 0.85)[blk_idx]
+        block_specs = [
+            ("Epithelial cells", 220, {"CK": 45.0}),
+            ("B cells", 75, {"CD45": 32.0, "CD20": 40.0}),
+            ("Macrophages", 55, {"CD45": 10.0, "CD68": 46.0, "CD11c": 30.0}),
+            ("CD4+ T cells", 85, {"CD45": 34.0, "CD3": 32.0, "CD4": 26.0}),
+            ("Other T cells", 35, {"CD45": 32.0, "CD3": 32.0}),
+            ("Other Immune cells", 45, {"CD45": 35.0}),
+            ("Unassigned", 120, {}),
+        ]
+        for gt_lbl, n_cls, hi_map in block_specs:
+            for _ in range(n_cls):
+                row: Dict[str, Any] = {
+                    "cell_id": cid,
+                    "file": f"{blk}_Core_{(cid % 2) + 1}",
+                    "study_id": f"Patient_{blk_idx + 1}",
+                    "voron_x": float((cid % 40) * 24),
+                    "voron_y": float((cid // 40) * 24),
+                    "GROUP": gt_lbl,
+                }
+                for mk in prior.columns:
+                    base_v = rng.normal(hi_map[mk], 2.5) if mk in hi_map else rng.uniform(0.1, 1.5)
+                    row[mk] = float(max(0.05, gain * base_v))
+                rows.append(row)
+                cid += 1
+    df_multi = pd.DataFrame(rows)
+
+    cfg = HITLEnsembleConfig(
+        cv_group_col="study_id",
+        min_cells_per_type=20,
+        min_cells_rare_boost=12,
+    )
+    # 3 patient groups -> shared fold-safe helper forces Stage 2 to refit thresholds on sub-train
+    dummy_cal = pd.DataFrame({"marker": list(prior.columns)})
+    assert resolve_stage2_cal_thresh_df(df_multi, dummy_cal, config=cfg) is None
+    assert (
+        resolve_stage2_cal_thresh_df(
+            df_multi[df_multi["study_id"] == "Patient_1"], dummy_cal, config=cfg
+        )
+        is dummy_cal
+    )
+
+    pheno = HITLEnsemblePhenotyper(prior=prior, config=cfg, mode="fast_preset", sample_col="file")
+    pheno.fit(df_multi, sample_col="file")
+    res = pheno.predict(df_multi, sample_col="file")
+    preds = res.labels.to_numpy(dtype=str)
+    gt = df_multi["GROUP"].to_numpy(dtype=str)
+
+    assert float((preds[gt == "B cells"] == "B cells").mean()) >= 0.90
+    assert float((preds[gt == "CD4+ T cells"] == "CD4+ T cells").mean()) >= 0.90
+    assert float((preds[gt == "Macrophages"] == "Macrophages").mean()) >= 0.90
+    assert float((preds[gt == "Other Immune cells"] == "Other Immune cells").mean()) >= 0.85
+    assert int((preds == "Unassigned").sum()) <= int((gt == "Unassigned").sum()) + 60
+
+    rev_unass = initialize_review_table(
+        pheno.stage3_result_.df_pred,
+        config=HITLEnsembleConfig(**{**cfg.to_dict(), "unreviewed_low_policy": "unassigned"}),
+    )
+    low_mask = rev_unass["confidence_level"].astype(str) == "LOW"
+    assert (rev_unass.loc[low_mask, "final_phenotype"] == "Unassigned").all()
+

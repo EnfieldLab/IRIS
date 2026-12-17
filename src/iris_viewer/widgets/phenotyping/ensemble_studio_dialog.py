@@ -149,6 +149,7 @@ from iris_phenotyper.hitl_ensemble import (
 )
 from iris_phenotyper.hitl_ensemble.schema_bridge import _infer_block_id_from_path
 from iris_phenotyper.hitl_ensemble.stage1_seeds import _is_already_arcsinh
+from iris_phenotyper.hitl_ensemble.stage2_models import resolve_stage2_cal_thresh_df
 from iris_phenotyper.hitl_ensemble.stage4_active_learning import (
     apply_adjudication_log,
     export_adjudication_log,
@@ -3044,6 +3045,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 self.raw_df,
                 self.raw_df if "review_status" in self.raw_df.columns else None,
                 auto_assign_pan_negative=bool(self.chk_auto_pan_neg.isChecked()),
+                config=self._build_config(),
             )
             if "review_status" in self.raw_df.columns:
                 self.df_working["review_status"] = self.raw_df["review_status"].to_numpy()
@@ -3291,7 +3293,9 @@ class HITLEnsembleStudioDialog(QDialog):
                     hc_df,
                     prior=prior_cur,
                     df_full=s1.df_eb,
-                    cal_thresh_df=s1.cal_thresh_df,
+                    cal_thresh_df=resolve_stage2_cal_thresh_df(
+                        s1.df_eb, s1.cal_thresh_df, config=cfg
+                    ),
                     markers=s1.phenotyping_markers,
                     model_names=selected_models,
                     mode=eff_mode,
@@ -3844,10 +3848,14 @@ class HITLEnsembleStudioDialog(QDialog):
         cfg = self._build_config()
         prior_cur = self.stage1_res.prior.copy()
         df_full = self.stage1_res.df_eb.copy()
-        cal_thresh_df = (
-            self.stage1_res.cal_thresh_df.copy()
-            if self.stage1_res.cal_thresh_df is not None
-            else None
+        cal_thresh_df = resolve_stage2_cal_thresh_df(
+            df_full,
+            (
+                self.stage1_res.cal_thresh_df.copy()
+                if self.stage1_res.cal_thresh_df is not None
+                else None
+            ),
+            config=cfg,
         )
         pheno_markers = list(self.stage1_res.phenotyping_markers)
         run_cv = bool(self.chk_outer_cv.isChecked())
@@ -4741,6 +4749,7 @@ class HITLEnsembleStudioDialog(QDialog):
             s3_res.df_pred,
             self.df_working,
             auto_assign_pan_negative=bool(self.chk_auto_pan_neg.isChecked()),
+            config=self._build_config(),
         )
         new_df.attrs["ensemble_probs"] = s3_res.ensemble_probs
         new_df.attrs["ensemble_weights"] = dict(s3_res.ensemble_weights)
@@ -8875,6 +8884,7 @@ class HITLEnsembleStudioDialog(QDialog):
                 base_df,
                 base_df if "review_status" in base_df.columns else None,
                 auto_assign_pan_negative=bool(self.chk_auto_pan_neg.isChecked()),
+                config=self._build_config(),
             )
         log_df = load_adjudication_log(path)
         self.df_working = apply_adjudication_log(self.df_working, log_df)

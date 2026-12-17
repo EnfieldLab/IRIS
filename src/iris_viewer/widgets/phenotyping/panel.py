@@ -45,6 +45,7 @@ from qtpy.QtWidgets import (
 )
 
 from iris_common.logging import iris_log
+from iris_common.schema import normalize_sample_id
 from iris_common.widgets.sample_scope import (
     SCOPE_ACTIVE,
     SCOPE_ALL,
@@ -2818,19 +2819,23 @@ class PhenotyperPanelWidget(QWidget):
                             target_df[c] = raw_df[c].to_numpy()
                 if getattr(state, "resolved_dfs", None):
                     scol_name = find_sample_column(raw_df)
+                    norm_ids = (
+                        raw_df[scol_name].map(normalize_sample_id) if scol_name is not None else None
+                    )
                     for sname, rdf in list(state.resolved_dfs.items()):
                         if rdf is raw_df:
                             continue
-                        if scol_name is not None:
-                            m_s = (
-                                raw_df[scol_name].astype(str).str.strip() == str(sname).strip()
-                            )
+                        if norm_ids is not None:
+                            m_s = norm_ids == normalize_sample_id(sname)
                             if m_s.any() and len(rdf) == int(m_s.sum()):
                                 for c in cols:
                                     rdf[c] = raw_df.loc[m_s, c].to_numpy()
                         elif len(state.resolved_dfs) == 1 and len(rdf) == len(raw_df):
                             for c in cols:
                                 rdf[c] = raw_df[c].to_numpy()
+                sync_fn = getattr(state, "sync_phenotype_column", None)
+                if callable(sync_fn) and primary_col in raw_df.columns:
+                    sync_fn(primary_col, raw_df)
 
             for ref_widget in (
                 getattr(self.ctx, "control_widget", None),
@@ -4502,6 +4507,9 @@ class PhenotyperPanelWidget(QWidget):
                         msk = _load_disk_mask_for(sample_name)
                     if msk is not None or not require_mask:
                         da_img, _ = load_multichannel_tiff(img_path)
+                        slice_fn = getattr(state, "slice_selected_channels", None)
+                        if callable(slice_fn):
+                            da_img = slice_fn(sample_name, da_img)
                         mask_hw = cls._coerce_2d_mask(msk) if msk is not None else None
                         img_in = da_img if hasattr(da_img, "compute") else np.asarray(da_img)
                         return (
@@ -6739,6 +6747,9 @@ class PhenotyperPanelWidget(QWidget):
             if label_name not in raw_df[target_col].cat.categories:
                 raw_df[target_col] = raw_df[target_col].cat.add_categories([label_name])
         raw_df.loc[mask, target_col] = label_name
+        sync_fn = getattr(getattr(self.ctx, "state", None), "sync_phenotype_column", None)
+        if callable(sync_fn):
+            sync_fn(target_col, raw_df)
 
         self.manual_gating.on_gate_applied({
             'label': label_name,
@@ -6801,6 +6812,9 @@ class PhenotyperPanelWidget(QWidget):
             if label_name not in raw_df[target_col].cat.categories:
                 raw_df[target_col] = raw_df[target_col].cat.add_categories([label_name])
         raw_df.loc[mask, target_col] = label_name
+        sync_fn = getattr(getattr(self.ctx, "state", None), "sync_phenotype_column", None)
+        if callable(sync_fn):
+            sync_fn(target_col, raw_df)
 
         self.manual_gating.on_gate_applied({
             'label': label_name,

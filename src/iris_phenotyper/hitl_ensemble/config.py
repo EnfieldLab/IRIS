@@ -87,7 +87,7 @@ ORDERED_CELL_TYPES: Tuple[str, ...] = (
 )
 
 # Self-calibrating seed selection & EB core alignment parameters
-ARCSINH_COFACTOR: float = 1.0
+ARCSINH_COFACTOR: float = 5.0
 SOFT_EXCLUSION_WEIGHT: float = 0.5
 SPILLOVER_QUANTILE: float = 0.90
 MIN_SIMILARITY_MARGIN: float = 0.08
@@ -191,6 +191,22 @@ def extract_cal_is_arcsinh(cal_thresh_df: Optional[Any]) -> Optional[bool]:
         return s in ("true", "1", "yes")
     return bool(val)
 
+
+def extract_cal_cofactor(cal_thresh_df: Optional[Any]) -> Optional[float]:
+    """Extract the persisted effective arcsinh ``cofactor`` bound to *cal_thresh_df* thresholds."""
+    if (
+        cal_thresh_df is None
+        or getattr(cal_thresh_df, "empty", True)
+        or "cofactor" not in getattr(cal_thresh_df, "columns", ())
+    ):
+        return None
+    try:
+        val = float(cal_thresh_df["cofactor"].iloc[0])
+    except (TypeError, ValueError):
+        return None
+    return val if val == val and val > 0.0 else None
+
+
 # Canonical model base defaults
 BASE_DEFAULTS_MAP: Dict[str, Dict[str, Any]] = {
     "xgboost": {
@@ -239,7 +255,8 @@ class HITLEnsembleConfig:
 
     # General feature & model selection
     include_morphology: bool = INCLUDE_MORPHOLOGY
-    include_prior_features: bool = True
+    # Prior-similarity features leak the Stage 1 seed rule into the trees; opt-in only.
+    include_prior_features: bool = False
     enable_eb_alignment: bool = True
     model_names: Tuple[str, ...] = DEFAULT_MODEL_NAMES
 
@@ -410,6 +427,7 @@ __all__ = [
     "TOP2_PARSE_RE",
     "TRIAGE_CATEGORIES",
     "UNREVIEWED_LOW_POLICIES",
+    "extract_cal_cofactor",
     "extract_cal_is_arcsinh",
     "normalize_al_pair_counts",
 ]

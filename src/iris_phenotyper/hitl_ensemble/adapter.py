@@ -16,7 +16,7 @@ import pandas as pd
 
 from iris_phenotyper.base import PhenotyperMethodBase, PhenotypingPredictionResult
 
-from .config import GROUP_COL, MODEL_NAMES, HITLEnsembleConfig
+from .config import MODEL_NAMES, HITLEnsembleConfig
 from .schema_bridge import (
     build_prior_from_rules,
     classify_default_channel_roles,
@@ -29,7 +29,6 @@ from .stage1_seeds import (
     _resolve_cofactor,
     apply_eb_core_aligner,
     apply_prior_calibrator,
-    build_effective_cv_groups,
     run_stage1_seed_selection,
 )
 from .stage2_models import (
@@ -37,6 +36,7 @@ from .stage2_models import (
     Stage2Result,
     is_model_backend_available,
     load_model_bundle,
+    resolve_stage2_cal_thresh_df,
     save_model_bundle,
     train_stage2_models,
 )
@@ -76,8 +76,6 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             cfg_dict = config.to_dict()
         else:
             cfg_dict = HITLEnsembleConfig().to_dict()
-            if "arcsinh_cofactor" not in config_overrides and arcsinh_cofactor is None and cofactor is None:
-                cfg_dict["arcsinh_cofactor"] = 5.0
 
         cfg_dict["include_morphology"] = bool(include_morphology)
         cfg_dict["enable_eb_alignment"] = bool(enable_eb_alignment)
@@ -239,10 +237,6 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
         eff_mode = mode or self.mode
         eff_outer_cv = self.run_outer_cv if run_outer_cv is None else bool(run_outer_cv)
 
-        eff_groups = build_effective_cv_groups(
-            stage1_res.df_clean, group_col=GROUP_COL, cv_group_col=fit_cfg.cv_group_col
-        )
-        n_groups = int(len(pd.unique(eff_groups))) if len(eff_groups) > 0 else 1
         stage2_res = train_stage2_models(
             hc_df,
             prior=resolved_prior,
@@ -253,7 +247,9 @@ class HITLEnsemblePhenotyper(PhenotyperMethodBase):
             run_outer_cv=eff_outer_cv,
             config=fit_cfg,
             progress_callback=progress_callback,
-            cal_thresh_df=(None if n_groups >= 3 else stage1_res.cal_thresh_df),
+            cal_thresh_df=resolve_stage2_cal_thresh_df(
+                stage1_res.df_eb, stage1_res.cal_thresh_df, config=fit_cfg
+            ),
         )
 
         self.prior_ = resolved_prior

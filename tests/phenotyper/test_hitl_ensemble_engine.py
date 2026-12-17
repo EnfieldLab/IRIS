@@ -61,6 +61,8 @@ from iris_phenotyper.hitl_ensemble import (
 from iris_phenotyper.hitl_ensemble.stage1_seeds import (
     _fit_2comp_threshold,
     _gmm_midpoint_1d,
+    _infer_prior_hierarchy,
+    _symmetric_neg_ctrls,
     compute_prior_derived_features,
     is_derived_prior_feature,
 )
@@ -506,6 +508,7 @@ def test_stage3_ensemble_zero_vote_guard_all_triage_flags_and_locks():
             "final_pos_threshold_z": [2.0, 2.0, 2.0],
             "soft_excl_anchor_z": [2.1, 2.1, 2.1],
             "scale_z": [0.5, 0.5, 0.5],
+            "cofactor": [1.0, 1.0, 1.0],
         }
     )
 
@@ -624,6 +627,7 @@ def test_stage4_graduation_decay_novel_class_and_dry_run(tmp_path):
             "final_pos_threshold_z": [2.0, 2.0, 2.0, 2.0, 2.0],
             "soft_excl_anchor_z": [2.2, 2.2, 2.2, 2.2, 2.2],
             "scale_z": [0.5, 0.5, 0.5, 0.5, 0.5],
+            "cofactor": [1.0, 1.0, 1.0, 1.0, 1.0],
         }
     )
 
@@ -868,6 +872,7 @@ def test_stage3_triage_relief_pan_neg_toggle_and_microcluster_compression():
             "final_pos_threshold_z": [2.0, 2.0, 2.0],
             "soft_excl_anchor_z": [2.1, 2.1, 2.1],
             "scale_z": [0.5, 0.5, 0.5],
+            "cofactor": [1.0, 1.0, 1.0],
         }
     )
 
@@ -1371,7 +1376,8 @@ def test_12class_prior_schema_and_config_ordering(iris_test_dir: Path):
     assert "Other Immune cells" in ORDERED_CELL_TYPES
     assert "Other T cells" not in NON_CELLTYPE_LABELS
     assert "Other Immune cells" not in NON_CELLTYPE_LABELS
-    assert HITLEnsembleConfig().include_prior_features is True
+    assert HITLEnsembleConfig().include_prior_features is False
+    assert HITLEnsembleConfig().arcsinh_cofactor == pytest.approx(5.0)
     assert CLASS_WEIGHT_POWER == pytest.approx(0.25)
     assert MAX_CLASS_WEIGHT == pytest.approx(5.0)
 
@@ -1494,6 +1500,7 @@ def test_stage1_zero_inflated_parent_tail_wildcard_raw_and_derived():
                 "final_pos_threshold_z": [1.5] * len(prior_wc.columns),
                 "soft_excl_anchor_z": [1.7] * len(prior_wc.columns),
                 "scale_z": [0.5] * len(prior_wc.columns),
+                "cofactor": [1.0] * len(prior_wc.columns),
             }
         ),
     }
@@ -1847,9 +1854,23 @@ def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
         },
         index=pd.Index(["Epithelial cells", "CD11c+ cells", "Macrophages"], name="CellTypes"),
     )
-    n_epi, n_cd11c, n_mac = 1800, 220, 350
+    n_epi, n_cd11c, n_mac = 1800, 220, 700
     df_sp = pd.DataFrame(
         {
+            "voron_x": np.concatenate(
+                [
+                    np.arange(n_epi, dtype=float) * 20.0,
+                    50000.0 + np.arange(n_cd11c, dtype=float) * 20.0,
+                    50000.0 + (np.arange(n_mac, dtype=float) % n_cd11c) * 20.0 + 6.0,
+                ]
+            ),
+            "voron_y": np.concatenate(
+                [
+                    np.zeros(n_epi, dtype=float),
+                    np.zeros(n_cd11c, dtype=float),
+                    np.full(n_mac, 6.0, dtype=float),
+                ]
+            ),
             "CK": np.concatenate(
                 [
                     rng.normal(35.0, 3.0, n_epi),
@@ -1867,8 +1888,8 @@ def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
             "CD68": np.concatenate(
                 [
                     rng.uniform(0.4, 1.2, n_epi),
-                    rng.normal(12.0, 2.0, n_cd11c),
-                    rng.normal(45.0, 4.0, n_mac),
+                    rng.normal(36.0, 2.0, n_cd11c),
+                    rng.normal(75.0, 4.0, n_mac),
                 ]
             ),
         }
@@ -1877,7 +1898,8 @@ def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
     cal_sp_idx = cal_sp["calibration_df"].set_index("marker")
     cd68_tau = float(cal_sp_idx.loc["CD68", "final_pos_threshold_z"])
     cd68_excl = float(cal_sp_idx.loc["CD68", "soft_excl_anchor_z"])
-    assert cd68_excl > cd68_tau + 0.5
+    cd68_scale = float(cal_sp_idx.loc["CD68", "scale_z"])
+    assert cd68_tau < cd68_excl <= cd68_tau + 0.35 * cd68_scale + 1e-9
 
     # 2. Stage 3: wildcard_tie & borderline_single triage and AL graduation decay
     prior_triage = pd.DataFrame(
@@ -1899,6 +1921,7 @@ def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
             "soft_excl_anchor_z": [2.5, 2.5, 2.5, 2.5],
             "scale_z": [0.8, 0.8, 0.8, 0.8],
             "pct_positive": [5.0, 6.0, 45.0, 25.0],
+            "cofactor": [1.0, 1.0, 1.0, 1.0],
         }
     )
     # 4 probe cells:
@@ -2171,3 +2194,286 @@ def test_stage1_to_4_spillover_triage_and_mature_al_cap() -> None:
 
     # Class with nh=0 and 160 seeds hits the 0.05 floor under mature_al (0.03 -> 0.05)
     assert float(asma_100["sample_weight"].max()) <= 0.05 + 1e-9
+
+
+def test_umbrella_hierarchy_rare_gmm_wildcard_precedence_and_stage3_router() -> None:
+    """Verify umbrella hierarchy, symmetric controls, rare GMM, Bayes prior, and Stage 3 router."""
+    nan = np.nan
+    prior = pd.DataFrame(
+        {
+            "CD45": [0.0, 0.0, 0.0, nan, nan, nan, nan, nan, nan, 1.0],
+            "CD3": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            "CD4": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, nan, 1.0, 0.0, 0.0],
+            "CD20": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "CD56": [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "CD11c": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, nan, 0.0, 0.0, 0.0],
+            "CD68": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            "aSMA": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "CK": [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "PD-L1": [nan, 0.0, 1.0, nan, nan, nan, nan, nan, nan, nan],
+        },
+        index=pd.Index(
+            [
+                "aSMA+ cells",
+                "Epithelial cells",
+                "PD-L1+ Tumour cells",
+                "B cells",
+                "CD56+ cells",
+                "CD11c+ cells",
+                "Macrophages",
+                "CD4+ T cells",
+                "Other T cells",
+                "Other Immune cells",
+            ],
+            name="CellTypes",
+        ),
+    )
+
+    # 1. Explicit + implicit umbrella hierarchy and symmetric negative controls
+    hierarchy = _infer_prior_hierarchy(prior)
+    assert "Epithelial cells" in hierarchy["PD-L1+ Tumour cells"]
+    assert "Other T cells" in hierarchy["CD4+ T cells"]
+    for immune_child in (
+        "B cells",
+        "CD56+ cells",
+        "CD11c+ cells",
+        "Macrophages",
+        "CD4+ T cells",
+        "Other T cells",
+    ):
+        assert "Other Immune cells" in hierarchy[immune_child]
+        assert pd.isna(prior.loc[immune_child, "CD45"])
+    assert "Other Immune cells" not in hierarchy["Epithelial cells"]
+    assert "Other Immune cells" not in hierarchy["aSMA+ cells"]
+
+    neg_ctrls = _symmetric_neg_ctrls(prior, list(prior.columns))
+    for sub_m in ("CD20", "CD3", "CD4", "CD56", "CD11c", "CD68"):
+        assert "CD45" not in neg_ctrls[sub_m]
+        assert sub_m not in neg_ctrls["CD45"]
+    assert "CK" in neg_ctrls["CD45"] and "aSMA" in neg_ctrls["CD45"]
+
+    # 2. Low-range [0, 1] auto-adapted cofactor + already_arcsinh linear-photon EB gain
+    rng = np.random.default_rng(202612)
+    df_cytof = pd.DataFrame(
+        {
+            "cell_id": np.arange(200),
+            "file": ["Core_1"] * 200,
+            "CK": np.concatenate([rng.uniform(0.75, 1.15, 100), rng.uniform(0.0, 0.05, 100)]),
+            "CD20": np.concatenate([rng.uniform(0.0, 0.05, 100), rng.uniform(0.75, 1.15, 100)]),
+        },
+    )
+    df_cytof.attrs["intensity_scale"] = "raw_linear"
+    prior_2 = pd.DataFrame(
+        {"CK": [1.0, 0.0], "CD20": [0.0, 1.0]},
+        index=pd.Index(["Epithelial cells", "B cells"], name="CellTypes"),
+    )
+    cal_cytof = fit_prior_calibrator(df_cytof, prior_2, cofactor=5.0, random_state=42)
+    assert 0.2 <= float(cal_cytof["cofactor"]) < 1.0
+
+    raw_eb = pd.DataFrame(
+        {
+            "cell_id": np.arange(300),
+            "file": ["Ref_1"] * 100 + ["Ref_2"] * 100 + ["Hot_2x"] * 100,
+            "CK": np.concatenate(
+                [
+                    rng.normal(200.0, 10.0, 50),
+                    rng.uniform(0.5, 2.0, 50),
+                    rng.normal(200.0, 10.0, 50),
+                    rng.uniform(0.5, 2.0, 50),
+                    rng.normal(400.0, 20.0, 50),
+                    rng.uniform(1.0, 4.0, 50),
+                ]
+            ),
+            "CD20": np.concatenate(
+                [
+                    rng.uniform(0.5, 2.0, 50),
+                    rng.normal(180.0, 10.0, 50),
+                    rng.uniform(0.5, 2.0, 50),
+                    rng.normal(180.0, 10.0, 50),
+                    rng.uniform(1.0, 4.0, 50),
+                    rng.normal(360.0, 20.0, 50),
+                ]
+            ),
+        }
+    )
+    z_eb = raw_eb.copy()
+    z_eb[["CK", "CD20"]] = np.arcsinh(raw_eb[["CK", "CD20"]] / 5.0)
+    aligner_z = fit_eb_core_aligner(
+        z_eb.iloc[:200], prior_2, cofactor=5.0, already_arcsinh=True
+    )
+    aligned_z, diag_z = apply_eb_core_aligner(
+        z_eb, aligner_z, cofactor=5.0, already_arcsinh=True
+    )
+    hot_gain = float(diag_z.set_index("file").loc["Hot_2x", "gain"])
+    assert 0.45 <= hot_gain <= 0.65
+    hot_lin = 5.0 * np.sinh(aligned_z.loc[aligned_z["file"] == "Hot_2x", "CK"].iloc[:50])
+    assert float(np.median(hot_lin)) == pytest.approx(200.0 * hot_gain / 0.5, rel=0.15)
+
+    # 3. Synthetic cohort: rare CD56 (0.6%), umbrella B/Other Immune, CD4+ T/Other T, Mac/DC
+    rows: List[Dict[str, Any]] = []
+    specs = [
+        ("Epithelial cells", 1400, {"CK": 48.0}),
+        ("PD-L1+ Tumour cells", 120, {"CK": 48.0, "PD-L1": 28.0}),
+        ("aSMA+ cells", 500, {"aSMA": 52.0}),
+        ("B cells", 320, {"CD45": 35.0, "CD20": 42.0}),
+        ("CD4+ T cells", 360, {"CD45": 34.0, "CD3": 32.0, "CD4": 26.0}),
+        ("Other T cells", 120, {"CD45": 32.0, "CD3": 32.0}),
+        ("Macrophages", 140, {"CD45": 9.0, "CD68": 50.0}),
+        ("Macrophages", 90, {"CD45": 11.0, "CD68": 48.0, "CD11c": 34.0}),
+        ("CD11c+ cells", 110, {"CD45": 26.0, "CD11c": 36.0}),
+        ("CD56+ cells", 28, {"CD45": 14.0, "CD56": 34.0}),
+        ("Other Immune cells", 160, {"CD45": 34.0}),
+        ("Unassigned", 900, {}),
+    ]
+    cid = 0
+    for gt_lbl, n_cls, hi_map in specs:
+        for _ in range(n_cls):
+            row: Dict[str, Any] = {
+                "cell_id": cid,
+                "file": f"Core_{(cid % 2) + 1}",
+                "voron_x": float((cid % 80) * 25),
+                "voron_y": float((cid // 80) * 25),
+                "GROUP": gt_lbl,
+            }
+            for mk in prior.columns:
+                if mk in hi_map:
+                    row[mk] = float(max(1.0, rng.normal(hi_map[mk], 3.0)))
+                elif mk == "CD56":
+                    # Skewed autofluorescence tail on CD56- cells that stays well below 34.0
+                    row[mk] = float(rng.lognormal(0.35, 0.45))
+                else:
+                    row[mk] = float(rng.uniform(0.1, 1.8))
+            rows.append(row)
+            cid += 1
+    df_cohort = pd.DataFrame(rows)
+
+    pheno = HITLEnsemblePhenotyper(
+        prior=prior,
+        mode="fast_preset",
+        sample_col="file",
+        model_names=("random_forest",),
+        min_cells_per_type=20,
+        min_cells_rare_boost=12,
+    )
+    assert pheno.config.include_prior_features is False
+    assert pheno.config.arcsinh_cofactor == pytest.approx(5.0)
+    pheno.fit(df_cohort, sample_col="file")
+
+    # Stage 2 models are de-leaked and carry exact Bayes seed->cohort prior adjustment
+    assert not any(is_derived_prior_feature(f) for f in pheno.stage2_result_.feature_names)
+    rf_cal = pheno.stage2_result_.models["random_forest"]
+    assert rf_cal.train_priors_ is not None and rf_cal.target_priors_ is not None
+    assert not np.allclose(rf_cal.train_priors_, rf_cal.target_priors_)
+
+    # Explicit include_prior_features=True remains honored when requested
+    s1_with_prior = run_stage1_seed_selection(
+        df_cohort.iloc[:400],
+        prior,
+        config=HITLEnsembleConfig(include_prior_features=True, min_cells_per_type=10),
+        build_adata=False,
+    )
+    assert any(is_derived_prior_feature(c) for c in s1_with_prior.df_eb.columns)
+
+    pred_res = pheno.predict(df_cohort, sample_col="file")
+    preds = pred_res.labels.to_numpy(dtype=str)
+    gt = df_cohort["GROUP"].to_numpy(dtype=str)
+
+    # Umbrella recovery: B cells and CD4+ T cells are not stolen by Other Immune / Other T
+    assert float((preds[gt == "B cells"] == "B cells").mean()) >= 0.92
+    assert float((preds[gt == "CD4+ T cells"] == "CD4+ T cells").mean()) >= 0.92
+    assert float((preds[gt == "Other Immune cells"] == "Other Immune cells").mean()) >= 0.85
+
+    # Rare CD56 precision & zero CK/aSMA/CD3 contamination
+    cd56_pred = preds == "CD56+ cells"
+    assert int(cd56_pred.sum()) <= 45
+    assert float((gt[cd56_pred] == "CD56+ cells").mean()) >= 0.75
+    assert not np.isin(gt[cd56_pred], ["Epithelial cells", "aSMA+ cells", "CD4+ T cells"]).any()
+
+    # Asymmetric wildcard co-expression: CD68+ CD11c+ double-positive cells resolve to Macrophages
+    dp_mac_mask = (gt == "Macrophages") & (df_cohort["CD11c"].to_numpy() > 20.0)
+    assert float((preds[dp_mac_mask] == "Macrophages").mean()) >= 0.95
+    assert int((preds == "CD11c+ cells").sum()) < int((preds == "Macrophages").sum())
+
+    # 4. Stage 3 direct router verification + unreviewed_low_policy / auto_assign_pan_negative parity
+    cal_df = pheno.cal_thresh_df_
+    assert cal_df is not None
+    cls_names = list(pheno.stage2_result_.class_names)
+    le = LabelEncoder()
+    le.classes_ = np.asarray(cls_names, dtype=object)
+
+    # Craft 5 cells where tree mock predicts a biologically invalid top class:
+    # 0: CD68+ CD11c+ predicted CD11c+ cells -> routed to Macrophages
+    # 1: CK+ CD56+ CD45- predicted CD56+ cells -> routed to Epithelial cells
+    # 2: CD3+ CD4- predicted CD4+ T cells -> routed to Other T cells
+    # 3: CD45+ sub-lineage-negative predicted B cells -> routed to Other Immune cells
+    # 4: Pan-negative predicted Epithelial cells -> routed to Unassigned (or kept when auto_assign=False)
+    router_probes = pd.DataFrame(
+        [
+            {"cell_id": 1, "CD45": 10.0, "CD68": 55.0, "CD11c": 40.0},
+            {"cell_id": 2, "CK": 55.0, "CD56": 38.0, "CD45": 0.2},
+            {"cell_id": 3, "CD45": 35.0, "CD3": 38.0, "CD4": 0.2},
+            {"cell_id": 4, "CD45": 38.0, "CD20": 0.2},
+            {"cell_id": 5, "CD45": 0.2, "CK": 0.2},
+        ]
+    )
+    for mk in prior.columns:
+        if mk not in router_probes.columns:
+            router_probes[mk] = 0.2
+    for mf in ("area", "sphericity", "elongation"):
+        router_probes[mf] = 1.0
+
+    wrong_tops = [
+        "CD11c+ cells",
+        "CD56+ cells",
+        "CD4+ T cells",
+        "B cells",
+        "Epithelial cells",
+    ]
+    p_router = np.full((5, len(cls_names)), 0.01 / max(len(cls_names) - 1, 1), dtype=float)
+    for r_i, w_cls in enumerate(wrong_tops):
+        p_router[r_i, cls_names.index(w_cls)] = 0.90
+        # Give second-highest probability to ambiguous tie on row 4 for policy test
+    p_router = p_router / p_router.sum(axis=1, keepdims=True)
+    mock_m = {"m1": _MockLinearModel(p_router), "m2": _MockLinearModel(p_router)}
+    les_r = {k: le for k in mock_m}
+    fmap_r = {k: list(prior.columns) for k in mock_m}
+
+    routed_df, _, _ = predict_ensemble_with_triage(
+        router_probes,
+        mock_m,
+        les_r,
+        fmap_r,
+        cal_thresh_df=cal_df,
+        prior=prior,
+        auto_assign_pan_negative=True,
+    )
+    assert list(routed_df["ensemble_label"]) == [
+        "Macrophages",
+        "Epithelial cells",
+        "Other T cells",
+        "Other Immune cells",
+        "Unassigned",
+    ]
+
+    no_pan_df, _, _ = predict_ensemble_with_triage(
+        router_probes,
+        mock_m,
+        les_r,
+        fmap_r,
+        cal_thresh_df=cal_df,
+        prior=prior,
+        auto_assign_pan_negative=False,
+        unreviewed_low_policy="ambiguous",
+    )
+    assert no_pan_df.loc[4, "ensemble_label"] == "Ambiguous"
+    rev_amb_no_pan = initialize_review_table(
+        no_pan_df,
+        config=HITLEnsembleConfig(auto_assign_pan_negative=False, unreviewed_low_policy="ambiguous"),
+    )
+    assert rev_amb_no_pan.loc[4, "final_phenotype"] == "Ambiguous"
+    rev_amb_pan = initialize_review_table(
+        routed_df,
+        config=HITLEnsembleConfig(auto_assign_pan_negative=True, unreviewed_low_policy="ambiguous"),
+    )
+    assert rev_amb_pan.loc[4, "final_phenotype"] == "Unassigned"
+
