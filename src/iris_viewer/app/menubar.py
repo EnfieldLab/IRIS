@@ -57,75 +57,6 @@ NAPARI_DEFAULT_MENU_ATTRS: Tuple[str, ...] = (
     "_debug_menu",
 )
 
-_NAPARI_HIDDEN_VIEWER_BUTTONS: Tuple[str, ...] = (
-    "ndisplayButton",
-    "rollDimsButton",
-    "transposeDimsButton",
-    "gridViewButton",
-    "consoleButton",
-)
-
-_NAPARI_HIDDEN_LAYER_BUTTONS: Tuple[str, ...] = (
-    "deleteButton",
-    "newLabelsButton",
-    "newPointsButton",
-    "newShapesButton",
-)
-
-_NAPARI_UNBOUND_ACTIONS: Tuple[str, ...] = (
-    "napari:toggle_ndisplay",
-    "napari:roll_axes",
-    "napari:transpose_axes",
-    "napari:rotate_layers",
-    "napari:toggle_grid",
-    "napari:toggle_theme",
-    "napari:toggle_console_visibility",
-    "napari:show_shortcuts",
-    "napari:delete_selected_layers",
-    "napari:toggle_unselected_visibility",
-    "napari:show_only_layer_above",
-    "napari:show_only_layer_below",
-    "napari:activate_image_transform_mode",
-    "napari:orient_plane_normal_along_x",
-    "napari:orient_plane_normal_along_y",
-    "napari:orient_plane_normal_along_z",
-    "napari:orient_plane_normal_along_view_direction",
-    "napari:activate_labels_erase_mode",
-    "napari:activate_labels_paint_mode",
-    "napari:activate_labels_polygon_mode",
-    "napari:activate_labels_fill_mode",
-    "napari:activate_labels_transform_mode",
-    "napari:new_label",
-    "napari:activate_points_add_mode",
-    "napari:activate_points_transform_mode",
-    "napari:delete_selected_points",
-    "napari:activate_shapes_transform_mode",
-)
-
-_NAPARI_UNBOUND_APP_COMMANDS: Tuple[str, ...] = (
-    "napari.window.view.toggle_command_palette",
-    "napari.window.debug.start_trace_dialog",
-    "napari.window.debug.stop_trace",
-    "napari.window.file.show_preferences_dialog",
-)
-
-_VIEWER_BLOCKED_FUNCS = frozenset(
-    {
-        "toggle_ndisplay",
-        "roll_axes",
-        "transpose_axes",
-        "rotate_layers",
-        "toggle_grid",
-        "toggle_theme",
-        "toggle_console_visibility",
-        "show_shortcuts",
-        "delete_selected_layers",
-        "toggle_unselected_visibility",
-        "show_only_layer_above",
-        "show_only_layer_below",
-    }
-)
-
 _SCALE_BAR_POSITION_SPECS: Tuple[Tuple[str, str], ...] = (
     ("Bottom-Right", "bottom_right"),
     ("Bottom-Left", "bottom_left"),
@@ -364,71 +295,6 @@ def _normalize_sb_pos_key(value: Any) -> str:
     return norm if norm in {"bottom_left", "bottom_right", "top_left", "top_right"} else "bottom_left"
 
 
-def _scrub_keymap_dict(
-    keymap: Any,
-    *,
-    blocked_keys_upper: frozenset[str] = frozenset(),
-    blocked_funcs: frozenset[str] = frozenset(),
-) -> None:
-    if not isinstance(keymap, dict) or not keymap:
-        return
-    for key, fn in list(keymap.items()):
-        key_txt = str(key).strip().upper()
-        fn_name = str(getattr(fn, "__name__", "") or "")
-        if key_txt in blocked_keys_upper or fn_name in blocked_funcs:
-            keymap.pop(key, None)
-
-
-def _layer_keymap_scrub_specs() -> Tuple[Tuple[type, frozenset[str], frozenset[str]], ...]:
-    from napari.layers import Image, Labels, Points, Shapes
-
-    return (
-        (
-            Labels,
-            frozenset({"1", "2", "3", "4", "7", "E", "P", "F", "M"}),
-            frozenset(
-                {
-                    "activate_labels_erase_mode",
-                    "activate_labels_paint_mode",
-                    "activate_labels_polygon_mode",
-                    "activate_labels_fill_mode",
-                    "activate_labels_transform_mode",
-                    "new_label",
-                }
-            ),
-        ),
-        (
-            Points,
-            frozenset({"1", "2", "5", "P", "DELETE", "BACKSPACE"}),
-            frozenset(
-                {
-                    "activate_points_add_mode",
-                    "activate_points_transform_mode",
-                    "delete_selected_points",
-                }
-            ),
-        ),
-        (
-            Shapes,
-            frozenset({"7"}),
-            frozenset({"activate_shapes_transform_mode"}),
-        ),
-        (
-            Image,
-            frozenset({"2", "X", "Y", "Z", "O"}),
-            frozenset(
-                {
-                    "activate_image_transform_mode",
-                    "orient_plane_normal_along_x",
-                    "orient_plane_normal_along_y",
-                    "orient_plane_normal_along_z",
-                    "orient_plane_normal_along_view_direction",
-                }
-            ),
-        ),
-    )
-
-
 def _resolve_controller_widget(
     controller: Any, attr_names: Sequence[str]
 ) -> Optional[QWidget]:
@@ -499,7 +365,7 @@ def _bind_non_destructive_close(dock: QDockWidget) -> None:
 
 
 class IrisMenuBar:
-    """Pure-Qt top menu bar, workspace chrome guards, recoverable docks, and Help dialogs."""
+    """Pure-Qt top menu bar, recoverable docks, and Help dialogs."""
 
     def __init__(self, controller: Any) -> None:
         self.controller = controller
@@ -529,9 +395,6 @@ class IrisMenuBar:
 
         self._apply_window_icon()
         self.bind_all_docks()
-        self._apply_workspace_chrome_hygiene()
-        self._hide_napari_inspector_docks()
-        self._unbind_destructive_napari_shortcuts()
         self._build_menus()
         self._bind_live_view_state_signals()
 
@@ -714,203 +577,6 @@ class IrisMenuBar:
 
                 about_sig.connect(_on_about_to_show)
                 napari_menu._iris_about_to_show_silenced = True
-
-    def _apply_workspace_chrome_hygiene(self) -> None:
-        """Hide destructive Napari viewer/layer buttons and status-bar clutter."""
-        qt_viewer = getattr(self.window, "_qt_viewer", None)
-        if qt_viewer is not None:
-            viewer_buttons = getattr(qt_viewer, "viewerButtons", None)
-            if viewer_buttons is not None:
-                for btn_attr in _NAPARI_HIDDEN_VIEWER_BUTTONS:
-                    btn = getattr(viewer_buttons, btn_attr, None)
-                    if btn is not None:
-                        try:
-                            btn.setEnabled(False)
-                            btn.setVisible(False)
-                            btn.hide()
-                        except RuntimeError:
-                            continue
-
-            layer_buttons = getattr(qt_viewer, "layerButtons", None)
-            if layer_buttons is not None:
-                for btn_attr in _NAPARI_HIDDEN_LAYER_BUTTONS:
-                    btn = getattr(layer_buttons, btn_attr, None)
-                    if btn is not None:
-                        try:
-                            btn.setEnabled(False)
-                            btn.setVisible(False)
-                            btn.hide()
-                        except RuntimeError:
-                            continue
-
-        if self.qt_window is not None and hasattr(self.qt_window, "statusBar"):
-            try:
-                status_bar = self.qt_window.statusBar()
-            except RuntimeError:
-                status_bar = None
-            if status_bar is not None:
-                if hasattr(status_bar, "setHelpText"):
-                    status_bar.setHelpText = lambda _txt="": None
-                for sb_attr in ("_activity_item", "_help"):
-                    item = getattr(status_bar, sb_attr, None)
-                    if item is not None:
-                        try:
-                            if hasattr(item, "clear"):
-                                item.clear()
-                            item.setVisible(False)
-                            item.hide()
-                            item.setVisible = lambda _vis=False: None
-                        except RuntimeError:
-                            continue
-
-    def _hide_napari_inspector_docks(self) -> None:
-        """Close Napari's raw Layer Controls, Layer List, and Console docks, sizing Legend cleanly."""
-        left_area = getattr(Qt, "LeftDockWidgetArea", None) or Qt.DockWidgetArea.LeftDockWidgetArea
-        horiz = getattr(Qt, "Horizontal", None) or Qt.Orientation.Horizontal
-
-        for dock_attr in ("dockLayerControls", "dockLayerList", "dockConsole"):
-            dock = self._resolve_napari_dock(dock_attr)
-            if dock is None:
-                continue
-            try:
-                _bind_non_destructive_close(dock)
-                if dock.isFloating():
-                    dock.setFloating(False)
-                if dock_attr in ("dockLayerControls", "dockLayerList") and self.qt_window is not None:
-                    self.qt_window.addDockWidget(left_area, dock)
-                dock.close()
-                dock.hide()
-            except RuntimeError:
-                continue
-
-        legend_dock = _find_live_iris_dock(self.controller, "Legend", ("legend_widget",))
-        if legend_dock is not None:
-            try:
-                legend_dock.setMinimumWidth(185)
-                self.qt_window.resizeDocks([legend_dock], [260], horiz)
-                legend_dock.show()
-                legend_dock.raise_()
-            except Exception:
-                pass
-
-    def _scrub_layer_instance_keymap(self, layer: Any) -> None:
-        if layer is None:
-            return
-        km = getattr(layer, "keymap", None)
-        if not isinstance(km, dict) or not km:
-            return
-        try:
-            specs = _layer_keymap_scrub_specs()
-        except Exception:
-            return
-        for layer_cls, blocked_keys, blocked_funcs in specs:
-            if isinstance(layer, layer_cls):
-                _scrub_keymap_dict(
-                    km,
-                    blocked_keys_upper=blocked_keys,
-                    blocked_funcs=blocked_funcs,
-                )
-                break
-
-    def _unbind_destructive_napari_shortcuts(self) -> None:
-        """Unbind 2D-breaking viewer/layer shortcuts while preserving Space, C, and Shapes ROI tools."""
-        try:
-            from napari.utils.action_manager import action_manager
-
-            actions_map = getattr(action_manager, "_actions", {}) or {}
-            shortcuts_map = getattr(action_manager, "_shortcuts", {})
-            for act_name in _NAPARI_UNBOUND_ACTIONS:
-                try:
-                    if act_name in actions_map:
-                        action_manager.unbind_shortcut(act_name)
-                    elif isinstance(shortcuts_map, dict):
-                        shortcuts_map.pop(act_name, None)
-                    if isinstance(shortcuts_map, dict):
-                        shortcuts_map.pop(act_name, None)
-                except Exception:
-                    continue
-        except Exception:
-            pass
-
-        try:
-            from napari._app_model import get_app_model
-
-            app = get_app_model()
-            kb_reg = getattr(app, "keybindings", None)
-            raw_map = getattr(kb_reg, "_keymap", None)
-            if isinstance(raw_map, dict):
-                blocked_cmds = set(_NAPARI_UNBOUND_APP_COMMANDS)
-                removed_any = False
-                for key_int in list(raw_map.keys()):
-                    entries = raw_map.get(key_int)
-                    if not isinstance(entries, list):
-                        continue
-                    kept = [
-                        e for e in entries if getattr(e, "command_id", None) not in blocked_cmds
-                    ]
-                    if len(kept) != len(entries):
-                        removed_any = True
-                        if kept:
-                            raw_map[key_int] = kept
-                        else:
-                            raw_map.pop(key_int, None)
-                if removed_any and hasattr(kb_reg, "unregistered"):
-                    kb_reg.unregistered.emit()
-        except Exception:
-            pass
-
-        try:
-            from napari.utils.key_bindings import USER_KEYMAP
-
-            _scrub_keymap_dict(USER_KEYMAP, blocked_funcs=_VIEWER_BLOCKED_FUNCS)
-        except Exception:
-            pass
-
-        try:
-            _scrub_keymap_dict(
-                getattr(self.viewer, "keymap", None),
-                blocked_funcs=_VIEWER_BLOCKED_FUNCS,
-            )
-            for cls in type(self.viewer).__mro__:
-                _scrub_keymap_dict(
-                    cls.__dict__.get("class_keymap"),
-                    blocked_funcs=_VIEWER_BLOCKED_FUNCS,
-                )
-        except Exception:
-            pass
-
-        try:
-            for layer_cls, blocked_keys, blocked_funcs in _layer_keymap_scrub_specs():
-                _scrub_keymap_dict(
-                    layer_cls.__dict__.get("class_keymap"),
-                    blocked_keys_upper=blocked_keys,
-                    blocked_funcs=blocked_funcs,
-                )
-                for base_cls in layer_cls.__mro__[1:]:
-                    _scrub_keymap_dict(
-                        base_cls.__dict__.get("class_keymap"),
-                        blocked_funcs=blocked_funcs,
-                    )
-
-            layers_list = getattr(self.viewer, "layers", None)
-            if layers_list is not None:
-                for existing_layer in list(layers_list):
-                    self._scrub_layer_instance_keymap(existing_layer)
-                events = getattr(layers_list, "events", None)
-                inserted = getattr(events, "inserted", None)
-                if (
-                    inserted is not None
-                    and hasattr(inserted, "connect")
-                    and not getattr(layers_list, "_iris_keymap_scrub_bound", False)
-                ):
-                    inserted.connect(
-                        lambda ev: self._scrub_layer_instance_keymap(
-                            getattr(ev, "value", None)
-                        )
-                    )
-                    layers_list._iris_keymap_scrub_bound = True
-        except Exception:
-            pass
 
     def _build_menus(self) -> None:
         self._hide_napari_default_menus()
@@ -1176,20 +842,21 @@ class IrisMenuBar:
         )
         self.panels_menu.addSeparator()
 
-        inspector_menu = QMenu("Inspector Docks", self.panels_menu)
+        adv_menu = QMenu("Advanced Napari Docks", self.panels_menu)
         for label, attr in (
             ("Layer Controls", "dockLayerControls"),
             ("Layer List", "dockLayerList"),
+            ("Console", "dockConsole"),
         ):
             act = self._add_menu_action(
-                inspector_menu,
+                adv_menu,
                 label,
                 lambda checked, dock_attr=attr: self._on_napari_dock_toggled(dock_attr, checked),
                 checkable=True,
             )
             self.napari_dock_actions[attr] = act
-        inspector_menu.aboutToShow.connect(self._sync_napari_dock_actions)
-        self.panels_menu.addMenu(inspector_menu)
+        adv_menu.aboutToShow.connect(self._sync_napari_dock_actions)
+        self.panels_menu.addMenu(adv_menu)
         self.panels_menu.aboutToShow.connect(self._sync_panel_actions)
 
     def _populate_analysis_menu(self) -> None:
@@ -1627,7 +1294,9 @@ class IrisMenuBar:
             is_open = bool(dock is not None and not dock.isHidden())
             self._set_action_checked_silent(act, is_open)
 
-    def _resolve_napari_dock(self, dock_attr: str) -> Optional[QDockWidget]:
+    def _resolve_napari_dock(
+        self, dock_attr: str, *, instantiate: bool = False
+    ) -> Optional[QDockWidget]:
         qt_viewer = getattr(self.window, "_qt_viewer", None)
         if qt_viewer is None:
             return None
@@ -1638,7 +1307,7 @@ class IrisMenuBar:
         }
         priv_name = private_attr_map.get(dock_attr, dock_attr)
         dock = getattr(qt_viewer, priv_name, None)
-        if dock is None and dock_attr != "dockConsole":
+        if dock is None and (instantiate or dock_attr != "dockConsole"):
             dock = getattr(qt_viewer, dock_attr, None)
         if isinstance(dock, QDockWidget):
             _bind_non_destructive_close(dock)
@@ -1666,7 +1335,7 @@ class IrisMenuBar:
         self._sync_panel_actions()
 
     def _on_napari_dock_toggled(self, dock_attr: str, checked: bool) -> None:
-        dock = self._resolve_napari_dock(dock_attr)
+        dock = self._resolve_napari_dock(dock_attr, instantiate=bool(checked))
         if dock is not None:
             if checked:
                 dock.setVisible(True)
@@ -1751,10 +1420,36 @@ class IrisMenuBar:
         return docks
 
     def restore_default_layout(self) -> Dict[str, QDockWidget]:
-        """Recover any removed docks, hide raw Napari docks, and restore IRIS tabification."""
+        """Recover any removed docks and restore default Napari + IRIS dock layout."""
         left_area = getattr(Qt, "LeftDockWidgetArea", None) or Qt.DockWidgetArea.LeftDockWidgetArea
         right_area = getattr(Qt, "RightDockWidgetArea", None) or Qt.DockWidgetArea.RightDockWidgetArea
         horiz = getattr(Qt, "Horizontal", None) or Qt.Orientation.Horizontal
+        vert = getattr(Qt, "Vertical", None) or Qt.Orientation.Vertical
+
+        ctrl_dock = self._resolve_napari_dock("dockLayerControls")
+        layer_list_dock = self._resolve_napari_dock("dockLayerList")
+        if layer_list_dock is None:
+            for d in self.qt_window.findChildren(QDockWidget):
+                try:
+                    if d.windowTitle().lower() == "layer list":
+                        layer_list_dock = d
+                        break
+                except RuntimeError:
+                    continue
+
+        if ctrl_dock is not None:
+            _bind_non_destructive_close(ctrl_dock)
+            if ctrl_dock.isFloating():
+                ctrl_dock.setFloating(False)
+            self.qt_window.addDockWidget(left_area, ctrl_dock)
+            ctrl_dock.show()
+
+        if layer_list_dock is not None:
+            _bind_non_destructive_close(layer_list_dock)
+            if layer_list_dock.isFloating():
+                layer_list_dock.setFloating(False)
+            self.qt_window.addDockWidget(left_area, layer_list_dock)
+            layer_list_dock.show()
 
         docks: Dict[str, QDockWidget] = {}
         for name, area, _attrs in IRIS_DOCK_SPECS:
@@ -1772,10 +1467,21 @@ class IrisMenuBar:
             dock.show()
             docks[name] = dock
 
-        self._apply_workspace_chrome_hygiene()
-        self._hide_napari_inspector_docks()
-
         legend_dock = docks.get("Legend")
+        if layer_list_dock is not None and legend_dock is not None:
+            self.qt_window.tabifyDockWidget(layer_list_dock, legend_dock)
+
+        bottom_left = layer_list_dock if layer_list_dock is not None else legend_dock
+        if ctrl_dock is not None and bottom_left is not None:
+            try:
+                self.qt_window.resizeDocks(
+                    [ctrl_dock, bottom_left],
+                    [ctrl_dock.minimumHeight(), 10000],
+                    vert,
+                )
+            except Exception:
+                pass
+
         if legend_dock is not None:
             try:
                 legend_dock.setMinimumWidth(185)
@@ -2058,8 +1764,6 @@ def install_iris_menubar_and_docks(controller: Any) -> IrisMenuBar:
             existing._apply_window_icon()
         existing.bind_all_docks()
         existing._hide_napari_default_menus()
-        existing._apply_workspace_chrome_hygiene()
-        existing._unbind_destructive_napari_shortcuts()
         existing._sync_view_actions()
         existing._sync_panel_actions()
         existing._sync_napari_dock_actions()

@@ -427,7 +427,7 @@ def test_runtime_branding_safe_when_qapp_exists(qapp, repo_root: Path) -> None:
 def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Verify 5-menu IRIS hierarchy, 7-menu Napari silencing, workspace guards, and actions."""
+    """Verify 5-menu IRIS hierarchy, top-banner-only Napari silencing, preserved Layer Controls/List, and actions."""
     ctrl = ViewerController()
     try:
         menubar = install_iris_menubar_and_docks(ctrl)
@@ -509,15 +509,23 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             "Help",
         ]
 
-        # Startup workspace hygiene: raw Napari docks, status clutter, and destructive buttons hidden
-        def _assert_workspace_chrome_hidden() -> None:
-            for dock_attr in ("_dockLayerControls", "_dockLayerList", "_dockConsole"):
-                d_obj = getattr(qv, dock_attr, None)
-                assert d_obj is not None and d_obj.isHidden(), f"{dock_attr} should be hidden"
+        left_area = getattr(Qt, "LeftDockWidgetArea", None) or Qt.DockWidgetArea.LeftDockWidgetArea
+        right_area = getattr(Qt, "RightDockWidgetArea", None) or Qt.DockWidgetArea.RightDockWidgetArea
+
+        # Native Napari Layer Controls & Layer List (tabified with Legend), buttons, and statusBar stay untouched
+        def _assert_native_napari_workspace_intact(legend_dock: Any) -> None:
+            assert qv.dockLayerControls is not None and not qv.dockLayerControls.isHidden()
+            assert not qv.dockLayerControls.isFloating()
+            assert qt.dockWidgetArea(qv.dockLayerControls) == left_area
+            assert qv.dockLayerList is not None and not qv.dockLayerList.isHidden()
+            assert not qv.dockLayerList.isFloating()
+            assert qt.dockWidgetArea(qv.dockLayerList) == left_area
+            assert legend_dock in qt.tabifiedDockWidgets(qv.dockLayerList)
+
             sb = qt.statusBar()
             for sb_attr in ("_activity_item", "_help"):
                 sb_item = getattr(sb, sb_attr, None)
-                assert sb_item is not None and sb_item.isHidden(), f"{sb_attr} should be hidden"
+                assert sb_item is not None and not sb_item.isHidden(), f"{sb_attr} must remain visible"
             if getattr(sb, "_status", None) is not None:
                 assert not sb._status.isHidden()
             for btn_attr in (
@@ -528,7 +536,7 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
                 "consoleButton",
             ):
                 btn = getattr(qv.viewerButtons, btn_attr)
-                assert btn.isHidden() and not btn.isEnabled()
+                assert not btn.isHidden() and btn.isEnabled()
             for btn_attr in (
                 "deleteButton",
                 "newLabelsButton",
@@ -536,13 +544,13 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
                 "newShapesButton",
             ):
                 btn = getattr(qv.layerButtons, btn_attr)
-                assert btn.isHidden() and not btn.isEnabled()
-
-        _assert_workspace_chrome_hidden()
+                assert not btn.isHidden() and btn.isEnabled()
 
         # All 7 IRIS docks bind non-destructive destroyOnClose = dock.close
         docks = menubar.bind_all_docks()
         assert set(docks.keys()) == {spec[0] for spec in IRIS_DOCK_SPECS}
+        _assert_native_napari_workspace_intact(docks["Legend"])
+
         for name, dock in docks.items():
             assert dock.destroyOnClose == dock.close
             dock.destroyOnClose()
@@ -568,24 +576,32 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
             assert not docks[name].isHidden()
             assert menubar.panel_actions[name].isChecked()
 
-        # Inspector Docks submenu (Console omitted; Layer Controls opens cleanly on demand)
-        insp_sub = _find_submenu(menubar.panels_menu, "Inspector Docks")
-        insp_titles = [
-            _normalize_menu_text(a.text()) for a in insp_sub.actions() if not a.isSeparator()
+        # Advanced Napari Docks submenu: Layer Controls & Layer List checked on startup, Console unchecked
+        adv_sub = _find_submenu(menubar.panels_menu, "Advanced Napari Docks")
+        adv_titles = [
+            _normalize_menu_text(a.text()) for a in adv_sub.actions() if not a.isSeparator()
         ]
-        assert insp_titles == ["layer controls", "layer list"]
-        insp_sub.aboutToShow.emit()
-        lc_act = _find_action(insp_sub, "Layer Controls")
-        ll_act = _find_action(insp_sub, "Layer List")
+        assert adv_titles == ["layer controls", "layer list", "console"]
+        adv_sub.aboutToShow.emit()
+        lc_act = _find_action(adv_sub, "Layer Controls")
+        ll_act = _find_action(adv_sub, "Layer List")
+        con_act = _find_action(adv_sub, "Console")
+        assert lc_act.isChecked()
+        assert ll_act.isChecked()
+        assert not con_act.isChecked()
+
+        # Closing Layer Controls & Layer List via menu hides them non-destructively
+        lc_act.trigger()
+        ll_act.trigger()
+        qapp.processEvents()
+        assert qv.dockLayerControls.isHidden()
+        assert qv.dockLayerList.isHidden()
         assert not lc_act.isChecked()
         assert not ll_act.isChecked()
 
-        lc_act.trigger()
-        qapp.processEvents()
-        assert not qv.dockLayerControls.isHidden()
-        assert lc_act.isChecked()
-
-        # Float + programmatic remove_dock_widget + Restore Default IRIS Layout re-hides Napari docks
+        # Float + programmatic remove_dock_widget + Restore Default IRIS Layout restores Layer Controls & Layer List
+        qv.dockLayerControls.setFloating(True)
+        qv.dockLayerList.setFloating(True)
         docks["Phenotyper"].setFloating(True)
         docks["Expression"].close()
         win.remove_dock_widget(docks["Control"])
@@ -595,14 +611,13 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         _find_action(menubar.panels_menu, "Restore Default IRIS Layout").trigger()
         qapp.processEvents()
 
-        _assert_workspace_chrome_hidden()
-        assert not lc_act.isChecked()
-        assert not ll_act.isChecked()
-
         restored_docks = menubar.bind_all_docks()
         assert set(restored_docks.keys()) == {spec[0] for spec in IRIS_DOCK_SPECS}
-        left_area = getattr(Qt, "LeftDockWidgetArea", None) or Qt.DockWidgetArea.LeftDockWidgetArea
-        right_area = getattr(Qt, "RightDockWidgetArea", None) or Qt.DockWidgetArea.RightDockWidgetArea
+        _assert_native_napari_workspace_intact(restored_docks["Legend"])
+        assert lc_act.isChecked()
+        assert ll_act.isChecked()
+        assert not con_act.isChecked()
+
         for name, dock in restored_docks.items():
             assert dock.destroyOnClose == dock.close
             assert not dock.isFloating()
@@ -1026,113 +1041,43 @@ def test_menubar_non_destructive_docks_layout_recovery_and_rebuild(
         _find_action(menubar.help_menu, "Install Desktop / App Shortcut...").trigger()
         assert len(info_msgs) == 1 and "IRIS.app" in info_msgs[0]
 
-        # Destructive 2D-breaking viewer/layer shortcuts unbound while Space, C, and Shapes ROI keys preserved
-        from napari._app_model import get_app_model
+        # Native Napari viewer and layer keymaps remain completely untouched (only top menu banner is silenced)
         from napari.layers import Image as NapariImage
         from napari.layers import Labels as NapariLabels
         from napari.layers import Points as NapariPoints
         from napari.layers import Shapes as NapariShapes
-        from napari.utils.action_manager import action_manager
-
-        for unbound_act in (
-            "napari:toggle_ndisplay",
-            "napari:roll_axes",
-            "napari:transpose_axes",
-            "napari:rotate_layers",
-            "napari:toggle_grid",
-            "napari:toggle_theme",
-            "napari:toggle_console_visibility",
-            "napari:show_shortcuts",
-            "napari:delete_selected_layers",
-            "napari:toggle_unselected_visibility",
-            "napari:show_only_layer_above",
-            "napari:show_only_layer_below",
-            "napari:activate_image_transform_mode",
-            "napari:activate_labels_erase_mode",
-            "napari:activate_labels_paint_mode",
-            "napari:activate_labels_polygon_mode",
-            "napari:activate_labels_fill_mode",
-            "napari:activate_labels_transform_mode",
-            "napari:new_label",
-            "napari:activate_points_add_mode",
-            "napari:activate_points_transform_mode",
-            "napari:delete_selected_points",
-            "napari:activate_shapes_transform_mode",
-        ):
-            assert not action_manager._shortcuts.get(unbound_act)
-
-        app_model = get_app_model()
-        for cmd_id in (
-            "napari.window.view.toggle_command_palette",
-            "napari.window.debug.start_trace_dialog",
-            "napari.window.debug.stop_trace",
-            "napari.window.file.show_preferences_dialog",
-        ):
-            assert app_model.keybindings.get_keybinding(cmd_id) is None
 
         viewer_km = _collect_class_keymap_entries(type(ctrl.viewer))
         assert viewer_km.get("Space") == "hold_for_pan_zoom"
-        for banned_fn in (
-            "toggle_ndisplay",
-            "roll_axes",
-            "transpose_axes",
-            "rotate_layers",
-            "toggle_grid",
-            "toggle_theme",
-            "toggle_console_visibility",
-            "show_shortcuts",
-            "delete_selected_layers",
-            "toggle_unselected_visibility",
-            "show_only_layer_above",
-            "show_only_layer_below",
-        ):
-            assert banned_fn not in viewer_km.values()
 
         img_km = _collect_class_keymap_entries(NapariImage)
         assert img_km.get("C") == "auto_contrast_once"
-        for k in ("2", "X", "Y", "Z", "O"):
-            assert k not in img_km
+        assert "2" in img_km
 
         lbl_km = _collect_class_keymap_entries(NapariLabels)
-        for k in ("1", "2", "3", "4", "7", "E", "P", "F", "M"):
-            assert k not in lbl_km
+        for native_lbl_key in ("1", "2", "3", "4", "M"):
+            assert native_lbl_key in lbl_km
 
         pts_km = _collect_class_keymap_entries(NapariPoints)
-        for k in ("1", "2", "5", "P", "Delete", "Backspace"):
-            assert k not in pts_km
+        assert "2" in pts_km
 
         shp_km = _collect_class_keymap_entries(NapariShapes)
-        assert "7" not in shp_km
-        for preserved_shape_key in (
-            "R",
-            "E",
-            "P",
-            "Shift+P",
-            "L",
-            "Shift+L",
-            "4",
-            "D",
-            "5",
-            "S",
-            "Delete",
-            "Backspace",
-            "Enter",
-            "Escape",
-        ):
-            assert preserved_shape_key in shp_km
+        for native_shape_key in ("R", "E", "P", "L", "4", "5", "7"):
+            assert native_shape_key in shp_km
 
-        # Newly inserted layers also have instance keymap traps scrubbed via viewer.layers.events.inserted
-        class _CustomTrapLabels(NapariLabels):
+        # Newly inserted layers preserve their native instance keymaps without scrubbing
+        class _CustomKeymapLabels(NapariLabels):
             def __init__(self, data: Any, **kwargs: Any) -> None:
                 super().__init__(data, **kwargs)
                 self.keymap["2"] = lambda *_a: None
 
-        lbl_layer = _CustomTrapLabels(np.zeros((16, 16), dtype=np.int32), name="test_lbl")
-        assert "2" in lbl_layer.keymap
+        lbl_layer = _CustomKeymapLabels(np.zeros((16, 16), dtype=np.int32), name="test_lbl")
         ctrl.viewer.layers.append(lbl_layer)
-        assert "2" not in lbl_layer.keymap
+        assert "2" in lbl_layer.keymap
 
-        # Double-clicking / requesting Layer Controls from Legend still opens dockLayerControls on demand
+        # Double-clicking / requesting Layer Controls from Legend opens dockLayerControls even if previously closed
+        qv.dockLayerControls.close()
+        qapp.processEvents()
         assert qv.dockLayerControls.isHidden()
         ctrl.legend_widget.layerControlsRequested.emit({"layer": lbl_layer, "name": "test_lbl"})
         qapp.processEvents()
