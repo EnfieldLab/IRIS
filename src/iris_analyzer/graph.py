@@ -937,6 +937,26 @@ def build_spatial_graph(
             if det_x is not None and det_y is not None:
                 coord_unit = det_unit
 
+    if (
+        coord_unit == "px"
+        and scale == 1.0
+        and scale_factor is None
+        and pixel_size_um is None
+        and calibrated is not False
+    ):
+        # Default scale on calibrated px data (e.g. AnnData um coords converted to px): use stored um/px.
+        meta = _extract_input_iris_attrs(df)
+        meta.update(work_df.attrs if isinstance(work_df.attrs, Mapping) else {})
+        meta_mpp = meta.get("microns_per_pixel") or meta.get("scale_factor")
+        try:
+            meta_mpp = float(meta_mpp) if meta_mpp is not None else None
+        except (TypeError, ValueError):
+            meta_mpp = None
+        if bool(meta.get("scale_calibrated", False)) and meta_mpp is not None and np.isfinite(meta_mpp) and meta_mpp > 0.0:
+            scale = meta_mpp
+            if max_edge_um is None and max_edge_px is not None and eff_max_edge_um is not None:
+                eff_max_edge_um = float(max_edge_px) * scale
+
     if coord_unit == "um":
         # Already in micrometers: guard against double-scaling by microns_per_pixel.
         coords_um_all = np.column_stack([x_raw, y_raw])

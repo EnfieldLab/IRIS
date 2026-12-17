@@ -1271,3 +1271,52 @@ def test_batch_export_dialog_modes_and_headless_cli(qapp: Any, tmp_path: Path) -
     )
     assert guard_proc.returncode == 0, guard_proc.stderr
     assert "HEADLESS_CLI_OK" in guard_proc.stdout
+
+
+def test_batch_export_explicit_uncalibrated_pixel_mode_ignores_stored_scale(tmp_path: Path) -> None:
+    """Explicit scale_calibrated=False keeps cells/10^6 px^2 densities free of 0.5 um/px scaling."""
+    from iris_analyzer.batch_export import SpatialBatchExportConfig, run_spatial_batch_export
+
+    assert SpatialBatchExportConfig(scale_factor=0.5).scale_calibrated is True
+    assert SpatialBatchExportConfig().scale_calibrated is False
+
+    rng = np.random.default_rng(11)
+    df = pd.DataFrame(
+        {
+            "Image": "S1",
+            "Pos_X": rng.uniform(0.0, 800.0, 300),
+            "Pos_Y": rng.uniform(0.0, 800.0, 300),
+            "cell_type": rng.choice(["A", "B"], 300),
+        }
+    )
+
+    def _run(name: str, **cfg_kw: Any) -> Any:
+        cfg = SpatialBatchExportConfig(
+            output_dir=tmp_path / name,
+            modules=["density"],
+            density_unit="1e6_px2",
+            export_xlsx=False,
+            export_csv=False,
+            export_h5ad=False,
+            **cfg_kw,
+        )
+        return run_spatial_batch_export(df.copy(), cfg)
+
+    forced = _run("forced_px", scale_factor=0.5, scale_calibrated=False)
+    plain = _run("plain_px", scale_factor=1.0, scale_calibrated=False)
+    assert forced.adata.uns["iris"]["scale_calibrated"] is False
+    assert float(forced.adata.uns["iris"]["scale_factor"]) == 1.0
+
+    f_rep = forced.density_result.replicates_df
+    p_rep = plain.density_result.replicates_df
+    assert set(f_rep["Unit"]) == set(p_rep["Unit"])
+    assert all("px" in str(u) for u in f_rep["Unit"])
+    np.testing.assert_allclose(f_rep["Density"].to_numpy(), p_rep["Density"].to_numpy())
+
+    areas = forced.density_result.roi_areas_df
+    assert float(areas["Scale_um_per_px"].iloc[0]) == 1.0
+    all_row = f_rep[f_rep["cell_type"] == "All Cells"].iloc[0]
+    assert np.isclose(
+        float(all_row["Density"]),
+        float(all_row["Count"]) / float(areas["Pixel_Area"].iloc[0]) * 1e6,
+    )

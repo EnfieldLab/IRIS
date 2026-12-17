@@ -5145,6 +5145,9 @@ class CellDensityWidget(QWidget):
                             img = _tifffile.imread(str(fpath))
                 except Exception:
                     img = None
+                slice_fn = getattr(state, "slice_selected_channels", None)
+                if img is not None and callable(slice_fn):
+                    img = slice_fn(sample_name, img)
             if img is None:
                 continue
             resolved_names.append(sample_name)

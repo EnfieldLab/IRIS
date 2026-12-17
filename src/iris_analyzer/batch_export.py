@@ -101,7 +101,7 @@ class SpatialBatchExportConfig:
     donor_col: Optional[str] = None
     group_col: Optional[str] = None
     scale_factor: float = 1.0
-    scale_calibrated: bool = False
+    scale_calibrated: Optional[bool] = None
     coordinate_units: str = "auto"
     group_map: Optional[Dict[str, str]] = None
     stat_test: str = "mann_whitney"
@@ -166,6 +166,7 @@ class SpatialBatchExportConfig:
     export_xlsx: bool = True
     export_csv: bool = True
     export_h5ad: bool = True
+    _explicit_uncalibrated: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -180,8 +181,12 @@ class SpatialBatchExportConfig:
             if float(self.scale_factor) == 1.0:
                 self.scale_factor = float(self.pixel_size_um)
             self.scale_calibrated = True
-        elif float(self.scale_factor) != 1.0 or self.coordinate_units == "um":
-            self.scale_calibrated = True
+        elif self.scale_calibrated is None:
+            self.scale_calibrated = float(self.scale_factor) != 1.0 or self.coordinate_units == "um"
+        else:
+            # Explicit False (UI pixel mode) must win over any stored OME scale_factor.
+            self._explicit_uncalibrated = not bool(self.scale_calibrated)
+            self.scale_calibrated = bool(self.scale_calibrated)
         if self.seed is not None:
             self.random_state = int(self.seed)
         if self.correction is not None:
@@ -1012,14 +1017,15 @@ def run_spatial_batch_export(
         or config.pixel_size_um is not None
         or float(config.scale_factor) != 1.0
     )
-    is_calibrated = bool(
+    force_px = bool(config._explicit_uncalibrated) and not coords_in_um
+    is_calibrated = not force_px and bool(
         (config.scale_calibrated and float(config.scale_factor) > 0.0)
         or coords_in_um
         or eff_pre_unit == "um"
         or meta_cal
         or meta_mpp is not None
     )
-    if coords_in_um:
+    if coords_in_um or force_px:
         eff_scale = 1.0
     elif config.scale_calibrated and float(config.scale_factor) > 0.0:
         if not explicit_cfg_scale and meta_mpp is not None:

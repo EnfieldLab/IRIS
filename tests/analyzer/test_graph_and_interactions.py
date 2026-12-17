@@ -498,3 +498,51 @@ def test_extract_pair_edges_and_widget_studio_exports(qapp, tmp_path: Path):
         widget.close()
         qapp.processEvents()
         assert sp.issparse(res.graph_result.adjacency) if widget.last_result else True
+
+
+def _make_scaled_adata(px_xy: np.ndarray, cell_types: np.ndarray, *, calibrated: bool):
+    import anndata as ad
+
+    n = len(px_xy)
+    obs = pd.DataFrame(
+        {"Image": "S1", "cell_type": cell_types},
+        index=pd.Index([f"c{i}" for i in range(n)]),
+    )
+    adata = ad.AnnData(X=np.zeros((n, 1), dtype=np.float32), obs=obs)
+    if calibrated:
+        adata.obsm["spatial"] = px_xy * 0.5
+        adata.uns["iris"] = {"coordinate_units": "um", "scale_calibrated": True, "scale_factor": 0.5}
+    else:
+        adata.obsm["spatial"] = px_xy.copy()
+        adata.uns["iris"] = {"coordinate_units": "px", "scale_calibrated": False, "scale_factor": 0.5}
+    return adata
+
+
+def test_calibrated_anndata_graph_uses_stored_um_per_px_scale():
+    """Calibrated AnnData (um coords, 0.5 um/px) must match a px DataFrame at microns_per_pixel=0.5."""
+    rng = np.random.default_rng(7)
+    px_xy = rng.uniform(0.0, 400.0, size=(150, 2))
+    cell_types = rng.choice(["A", "B"], size=150)
+    df = pd.DataFrame(
+        {"Image": "S1", "Pos_X": px_xy[:, 0], "Pos_Y": px_xy[:, 1], "cell_type": cell_types}
+    )
+    adata = _make_scaled_adata(px_xy, cell_types, calibrated=True)
+
+    g_df = build_spatial_graph(df, mode="radius", radius_um=50.0, microns_per_pixel=0.5)
+    g_ad = build_spatial_graph(adata, mode="radius", radius_um=50.0)
+    assert g_ad.params["microns_per_pixel"] == 0.5
+    assert g_ad.edge_count == g_df.edge_count > 0
+    assert (g_ad.adjacency != g_df.adjacency).nnz == 0
+
+    kw = dict(mode="radius", radius_um=50.0, n_permutations=20, random_state=0)
+    r_df = run_pairwise_interactions(df, microns_per_pixel=0.5, **kw)
+    r_ad = run_pairwise_interactions(adata, **kw)
+    assert r_ad.graph_result.edge_count == r_df.graph_result.edge_count
+    pd.testing.assert_frame_equal(r_ad.mean_count_matrix, r_df.mean_count_matrix)
+
+    # Uncalibrated px AnnData keeps 1.0 even if a stale scale_factor is stored.
+    adata_px = _make_scaled_adata(px_xy, cell_types, calibrated=False)
+    g_px = build_spatial_graph(adata_px, mode="radius", radius_um=50.0)
+    g_df_px = build_spatial_graph(df, mode="radius", radius_um=50.0, calibrated=False)
+    assert g_px.params["microns_per_pixel"] == 1.0
+    assert (g_px.adjacency != g_df_px.adjacency).nnz == 0

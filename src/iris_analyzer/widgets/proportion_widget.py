@@ -1367,7 +1367,7 @@ class CellProportionWidget(QWidget):
             )
             rois = extract_viewer_rois_by_sample(
                 viewer,
-                default_scale=self.scale_factor,
+                default_scale=self._effective_scale(),
                 active_samples=self._active_scope_samples(),
                 scope_mode=self._scope_mode,
                 current_sample=cur_sample,
