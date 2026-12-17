@@ -1105,3 +1105,226 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
         if p.is_file()
     }
     assert after_stats == before_stats
+
+
+def test_channel_discovery_axes_multiseries_ome_names_and_tile_cache(tmp_path: Path) -> None:
+    """Cover subset shadowing, QYX axes, multi-series stacking, empty OME names, strips, and LRU budget."""
+    from iris_viewer.app.services.image_service import (
+        _compute_contrast_limits,
+        _labels_layer_args,
+        _resolve_standardization_target_path,
+    )
+    from iris_viewer.io.loaders import (
+        _BoundedTileLRUStore,
+        _resolve_axes_plan,
+        is_default_visible_marker,
+        load_multichannel_tiff_pyramid,
+        write_standardized_image_tiff,
+    )
+
+    h, w = 48, 40
+    # Bug 1: a 3-ch <sample>_image.tiff must not shadow the 6-ch raw file or a 4-ch 1-channel folder.
+    root = tmp_path / "panel"
+    root.mkdir()
+    raw6 = np.stack([np.full((h, w), 10 * (i + 1), dtype=np.uint16) for i in range(6)])
+    tifffile.imwrite(str(root / "S1.tiff"), raw6, photometric="minisblack", metadata={"axes": "CYX"})
+    write_standardized_image_tiff(raw6[:3], root / "S1_image.tiff", channel_names=["a", "b", "c"])
+    _write_1ch_folder(root / "S2", {f"M{i}": np.full((h, w), i, dtype=np.uint16) for i in range(4)})
+    write_standardized_image_tiff(raw6[:2], root / "S2_image.tiff", channel_names=["a", "b"])
+    sources = discover_sample_sources(root)
+    assert sources["S1"].is_standardized is False
+    assert sources["S1"].primary_path == root / "S1.tiff"
+    assert probe_channel_count(sources["S1"]) == 6
+    assert sources["S2"].is_standardized is False
+    assert len(sources["S2"].channel_paths or ()) == 4
+
+    # Subsets of raw sources go to <stem>_subset_image.tiff, never <sample>_image.tiff.
+    target = _resolve_standardization_target_path("S1", sources["S1"], is_subset=True)
+    assert target.name == "S1_subset_image.tiff"
+    out = standardize_directory_samples({"S1": sources["S1"]}, [0, 2], [f"m{i}" for i in range(6)])
+    assert out["S1"].name == "S1_subset_image.tiff"
+    assert probe_ome_channel_names(out["S1"]) == ["m0", "m2"]
+    assert probe_channel_count(root / "S1_image.tiff") == 3
+
+    # Bug 4a: generic 'QYX' on (H, W, C) / (H, W, 2) arrays falls through to the shape heuristic.
+    assert _resolve_axes_plan((256, 200, 5), "QYX") == (2, 0, 1, 5, (256, 200))
+    assert _resolve_axes_plan((256, 200, 2), "QYX")[0] == 2
+    assert _resolve_axes_plan((5, 256, 200), "QYX") == (0, 1, 2, 5, (256, 200))
+    chw, n_ch = normalize_array_to_chw(np.zeros((64, 64, 2), dtype=np.uint16), axes="QYX")
+    assert chw.shape == (2, 64, 64) and n_ch == 2
+
+    # Bug 4b: K same-shape 2-D series (1 channel per series) stack as (K, H, W).
+    ms_path = tmp_path / "multi_series.tiff"
+    with tifffile.TiffWriter(str(ms_path)) as tw:
+        for val in (7, 8, 9):
+            tw.write(np.full((h, w), val, dtype=np.uint16), photometric="minisblack")
+    assert probe_channel_count(ms_path) == 3
+    ms_arr, ms_n = load_multichannel_tiff(ms_path)
+    assert ms_n == 3 and ms_arr.shape == (3, h, w)
+    assert [int(v) for v in np.asarray(ms_arr[:, 0, 0])] == [7, 8, 9]
+
+    # Bug 4c: empty OME <Channel Name=""> keeps later names in place.
+    ome_path = tmp_path / "empty_name.ome.tiff"
+    tifffile.imwrite(
+        str(ome_path),
+        raw6[:3],
+        photometric="minisblack",
+        metadata={"axes": "CYX", "Channel": {"Name": ["DAPI", "", "CD3"]}},
+    )
+    assert probe_ome_channel_names(ome_path) == ["DAPI", "Ch_2", "CD3"]
+
+    # Full-width strip TIFFs are merged vertically, never split into 512-px tiles.
+    strip_path = tmp_path / "strips.tiff"
+    strip_img = np.random.default_rng(0).integers(0, 255, size=(2, 2048, 1024), dtype=np.uint8)
+    tifffile.imwrite(
+        str(strip_path), strip_img, photometric="minisblack", rowsperstrip=16, metadata={"axes": "CYX"}
+    )
+    strip_pyr, _names = load_multichannel_tiff_pyramid(strip_path, compute_contrast=False)
+    assert strip_pyr[0].chunksize == (1, 512, 1024)
+    assert strip_pyr[0].numblocks == (2, 4, 1)
+    np.testing.assert_array_equal(np.asarray(strip_pyr[0][1, 600:610, :]), strip_img[1, 600:610, :])
+    strip_pyr.close_stores()
+
+    # Virtual pyramid levels are opt-out for native-scale single-image display.
+    wide_path = tmp_path / "wide.tiff"
+    tifffile.imwrite(str(wide_path), np.ones((1, 64, 4200), dtype=np.uint8), photometric="minisblack")
+    wide_virtual, _ = load_multichannel_tiff_pyramid(wide_path, compute_contrast=False)
+    wide_native, _ = load_multichannel_tiff_pyramid(
+        wide_path, compute_contrast=False, allow_virtual_pyramid=False
+    )
+    assert len(wide_virtual) > 1 and len(wide_native) == 1
+    wide_virtual.close_stores()
+    wide_native.close_stores()
+
+    # Byte-budget LRU keeps hot tiles resident without exceeding the configured budget.
+    backing = {f"0.{i}": bytes(1024 * 1024) for i in range(10)}
+    lru = _BoundedTileLRUStore(backing, max_bytes=3 * 1024 * 1024)
+    for key in backing:
+        _ = lru[key]
+    assert len(lru._chunk_cache) == 3 and lru._cached_bytes <= 3 * 1024 * 1024
+    _ = lru["0.9"]
+    assert lru.hits == 1
+
+    # Bug 3: padded sparse channels keep foreground-aware limits instead of collapsing to [0, 1].
+    sparse = np.zeros((2048, 2048), dtype=np.uint16)
+    sparse[900:1000, 900:1000] = np.linspace(500, 1000, 100 * 100).reshape(100, 100).astype(np.uint16)
+    lo, hi = _compute_contrast_limits([da.from_array(sparse, chunks=(512, 512))])
+    assert lo >= 400.0 and hi > 900.0
+
+    # Single-sample masks <= 16384 px stay native 2-D Labels (no "resolution:" control).
+    mask_4k = np.zeros((4096, 4096), dtype=np.uint16)
+    native_data, native_kwargs = _labels_layer_args(mask_4k, {}, multiscale_threshold=16384)
+    assert native_data is mask_4k and "multiscale" not in native_kwargs
+    _pyr_data, pyr_kwargs = _labels_layer_args(mask_4k, {})
+    assert pyr_kwargs.get("multiscale") is True
+
+    assert all(is_default_visible_marker(m) for m in ("Pan-CK", "alpha-SMA", "Hoechst 33342", "Red"))
+    assert not is_default_visible_marker("CD3")
+
+
+def test_single_image_native_scale_companion_panel_visibility_and_two_channel_mask(
+    qapp: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single image opens native-scale with ChannelList names, a visible channel, and a 2-ch mask."""
+    h, w = 4200, 64
+    img_dir = tmp_path / "single_img"
+    img_dir.mkdir()
+    img = np.zeros((2, h, w), dtype=np.uint8)
+    img[0, 100:200, 10:50] = 200
+    img[1, 300:400, 10:50] = 150
+    img_path = img_dir / "S.tiff"
+    tifffile.imwrite(str(img_path), img, photometric="minisblack", metadata={"axes": "CYX"})
+    pd.DataFrame({"Channel": [1, 2], "Marker": ["CD3", "CD8"]}).to_csv(
+        img_dir / "ChannelList.csv", index=False
+    )
+    nuc = np.zeros((h, w), dtype=np.uint32)
+    cyto = np.zeros((h, w), dtype=np.uint32)
+    for cid, y0 in enumerate((100, 300), start=1):
+        cyto[y0 : y0 + 40, 10:50] = cid
+        nuc[y0 + 10 : y0 + 30, 20:40] = cid
+    tifffile.imwrite(str(img_dir / "S_mask.tiff"), np.stack([nuc, cyto]), photometric="minisblack")
+
+    dialog_calls: List[int] = []
+
+    def _auto_accept(dlg_self: ViewerPanelConfigDialog) -> Any:
+        dialog_calls.append(1)
+        dlg_self._validate_and_accept()
+        return QDialog.Accepted
+
+    monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _auto_accept)
+
+    ctrl = ViewerController()
+    try:
+        ctrl.image_svc.on_load_file(str(img_path))
+        _pump_until(
+            qapp,
+            lambda: ctrl.state.raw_image is not None and len(ctrl._active_workers) == 0,
+        )
+        assert dialog_calls == []
+        assert ctrl.state.markers == ["CD3", "CD8"]
+        cd3, cd8 = ctrl.viewer.layers["CD3"], ctrl.viewer.layers["CD8"]
+        assert cd3.multiscale is False and cd8.multiscale is False
+        assert cd3.visible is True and cd8.visible is False
+        assert ctrl.state.persistent_settings["CD3"]["visible"] is True
+
+        loaded = ctrl.state.segmentation_results["Loaded"]
+        assert loaded["cytoplasm"] is not None
+        assert ctrl.state.cytoplasm_mask is not None
+        assert int(ctrl.state.cytoplasm_mask.max()) == 2
+        assert ctrl.state.active_segmentation_method
+        assert ctrl.viewer.layers["Nuclear Segmentation"].multiscale is False
+
+        # Table-first markers never skip image channel probing, and short marker lists are padded.
+        cohort = tmp_path / "cohort"
+        cohort.mkdir()
+        tifffile.imwrite(
+            str(cohort / "C1.tiff"),
+            np.ones((3, 32, 32), dtype=np.uint16),
+            photometric="minisblack",
+            metadata={"axes": "CYX"},
+        )
+        ctrl.state.markers = ["TableOnly"]
+        ctrl.state._markers_from_annotation_only = True
+        ctrl.state._directory_loaded_once = False
+        ctrl.image_svc.on_load_directory(str(cohort))
+        _pump_until(
+            qapp,
+            lambda: ctrl.state.current_sample_name == "C1"
+            and ctrl.state.raw_image is not None
+            and len(ctrl._active_workers) == 0,
+        )
+        assert dialog_calls == [1]
+        assert ctrl.state._markers_from_annotation_only is False
+        assert len(ctrl.state.markers) == 3
+
+        ctrl.image_svc.on_load_directory(str(cohort), markers_override=["OnlyOne"])
+        _pump_until(
+            qapp,
+            lambda: len(ctrl.state.markers) == 3 and len(ctrl._active_workers) == 0,
+        )
+        assert ctrl.state.markers == ["OnlyOne", "Ch_2", "Ch_3"]
+        assert all(m in ctrl.viewer.layers for m in ("OnlyOne", "Ch_2", "Ch_3"))
+
+        # Saved Mask dedup requires BOTH nuclear and cytoplasm equivalence.
+        nuc_32 = np.zeros((32, 32), dtype=np.uint32)
+        nuc_32[4:12, 4:12] = 1
+        cyto_32 = np.zeros((32, 32), dtype=np.uint32)
+        cyto_32[2:14, 2:14] = 1
+        ctrl.state.segmentation_results = {"Loaded": {"nuclear": nuc_32, "cytoplasm": None}}
+        ctrl.state.saved_mask_index["C1"] = {"Saved Mask": cohort / "other_saved_mask.tiff"}
+        monkeypatch.setattr(
+            "iris_viewer.app.services.image_service._load_sample_masks_safe",
+            lambda *_a, **_k: {"Saved Mask": {"nuclear": nuc_32.copy(), "cytoplasm": cyto_32.copy()}},
+        )
+        ctrl.image_svc._load_saved_pipelines_for_sample("C1", cohort / "C1.tiff", cohort / "C1_mask.tiff", 1.0)
+        assert "Saved Mask" in ctrl.state.segmentation_results
+        assert ctrl.state.segmentation_results["Saved Mask"]["cytoplasm"] is not None
+
+        del ctrl.state.segmentation_results["Saved Mask"]
+        ctrl.state.segmentation_results["Loaded"] = {"nuclear": nuc_32, "cytoplasm": cyto_32}
+        ctrl.image_svc._load_saved_pipelines_for_sample("C1", cohort / "C1.tiff", cohort / "C1_mask.tiff", 1.0)
+        assert "Saved Mask" not in ctrl.state.segmentation_results
+    finally:
+        _close_controller(ctrl, qapp)

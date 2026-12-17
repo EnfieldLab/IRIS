@@ -54,7 +54,8 @@ _EXCLUDED_FILENAMES = {
 _IGNORED_FILENAMES = {"thumbs.db", "desktop.ini"}
 _OME_TIFF_SUFFIXES = (".ome.tiff", ".ome.tif")
 _RAW_TIFF_EXTS = (".ome.tiff", ".ome.tif", ".qptiff", ".tiff", ".tif", ".svs", ".btf")
-_ZARR_TILE_LRU_CHUNKS = 128
+_ZARR_TILE_LRU_CHUNKS = 1024
+_ZARR_TILE_LRU_BYTES = 64 * 1024 * 1024
 _OVERVIEW_MAX_DIM = 2600
 _OVERVIEW_MAX_BYTES = 64 * 1024 * 1024
 _RGB_CHANNEL_NAMES = ("Red", "Green", "Blue")
@@ -135,6 +136,31 @@ def is_nuclear_marker_name(name: str) -> bool:
     return token.startswith(_NUCLEAR_PREFIXES)
 
 
+_DEFAULT_VISIBLE_MARKER_TOKENS = frozenset(
+    {
+        "DAPI",
+        "HOECHST",
+        "CK",
+        "PANCK",
+        "PANCYTOKERATIN",
+        "CYTOKERATIN",
+        "ASMA",
+        "ALPHASMA",
+        "SMA",
+        "CD45",
+        "RED",
+        "GREEN",
+        "BLUE",
+    }
+)
+
+
+def is_default_visible_marker(name: str) -> bool:
+    """Return True for nuclear, cytokeratin, aSMA, CD45, or RGB channels shown by default."""
+    token = re.sub(r"[^A-Z0-9]+", "", str(name or "").upper())
+    return is_nuclear_marker_name(name) or token in _DEFAULT_VISIBLE_MARKER_TOKENS
+
+
 def deduplicate_marker_names(names: Sequence[str]) -> List[str]:
     """Strip blanks with ``Ch_i`` fallback and disambiguate case-insensitive duplicates."""
     used_lower: set[str] = set()
@@ -193,27 +219,51 @@ def _strip_image_suffix(filename: str) -> str:
     return Path(filename).stem
 
 
+def _is_auxiliary_tiff_series(ser: Any) -> bool:
+    """Return True for reduced, thumbnail, macro, label, or overview TIFF series."""
+    skip_tokens = ("reduced", "thumbnail", "macro", "label", "overview")
+    name = str(getattr(ser, "name", "") or "").lower()
+    kind = str(getattr(ser, "kind", "") or "").lower()
+    pages = getattr(ser, "pages", None) or []
+    subfile = 0
+    if pages and pages[0] is not None:
+        try:
+            subfile = int(getattr(pages[0], "subfiletype", 0) or 0)
+        except Exception:
+            subfile = 0
+    is_reduced = bool(subfile & int(tifffile.FILETYPE.REDUCEDIMAGE))
+    is_macro = bool(subfile & int(tifffile.FILETYPE.MACRO))
+    return is_reduced or is_macro or any(tok in name or tok in kind for tok in skip_tokens)
+
+
+def _stackable_2d_series(tif: tifffile.TiffFile, s_idx: int) -> Tuple[int, ...]:
+    """Return indices of ``K > 1`` same-shape/dtype 2-D series (1 channel per series), else ``()``."""
+    series_list = list(getattr(tif, "series", None) or [])
+    if len(series_list) <= 1 or not (0 <= s_idx < len(series_list)):
+        return ()
+    prim = series_list[s_idx]
+    shape = tuple(int(v) for v in prim.shape)
+    if len(shape) != 2 or len(getattr(prim, "levels", None) or ()) > 1:
+        return ()
+    out = tuple(
+        idx
+        for idx, ser in enumerate(series_list)
+        if not _is_auxiliary_tiff_series(ser)
+        and tuple(int(v) for v in ser.shape) == shape
+        and np.dtype(ser.dtype) == np.dtype(prim.dtype)
+    )
+    return out if len(out) > 1 else ()
+
+
 def _select_primary_tiff_series(tif: tifffile.TiffFile) -> int:
     """Select the primary full-resolution series index, skipping thumbnails/overviews."""
     series_list = getattr(tif, "series", None) or []
     if len(series_list) <= 1:
         return 0
 
-    skip_tokens = ("reduced", "thumbnail", "macro", "label", "overview")
     candidates: List[Tuple[int, int, int]] = []
     for idx, ser in enumerate(series_list):
-        name = str(getattr(ser, "name", "") or "").lower()
-        kind = str(getattr(ser, "kind", "") or "").lower()
-        pages = getattr(ser, "pages", None) or []
-        subfile = 0
-        if pages and pages[0] is not None:
-            try:
-                subfile = int(getattr(pages[0], "subfiletype", 0) or 0)
-            except Exception:
-                subfile = 0
-        is_reduced = bool(subfile & int(tifffile.FILETYPE.REDUCEDIMAGE))
-        is_macro = bool(subfile & int(tifffile.FILETYPE.MACRO))
-        if is_reduced or is_macro or any(tok in name or tok in kind for tok in skip_tokens):
+        if _is_auxiliary_tiff_series(ser):
             continue
         shape = tuple(int(v) for v in (getattr(ser, "shape", ()) or ()))
         n_pix = int(np.prod(shape)) if shape else 0
@@ -240,17 +290,25 @@ def _resolve_axes_plan(
         if len(ax) == ndim and "Y" in ax and "X" in ax:
             y_pos = ax.index("Y")
             x_pos = ax.index("X")
-            ch_candidates = [a for a in ("C", "S", "I", "Q") if a in ax]
-            ch_ax = ch_candidates[0] if ch_candidates else None
-            if ch_ax is None or (
-                shape[ax.index(ch_ax)] == 1 and "Z" in ax and shape[ax.index("Z")] > 1
-            ):
-                c_ax = "Z" if "Z" in ax else ch_ax
-            else:
-                c_ax = ch_ax
-            c_pos = ax.index(c_ax) if c_ax is not None else None
-            n_ch = int(shape[c_pos]) if c_pos is not None else 1
-            return c_pos, y_pos, x_pos, n_ch, (int(shape[y_pos]), int(shape[x_pos]))
+            ch_candidates = [a for a in ("C", "S", "I") if a in ax]
+            ch_ax = ch_candidates[0] if ch_candidates else ("Q" if "Q" in ax else None)
+            # Generic 'QYX' on (H, W, C) / (H, W, 2) data mislabels Y/X; use the shape heuristic.
+            q_is_hwc = bool(
+                ch_ax == "Q"
+                and ndim == 3
+                and shape[2] <= 64
+                and shape[2] * 4 < min(shape[0], shape[1])
+            )
+            if not q_is_hwc:
+                if ch_ax is None or (
+                    shape[ax.index(ch_ax)] == 1 and "Z" in ax and shape[ax.index("Z")] > 1
+                ):
+                    c_ax = "Z" if "Z" in ax else ch_ax
+                else:
+                    c_ax = ch_ax
+                c_pos = ax.index(c_ax) if c_ax is not None else None
+                n_ch = int(shape[c_pos]) if c_pos is not None else 1
+                return c_pos, y_pos, x_pos, n_ch, (int(shape[y_pos]), int(shape[x_pos]))
 
     if ndim == 2:
         return None, 0, 1, 1, (int(shape[0]), int(shape[1]))
@@ -334,6 +392,7 @@ class _TiffHeaderProbeRecord:
     imagej_names: Tuple[str, ...]
     pixel_size_um: Optional[float]
     is_rgb: bool = False
+    stack_series: Tuple[int, ...] = ()
 
 
 _TIFF_HEADER_CACHE: "OrderedDict[Tuple[str, int, int], _TiffHeaderProbeRecord]" = OrderedDict()
@@ -385,6 +444,9 @@ def _probe_tiff_header_record(filepath: Path) -> Optional[_TiffHeaderProbeRecord
             shape = tuple(int(dim) for dim in series.shape)
             axes = getattr(series, "axes", None)
             _c_pos, _y_pos, _x_pos, n_ch, hw = _resolve_axes_plan(shape, axes=axes)
+            stack_series = _stackable_2d_series(tif, s_idx)
+            if stack_series:
+                n_ch = len(stack_series)
             levels = getattr(series, "levels", None) or ()
             num_levels = max(1, len(levels))
             if levels:
@@ -394,6 +456,16 @@ def _probe_tiff_header_record(filepath: Path) -> Optional[_TiffHeaderProbeRecord
             else:
                 lvl_axes = (axes,)
             ome_names = tuple(_probe_ome_channel_names_from_tif(tif, series_idx=s_idx))
+            if stack_series:
+                stack_names = [
+                    (_probe_ome_channel_names_from_tif(tif, series_idx=i) or [""])[0]
+                    for i in stack_series
+                ]
+                ome_names = (
+                    tuple(n or f"Ch_{k + 1}" for k, n in enumerate(stack_names))
+                    if any(stack_names)
+                    else ()
+                )
             qpi_names = tuple(_probe_qpi_names_from_tif(tif, series_idx=s_idx))
             imagej_names = tuple(_probe_imagej_labels_from_tif(tif))
             pixel_size_um = _probe_pixel_size_um_from_tif(tif, series_idx=s_idx)
@@ -442,6 +514,7 @@ def _probe_tiff_header_record(filepath: Path) -> Optional[_TiffHeaderProbeRecord
                 imagej_names=imagej_names,
                 pixel_size_um=pixel_size_um,
                 is_rgb=is_rgb,
+                stack_series=stack_series,
             )
     except Exception:
         return None
@@ -551,7 +624,9 @@ def discover_sample_sources(directory: Path) -> Dict[str, SampleImageSource]:
         direct_channels = _detect_channel_folder_paths(root)
         if direct_channels is not None:
             sn = root.name
-            if sn in std_files:
+            if sn in std_files and not (
+                0 < probe_channel_count(std_files[sn]) < len(direct_channels)
+            ):
                 return {
                     sn: SampleImageSource(
                         sample_name=sn,
@@ -573,6 +648,9 @@ def discover_sample_sources(directory: Path) -> Dict[str, SampleImageSource]:
 
     sources: Dict[str, SampleImageSource] = {}
     for stem, path in std_files.items():
+        raw_path = raw_files.get(stem)
+        if raw_path is not None and 0 < probe_channel_count(path) < probe_channel_count(raw_path):
+            continue  # A channel-subset standardized file must not shadow the full-panel raw file.
         sources[stem] = SampleImageSource(
             sample_name=stem,
             primary_path=path,
@@ -599,7 +677,7 @@ def discover_sample_sources(directory: Path) -> Dict[str, SampleImageSource]:
         if ch_paths is None:
             continue
         sn = sub.name
-        if sn in std_files:
+        if sn in std_files and not (0 < probe_channel_count(std_files[sn]) < len(ch_paths)):
             sources[sn] = SampleImageSource(
                 sample_name=sn,
                 primary_path=std_files[sn],
@@ -607,7 +685,7 @@ def discover_sample_sources(directory: Path) -> Dict[str, SampleImageSource]:
                 channel_paths=ch_paths,
                 is_standardized=True,
             )
-        elif sn not in sources:
+        elif sn not in sources or sn in std_files:
             sources[sn] = SampleImageSource(
                 sample_name=sn,
                 primary_path=ch_paths[0],
@@ -838,7 +916,7 @@ _ZARR_META_SUFFIXES = (".zarray", ".zgroup", ".zattrs", ".zmetadata")
 
 
 class _BoundedTileLRUStore:
-    """Thread-safe bounded tile LRU cache (max ``128`` chunks) wrapping a Zarr store."""
+    """Thread-safe tile LRU cache bounded by chunk count and a byte budget, wrapping a Zarr store."""
 
     _readable = True
     _writeable = False
@@ -850,6 +928,7 @@ class _BoundedTileLRUStore:
         self,
         store: Any,
         max_chunks: int = _ZARR_TILE_LRU_CHUNKS,
+        max_bytes: int = _ZARR_TILE_LRU_BYTES,
     ) -> None:
         self._raw_store = store
         base_cls = (
@@ -861,7 +940,9 @@ class _BoundedTileLRUStore:
             self._store = base_cls._ensure_store(store)
         else:
             self._store = store
-        self._max_chunks = max(1, int(max_chunks))
+        self._max_chunks = max(int(max_chunks), _ZARR_TILE_LRU_CHUNKS)
+        self._max_bytes = max(1, int(max_bytes))
+        self._cached_bytes = 0
         self._lock = threading.RLock()
         self._chunk_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._meta_cache: Dict[str, Any] = {}
@@ -873,14 +954,28 @@ class _BoundedTileLRUStore:
     def _is_meta_key(key: str) -> bool:
         return str(key).endswith(_ZARR_META_SUFFIXES)
 
+    @staticmethod
+    def _value_nbytes(val: Any) -> int:
+        nbytes = getattr(val, "nbytes", None)
+        if nbytes is not None:
+            return int(nbytes)
+        try:
+            return len(val)
+        except TypeError:
+            return 0
+
     def _cache_put_locked(self, key: str, val: Any) -> None:
         if self._is_meta_key(key):
             self._meta_cache[key] = val
             return
         self._chunk_cache[key] = val
         self._chunk_cache.move_to_end(key)
-        while len(self._chunk_cache) > self._max_chunks:
-            self._chunk_cache.popitem(last=False)
+        self._cached_bytes += self._value_nbytes(val)
+        while len(self._chunk_cache) > 1 and (
+            len(self._chunk_cache) > self._max_chunks or self._cached_bytes > self._max_bytes
+        ):
+            _old_key, old_val = self._chunk_cache.popitem(last=False)
+            self._cached_bytes -= self._value_nbytes(old_val)
 
     def __getitem__(self, key: str) -> Any:
         is_meta = self._is_meta_key(key)
@@ -999,6 +1094,7 @@ class _BoundedTileLRUStore:
         with self._lock:
             self._chunk_cache.clear()
             self._meta_cache.clear()
+            self._cached_bytes = 0
         seen: set[int] = set()
         for target in (
             self._raw_store,
@@ -1098,7 +1194,15 @@ def _normalize_chw_chunked(raw: Any, axes: Optional[str] = None) -> Tuple[da.Arr
     if not isinstance(chw, da.Array):
         chw = da.asarray(chw)
     target_chunks = _resolve_chw_target_chunks(chw)
-    if getattr(chw, "chunksize", None) != target_chunks:
+    cur_chunks = getattr(chw, "chunksize", None)
+    h_l, w_l = int(chw.shape[1]), int(chw.shape[2])
+    if isinstance(cur_chunks, tuple) and len(cur_chunks) == 3 and int(cur_chunks[2]) >= w_l:
+        # Full-width strip TIFFs: merge strips vertically only; splitting strips into 512-px
+        # tiles multiplies decode work and graph size without saving any I/O.
+        cy = max(1, int(cur_chunks[1]))
+        rows = min(max(1, h_l), max(512, ((512 + cy - 1) // cy) * cy))
+        target_chunks = (1, rows, max(1, w_l))
+    if cur_chunks != target_chunks:
         chw = chw.rechunk(target_chunks)
     return chw, int(n_ch)
 
@@ -1144,10 +1248,7 @@ def _materialize_small_overview_levels(
         est_bytes = c_l * h_l * w_l * dtype_l.itemsize
         is_virtual = virtual_start_idx is not None and idx >= virtual_start_idx
         if max(h_l, w_l) <= int(max_dim) and est_bytes < int(max_bytes):
-            if is_virtual:
-                if prev_ram is None:
-                    out.append(lvl)
-                    continue
+            if is_virtual and prev_ram is not None:
                 arr_ram = np.ascontiguousarray(prev_ram[:, ::2, ::2])
             else:
                 raw_val = lvl.compute() if hasattr(lvl, "compute") else lvl
@@ -1157,6 +1258,7 @@ def _materialize_small_overview_levels(
                 da.from_array(
                     arr_ram,
                     chunks=(1, max(1, arr_ram.shape[1]), max(1, arr_ram.shape[2])),
+                    name=False,
                 )
             )
         else:
@@ -1302,6 +1404,7 @@ def _load_single_tiff_pyramid(
     max_virtual_levels: int = 5,
     level0_only: bool = False,
     selected_channels: Optional[Sequence[int]] = None,
+    materialize_overviews: bool = True,
 ) -> _PyramidList:
     """Load one TIFF/OME-TIFF/QPTIFF file via a single multiscale ``ZarrTiffStore``."""
     rec = _probe_tiff_header_record(filepath)
@@ -1330,6 +1433,15 @@ def _load_single_tiff_pyramid(
             pass
 
     read_levels = 1 if level0_only else max(1, num_levels)
+    if rec is not None and rec.stack_series:
+        return _load_stacked_series_pyramid(
+            filepath,
+            rec.stack_series,
+            max_virtual_levels=max_virtual_levels,
+            level0_only=level0_only,
+            selected_channels=selected_channels,
+            materialize_overviews=materialize_overviews,
+        )
     try:
         raw_store = tifffile.imread(str(filepath), series=s_idx, aszarr=True)
     except Exception:
@@ -1390,9 +1502,10 @@ def _load_single_tiff_pyramid(
         if not level0_only:
             native_count = len(pyramid)
             _append_virtual_chw_levels(pyramid, max_virtual_levels)
-            pyramid = _materialize_small_overview_levels(
-                pyramid, virtual_start_idx=native_count
-            )
+            if materialize_overviews:
+                pyramid = _materialize_small_overview_levels(
+                    pyramid, virtual_start_idx=native_count
+                )
     except Exception:
         wrapped_store.close()
         raise
@@ -1404,12 +1517,51 @@ def _load_single_tiff_pyramid(
     )
 
 
+def _load_stacked_series_pyramid(
+    filepath: Path,
+    series_indices: Sequence[int],
+    *,
+    max_virtual_levels: int = 5,
+    level0_only: bool = False,
+    selected_channels: Optional[Sequence[int]] = None,
+    materialize_overviews: bool = True,
+) -> _PyramidList:
+    """Stack ``K`` same-shape 2-D TIFF series (1 channel per series) lazily as ``(K, H, W)``."""
+    total_ch = len(series_indices)
+    sel_idx = _validate_selected_channel_indices(selected_channels, total_ch)
+    use_series = [series_indices[i] for i in sel_idx] if sel_idx is not None else list(series_indices)
+    stores: List[Any] = []
+    try:
+        planes: List[da.Array] = []
+        for s_idx in use_series:
+            store = _wrap_zarr_tile_lru(
+                tifffile.imread(str(filepath), series=int(s_idx), level=0, aszarr=True)
+            )
+            stores.append(store)
+            zobj = zarr.open(store, mode="r") if zarr is not None else store
+            if hasattr(zobj, "keys") and list(zobj.keys()):
+                zobj = zobj["0" if "0" in list(zobj.keys()) else list(zobj.keys())[0]]
+            planes.append(da.from_zarr(zobj))
+        chw, _ = _normalize_chw_chunked(da.stack(planes, axis=0), axes="CYX")
+        pyramid: List[da.Array] = [chw]
+        if not level0_only:
+            _append_virtual_chw_levels(pyramid, max_virtual_levels)
+            if materialize_overviews:
+                pyramid = _materialize_small_overview_levels(pyramid, virtual_start_idx=1)
+    except Exception:
+        for st in stores:
+            st.close()
+        raise
+    return _PyramidList(pyramid, zarr_stores=stores, total_source_channels=total_ch)
+
+
 def _load_pyramid_levels_internal(
     source: Union[Path, str, SampleImageSource, Sequence[Union[Path, str]]],
     *,
     max_virtual_levels: int = 5,
     level0_only: bool = False,
     selected_channels: Optional[Sequence[int]] = None,
+    materialize_overviews: bool = True,
 ) -> _PyramidList:
     """Load lazy ``(C, H_l, W_l)`` Dask pyramid levels for any supported source."""
     if isinstance(source, SampleImageSource):
@@ -1419,12 +1571,14 @@ def _load_pyramid_levels_internal(
                 max_virtual_levels=max_virtual_levels,
                 level0_only=level0_only,
                 selected_channels=selected_channels,
+                materialize_overviews=materialize_overviews,
             )
         return _load_single_tiff_pyramid(
             Path(source.primary_path),
             max_virtual_levels=max_virtual_levels,
             level0_only=level0_only,
             selected_channels=selected_channels,
+            materialize_overviews=materialize_overviews,
         )
 
     if isinstance(source, (list, tuple)) or (
@@ -1454,9 +1608,10 @@ def _load_pyramid_levels_internal(
             pyramid: List[da.Array] = [stacked]
             if not level0_only:
                 _append_virtual_chw_levels(pyramid, max_virtual_levels)
-                pyramid = _materialize_small_overview_levels(
-                    pyramid, virtual_start_idx=1
-                )
+                if materialize_overviews:
+                    pyramid = _materialize_small_overview_levels(
+                        pyramid, virtual_start_idx=1
+                    )
         except Exception:
             for st in collected_stores:
                 close_fn = getattr(st, "close", None)
@@ -1477,6 +1632,7 @@ def _load_pyramid_levels_internal(
         max_virtual_levels=max_virtual_levels,
         level0_only=level0_only,
         selected_channels=selected_channels,
+        materialize_overviews=materialize_overviews,
     )
 
 
@@ -1488,20 +1644,24 @@ def load_multichannel_tiff_pyramid(
     return_contrast_limits: bool = False,
     compute_contrast: bool = True,
     selected_channels: Optional[Sequence[int]] = None,
+    allow_virtual_pyramid: bool = True,
+    materialize_overviews: bool = True,
+    scan_directory: bool = True,
 ) -> Any:
     """Load a TIFF/OME-TIFF/QPTIFF as lazy ``(C, H_l, W_l)`` (or RGB) Dask pyramid levels and channel names."""
     pyramid = _load_pyramid_levels_internal(
         path,
-        max_virtual_levels=max_virtual_levels,
+        max_virtual_levels=max_virtual_levels if allow_virtual_pyramid else 0,
         level0_only=False,
         selected_channels=selected_channels,
+        materialize_overviews=materialize_overviews,
     )
     stores = list(getattr(pyramid, "_zarr_stores", ()) or ())
     total_ch = int(
         getattr(pyramid, "_total_source_channels", None) or pyramid[0].shape[0]
     )
     n_ch = int(pyramid[0].shape[0])
-    meta = probe_panel_metadata(path)
+    meta = probe_panel_metadata(path, scan_directory=scan_directory)
     is_rgb = bool(meta.get("is_rgb", False))
     raw_names = list(meta.get("channel_names") or [])
     if raw_names:
@@ -1615,7 +1775,7 @@ def build_multiscale_labels_pyramid(
     if isinstance(arr, da.Array):
         lvl0 = arr if getattr(arr, "chunksize", None) == chunk_hw else arr.rechunk(chunk_hw)
     else:
-        lvl0 = da.from_array(arr, chunks=chunk_hw)
+        lvl0 = da.from_array(arr, chunks=chunk_hw, name=False)
 
     pyramid: List[da.Array] = [lvl0]
     limit = max(1, int(max_levels))
@@ -1689,7 +1849,7 @@ def _probe_ome_channel_names_from_tif(
         for ch in channels:
             name = ch.attrib.get("Name") or ch.attrib.get("Fluor", "")
             names.append(name.strip())
-        return [n for n in names if n]
+        return [n or f"Ch_{i + 1}" for i, n in enumerate(names)] if any(names) else []
     except Exception:
         return []
 

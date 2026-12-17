@@ -28,6 +28,7 @@ from iris_viewer.io.loaders import (
     deduplicate_marker_names,
     discover_sample_sources,
     discover_single_file_sample_source,
+    is_default_visible_marker,
     load_existing_mask,
     load_multichannel_tiff_pyramid,
     probe_channel_count,
@@ -55,14 +56,18 @@ def resolve_napari_scale_bar(viewer: Any) -> Any:
 
 
 def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
-    """Compute finite ``[1%, 99.9%]`` contrast limits for a sub-sampled channel."""
+    """Compute finite foreground-aware ``[1%, 99.9%]`` contrast limits for a sub-sampled channel."""
+    if hasattr(small_chan, "compute"):
+        small_chan = small_chan.compute()
     arr = np.asarray(small_chan, dtype=np.float64)
     if arr.size == 0:
         return [0.0, 1.0]
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
         return [0.0, 1.0]
-    lo_val, hi_val = np.percentile(finite, [1.0, 99.9])
+    pos = finite[finite > 0.0]
+    pool = pos if pos.size >= 16 else finite
+    lo_val, hi_val = np.percentile(pool, [1.0, 99.9])
     lo = float(lo_val)
     hi = float(hi_val)
     if not np.isfinite(lo):
@@ -73,46 +78,67 @@ def compute_channel_contrast_limits(small_chan: Any) -> List[float]:
 
 
 def _compute_contrast_limits(chan_or_pyramid: Any) -> List[float]:
-    """Compute contrast limits from the coarsest pyramid level (<= 256x256 samples)."""
-    target = (
-        chan_or_pyramid[-1]
+    """Compute foreground-aware ``[p1, p99.9]`` limits from a bounded-stride sample of ``lvl0``."""
+    levels = (
+        list(chan_or_pyramid)
         if isinstance(chan_or_pyramid, (list, tuple)) and len(chan_or_pyramid) > 0
-        else chan_or_pyramid
+        else [chan_or_pyramid]
     )
+    target = levels[0]
     if target is None or getattr(target, "ndim", 0) < 2:
         return [0.0, 1.0]
     h, w = int(target.shape[-2]), int(target.shape[-1])
     if h <= 0 or w <= 0:
         return [0.0, 1.0]
 
-    chunks = getattr(target, "chunks", None)
-    if (
-        chunks is not None
-        and hasattr(target, "blocks")
-        and len(chunks) >= 2
-        and len(chunks[-2]) * len(chunks[-1]) > 16
-    ):
-        by = max(1, len(chunks[-2]) // 4)
-        bx = max(1, len(chunks[-1]) // 4)
-        target = target.blocks[::by, ::bx]
-        h, w = int(target.shape[-2]), int(target.shape[-1])
+    if max(h, w) > 16384:
+        if len(levels) > 1:
+            target = next(
+                (
+                    lvl
+                    for lvl in levels
+                    if getattr(lvl, "ndim", 0) >= 2
+                    and max(int(lvl.shape[-2]), int(lvl.shape[-1])) <= 8192
+                ),
+                levels[-1],
+            )
+            h, w = int(target.shape[-2]), int(target.shape[-1])
+        else:
+            chunks = getattr(target, "chunks", None)
+            if (
+                chunks is not None
+                and hasattr(target, "blocks")
+                and len(chunks) >= 2
+                and len(chunks[-2]) * len(chunks[-1]) > 256
+            ):
+                by = max(1, len(chunks[-2]) // 16)
+                bx = max(1, len(chunks[-1]) // 16)
+                target = target.blocks[::by, ::bx]
+                h, w = int(target.shape[-2]), int(target.shape[-1])
 
-    step_h = max(1, h // 256)
-    step_w = max(1, w // 256)
-    small_chan = target[::step_h, ::step_w]
+    step = max(1, max(h, w) // 2048)
+    small_chan = target[::step, ::step]
     if hasattr(small_chan, "compute"):
         small_chan = small_chan.compute()
-    return compute_channel_contrast_limits(small_chan)
+    vals = np.asarray(small_chan, dtype=np.float64).ravel()
+    vals = vals[np.isfinite(vals)]
+    pos = vals[vals > 0]
+    return compute_channel_contrast_limits(pos if pos.size >= 16 else vals)
 
 
 def _labels_layer_args(
     data: Any,
     kwargs: Dict[str, Any],
+    multiscale_threshold: int = 2048,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Wrap large 2-D label masks (`max(H, W) > 2048`) into a multiscale pyramid."""
+    """Wrap 2-D label masks with ``max(H, W) > multiscale_threshold`` into a multiscale pyramid."""
     out_kwargs = dict(kwargs)
     shape = getattr(data, "shape", None)
-    if shape is not None and len(shape) >= 2 and max(int(shape[-2]), int(shape[-1])) > 2048:
+    if (
+        shape is not None
+        and len(shape) >= 2
+        and max(int(shape[-2]), int(shape[-1])) > int(multiscale_threshold)
+    ):
         pyr = build_multiscale_labels_pyramid(data)
         if len(pyr) > 1:
             out_kwargs["multiscale"] = True
@@ -182,8 +208,13 @@ def _sample_needs_standardization(
 def _resolve_standardization_target_path(
     sample_name: str,
     src: SampleImageSource,
+    is_subset: bool = False,
 ) -> Path:
-    """Resolve standardized/subset target path without stacking ``_subset`` suffixes."""
+    """Resolve standardized/subset target path without stacking ``_subset`` suffixes.
+
+    Channel subsets always go to ``<stem>_subset_image.tiff`` so they never shadow the
+    full-panel ``<sample>_image.tiff`` name on rediscovery.
+    """
     out_dir = Path(src.output_dir)
     try:
         from iris_viewer.io.mask_store import resolve_writable_workspace_dir
@@ -191,7 +222,7 @@ def _resolve_standardization_target_path(
         out_dir = resolve_writable_workspace_dir(out_dir, create=True)
     except ImportError:
         pass
-    if getattr(src, "is_standardized", False):
+    if is_subset or getattr(src, "is_standardized", False):
         clean_stem = strip_subset_suffix(sample_name) or sample_name
         return out_dir / f"{clean_stem}_subset_image.tiff"
     return out_dir / Path(src.standardized_image_path).name
@@ -251,6 +282,11 @@ def _can_reuse_existing_standardized_target(
     return True
 
 
+def _is_subset_selection(src: SampleImageSource, sel_list: Optional[Sequence[int]]) -> bool:
+    """Return True when *sel_list* selects fewer channels than *src* provides."""
+    return sel_list is not None and len(sel_list) < _sample_channel_count(src)
+
+
 def standardize_directory_samples(
     sources: Dict[str, SampleImageSource],
     selected_indices: Optional[Sequence[int]],
@@ -269,7 +305,9 @@ def standardize_directory_samples(
 
     for sample_name, src in sources.items():
         if _sample_needs_standardization(src, sel_list):
-            target_path = _resolve_standardization_target_path(sample_name, src)
+            target_path = _resolve_standardization_target_path(
+                sample_name, src, is_subset=_is_subset_selection(src, sel_list)
+            )
             if _can_reuse_existing_standardized_target(
                 src, target_path, sel_list, marker_list
             ):
@@ -554,7 +592,9 @@ class ImageService:
         sel_indices: Optional[Sequence[int]] = selected_indices
         already_loaded = bool(getattr(ctx.state, "_directory_loaded_once", False))
         skip_dialog = (markers_override is not None) or (
-            bool(ctx.state.markers) and not already_loaded
+            bool(ctx.state.markers)
+            and not already_loaded
+            and not getattr(ctx.state, "_markers_from_annotation_only", False)
         )
         preserve_cli_scale = bool(
             not already_loaded
@@ -609,7 +649,9 @@ class ImageService:
             _sample_needs_standardization(src, sel_list)
             and not _can_reuse_existing_standardized_target(
                 src,
-                _resolve_standardization_target_path(sn, src),
+                _resolve_standardization_target_path(
+                    sn, src, is_subset=_is_subset_selection(src, sel_list)
+                ),
                 sel_list,
                 resolved_markers,
             )
@@ -683,6 +725,7 @@ class ImageService:
 
         ctx.state.image_dir = target_dir
         ctx.state.markers = resolved_markers
+        ctx.state._markers_from_annotation_only = False
         ctx.state._directory_loaded_once = True
         ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
@@ -808,7 +851,7 @@ class ImageService:
         sample_name = str(src.sample_name)
         sources: Dict[str, SampleImageSource] = {sample_name: src}
         probed_meta = probe_panel_metadata(
-            src, directory=None, scan_directory=False
+            src, directory=target_file.parent, scan_directory=True
         )
         num_channels = max(1, int((probed_meta or {}).get("num_channels") or 1))
         probed_names = [
@@ -860,6 +903,7 @@ class ImageService:
 
         ctx.state.image_dir = target_file.parent
         ctx.state.markers = resolved_markers
+        ctx.state._markers_from_annotation_only = False
         ctx.state._directory_loaded_once = True
         ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
@@ -990,6 +1034,9 @@ class ImageService:
 
         sel_map = getattr(ctx.state, "selected_channel_indices_map", None) or {}
         sel_indices = sel_map.get(sample_name)
+        probed_hw = _probe_tiff_shape_and_channels(Path(img_path))
+        # Single images up to 16384 px render at native scale (no virtual levels, no "resolution:").
+        allow_virtual = not (probed_hw is not None and max(probed_hw[1]) <= 16384)
 
         @thread_worker
         def _load() -> tuple:
@@ -998,6 +1045,7 @@ class ImageService:
                     img_path,
                     compute_contrast=False,
                     selected_channels=sel_indices,
+                    allow_virtual_pyramid=allow_virtual,
                 )
             except TypeError:
                 pyramid, _names = load_multichannel_tiff_pyramid(img_path)
@@ -1110,10 +1158,15 @@ class ImageService:
         if sample_name not in ctx.state.sample_layers_map:
             ctx.state.sample_layers_map[sample_name] = []
 
-        for i, marker in enumerate(ctx.state.markers):
-            if i >= raw_image.shape[0]:
-                break
+        n_img_ch = int(raw_image.shape[0])
+        markers = list(ctx.state.markers or [])
+        if len(markers) < n_img_ch:
+            markers = _align_channel_names(markers, n_img_ch)
+            ctx.state.markers = markers
+        channel_layers: List[Tuple[Any, str]] = []
+        any_saved_hidden = False
 
+        for i, marker in enumerate(markers[:n_img_ch]):
             chan_pyramid = [lvl[i] for lvl in pyramid]
             saved_cfg = self._lookup_persistent_layer_settings(
                 marker, case_insensitive=True
@@ -1134,9 +1187,9 @@ class ImageService:
             ctx.state.channel_contrast_limits[marker] = clims
 
             cname = self.get_marker_color(marker)
-            default_vis = marker.upper() in {
-                'DAPI', 'HOECHST', 'CK', 'PANCK', 'ASMA', 'SMA', 'CD45'
-            }
+            default_vis = is_default_visible_marker(marker)
+            if "visible" in saved_cfg and not bool(saved_cfg["visible"]):
+                any_saved_hidden = True
             is_vis = (
                 bool(saved_cfg["visible"])
                 if "visible" in saved_cfg
@@ -1184,6 +1237,7 @@ class ImageService:
                 add_kwargs["multiscale"] = True
             layer = ctx.viewer.add_image(layer_data, **add_kwargs)
             ctx.state.sample_layers_map[sample_name].append(layer)
+            channel_layers.append((layer, marker))
 
             # Persist layer styling so it survives sample switching
             if hasattr(ctx.state, "persistent_settings"):
@@ -1207,6 +1261,18 @@ class ImageService:
                         init_color = '#FFFFFF'
                 ctx.legend_widget.add_channel_row(layer, marker, init_color)
                 ctx.added_legend_entries.add(marker)
+
+        # Never open onto a pitch-black canvas unless the user hid every channel explicitly.
+        if channel_layers and not any_saved_hidden and not any(
+            bool(lyr.visible) for lyr, _m in channel_layers
+        ):
+            n_on = 3 if len(channel_layers) == 3 and getattr(first, "is_rgb", False) else 1
+            for lyr, m_name in channel_layers[:n_on]:
+                lyr.visible = True
+                ps = getattr(ctx.state, "persistent_settings", None)
+                if isinstance(ps, dict):
+                    for p_key in (m_name, m_name.lower(), m_name.upper()):
+                        ps.setdefault(p_key, {})["visible"] = True
 
         if getattr(ctx.state, "channel_groups", None) and hasattr(
             ctx.legend_widget, "set_channel_groups"
@@ -1486,7 +1552,7 @@ class ImageService:
             }
             if "blending" in saved_m_cfg:
                 m_kwargs["blending"] = str(saved_m_cfg["blending"])
-            lbl_data, lbl_kwargs = _labels_layer_args(data, m_kwargs)
+            lbl_data, lbl_kwargs = _labels_layer_args(data, m_kwargs, multiscale_threshold=16384)
             layer = ctx.viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 layer.contour = eff_contour
@@ -1503,6 +1569,15 @@ class ImageService:
         if mask_data.ndim == 3:
             has_ch0 = _has_positive_labels(mask_data[0])
             has_ch1 = mask_data.shape[0] > 1 and _has_positive_labels(mask_data[1])
+            if has_ch0 and has_ch1:
+                from iris_viewer.engine.segmentation.base import (
+                    reconcile_nuclear_and_cytoplasm_masks,
+                )
+
+                nuc_r, cyto_r = reconcile_nuclear_and_cytoplasm_masks(mask_data[0], mask_data[1])
+                mask_data[0] = nuc_r
+                if cyto_r is not None:
+                    mask_data[1] = cyto_r
             for ch in range(mask_data.shape[0]):
                 if ch == 0:
                     lname = "Nuclear Segmentation"
@@ -1524,6 +1599,8 @@ class ImageService:
             primary = mask_data[1] if (not has_ch0 and has_ch1) else mask_data[0]
             ctx.state.current_mask = primary
             ctx.state.masks_map[sample_name] = primary
+            if mask_data.shape[0] > 1:
+                ctx.state.cytoplasm_mask = mask_data[1]
         else:
             _add_labels(mask_data, "Nuclear Segmentation", opacity=0.8)
             ctx.state.segmentation_results["Loaded"] = {
@@ -1531,9 +1608,13 @@ class ImageService:
             }
             ctx.state.current_mask = mask_data
             ctx.state.masks_map[sample_name] = mask_data
+        if not getattr(ctx.state, "active_segmentation_method", None):
+            ctx.state.active_segmentation_method = "Loaded"
         refresh_oc = getattr(ctx, "refresh_outer_contours", None)
         if callable(refresh_oc):
             refresh_oc()
+        if callable(getattr(ctx, "sync_segmentation_sources", None)):
+            ctx.sync_segmentation_sources()
 
     def _load_saved_pipelines_for_sample(
         self,
@@ -1576,7 +1657,16 @@ class ImageService:
         mask_resolved = mask_path.resolve() if mask_path.exists() else None
         sample_entries = saved_idx.get(sample_name, {})
 
-        def _is_duplicate_saved_mask(nuc_arr: Optional[np.ndarray]) -> bool:
+        def _same_cyto(other_cyto: Any, cyto_arr: Optional[np.ndarray]) -> bool:
+            return cyto_arr is None or (
+                other_cyto is not None
+                and other_cyto.shape == cyto_arr.shape
+                and np.array_equal(other_cyto, cyto_arr)
+            )
+
+        def _is_duplicate_saved_mask(
+            nuc_arr: Optional[np.ndarray], cyto_arr: Optional[np.ndarray] = None
+        ) -> bool:
             if "Loaded" in ctx.state.segmentation_results:
                 cand_path = sample_entries.get("Saved Mask")
                 if (
@@ -1585,11 +1675,13 @@ class ImageService:
                     and Path(cand_path).resolve() == mask_resolved
                 ):
                     return True
-                loaded_nuc = ctx.state.segmentation_results["Loaded"].get("nuclear")
+                loaded_entry = ctx.state.segmentation_results["Loaded"]
+                loaded_nuc = loaded_entry.get("nuclear")
                 if (
                     nuc_arr is not None
                     and loaded_nuc is not None
                     and np.array_equal(loaded_nuc, nuc_arr)
+                    and _same_cyto(loaded_entry.get("cytoplasm"), cyto_arr)
                 ):
                     return True
             if nuc_arr is not None:
@@ -1597,13 +1689,21 @@ class ImageService:
                     if other_name == "Saved Mask":
                         continue
                     other_nuc = other_entry.get("nuclear")
-                    if other_nuc is not None and np.array_equal(other_nuc, nuc_arr):
+                    if (
+                        other_nuc is not None
+                        and np.array_equal(other_nuc, nuc_arr)
+                        and _same_cyto(other_entry.get("cytoplasm"), cyto_arr)
+                    ):
                         return True
                 for other_name, other_entry in ctx.state.segmentation_results.items():
                     if other_name in ("Saved Mask", "Loaded"):
                         continue
                     other_nuc = other_entry.get("nuclear")
-                    if other_nuc is not None and np.array_equal(other_nuc, nuc_arr):
+                    if (
+                        other_nuc is not None
+                        and np.array_equal(other_nuc, nuc_arr)
+                        and _same_cyto(other_entry.get("cytoplasm"), cyto_arr)
+                    ):
                         return True
             return False
 
@@ -1612,7 +1712,7 @@ class ImageService:
                 continue
             nuc = p_masks.get("nuclear")
             cyto = p_masks.get("cytoplasm")
-            if p_name == "Saved Mask" and _is_duplicate_saved_mask(nuc):
+            if p_name == "Saved Mask" and _is_duplicate_saved_mask(nuc, cyto):
                 continue
             if nuc is None and cyto is None:
                 continue
@@ -1642,6 +1742,7 @@ class ImageService:
                         "scale": (scale_val, scale_val),
                         "metadata": meta,
                     },
+                    multiscale_threshold=16384,
                 )
                 lyr = ctx.viewer.add_labels(lbl_data, **lbl_kwargs)
                 try:
@@ -1917,7 +2018,9 @@ class ImageService:
                     ann_kwargs["colormap"] = cmap
                 else:
                     ann_kwargs["color"] = cmap
-            lbl_ann_data, lbl_ann_kwargs = _labels_layer_args(ann_disp, ann_kwargs)
+            lbl_ann_data, lbl_ann_kwargs = _labels_layer_args(
+                ann_disp, ann_kwargs, multiscale_threshold=16384
+            )
             ann_lyr = viewer.add_labels(lbl_ann_data, **lbl_ann_kwargs)
             state.sample_layers_map.setdefault(sample_name, []).append(ann_lyr)
             if lw is not None and hasattr(lw, "add_segmentation_row"):
@@ -1950,7 +2053,9 @@ class ImageService:
                         excl_kwargs["colormap"] = ecmap
                     else:
                         excl_kwargs["color"] = ecmap
-                lbl_excl_data, lbl_excl_kwargs = _labels_layer_args(disp, excl_kwargs)
+                lbl_excl_data, lbl_excl_kwargs = _labels_layer_args(
+                    disp, excl_kwargs, multiscale_threshold=16384
+                )
                 excl_lyr = viewer.add_labels(lbl_excl_data, **lbl_excl_kwargs)
                 state.sample_layers_map.setdefault(sample_name, []).append(excl_lyr)
                 if lw is not None and hasattr(lw, "add_segmentation_row"):

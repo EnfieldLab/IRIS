@@ -528,6 +528,8 @@ class AnnotationService:
 
         if not ctx.state.markers and adapter.markers:
             ctx.state.markers = adapter.markers
+            # Table markers are a placeholder: image loads must still probe the real channel panel.
+            ctx.state._markers_from_annotation_only = True
             if hasattr(ctx, "segmentation_panel") and ctx.segmentation_panel is not None:
                 ctx.segmentation_panel.update_channel_dropdowns(ctx.state.markers)
 

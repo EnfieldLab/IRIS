@@ -642,3 +642,195 @@ def test_o1_sample_lookup_scope_bar_and_canvas_legend_flush(qapp: Any):
     finally:
         viewer.close()
         qapp.processEvents()
+
+
+def _mosaic_svc(viewer: Any, *, master_df: pd.DataFrame | None = None):
+    from iris_viewer.app.services.color_service import ColorService
+    from iris_viewer.app.services.multi_sample_service import MultiSampleService
+    from iris_viewer.core.state import ViewerAppState
+
+    state = ViewerAppState()
+    state.tma_canvas_mode = "auto"
+    state.virtual_mosaic_threshold = 16
+    state.master_df = master_df
+    ctx = SimpleNamespace(viewer=viewer, state=state)
+    ctx.color_service = ColorService(ctx)
+    ctx.color_svc = ctx.color_service
+    return MultiSampleService(ctx), state
+
+
+def test_smart_auto_virtual_mosaic_trigger(qapp: Any):
+    """Tiny 2..6-sample <=3-channel <1 MP loads stay per-sample; real multi-image loads go mosaic."""
+    svc, state = _mosaic_svc(SimpleNamespace(layers=[]))
+    for n in range(2, 7):
+        assert not svc._should_use_virtual_mosaic(n, n_channels=3, total_megapixels=0.9)
+    assert not svc._should_use_virtual_mosaic(1, n_channels=60, total_megapixels=400.0)
+    assert svc._should_use_virtual_mosaic(17, n_channels=1, total_megapixels=0.1)
+    assert svc._should_use_virtual_mosaic(2, n_channels=13, total_megapixels=0.5)
+    assert svc._should_use_virtual_mosaic(3, n_channels=2, total_megapixels=16.5)
+    state.tma_canvas_mode = "per_sample"
+    assert not svc._should_use_virtual_mosaic(40, n_channels=40, total_megapixels=900.0)
+    assert state.virtual_mosaic_threshold == 16
+
+
+def test_virtual_mosaic_tile_router_ram_overviews_and_lazy_hidden_channels(qapp: Any):
+    """20-core router lvl0 (<1000 tasks), ndarray lvl1+ for visible channels, lazy hidden hydration."""
+    import napari
+
+    channels = ["DAPI", "CD3", "CD8", "PanCK"]
+    n_cores, side = 20, 1024
+    names = [f"Core_{i:02d}" for i in range(n_cores)]
+    loaded, dfs = [], []
+    for idx, sname in enumerate(names):
+        fill = 100 + idx
+        img = da.full((len(channels), side, side), fill, dtype=np.uint16, chunks=(1, 512, 512))
+        mask = np.zeros((side, side), dtype=np.uint32)
+        mask[100:140, 100:140] = 1
+        mask[880:920, 880:920] = 2
+        sub_df = pd.DataFrame(
+            {
+                "Image": [sname, sname],
+                "ObjectNumber": [1, 2],
+                "Pos_X": [120.0, 900.0],
+                "Pos_Y": [120.0, 900.0],
+                "cell_type": ["Tumor", "CD8_T"],
+            }
+        )
+        dfs.append(sub_df)
+        clims = {"DAPI": [0.0, 1000.0], "CD3": None, "CD8": [0.0, 255.0], "PanCK": [0.0, 1000.0]}
+        img_data = [(ch, img[c], clims[ch]) for c, ch in enumerate(channels)]
+        loaded.append((sname, img_data, [], sub_df, "cell_type", img, {"Default": mask}, None, None, {}))
+
+    viewer = napari.Viewer(show=False)
+    try:
+        svc, state = _mosaic_svc(viewer, master_df=pd.concat(dfs, ignore_index=True))
+        t0 = time.perf_counter()
+        svc._on_samples_loaded(loaded, names, scale_val=1.0)
+        qapp.processEvents()
+        load_dt = time.perf_counter() - t0
+        assert load_dt < 20.0, f"20-core mosaic assembly took {load_dt:.2f}s"
+        assert len(state.mosaic_core_slots) == n_cores
+
+        by_name = {lyr.name: lyr for lyr in viewer.layers}
+        dapi, cd3 = by_name["DAPI"], by_name["CD3"]
+        assert dapi.visible and dapi.multiscale and not cd3.visible
+        n_tasks = len(dict(dapi.data[0].__dask_graph__()))
+        assert n_tasks < 1000, f"lvl0 router graph has {n_tasks} tasks"
+        assert all(isinstance(lvl, np.ndarray) for lvl in dapi.data[1:])
+        assert all(not isinstance(lvl, np.ndarray) for lvl in cd3.data)
+        assert cd3.metadata.get("_iris_pending_clims") is not None
+
+        slot7 = state.mosaic_core_slots["Core_07"]
+        ty, tx = int(slot7["ty"]), int(slot7["tx"])
+        assert int(dapi.data[0][ty + 40, tx + 40].compute()) == 107
+        assert int(dapi.data[1][(ty + 40) // 2, (tx + 40) // 2]) == 107
+        assert int(dapi.data[0][ty - 1, tx + 40].compute()) == 0
+
+        nuc = by_name["Nuclear Mask"]
+        oy, ox = int(slot7["origin_y"]), int(slot7["origin_x"])
+        gid = int(np.asarray(nuc.data[0][ty + 120 - oy, tx + 120 - ox]))
+        assert svc.resolve_mosaic_label_id(gid) == ("Core_07", 1)
+        assert isinstance(nuc.data[1], np.ndarray)
+
+        t1 = time.perf_counter()
+        cd3.visible = True
+        qapp.processEvents()
+        hydrate_dt = time.perf_counter() - t1
+        assert hydrate_dt < 5.0, f"Hidden channel hydration took {hydrate_dt:.2f}s"
+        assert all(isinstance(lvl, np.ndarray) for lvl in cd3.data[1:])
+        assert "_iris_pending_clims" not in cd3.metadata
+        assert list(cd3.contrast_limits) != [0.0, 65535.0]
+    finally:
+        viewer.close()
+        qapp.processEvents()
+
+
+def test_maskless_mosaic_centroids_carry_curation_metadata(qapp: Any):
+    """Virtual mosaic Centroids expose sample_names/object_ids/phenotype_col for in-place recolor."""
+    import napari
+
+    names = [f"Core_{i:02d}" for i in range(17)]
+    dfs, loaded = [], []
+    for sname in names:
+        sub_df = pd.DataFrame(
+            {
+                "Image": [sname] * 3,
+                "ObjectNumber": [5, 6, 7],
+                "Pos_X": [10.0, 30.0, 50.0],
+                "Pos_Y": [10.0, 30.0, 50.0],
+                "cell_type": ["Tumor", "CD8_T", "Tumor"],
+            }
+        )
+        dfs.append(sub_df)
+        loaded.append((sname, [], [], sub_df, "cell_type", None, {}, None, None, {}))
+
+    viewer = napari.Viewer(show=False)
+    try:
+        svc, _state = _mosaic_svc(viewer, master_df=pd.concat(dfs, ignore_index=True))
+        svc._on_samples_loaded(loaded, names, scale_val=1.0)
+        qapp.processEvents()
+        for _ in range(2):
+            cent = next(lyr for lyr in viewer.layers if lyr.name == "Centroids")
+            meta = cent.metadata
+            assert meta["consolidated_mosaic_centroids"] is True
+            assert meta["phenotype_col"] == "cell_type"
+            assert len(meta["sample_names"]) == len(meta["object_ids"]) == len(cent.data) == 51
+            assert meta["object_ids"][:3] == [5, 6, 7]
+            assert meta["sample_names"][0] == "Core_00"
+            svc._update_mosaic_phenotypes_on_canvas()
+            qapp.processEvents()
+    finally:
+        viewer.close()
+        qapp.processEvents()
+
+
+def test_companion_mask_read_once_and_preferred_pipeline_only(tmp_path: Path, monkeypatch: Any):
+    """<sample>_mask.tiff decoded once (uint16 downcast); lazy loads request only the preferred pipeline."""
+    import tifffile
+
+    import iris_viewer.app.services.multi_sample_service as mss
+    import iris_viewer.io.mask_store as mask_store
+
+    mask = np.zeros((64, 64), dtype=np.uint32)
+    mask[4:12, 4:12] = 1
+    mask[30:40, 30:40] = 2
+    tifffile.imwrite(tmp_path / "S1_mask.tiff", mask)
+    svc, _state = _mosaic_svc(SimpleNamespace(layers=[]))
+
+    reads: List[Any] = []
+    real_load = mss.load_existing_mask
+    monkeypatch.setattr(mss, "load_existing_mask", lambda p: reads.append(p) or real_load(p))
+    call_kw: Dict[str, Any] = dict(
+        sample_name="S1",
+        img_path=tmp_path / "S1_image.tiff",
+        image_dir=tmp_path,
+        saved_masks_dir=None,
+        saved_mask_index={},
+        active_method=None,
+    )
+    mask_channels, pipelines, *_rest = svc._load_sample_pipelines_and_exclusions(**call_kw)
+    assert reads == []
+    assert list(pipelines) == ["Saved Mask"]
+    saved_nuc = pipelines["Saved Mask"]["nuclear"]
+    assert saved_nuc.dtype == np.uint16
+    assert np.array_equal(saved_nuc, mask)
+    assert len(mask_channels) == 1
+
+    requested: List[Any] = []
+    fake_path = tmp_path / "unused.tiff"
+    monkeypatch.setattr(
+        mask_store,
+        "discover_saved_masks_in_directory",
+        lambda *_a, **_k: {"S1": {"Cellpose": fake_path, "Final Curated Mask": fake_path}},
+    )
+
+    def _fake_load(_base, _sample, mask_root=None, pipeline_names=None):
+        requested.append(pipeline_names)
+        return {"Final Curated Mask": {"nuclear": mask.copy(), "cytoplasm": None}}
+
+    monkeypatch.setattr(mask_store, "load_saved_sample_masks", _fake_load)
+    _mc, lazy_pipes, *_r = svc._load_sample_pipelines_and_exclusions(
+        **call_kw, load_inactive_pipelines=False
+    )
+    assert requested and requested[0] == ["Final Curated Mask"]
+    assert "Cellpose" not in lazy_pipes
