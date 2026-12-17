@@ -2169,6 +2169,13 @@ class GatingStudioDialog(QDialog):
             if name:
                 known.add(str(name))
 
+    def _sync_state_phenotype_column(self, raw_df: pd.DataFrame, target_col: str) -> None:
+        """Mirror *target_col* from *raw_df* into every state cohort table before canvas refresh."""
+        state = getattr(getattr(self.host_widget, "ctx", None), "state", None)
+        sync_fn = getattr(state, "sync_phenotype_column", None)
+        if callable(sync_fn):
+            sync_fn(target_col, raw_df)
+
     def _commit_single_gate(
         self,
         raw_df: pd.DataFrame,
@@ -2188,6 +2195,7 @@ class GatingStudioDialog(QDialog):
         if cnt == 0:
             return 0
         self._assign_df_label(raw_df, mask, target_col, label_name)
+        self._sync_state_phenotype_column(raw_df, target_col)
         if self.host_widget and hasattr(self.host_widget, "hierarchy_root"):
             p_node = parent_node or self.host_widget.hierarchy_root
             GatingHierarchyNode(
@@ -2286,6 +2294,7 @@ class GatingStudioDialog(QDialog):
         self._record_root_gate_metadata(
             raw_df, target_col, applied_names, scope_mask=scope_mask
         )
+        self._sync_state_phenotype_column(raw_df, target_col)
         last_idx = len(payloads) - 1
         for idx, payload in enumerate(payloads):
             payload["defer_refresh"] = idx < last_idx
@@ -2887,23 +2896,7 @@ class GatingStudioDialog(QDialog):
                         color_dict.pop(nm, None)
                         color_dict.pop(nm.lower(), None)
 
-        if state is not None:
-            col_vals = raw_df[target_col].to_numpy()
-            for attr in ("master_df", "features_df", "current_mapped_df"):
-                t_df = getattr(state, attr, None)
-                if t_df is not None and t_df is not raw_df and len(t_df) == len(raw_df):
-                    t_df[target_col] = col_vals
-            if getattr(state, "resolved_dfs", None):
-                scol_name = find_sample_column(raw_df)
-                for sname, rdf in list(state.resolved_dfs.items()):
-                    if rdf is raw_df:
-                        continue
-                    if scol_name is not None:
-                        m_s = raw_df[scol_name].astype(str).str.strip() == str(sname).strip()
-                        if m_s.any() and len(rdf) == int(m_s.sum()):
-                            rdf[target_col] = raw_df.loc[m_s, target_col].to_numpy()
-                    elif len(state.resolved_dfs) == 1 and len(rdf) == len(raw_df):
-                        rdf[target_col] = col_vals
+        self._sync_state_phenotype_column(raw_df, target_col)
 
         if ctx is not None:
             for ref_widget in (

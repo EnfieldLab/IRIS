@@ -1147,3 +1147,119 @@ def test_tma_two_stage_donor_stouffer_donor_summary_sem_omnibus_and_spatial_lda(
     assert splu_called == []
     assert xi_out.shape == (n_big, 2)
     assert np.all(np.isfinite(xi_out))
+
+
+def test_wsi_channel_subset_session_stale_master_phenotype_sync_and_mosaic_recolor(
+    qapp: Any, tmp_path: Path
+) -> None:
+    """Verify virtual channel subsets, stale master_df drop, centralized phenotype writeback, and mosaic recolor."""
+    from types import SimpleNamespace
+
+    import napari
+
+    from iris_viewer.app.controller import ViewerController
+    from iris_viewer.app.services.batch_service import BatchService
+    from iris_viewer.app.services.curation_service import CurationService
+    from iris_viewer.app.services.review_service import _native_labels_layer_args
+    from iris_viewer.widgets.phenotyping.gating_studio_dialog import GatingStudioDialog
+    from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
+
+    # 1. Virtual WSI channel subsets survive normalized lookups and session round-trips
+    st = ViewerAppState()
+    st.selected_channel_indices = [0, 2]
+    st.selected_channel_indices_map = {"WSI_A.ome.tiff": [1, 3, 4]}
+    assert st.slice_selected_channels("WSI_A", da.zeros((6, 8, 8), chunks=(1, 8, 8))).shape == (3, 8, 8)
+    assert st.slice_selected_channels("Small", np.zeros((6, 4, 4))).shape == (2, 4, 4)
+    assert st.slice_selected_channels("Small", np.zeros((2, 4, 4))).shape == (2, 4, 4)
+    assert st.slice_selected_channels("WSI_A", np.zeros((4, 4, 4))).shape == (4, 4, 4)
+    assert st.slice_selected_channels("Small", np.zeros((4, 4))).shape == (4, 4)
+    sess_path = tmp_path / "session.json"
+    st.save_session(sess_path)
+    restored, _raw = ViewerAppState.load_session(sess_path)
+    assert restored.selected_channel_indices == [0, 2]
+    assert restored.selected_channel_indices_map == {"WSI_A.ome.tiff": [1, 3, 4]}
+    assert ViewerAppState().selected_channel_indices is None
+
+    # Labels <= 16384 px stay native 2-D; only larger masks become multiscale
+    small_data, small_kw = _native_labels_layer_args(np.zeros((4000, 32), dtype=np.uint16), {"name": "m"})
+    assert "multiscale" not in small_kw and isinstance(small_data, np.ndarray)
+    _big_data, big_kw = _native_labels_layer_args(np.zeros((16385, 4), dtype=np.uint16), {"name": "m"})
+    assert big_kw.get("multiscale") is True
+
+    # 2. A new features_df replaces a stale master_df so every module reads one cohort table
+    st2 = ViewerAppState()
+    st2.master_df = pd.DataFrame({COL_SAMPLE: ["S1"] * 3, "ObjectNumber": [1, 2, 3], COL_CELL_TYPE: ["T"] * 3})
+    st2.master_adata = object()
+    st2.resolved_dfs["S1"] = st2.master_df.copy()
+    new_feats = pd.DataFrame({COL_SAMPLE: ["S1"] * 5, "ObjectNumber": [1, 2, 3, 4, 5], "CD3": np.arange(5.0)})
+    st2.features_df = new_feats
+    assert st2.drop_stale_master_table(new_feats) is True
+    assert st2.master_df is None and st2.master_adata is None and not st2.resolved_dfs
+    assert st2.get_active_df() is new_feats
+    st2.master_df = new_feats.iloc[::-1].assign(**{COL_CELL_TYPE: "T"})
+    assert st2.drop_stale_master_table(new_feats) is False and st2.master_df is not None
+    for fn in (ViewerController._on_features_extracted, BatchService._finalize_live_cohort_state):
+        assert "drop_stale_master_table" in inspect.getsource(fn)
+
+    # 3. Gating Studio / Manual Gating writeback reaches suffix-variant resolved_dfs and AnnData
+    st4 = ViewerAppState()
+    st4.features_df = pd.DataFrame(
+        {
+            COL_SAMPLE: ["A.ome.tiff", "A.ome.tiff", "B_image.tiff", "B_image.tiff"],
+            "ObjectNumber": [1, 2, 1, 2],
+            COL_X: [1.0, 2.0, 3.0, 4.0],
+            COL_Y: [1.0, 2.0, 3.0, 4.0],
+            "Manual_Gate": ["Unassigned"] * 4,
+        }
+    )
+    st4.resolved_dfs = {
+        "A": st4.features_df.iloc[:2].assign(**{COL_SAMPLE: "A"}).reset_index(drop=True),
+        "B": st4.features_df.iloc[2:].assign(**{COL_SAMPLE: "B"}).reset_index(drop=True),
+    }
+    st4.features_adata = SimpleNamespace(obs=pd.DataFrame(index=[str(i) for i in range(4)]))
+    st4.celltype_colors = {"Tumor": "#FF0000", "tumor": "#FF0000"}
+    viewer = napari.Viewer(show=False)
+    ctx = SimpleNamespace(state=st4, viewer=viewer)
+    mg = ManualGatingWidget(ctx=ctx)
+    studio = GatingStudioDialog(host_widget=mg)
+    try:
+        st4.features_df["Manual_Gate"] = ["T cell", "B cell", "T cell", "Myeloid"]
+        studio._sync_state_phenotype_column(st4.features_df, "Manual_Gate")
+        assert st4.selected_phenotype_col == "Manual_Gate"
+        assert st4.resolved_dfs["A"]["Manual_Gate"].tolist() == ["T cell", "B cell"]
+        assert st4.resolved_dfs["B"]["Manual_Gate"].tolist() == ["T cell", "Myeloid"]
+        assert list(st4.features_adata.obs["Manual_Gate"]) == ["T cell", "B cell", "T cell", "Myeloid"]
+        for src_fn in (ManualGatingWidget._apply_gate, GatingStudioDialog._apply_subset_batch):
+            src_txt = inspect.getsource(src_fn)
+            assert "sync_phenotype_column" in src_txt or "_sync_state_phenotype_column" in src_txt
+
+        # 4. Right-click curation recolors the Virtual Mosaic Centroids layer in place
+        pts = viewer.add_points(
+            np.array([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]]),
+            name="Centroids",
+            metadata={
+                "base_name": "Centroids",
+                "layer_type": "centroids",
+                "mosaic": True,
+                "sample_names": ["A.ome.tiff", "A.ome.tiff", "B", "B"],
+                "object_ids": [1, 2, 1, 2],
+                "cell_phenotypes": ["T cell", "B cell", "T cell", "Myeloid"],
+                "_iris_phenotype_legend": {"T cell": "#00FF00", "B cell": "#0000FF", "Myeloid": "#FFFF00"},
+                "phenotype_visible": {"T cell": True, "B cell": True, "Myeloid": True},
+                "phenotype_alpha": 0.7,
+            },
+        )
+        CurationService(ctx).apply_quick_phenotype_change(2, "Tumor", "Manual_Gate", "B")
+        assert st4.features_df["Manual_Gate"].tolist() == ["T cell", "B cell", "T cell", "Tumor"]
+        assert st4.resolved_dfs["B"]["Manual_Gate"].tolist() == ["T cell", "Tumor"]
+        assert st4.resolved_dfs["A"]["Verified_CellType"].tolist() == ["T cell", "B cell"]
+        assert list(st4.features_adata.obs["Verified_CellType"]) == ["T cell", "B cell", "T cell", "Tumor"]
+        assert len(viewer.layers) == 1
+        assert pts.metadata["cell_phenotypes"] == ["T cell", "B cell", "T cell", "Tumor"]
+        np.testing.assert_allclose(np.asarray(pts.face_color)[3, :3], [1.0, 0.0, 0.0])
+        np.testing.assert_allclose(np.asarray(pts.face_color)[2, :3], [0.0, 1.0, 0.0])
+    finally:
+        studio.close()
+        mg.close()
+        viewer.close()
+        qapp.processEvents()

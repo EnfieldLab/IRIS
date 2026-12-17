@@ -49,10 +49,10 @@ from iris_viewer.app.services import (
 from iris_viewer.app.services.annotation_service import NO_PHENOTYPE_COLUMN_PLACEHOLDER
 from iris_viewer.app.services.image_service import (
     _discover_masks_safe,
-    _labels_layer_args,
     resolve_napari_scale_bar,
     standardize_directory_samples,
 )
+from iris_viewer.app.services.review_service import _native_labels_layer_args
 from iris_viewer.core import (
     AppContext,
     ViewerAppState,
@@ -200,6 +200,15 @@ def _is_mask_pipeline_entry(val: Any) -> bool:
     return hasattr(val, "shape") and hasattr(val, "dtype")
 
 
+def _same_mask(a: Any, b: Any) -> bool:
+    """Return True when two optional label masks hold identical pixels."""
+    if a is None or b is None or a is b:
+        return a is b
+    return getattr(a, "shape", None) == getattr(b, "shape", None) and bool(
+        np.array_equal(np.asarray(a), np.asarray(b))
+    )
+
+
 def _update_feature_panel_cytoplasm_awareness(
     ctrl: Any, active_method: Optional[str] = None
 ) -> None:
@@ -226,9 +235,7 @@ def _update_feature_panel_cytoplasm_awareness(
     if method and method in seg_res:
         _n, c_arr = _unpack_mask_entry(seg_res[method])
         has_cyto = _has_positive_labels(c_arr)
-    elif not method and _has_positive_labels(getattr(state, "cytoplasm_mask", None)):
-        has_cyto = True
-    else:
+    elif method:
         for b_entry in (getattr(state, "batch_results", None) or {}).values():
             if isinstance(b_entry, dict) and method and method in b_entry:
                 _bn, bc = _unpack_mask_entry(b_entry[method])
@@ -256,6 +263,13 @@ def _update_feature_panel_cytoplasm_awareness(
                                 break
                         except Exception:
                             pass
+    # 2-channel "<sample>_mask.tiff" loads populate only state.cytoplasm_mask
+    if not has_cyto and (
+        not method
+        or method in ("Saved Mask", "Loaded")
+        or method == getattr(state, "active_segmentation_method", None)
+    ):
+        has_cyto = _has_positive_labels(getattr(state, "cytoplasm_mask", None))
     set_fn(bool(has_cyto))
 
 
@@ -4336,7 +4350,7 @@ class ViewerController:
         if metadata is not None:
             kwargs["metadata"] = metadata
 
-        lbl_data, lbl_kwargs = _labels_layer_args(data, kwargs)
+        lbl_data, lbl_kwargs = _native_labels_layer_args(data, kwargs)
         lyr = self.viewer.add_labels(lbl_data, **lbl_kwargs)
         try:
             lyr.contour = 0
@@ -4697,6 +4711,15 @@ class ViewerController:
 
         out = target_dict if target_dict is not None else self.state.segmentation_results
         scale_val = ViewerController._get_scale_val(self)
+        translate: Tuple[float, float] = (0.0, 0.0)
+        viewer = getattr(self, "viewer", None)
+        bounds_name = f"Bounds - {sample_name}"
+        if (
+            len(self.state.sample_layers_map) > 1
+            and viewer is not None
+            and bounds_name in viewer.layers
+        ):
+            translate = tuple(viewer.layers[bounds_name].translate)
         for p_name, p_masks in loaded.items():
             if preserve_existing and p_name in out:
                 existing = out[p_name]
@@ -4707,6 +4730,14 @@ class ViewerController:
             nuc = p_masks.get("nuclear")
             cyto = p_masks.get("cytoplasm")
             if nuc is None and cyto is None:
+                continue
+            loaded_entry = out.get("Loaded")
+            if (
+                p_name == "Saved Mask"
+                and isinstance(loaded_entry, dict)
+                and _same_mask(loaded_entry.get("nuclear"), nuc)
+                and _same_mask(loaded_entry.get("cytoplasm"), cyto)
+            ):
                 continue
             out[p_name] = {"nuclear": nuc, "cytoplasm": cyto}
             if add_layers and getattr(self, "viewer", None) is not None:
@@ -4728,7 +4759,7 @@ class ViewerController:
                         arr,
                         layer_name=lname,
                         scale_val=scale_val,
-                        translate=(0.0, 0.0),
+                        translate=translate,
                         visible=False,
                         metadata=meta,
                         opacity=opac,
@@ -5240,6 +5271,7 @@ class ViewerController:
                 loaded_from_disk = image is None and img_path is not None
                 if loaded_from_disk:
                     image, _ = load_multichannel_tiff(img_path)
+                    image = self.state.slice_selected_channels(sample_name, image)
                 if image is None:
                     continue
 
@@ -6126,7 +6158,7 @@ class ViewerController:
                             self._clearing_layers = prev_clr_dup
                 else:
                     raw_arr, _ = load_multichannel_tiff(img_p)
-                    self.state.raw_image = raw_arr
+                    self.state.raw_image = self.state.slice_selected_channels(sample_name, raw_arr)
             elif is_multi_canvas and hasattr(self, "_on_zoom_to_sample"):
                 self._on_zoom_to_sample(sample_name)
 
@@ -6821,6 +6853,7 @@ class ViewerController:
                 try:
                     if isinstance(img_src, (Path, str)):
                         raw_arr, _ = load_multichannel_tiff(Path(img_src))
+                        raw_arr = self.state.slice_selected_channels(sn, raw_arr)
                     else:
                         raw_arr = img_src
 
@@ -6997,6 +7030,7 @@ class ViewerController:
             return
         self._feature_worker = None
         self.state.features_df = df
+        self.state.drop_stale_master_table(df)
         if getattr(self.state, "master_df", None) is None:
             if hasattr(self.state, "verified_celltype_source_col"):
                 self.state.verified_celltype_source_col = None
@@ -7804,6 +7838,10 @@ class ViewerController:
             )
             if hasattr(self.state, "selected_phenotype_col"):
                 self.state.selected_phenotype_col = restored_pheno_col
+            self.state.selected_channel_indices = restored.selected_channel_indices
+            self.state.selected_channel_indices_map = dict(
+                restored.selected_channel_indices_map or {}
+            )
             if hasattr(self.state, "saved_masks_dir"):
                 self.state.saved_masks_dir = restored.saved_masks_dir
             if hasattr(self.state, "annotation_path"):
@@ -8978,7 +9016,7 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs)
+            lbl_data, lbl_kwargs = _native_labels_layer_args(disp, kwargs)
             lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0
@@ -9140,7 +9178,7 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs)
+            lbl_data, lbl_kwargs = _native_labels_layer_args(disp, kwargs)
             lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0

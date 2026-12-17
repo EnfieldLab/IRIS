@@ -1620,6 +1620,9 @@ class ManualGatingWidget(QWidget):
                 raw_df[target_col] = raw_df[target_col].cat.add_categories([label_name])
         raw_df.loc[final_mask, target_col] = label_name
         self.hierarchy_root.record_governed_scope(target_col, scope_mask)
+        sync_fn = getattr(getattr(self.ctx, "state", None), "sync_phenotype_column", None)
+        if callable(sync_fn):
+            sync_fn(target_col, raw_df)
 
         self.on_gate_applied(
             {

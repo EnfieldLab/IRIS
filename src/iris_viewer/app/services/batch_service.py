@@ -373,6 +373,7 @@ class BatchService:
             saved_paths: Dict[str, str] = {}
             try:
                 raw_image, _ = load_multichannel_tiff(img_path)
+                raw_image = ctx.state.slice_selected_channels(sample_name, raw_image)
 
                 clf_specs = coerce_region_classes(
                     getattr(artifact_classifier, "region_classes", None)
@@ -860,6 +861,7 @@ class BatchService:
             if first_attrs:
                 combined_df.attrs.update(first_attrs)
             ctx.state.features_df = combined_df
+            ctx.state.drop_stale_master_table(combined_df)
             if getattr(ctx.state, "master_df", None) is None:
                 if hasattr(ctx.state, "verified_celltype_source_col"):
                     ctx.state.verified_celltype_source_col = None

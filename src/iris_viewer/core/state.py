@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from iris_common.schema import COL_CELL_ID, find_sample_column, normalize_sample_id
 from iris_viewer.engine.artifact_qc import coerce_region_classes, default_region_classes
 
 _SECRET_PARAM_KEYS = frozenset({"token", "api_key", "hf_token", "password"})
@@ -108,6 +109,32 @@ def _resolve_session_path(
     return rel_candidate
 
 
+def _coerce_channel_indices(raw: Any) -> Optional[List[int]]:
+    """Return a list of non-negative ints from session JSON, or None when invalid."""
+    if not isinstance(raw, (list, tuple)):
+        return None
+    try:
+        out = [int(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    return out if all(v >= 0 for v in out) else None
+
+
+def _cell_row_keys(df: pd.DataFrame, default_sample: Optional[str]) -> Optional[pd.MultiIndex]:
+    """Return ``(normalized_sample, ObjectNumber)`` row keys, or None when unavailable."""
+    if COL_CELL_ID not in df.columns:
+        return None
+    s_col = find_sample_column(df)
+    if s_col is not None:
+        samples = df[s_col].map(normalize_sample_id).to_numpy(dtype=object)
+    elif default_sample:
+        samples = np.full(len(df), normalize_sample_id(default_sample), dtype=object)
+    else:
+        return None
+    oids = pd.to_numeric(df[COL_CELL_ID], errors="coerce").to_numpy(dtype=np.float64)
+    return pd.MultiIndex.from_arrays([samples, oids])
+
+
 def normalize_coordinate_units(units: Optional[str]) -> str:
     """Normalize a coordinate-unit specifier to 'auto', 'px', or 'um'."""
     if units is None:
@@ -186,6 +213,9 @@ class ViewerAppState:
         self._data_adapter = None
         self.tma_canvas_mode: str = "auto"
         self.virtual_mosaic_threshold: int = 16
+        # Virtual (not rewritten) channel subsets applied after loading full-channel WSIs
+        self.selected_channel_indices: Optional[List[int]] = None
+        self.selected_channel_indices_map: Dict[str, List[int]] = {}
         self.mosaic_core_slots: Dict[str, Dict[str, Any]] = {}
         self.mosaic_id_ranges: List[Tuple[int, int, str]] = []
 
@@ -297,6 +327,103 @@ class ViewerAppState:
             if isinstance(cand, pd.DataFrame) and not cand.empty:
                 return cand
         return None
+
+    def slice_selected_channels(self, sample_name: Optional[str], img: Any) -> Any:
+        """Apply the user's virtual channel subset to a full-channel ``(C, H, W)`` image."""
+        sel_map = self.selected_channel_indices_map or {}
+        if sample_name in sel_map:
+            indices = sel_map[sample_name]
+        else:
+            norm = normalize_sample_id(sample_name)
+            indices = next(
+                (v for k, v in sel_map.items() if norm and normalize_sample_id(k) == norm),
+                self.selected_channel_indices,
+            )
+        shape = getattr(img, "shape", None)
+        if (
+            not indices
+            or shape is None
+            or len(shape) != 3
+            or len(indices) == int(shape[0])  # file already written as the subset
+            or max(indices) >= int(shape[0])
+        ):
+            return img
+        return img[list(indices)]
+
+    def drop_stale_master_table(self, new_df: Optional[pd.DataFrame]) -> bool:
+        """Clear ``master_df``/``master_adata`` when it no longer describes the cells in *new_df*."""
+        m_df = self.master_df
+        if not isinstance(m_df, pd.DataFrame) or not isinstance(new_df, pd.DataFrame):
+            return False
+        if len(m_df) == len(new_df):
+            m_keys = _cell_row_keys(m_df, self.current_sample_name)
+            n_keys = _cell_row_keys(new_df, self.current_sample_name)
+            if m_keys is None or n_keys is None or m_keys.sort_values().equals(n_keys.sort_values()):
+                return False
+        self.master_df = None
+        self.master_adata = None
+        self.resolved_dfs.clear()
+        self.current_mapped_df = None
+        return True
+
+    def sync_phenotype_column(
+        self, col_name: str, source_df: Optional[pd.DataFrame] = None
+    ) -> None:
+        """Mirror phenotype column *col_name* from *source_df* into every cohort table and AnnData."""
+        col = str(col_name or "").strip()
+        if not col:
+            return
+        self.selected_phenotype_col = col
+        src = source_df if source_df is not None else self.get_active_df()
+        if not isinstance(src, pd.DataFrame) or col not in src.columns:
+            return
+        src_keys = _cell_row_keys(src, self.current_sample_name)
+        lookup: Optional[pd.Series] = None
+        if src_keys is not None:
+            lookup = pd.Series(src[col].to_numpy(dtype=object), index=src_keys)
+            lookup = lookup[~lookup.index.duplicated(keep="last")]
+        src_s_col = find_sample_column(src)
+        src_norm = (
+            src[src_s_col].map(normalize_sample_id) if src_s_col is not None else None
+        )
+
+        def _mirror(dst: Any, default_sample: Optional[str], src_part: pd.DataFrame) -> None:
+            if not isinstance(dst, pd.DataFrame) or dst is src or dst.empty:
+                return
+            dst_keys = _cell_row_keys(dst, default_sample) if lookup is not None else None
+            if dst_keys is not None:
+                pos = lookup.index.get_indexer(dst_keys)
+                hit = pos >= 0
+                if not hit.any():
+                    return
+                vals = (
+                    dst[col].to_numpy(dtype=object, copy=True)
+                    if col in dst.columns
+                    else np.full(len(dst), np.nan, dtype=object)
+                )
+                vals[hit] = lookup.to_numpy()[pos[hit]]
+                dst[col] = vals
+            elif len(dst) == len(src_part):
+                dst[col] = src_part[col].to_numpy(dtype=object)
+
+        for attr in ("master_df", "features_df", "current_mapped_df"):
+            _mirror(getattr(self, attr, None), self.current_sample_name, src)
+        for sname, rdf in list(self.resolved_dfs.items()):
+            part = src
+            if src_norm is not None:
+                part = src.loc[(src_norm == normalize_sample_id(sname)).to_numpy()]
+            elif len(self.resolved_dfs) > 1:
+                continue
+            _mirror(rdf, sname, part)
+
+        for adata_attr, df_attr in (("master_adata", "master_df"), ("features_adata", "features_df")):
+            obs = getattr(getattr(self, adata_attr, None), "obs", None)
+            if not isinstance(obs, pd.DataFrame):
+                continue
+            for cand in (getattr(self, df_attr, None), src):
+                if isinstance(cand, pd.DataFrame) and col in cand.columns and len(cand) == len(obs):
+                    obs[col] = pd.Categorical(cand[col].to_numpy(dtype=object))
+                    break
 
     def get_active_adata(self) -> Any:
         """Return active AnnData object in priority order: master_adata -> features_adata."""
@@ -617,6 +744,15 @@ class ViewerAppState:
             "outer_contour_enabled": bool(self.outer_contour_enabled),
             "outer_contour_color": str(self.outer_contour_color or "#111111"),
             "outer_contour_width": max(1, min(5, int(self.outer_contour_width))),
+            "selected_channel_indices": (
+                [int(i) for i in self.selected_channel_indices]
+                if self.selected_channel_indices is not None
+                else None
+            ),
+            "selected_channel_indices_map": {
+                str(sn): [int(i) for i in idx]
+                for sn, idx in (self.selected_channel_indices_map or {}).items()
+            },
         }
 
     @classmethod
@@ -724,6 +860,15 @@ class ViewerAppState:
             state.outer_contour_width = max(1, min(5, oc_w))
         except (TypeError, ValueError):
             state.outer_contour_width = 1
+        state.selected_channel_indices = _coerce_channel_indices(
+            data.get("selected_channel_indices")
+        )
+        raw_sel_map = data.get("selected_channel_indices_map")
+        if isinstance(raw_sel_map, dict):
+            for sn, raw_idx in raw_sel_map.items():
+                idx = _coerce_channel_indices(raw_idx)
+                if idx:
+                    state.selected_channel_indices_map[str(sn)] = idx
         return state
 
     def save_session(self, path: Path, disagreement_threshold: float = 0.65) -> None:

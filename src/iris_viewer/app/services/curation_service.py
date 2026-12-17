@@ -21,6 +21,7 @@ except ImportError:
     Image = Labels = Points = ()  # type: ignore
 
 from iris_common.logging import iris_log
+from iris_common.schema import normalize_sample_id
 from iris_viewer.app.services.multi_sample_service import get_sample_sub_df
 from iris_viewer.core.layers import (
     get_layer_base_name,
@@ -763,6 +764,12 @@ class CurationService:
             if prev and not old_type:
                 old_type = prev
 
+        # Mirror into features_df, master_df, suffix-variant resolved_dfs keys, and AnnData
+        sync_fn = getattr(self.ctx.state, "sync_phenotype_column", None)
+        if callable(sync_fn):
+            sync_fn("Verified_CellType", m_df)
+            sync_fn(ref_col, m_df)
+
         # Rebuild current_mapped_df from resolved_dfs only if it was missing or unpopulated
         if (
             (curr_df is None or not curr_updated)
@@ -880,46 +887,15 @@ class CurationService:
                 new_layer.visible = True
             elif not handled_by_pheno_labels:
                 self._create_phenotype_layer(sample_name, new_type, mask_bool, s_layers)
-        elif not handled_by_pheno_labels:
-            consolidated_lyrs = [
-                lyr for lyr in s_layers if is_consolidated_centroid_layer(lyr)
-            ]
-            if consolidated_lyrs and not any(
-                self._is_centroid_phenotype_layer(lyr, sample_name) for lyr in s_layers
-            ):
-                new_hex = self._resolve_phenotype_color(new_type)
-                for c_lyr in consolidated_lyrs:
-                    c_meta = getattr(c_lyr, "metadata", None)
-                    if not isinstance(c_meta, dict):
-                        continue
-                    oid_list = c_meta.get("object_ids")
-                    phenos = list(c_meta.get("cell_phenotypes") or ())
-                    if isinstance(oid_list, list) and int(obj_id) in oid_list:
-                        idx = oid_list.index(int(obj_id))
-                        if idx < len(phenos):
-                            phenos[idx] = new_type
-                            c_meta["cell_phenotypes"] = phenos
-                    leg = c_meta.setdefault("_iris_phenotype_legend", {})
-                    if isinstance(leg, dict):
-                        leg[new_type] = new_hex
-                    c_meta.setdefault("phenotype_visible", {})[new_type] = True
-                    refresh_consolidated_centroid_layer(c_lyr, sync_visibility=True)
-                    lw = getattr(self.ctx, "legend_widget", None)
-                    if lw is not None and hasattr(lw, "add_ref_ct_row"):
-                        if not any(
-                            getattr(r, "name", "") == new_type
-                            for r in getattr(lw, "ref_ct_rows", ())
-                        ):
-                            lw.add_ref_ct_row(
-                                c_lyr, new_type, new_hex, layers=[c_lyr]
-                            )
-            else:
-                self._move_cell_between_centroid_layers(
-                    obj_id=int(obj_id),
-                    new_type=new_type,
-                    sample_name=sample_name,
-                    s_layers=s_layers,
-                )
+        elif not handled_by_pheno_labels and not self._try_recolor_consolidated_layer(
+            int(obj_id), new_type, sample_name, s_layers
+        ):
+            self._move_cell_between_centroid_layers(
+                obj_id=int(obj_id),
+                new_type=new_type,
+                sample_name=sample_name,
+                s_layers=s_layers,
+            )
 
         # 6. Trigger metrics, expression, phenotyper, and analyzer sync
         iris_log(
@@ -1025,6 +1001,78 @@ class CurationService:
                 if pts.ndim == 2 and idx < pts.shape[0]:
                     return float(pts[idx, -2]), float(pts[idx, -1])
         return None
+
+    @staticmethod
+    def _is_mosaic_centroids_layer(lyr: Any) -> bool:
+        """Return True for the viewer-level Virtual Mosaic Centroids layer keyed by sample + object."""
+        meta = getattr(lyr, "metadata", None)
+        if not isinstance(meta, dict):
+            return False
+        return bool(meta.get("consolidated_mosaic_centroids")) or (
+            getattr(lyr, "name", "") == "Centroids"
+            and "sample_names" in meta
+            and "object_ids" in meta
+        )
+
+    def _try_recolor_consolidated_layer(
+        self, obj_id: int, new_type: str, sample_name: str, s_layers: list
+    ) -> bool:
+        """Recolor *obj_id* in place on consolidated Centroids layers; return True when handled."""
+        viewer = getattr(self.ctx, "viewer", None)
+        mosaic_lyrs = [
+            lyr
+            for lyr in (list(viewer.layers) if viewer is not None else s_layers)
+            if self._is_mosaic_centroids_layer(lyr)
+        ]
+        if mosaic_lyrs:
+            target = normalize_sample_id(sample_name)
+            targets: List[Tuple[Any, List[int]]] = []
+            for lyr in mosaic_lyrs:
+                meta = lyr.metadata
+                hits = [
+                    i
+                    for i, (sn, oid) in enumerate(
+                        zip(meta.get("sample_names") or (), meta.get("object_ids") or ())
+                    )
+                    if int(oid) == obj_id and normalize_sample_id(sn) == target
+                ]
+                if hits:
+                    targets.append((lyr, hits))
+        else:
+            consolidated = [
+                lyr for lyr in s_layers if is_consolidated_centroid_layer(lyr)
+            ]
+            if not consolidated or any(
+                self._is_centroid_phenotype_layer(lyr, sample_name) for lyr in s_layers
+            ):
+                return False
+            targets = []
+            for lyr in consolidated:
+                oid_list = lyr.metadata.get("object_ids")
+                hits = [oid_list.index(obj_id)] if isinstance(oid_list, list) and obj_id in oid_list else []
+                targets.append((lyr, hits))
+
+        new_hex = self._resolve_phenotype_color(new_type)
+        lw = getattr(self.ctx, "legend_widget", None)
+        for c_lyr, hits in targets:
+            c_meta = c_lyr.metadata
+            phenos = list(c_meta.get("cell_phenotypes") or ())
+            for idx in hits:
+                if idx < len(phenos):
+                    phenos[idx] = new_type
+            # new list object invalidates refresh_consolidated_centroid_layer's LUT cache
+            c_meta["cell_phenotypes"] = phenos
+            leg = c_meta.setdefault("_iris_phenotype_legend", {})
+            if isinstance(leg, dict):
+                leg[new_type] = new_hex
+            c_meta.setdefault("phenotype_visible", {})[new_type] = True
+            refresh_consolidated_centroid_layer(c_lyr, sync_visibility=True)
+            if lw is not None and hasattr(lw, "add_ref_ct_row") and not any(
+                getattr(r, "name", "") == new_type for r in getattr(lw, "ref_ct_rows", ())
+            ):
+                lw.add_ref_ct_row(c_lyr, new_type, new_hex, layers=[c_lyr])
+        # A mosaic canvas never gets per-sample Points layers (they would land at (0, 0))
+        return True
 
     def _move_cell_between_centroid_layers(
         self,
