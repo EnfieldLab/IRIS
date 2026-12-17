@@ -120,19 +120,28 @@ def _coerce_channel_indices(raw: Any) -> Optional[List[int]]:
     return out if all(v >= 0 for v in out) else None
 
 
+def _cell_id_float_array(df: pd.DataFrame) -> np.ndarray:
+    """Return ``df[COL_CELL_ID]`` as a ``float64`` numpy array."""
+    s = df[COL_CELL_ID]
+    if np.issubdtype(s.dtype, np.number):
+        return s.to_numpy(dtype=np.float64)
+    return pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float64)
+
+
 def _cell_row_keys(df: pd.DataFrame, default_sample: Optional[str]) -> Optional[pd.MultiIndex]:
     """Return ``(normalized_sample, ObjectNumber)`` row keys, or None when unavailable."""
     if COL_CELL_ID not in df.columns:
         return None
     s_col = find_sample_column(df)
     if s_col is not None:
-        samples = df[s_col].map(normalize_sample_id).to_numpy(dtype=object)
+        codes, uniques = pd.factorize(df[s_col], sort=False)
+        lut = np.array([normalize_sample_id(u) for u in uniques] + [""], dtype=object)
+        samples = lut[codes]
     elif default_sample:
         samples = np.full(len(df), normalize_sample_id(default_sample), dtype=object)
     else:
         return None
-    oids = pd.to_numeric(df[COL_CELL_ID], errors="coerce").to_numpy(dtype=np.float64)
-    return pd.MultiIndex.from_arrays([samples, oids])
+    return pd.MultiIndex.from_arrays([samples, _cell_id_float_array(df)])
 
 
 def normalize_coordinate_units(units: Optional[str]) -> str:
@@ -377,52 +386,135 @@ class ViewerAppState:
         src = source_df if source_df is not None else self.get_active_df()
         if not isinstance(src, pd.DataFrame) or col not in src.columns:
             return
-        src_keys = _cell_row_keys(src, self.current_sample_name)
-        lookup: Optional[pd.Series] = None
-        if src_keys is not None:
-            lookup = pd.Series(src[col].to_numpy(dtype=object), index=src_keys)
-            lookup = lookup[~lookup.index.duplicated(keep="last")]
-        src_s_col = find_sample_column(src)
-        src_norm = (
-            src[src_s_col].map(normalize_sample_id) if src_s_col is not None else None
-        )
 
-        def _mirror(dst: Any, default_sample: Optional[str], src_part: pd.DataFrame) -> None:
+        code_map: Dict[str, int] = {}
+
+        def _code(raw: Any) -> int:
+            ns = normalize_sample_id(raw)
+            c = code_map.get(ns)
+            if c is None:
+                c = len(code_map)
+                code_map[ns] = c
+            return c
+
+        def _sample_codes(
+            df: pd.DataFrame, default_sample: Optional[str]
+        ) -> Tuple[Optional[np.ndarray], bool]:
+            s_col = find_sample_column(df)
+            if s_col is not None:
+                codes, uniques = pd.factorize(df[s_col], sort=False)
+                lut = np.array([_code(u) for u in uniques] + [_code("")], dtype=np.int64)
+                return lut[codes], True
+            if default_sample:
+                return np.full(len(df), _code(default_sample), dtype=np.int64), False
+            return None, False
+
+        src_vals = src[col].to_numpy(dtype=object)
+        src_scodes, src_has_scol = _sample_codes(src, self.current_sample_name)
+        src_oids = (
+            _cell_id_float_array(src)
+            if (COL_CELL_ID in src.columns and src_scodes is not None)
+            else None
+        )
+        src_groups = (
+            pd.Series(np.arange(len(src))).groupby(src_scodes, sort=False).indices
+            if src_scodes is not None
+            else {}
+        )
+        lookup: Optional[pd.Series] = None
+        no_dups = False
+        if src_oids is not None and src_scodes is not None:
+            lookup = pd.Series(src_vals, index=pd.MultiIndex.from_arrays([src_scodes, src_oids]))
+            no_dups = not lookup.index.has_duplicates
+            if not no_dups:
+                lookup = lookup[~lookup.index.duplicated(keep="last")]
+
+        exact_ids = {id(src)}
+
+        def _write_pos(dst: pd.DataFrame, pos: np.ndarray, lut_vals: np.ndarray) -> None:
+            hit = pos >= 0
+            if not hit.any():
+                return
+            if hit.all():
+                dst[col] = lut_vals[pos]
+                return
+            vals = (
+                dst[col].to_numpy(dtype=object, copy=True)
+                if col in dst.columns
+                else np.full(len(dst), np.nan, dtype=object)
+            )
+            vals[hit] = lut_vals[pos[hit]]
+            dst[col] = vals
+
+        def _mirror(
+            dst: Any, default_sample: Optional[str], part_idx: Optional[np.ndarray] = None
+        ) -> None:
             if not isinstance(dst, pd.DataFrame) or dst is src or dst.empty:
                 return
-            dst_keys = _cell_row_keys(dst, default_sample) if lookup is not None else None
-            if dst_keys is not None:
-                pos = lookup.index.get_indexer(dst_keys)
-                hit = pos >= 0
-                if not hit.any():
+            if lookup is not None and src_oids is not None and src_scodes is not None and COL_CELL_ID in dst.columns:
+                d_scodes, _ = _sample_codes(dst, default_sample)
+                if d_scodes is not None:
+                    d_oids = _cell_id_float_array(dst)
+                    if (
+                        part_idx is not None
+                        and d_scodes[0] == d_scodes[-1]
+                        and bool((d_scodes == d_scodes[0]).all())
+                    ):
+                        g_idx = src_groups.get(int(d_scodes[0]))
+                        if g_idx is None or len(g_idx) == 0:
+                            return
+                        if no_dups and len(d_oids) == len(g_idx) and np.array_equal(d_oids, src_oids[g_idx]):
+                            dst[col] = src_vals[g_idx].copy()
+                            return
+                        s_idx, s_vals = pd.Index(src_oids[g_idx]), src_vals[g_idx]
+                        if s_idx.has_duplicates:
+                            keep = ~s_idx.duplicated(keep="last")
+                            s_idx, s_vals = s_idx[keep], s_vals[keep]
+                        _write_pos(dst, s_idx.get_indexer(d_oids), s_vals)
+                        return
+                    if (
+                        no_dups
+                        and len(dst) == len(src)
+                        and np.array_equal(d_oids, src_oids)
+                        and np.array_equal(d_scodes, src_scodes)
+                    ):
+                        dst[col] = src_vals.copy()
+                        exact_ids.add(id(dst))
+                        return
+                    _write_pos(
+                        dst,
+                        lookup.index.get_indexer(pd.MultiIndex.from_arrays([d_scodes, d_oids])),
+                        lookup.to_numpy(),
+                    )
                     return
-                vals = (
-                    dst[col].to_numpy(dtype=object, copy=True)
-                    if col in dst.columns
-                    else np.full(len(dst), np.nan, dtype=object)
-                )
-                vals[hit] = lookup.to_numpy()[pos[hit]]
-                dst[col] = vals
-            elif len(dst) == len(src_part):
-                dst[col] = src_part[col].to_numpy(dtype=object)
+            cand = src_vals if part_idx is None else src_vals[part_idx]
+            if len(dst) == len(cand):
+                dst[col] = cand.copy()
+                if part_idx is None:
+                    exact_ids.add(id(dst))
 
         for attr in ("master_df", "features_df", "current_mapped_df"):
-            _mirror(getattr(self, attr, None), self.current_sample_name, src)
+            _mirror(getattr(self, attr, None), self.current_sample_name)
+        empty_idx = np.empty(0, dtype=int)
         for sname, rdf in list(self.resolved_dfs.items()):
-            part = src
-            if src_norm is not None:
-                part = src.loc[(src_norm == normalize_sample_id(sname)).to_numpy()]
-            elif len(self.resolved_dfs) > 1:
-                continue
-            _mirror(rdf, sname, part)
+            if src_has_scol:
+                _mirror(rdf, sname, src_groups.get(_code(sname), empty_idx))
+            elif len(self.resolved_dfs) <= 1:
+                _mirror(rdf, sname)
 
+        src_cat: Optional[pd.Categorical] = None
         for adata_attr, df_attr in (("master_adata", "master_df"), ("features_adata", "features_df")):
             obs = getattr(getattr(self, adata_attr, None), "obs", None)
             if not isinstance(obs, pd.DataFrame):
                 continue
             for cand in (getattr(self, df_attr, None), src):
                 if isinstance(cand, pd.DataFrame) and col in cand.columns and len(cand) == len(obs):
-                    obs[col] = pd.Categorical(cand[col].to_numpy(dtype=object))
+                    if id(cand) in exact_ids:
+                        if src_cat is None:
+                            src_cat = pd.Categorical(src_vals)
+                        obs[col] = src_cat.copy()
+                    else:
+                        obs[col] = pd.Categorical(cand[col].to_numpy(dtype=object))
                     break
 
     def get_active_adata(self) -> Any:

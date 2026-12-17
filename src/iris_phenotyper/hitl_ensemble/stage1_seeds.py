@@ -1000,6 +1000,8 @@ def _median_1nn_dist(coords: np.ndarray, core_indices: Dict[Any, np.ndarray]) ->
     nn1_dists: List[np.ndarray] = []
     for pos_rows in core_indices.values():
         c_xy = coords[pos_rows]
+        if not np.isfinite(c_xy).all():
+            c_xy = c_xy[np.isfinite(c_xy).all(axis=1)]
         if _has_spatial_variation(c_xy):
             d, _ = cKDTree(c_xy).query(c_xy, k=2)
             if np.any(d[:, 1] > 0):
@@ -1019,6 +1021,8 @@ def _drop_spatial_neighbors(
     out = cand.copy()
     for pos_rows in core_indices.values():
         rows = np.asarray(pos_rows, dtype=int)
+        if not np.isfinite(coords[rows]).all():
+            rows = rows[np.isfinite(coords[rows]).all(axis=1)]
         p_idx, c_idx = rows[pos[rows]], rows[out[rows]]
         if len(p_idx) == 0 or len(c_idx) == 0:
             continue
@@ -1047,7 +1051,9 @@ def _extract_isolated_neg_ctrl_core(
         )
         for m in markers
     }
-    spatial_ok = _has_spatial_variation(coords) and r_iso > 0.0
+    all_finite = bool(np.isfinite(coords).all())
+    coords_fin = coords if all_finite else coords[np.isfinite(coords).all(axis=1)]
+    spatial_ok = _has_spatial_variation(coords_fin) and r_iso > 0.0
     isolated: Dict[str, np.ndarray] = {}
 
     for m in markers:
@@ -1066,18 +1072,38 @@ def _extract_isolated_neg_ctrl_core(
             isolated[m] = Z_c[m].to_numpy()[cmask]
             continue
 
-        pm_idx = np.flatnonzero(pm)
-        c_idx = np.flatnonzero(cmask)
-        pm_tree = cKDTree(coords[pm_idx])
-        nbrs = pm_tree.query_ball_point(coords[c_idx], r=r_iso)
-        keep = np.array(
-            [
-                (len(hits) == 0) or all(pm_idx[h] == ci for h in hits)
-                for ci, hits in zip(c_idx, nbrs)
-            ],
-            dtype=bool,
-        )
-        isolated[m] = Z_c[m].to_numpy()[c_idx[keep]]
+        if all_finite:
+            pm_idx = np.flatnonzero(pm)
+            c_idx = np.flatnonzero(cmask)
+            pm_tree = cKDTree(coords[pm_idx])
+            nbrs = pm_tree.query_ball_point(coords[c_idx], r=r_iso)
+            keep = np.array(
+                [
+                    (len(hits) == 0) or all(pm_idx[h] == ci for h in hits)
+                    for ci, hits in zip(c_idx, nbrs)
+                ],
+                dtype=bool,
+            )
+            isolated[m] = Z_c[m].to_numpy()[c_idx[keep]]
+        else:
+            fin = np.isfinite(coords).all(axis=1)
+            pm_idx = np.flatnonzero(pm & fin)
+            c_idx = np.flatnonzero(cmask & fin)
+            if len(pm_idx) == 0 or len(c_idx) == 0:
+                isolated[m] = Z_c[m].to_numpy()[cmask]
+                continue
+            pm_tree = cKDTree(coords[pm_idx])
+            nbrs = pm_tree.query_ball_point(coords[c_idx], r=r_iso)
+            drop = np.array(
+                [
+                    len(hits) > 0 and not all(pm_idx[h] == ci for h in hits)
+                    for ci, hits in zip(c_idx, nbrs)
+                ],
+                dtype=bool,
+            )
+            keep_mask = cmask.copy()
+            keep_mask[c_idx[drop]] = False
+            isolated[m] = Z_c[m].to_numpy()[keep_mask]
     return isolated
 
 

@@ -842,7 +842,7 @@ def test_hitl_and_gating_statistical_invariants(qapp: Any) -> None:
 
     # 3. HITLEnsembleConfig defaults & explicit intensity_scale="arcsinh" preventing double-arcsinh at vmax=10.2
     cfg_default = HITLEnsembleConfig()
-    assert cfg_default.arcsinh_cofactor == pytest.approx(1.0)
+    assert cfg_default.arcsinh_cofactor == pytest.approx(5.0)
     assert cfg_default.enable_em_prior_shift is False
 
     rng = np.random.default_rng(7)
@@ -932,6 +932,11 @@ def test_hitl_and_gating_statistical_invariants(qapp: Any) -> None:
     gain_2x = float(eb_diag.loc[eb_diag["file"] == "Core_2x", "gain"].iloc[0])
     assert gain_lymphoid == 1.0
     assert 0.40 <= gain_2x <= 0.65
+    df_eb_nan = df_eb_simplex[df_eb_simplex["file"] == "Core_Ref"].copy()
+    df_eb_nan.iloc[0, df_eb_nan.columns.get_loc("voron_x")] = np.nan
+    df_eb_nan.iloc[1, df_eb_nan.columns.get_loc("voron_y")] = np.nan
+    assert all(np.isfinite(v) for v in fit_prior_calibrator(df_eb_nan, eb_prior, already_arcsinh=False)["tau_z"].values())
+    assert fit_eb_core_aligner(df_eb_nan, eb_prior, already_arcsinh=False) is not None
 
     # 4. Native GateDefinition.evaluate(raw_df) with Arcsinh and fixed-bounds Min-Max + Delete Gate / Reset Tree
     raw_gate_df = pd.DataFrame(

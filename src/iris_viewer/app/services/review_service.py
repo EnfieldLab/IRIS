@@ -40,16 +40,6 @@ from iris_viewer.engine.feature_extraction import extract_cell_features
 from iris_viewer.engine.pipeline import _has_positive_labels
 from iris_viewer.io.loaders import build_multiscale_labels_pyramid, load_multichannel_tiff
 
-_NATIVE_LABELS_MAX_PX = 16384
-
-
-def _native_labels_layer_args(data: Any, kwargs: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
-    """Keep 2-D masks up to 16384 px as native paintable Labels; pyramid only larger ones."""
-    shape = getattr(data, "shape", None)
-    if shape is not None and len(shape) >= 2 and max(int(shape[-2]), int(shape[-1])) <= _NATIVE_LABELS_MAX_PX:
-        return data, dict(kwargs)
-    return _labels_layer_args(data, kwargs)
-
 
 def _make_disagreement_colormap():
     """Build a transparent -> amber -> red colormap for Disagreement Heatmap."""
@@ -1049,7 +1039,7 @@ class ReviewService:
                 layer_opacity = 0.5 if key == "cytoplasm" else 0.8
                 has_layer = any(get_layer_base_name(lyr) == lname for lyr in viewer.layers)
                 if not has_layer:
-                    lbl_data, lbl_kwargs = _native_labels_layer_args(
+                    lbl_data, lbl_kwargs = _labels_layer_args(
                         arr,
                         {
                             "name": lname,
@@ -1057,6 +1047,7 @@ class ReviewService:
                             "visible": (m_name == shown),
                             "scale": (scale_val, scale_val),
                         },
+                        multiscale_threshold=16384,
                     )
                     lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
                     try:
@@ -1267,7 +1258,7 @@ class ReviewService:
             }
             if cur_sample:
                 meta["sample_name"] = cur_sample
-            lbl_data, lbl_kwargs = _native_labels_layer_args(
+            lbl_data, lbl_kwargs = _labels_layer_args(
                 data,
                 {
                     "name": layer_name,
@@ -1277,6 +1268,7 @@ class ReviewService:
                     "translate": translate,
                     "metadata": meta,
                 },
+                multiscale_threshold=16384,
             )
             lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
 
@@ -1475,6 +1467,9 @@ class ReviewService:
                 if img_p.is_file():
                     try:
                         raw_img, _ = load_multichannel_tiff(img_p)
+                        slice_fn = getattr(state, "slice_selected_channels", None)
+                        if callable(slice_fn):
+                            raw_img = slice_fn(eff_sample, raw_img)
                     except Exception as exc:
                         log_warn(
                             "IRIS-Viewer",

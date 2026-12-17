@@ -1160,7 +1160,7 @@ def test_wsi_channel_subset_session_stale_master_phenotype_sync_and_mosaic_recol
     from iris_viewer.app.controller import ViewerController
     from iris_viewer.app.services.batch_service import BatchService
     from iris_viewer.app.services.curation_service import CurationService
-    from iris_viewer.app.services.review_service import _native_labels_layer_args
+    from iris_viewer.app.services.image_service import _labels_layer_args
     from iris_viewer.widgets.phenotyping.gating_studio_dialog import GatingStudioDialog
     from iris_viewer.widgets.phenotyping.manual_gating import ManualGatingWidget
 
@@ -1181,9 +1181,13 @@ def test_wsi_channel_subset_session_stale_master_phenotype_sync_and_mosaic_recol
     assert ViewerAppState().selected_channel_indices is None
 
     # Labels <= 16384 px stay native 2-D; only larger masks become multiscale
-    small_data, small_kw = _native_labels_layer_args(np.zeros((4000, 32), dtype=np.uint16), {"name": "m"})
+    small_data, small_kw = _labels_layer_args(
+        np.zeros((4000, 32), dtype=np.uint16), {"name": "m"}, multiscale_threshold=16384
+    )
     assert "multiscale" not in small_kw and isinstance(small_data, np.ndarray)
-    _big_data, big_kw = _native_labels_layer_args(np.zeros((16385, 4), dtype=np.uint16), {"name": "m"})
+    _big_data, big_kw = _labels_layer_args(
+        np.zeros((16385, 4), dtype=np.uint16), {"name": "m"}, multiscale_threshold=16384
+    )
     assert big_kw.get("multiscale") is True
 
     # 2. A new features_df replaces a stale master_df so every module reads one cohort table
@@ -1258,6 +1262,14 @@ def test_wsi_channel_subset_session_stale_master_phenotype_sync_and_mosaic_recol
         assert pts.metadata["cell_phenotypes"] == ["T cell", "B cell", "T cell", "Tumor"]
         np.testing.assert_allclose(np.asarray(pts.face_color)[3, :3], [1.0, 0.0, 0.0])
         np.testing.assert_allclose(np.asarray(pts.face_color)[2, :3], [0.0, 1.0, 0.0])
+        from iris_viewer.app.services.review_service import ReviewService
+
+        for reload_fn in (
+            ViewerController._on_train_artifact_classifier,
+            ViewerController._on_predict_artifact_exclusions,
+            ReviewService._reextract_curated_sample_features,
+        ):
+            assert "slice_selected_channels" in inspect.getsource(reload_fn)
     finally:
         studio.close()
         mg.close()

@@ -49,10 +49,10 @@ from iris_viewer.app.services import (
 from iris_viewer.app.services.annotation_service import NO_PHENOTYPE_COLUMN_PLACEHOLDER
 from iris_viewer.app.services.image_service import (
     _discover_masks_safe,
+    _labels_layer_args,
     resolve_napari_scale_bar,
     standardize_directory_samples,
 )
-from iris_viewer.app.services.review_service import _native_labels_layer_args
 from iris_viewer.core import (
     AppContext,
     ViewerAppState,
@@ -4350,7 +4350,7 @@ class ViewerController:
         if metadata is not None:
             kwargs["metadata"] = metadata
 
-        lbl_data, lbl_kwargs = _native_labels_layer_args(data, kwargs)
+        lbl_data, lbl_kwargs = _labels_layer_args(data, kwargs, multiscale_threshold=16384)
         lyr = self.viewer.add_labels(lbl_data, **lbl_kwargs)
         try:
             lyr.contour = 0
@@ -9016,7 +9016,7 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lbl_data, lbl_kwargs = _native_labels_layer_args(disp, kwargs)
+            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs, multiscale_threshold=16384)
             lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0
@@ -9178,7 +9178,7 @@ class ViewerController:
                 kwargs["colormap"] = cmap
             else:
                 kwargs["color"] = cmap
-            lbl_data, lbl_kwargs = _native_labels_layer_args(disp, kwargs)
+            lbl_data, lbl_kwargs = _labels_layer_args(disp, kwargs, multiscale_threshold=16384)
             lyr = viewer.add_labels(lbl_data, **lbl_kwargs)
             try:
                 lyr.contour = 0
@@ -9834,7 +9834,7 @@ class ViewerController:
                     return None
                 if isinstance(src, (str, Path)):
                     img_arr, _ = load_multichannel_tiff(Path(src))
-                    loaded_images[sn] = img_arr
+                    loaded_images[sn] = self.state.slice_selected_channels(sn, img_arr)
                 else:
                     loaded_images[sn] = src
             return train_artifact_classifier(
@@ -10071,6 +10071,7 @@ class ViewerController:
                 loaded_from_disk = img is None and img_path is not None
                 if loaded_from_disk:
                     img, _ = load_multichannel_tiff(Path(img_path))
+                    img = self.state.slice_selected_channels(sn, img)
                 if img is None:
                     continue
                 try:

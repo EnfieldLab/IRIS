@@ -767,8 +767,8 @@ class CurationService:
         # Mirror into features_df, master_df, suffix-variant resolved_dfs keys, and AnnData
         sync_fn = getattr(self.ctx.state, "sync_phenotype_column", None)
         if callable(sync_fn):
-            sync_fn("Verified_CellType", m_df)
-            sync_fn(ref_col, m_df)
+            for col in dict.fromkeys(("Verified_CellType", ref_col)):
+                sync_fn(col, m_df)
 
         # Rebuild current_mapped_df from resolved_dfs only if it was missing or unpopulated
         if (
