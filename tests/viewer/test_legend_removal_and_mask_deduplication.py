@@ -1401,8 +1401,8 @@ def test_partial_and_full_inline_removal_across_all_overlays(
         )
         assert ctrl.review_svc._dismissed_qc_methods == set()
 
-        # 4. Artifact QC Annotations + Annotated Regions + Exclusion Mask + Density ROIs + Spatial Overlays + HITL Selected Cell
-        art_lyr = ctrl._get_or_create_artifact_annotations_layer(focus=True)
+        # 4. Artifact QC scratchpad (excluded from Legend) + Annotated Regions + Exclusion Mask + Density ROIs + Spatial Overlays + HITL Selected Cell
+        ann_lyr = ctrl._get_or_create_artifact_annotations_layer(focus=True)
         ctrl.state.artifact_annotations["SampleA"] = [{"qc_class": "Fold", "polygon_yx": [[2, 2], [2, 10], [10, 10]]}]
         ann_mask = np.ones((64, 64), dtype=np.uint8)
         ctrl.state.annotated_region_masks["SampleA"] = ann_mask
@@ -1414,18 +1414,37 @@ def test_partial_and_full_inline_removal_across_all_overlays(
         ctrl._upsert_artifact_exclusion_layer("SampleA", cls_map, excl_mask, default_visible=True)
         qapp.processEvents()
 
-        assert id(art_lyr) in ctrl._bound_artifact_shapes_layers
-        for aqc_name in ("Artifact QC Annotations", "Annotated Regions Mask", "Artifact Exclusion Mask"):
+        all_legend_names = [
+            r.name
+            for r in (
+                lw.channel_rows
+                + lw.seg_rows
+                + lw.disagreement_rows
+                + lw.disagreement_method_rows
+                + lw.ref_ct_rows
+                + lw.cn_rows
+                + lw.spatial_overlay_rows
+            )
+        ]
+        assert "Artifact QC Annotations" not in all_legend_names
+        assert "Artifact QC Annotations" not in ctrl.added_legend_entries
+        assert id(ann_lyr) in ctrl._bound_artifact_shapes_layers
+
+        for aqc_name in ("Annotated Regions Mask", "Artifact Exclusion Mask"):
             aqc_row = _find_tier1_row(lw, aqc_name)
             assert aqc_row.removable is True
             QTest.mouseClick(aqc_row.btn_remove, Qt.LeftButton)
             qapp.processEvents()
 
-        assert id(art_lyr) not in ctrl._bound_artifact_shapes_layers
-        assert "SampleA" not in ctrl.state.artifact_annotations
         assert "SampleA" not in ctrl.state.annotated_region_masks
         assert "SampleA" not in ctrl.state.exclusion_masks
         assert "SampleA" not in ctrl.state.artifact_class_maps
+        assert "SampleA" in ctrl.state.artifact_annotations
+
+        ctrl.viewer.layers.remove(ann_lyr)
+        qapp.processEvents()
+        assert id(ann_lyr) not in ctrl._bound_artifact_shapes_layers
+        assert "SampleA" not in ctrl.state.artifact_annotations
 
         # Density Inclusion ROIs sync on removal
         dw = ctrl.analyzer_panel.density_widget

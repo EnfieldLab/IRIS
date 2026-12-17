@@ -8547,26 +8547,13 @@ class ViewerController:
                 self._bound_artifact_shapes_layers.add(id(lyr))
 
         self._apply_artifact_shapes_active_class(lyr, active_cls)
-        lw = getattr(self, "legend_widget", None)
-        if lw is not None and hasattr(lw, "add_segmentation_row"):
-            color_map = {s.name: s.color for s in specs}
-            hex_c = color_map.get(
-                active_cls, QC_CLASS_COLORS.get(active_cls, "#FF9F0A")
-            )
-            lw.add_segmentation_row(
-                lyr,
-                self._ARTIFACT_ANNOTATIONS_LAYER,
-                hex_c,
-                layer_type="shapes",
-            )
-            if isinstance(getattr(self, "added_legend_entries", None), set):
-                self.added_legend_entries.add(self._ARTIFACT_ANNOTATIONS_LAYER)
         if focus:
             lyr.visible = True
             try:
                 viewer.layers.selection.active = lyr
             except Exception:
                 pass
+            lw = getattr(self, "legend_widget", None)
             if lw is not None and hasattr(lw, "set_active_layer"):
                 lw.set_active_layer(lyr)
         return lyr
