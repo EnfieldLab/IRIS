@@ -4029,56 +4029,341 @@ class ViewerController:
                 return lyr
         return None
 
-    def _get_active_sample_and_offset_for_roi(
-        self,
-    ) -> Tuple[Optional[np.ndarray], Optional[str], Tuple[float, float]]:
-        """Return ``(image, sample_name, (ty_px, tx_px))`` for the active ROI sample."""
-        if self.state.raw_image is not None and not self.state.multi_sample_images:
-            return self.state.raw_image, self.state.current_sample_name, (0.0, 0.0)
+    def _resolve_multi_sample_image_for_roi(self, sample_name: str) -> Optional[Any]:
+        """Resolve native ``(C, H, W)`` image array for *sample_name* across multi-sample modes."""
+        if not sample_name:
+            return None
+        ms_imgs = getattr(self.state, "multi_sample_images", None)
+        if isinstance(ms_imgs, dict) and ms_imgs.get(sample_name) is not None:
+            return ms_imgs[sample_name]
+        msvc = getattr(self, "multi_sample_svc", None)
+        cached_cores = getattr(msvc, "_mosaic_cached_cores", None)
+        if isinstance(cached_cores, dict) and sample_name in cached_cores:
+            pyr = (cached_cores[sample_name] or {}).get("img_pyr")
+            if pyr:
+                return pyr[0]
+        file_map = getattr(self.state, "file_map", None) or {}
+        img_p = file_map.get(sample_name)
+        if img_p is not None and Path(img_p).is_file():
+            try:
+                raw_arr, _ = load_multichannel_tiff(Path(img_p))
+                slice_fn = getattr(self.state, "slice_selected_channels", None)
+                if callable(slice_fn):
+                    raw_arr = slice_fn(sample_name, raw_arr)
+                if isinstance(ms_imgs, dict):
+                    ms_imgs[sample_name] = raw_arr
+                return raw_arr
+            except Exception:
+                return None
+        return None
 
-        if self.state.multi_sample_images:
-            scale_val = ViewerController._get_scale_val(self)
-            cam = getattr(self.viewer, "camera", None)
-            center = getattr(cam, "center", None)
-            cam_y = cam_x = None
-            if center is not None and len(center) >= 2:
-                cy, cx = float(center[-2]), float(center[-1])
-                if np.isfinite(cy) and np.isfinite(cx):
-                    cam_y, cam_x = cy, cx
+    def _collect_multi_sample_roi_targets(self) -> List[Dict[str, Any]]:
+        """Return active multi-sample ROI targets with pixel offsets and world/visible bounds."""
+        scale_val = ViewerController._get_scale_val(self)
+        targets: List[Dict[str, Any]] = []
+        mosaic_slots = getattr(self.state, "mosaic_core_slots", None) or {}
+        if isinstance(mosaic_slots, dict) and mosaic_slots:
+            for sn, slot in mosaic_slots.items():
+                if not isinstance(slot, dict):
+                    continue
+                img = ViewerController._resolve_multi_sample_image_for_roi(self, sn)
+                if img is None or len(getattr(img, "shape", ())) < 2:
+                    continue
+                full_h, full_w = int(img.shape[-2]), int(img.shape[-1])
+                slot_ty = float(slot.get("ty", 0.0))
+                slot_tx = float(slot.get("tx", 0.0))
+                orig_y = float(slot.get("origin_y", 0.0))
+                orig_x = float(slot.get("origin_x", 0.0))
+                slot_h = float(slot.get("h", full_h))
+                slot_w = float(slot.get("w", full_w))
+                ty_px = slot_ty - orig_y
+                tx_px = slot_tx - orig_x
+                wy0 = slot_ty * scale_val
+                wx0 = slot_tx * scale_val
+                wy1 = (slot_ty + slot_h) * scale_val
+                wx1 = (slot_tx + slot_w) * scale_val
+                vy0 = max(0, min(max(0, full_h - 1), int(np.floor(orig_y + 1e-6))))
+                vx0 = max(0, min(max(0, full_w - 1), int(np.floor(orig_x + 1e-6))))
+                vy1 = max(vy0 + 1, min(full_h, int(np.ceil(orig_y + slot_h - 1e-6))))
+                vx1 = max(vx0 + 1, min(full_w, int(np.ceil(orig_x + slot_w - 1e-6))))
+                targets.append(
+                    {
+                        "sample_name": str(sn),
+                        "image": img,
+                        "offset_px": (ty_px, tx_px),
+                        "world_box": (wy0, wx0, wy1, wx1),
+                        "vis_px_box": (vy0, vx0, vy1, vx1),
+                    }
+                )
+            return targets
 
-            if cam_y is not None and cam_x is not None:
-                for sn, img in self.state.multi_sample_images.items():
-                    bbox_lyr = ViewerController._get_bounds_layer_for_sample(self, sn)
-                    if bbox_lyr is None:
-                        continue
-                    t = tuple(getattr(bbox_lyr, "translate", (0.0, 0.0)))
-                    ty_w = float(t[-2]) if len(t) >= 2 else 0.0
-                    tx_w = float(t[-1]) if len(t) >= 2 else 0.0
-                    data = getattr(bbox_lyr, "data", None)
-                    if data:
-                        pts = np.asarray(data[0], dtype=float)
-                        if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
-                            y_min = float(np.min(pts[:, -2])) * scale_val + ty_w
-                            y_max = float(np.max(pts[:, -2])) * scale_val + ty_w
-                            x_min = float(np.min(pts[:, -1])) * scale_val + tx_w
-                            x_max = float(np.max(pts[:, -1])) * scale_val + tx_w
-                            if y_min <= cam_y <= y_max and x_min <= cam_x <= x_max:
-                                return img, sn, (ty_w / scale_val, tx_w / scale_val)
-
-            cur = self.state.current_sample_name
-            if not cur or cur not in self.state.multi_sample_images:
-                cur = next(iter(self.state.multi_sample_images))
-            bbox_lyr = ViewerController._get_bounds_layer_for_sample(self, cur)
-            if bbox_lyr is not None:
-                t = tuple(getattr(bbox_lyr, "translate", (0.0, 0.0)))
+        ms_imgs = getattr(self.state, "multi_sample_images", None) or {}
+        if isinstance(ms_imgs, dict) and ms_imgs:
+            sl_map = getattr(self.state, "sample_layers_map", None) or {}
+            for sn, img in ms_imgs.items():
+                if img is None or len(getattr(img, "shape", ())) < 2:
+                    continue
+                full_h, full_w = int(img.shape[-2]), int(img.shape[-1])
+                bbox_lyr = ViewerController._get_bounds_layer_for_sample(self, sn)
+                ref_lyr = bbox_lyr
+                if ref_lyr is None and isinstance(sl_map, dict):
+                    s_lyrs = sl_map.get(sn) or ()
+                    ref_lyr = s_lyrs[0] if s_lyrs else None
+                t = (
+                    tuple(getattr(ref_lyr, "translate", (0.0, 0.0)))
+                    if ref_lyr is not None
+                    else (0.0, 0.0)
+                )
                 ty_w = float(t[-2]) if len(t) >= 2 else 0.0
                 tx_w = float(t[-1]) if len(t) >= 2 else 0.0
-                offset_px = (ty_w / scale_val, tx_w / scale_val)
-            else:
-                offset_px = (0.0, 0.0)
-            return self.state.multi_sample_images[cur], cur, offset_px
+                ty_px = ty_w / scale_val
+                tx_px = tx_w / scale_val
+                wy0, wx0 = ty_w, tx_w
+                wy1, wx1 = ty_w + full_h * scale_val, tx_w + full_w * scale_val
+                data = getattr(bbox_lyr, "data", None) if bbox_lyr is not None else None
+                if data:
+                    pts = np.asarray(data[0], dtype=float)
+                    if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                        sc = tuple(getattr(bbox_lyr, "scale", (scale_val, scale_val)))
+                        sy = float(sc[-2]) if len(sc) >= 2 and float(sc[-2]) > 0 else scale_val
+                        sx = float(sc[-1]) if len(sc) >= 2 and float(sc[-1]) > 0 else scale_val
+                        wy0 = float(np.min(pts[:, -2])) * sy + ty_w
+                        wy1 = float(np.max(pts[:, -2])) * sy + ty_w
+                        wx0 = float(np.min(pts[:, -1])) * sx + tx_w
+                        wx1 = float(np.max(pts[:, -1])) * sx + tx_w
+                targets.append(
+                    {
+                        "sample_name": str(sn),
+                        "image": img,
+                        "offset_px": (ty_px, tx_px),
+                        "world_box": (wy0, wx0, wy1, wx1),
+                        "vis_px_box": (0, 0, full_h, full_w),
+                    }
+                )
+        return targets
 
-        return None, None, (0.0, 0.0)
+    def _world_bbox_from_preview_layer(self) -> Optional[Tuple[float, float, float, float]]:
+        """Return ``(wy0, wx0, wy1, wx1)`` world bounding box of ``Segmentation Preview ROI``."""
+        roi_name = "Segmentation Preview ROI"
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or roi_name not in viewer.layers:
+            return None
+        lyr = viewer.layers[roi_name]
+        data = getattr(lyr, "data", None)
+        if not data:
+            return None
+        pts = np.asarray(data[-1], dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+            return None
+        scale_val = ViewerController._get_scale_val(self)
+        sc = tuple(getattr(lyr, "scale", (scale_val, scale_val)))
+        tr = tuple(getattr(lyr, "translate", (0.0, 0.0)))
+        sy = float(sc[-2]) if len(sc) >= 2 and float(sc[-2]) > 0 else scale_val
+        sx = float(sc[-1]) if len(sc) >= 2 and float(sc[-1]) > 0 else scale_val
+        ty = float(tr[-2]) if len(tr) >= 2 else 0.0
+        tx = float(tr[-1]) if len(tr) >= 2 else 0.0
+        wy0 = float(np.min(pts[:, -2])) * sy + ty
+        wy1 = float(np.max(pts[:, -2])) * sy + ty
+        wx0 = float(np.min(pts[:, -1])) * sx + tx
+        wx1 = float(np.max(pts[:, -1])) * sx + tx
+        if not all(np.isfinite(v) for v in (wy0, wx0, wy1, wx1)):
+            return None
+        return (wy0, wx0, wy1, wx1)
+
+    def _is_world_box_in_viewport(
+        self, world_box: Tuple[float, float, float, float]
+    ) -> Optional[bool]:
+        """Return True/False if *world_box* intersects the live visible viewport, else None."""
+        viewer = getattr(self, "viewer", None)
+        cam = getattr(viewer, "camera", None)
+        center = getattr(cam, "center", None)
+        zoom = float(getattr(cam, "zoom", 0.0) or 0.0)
+        if center is None or len(center) < 2 or not np.isfinite(zoom) or zoom <= 0.0:
+            return None
+        cy, cx = float(center[-2]), float(center[-1])
+        if not (np.isfinite(cy) and np.isfinite(cx)):
+            return None
+        try:
+            qt_viewer = getattr(getattr(viewer, "window", None), "_qt_viewer", None)
+            cnv = getattr(getattr(qt_viewer, "canvas", None), "native", None)
+            if cnv is None or not callable(getattr(cnv, "isVisible", None)) or not cnv.isVisible():
+                return None
+            cw, ch = float(cnv.width()), float(cnv.height())
+            if cw <= 32.0 or ch <= 32.0:
+                return None
+        except Exception:
+            return None
+        half_h = 0.5 * ch / zoom
+        half_w = 0.5 * cw / zoom
+        vy0, vx0, vy1, vx1 = cy - half_h, cx - half_w, cy + half_h, cx + half_w
+        wy0, wx0, wy1, wx1 = world_box
+        return not (wy1 < vy0 or wy0 > vy1 or wx1 < vx0 or wx0 > vx1)
+
+    @staticmethod
+    def _match_target_for_world_rect(
+        targets: Sequence[Dict[str, Any]],
+        r_box: Tuple[float, float, float, float],
+    ) -> Dict[str, Any]:
+        """Return the multi-sample target overlapping *r_box* most strongly (or nearest)."""
+        ry0, rx0, ry1, rx1 = r_box
+        best_area = 0.0
+        best_target: Optional[Dict[str, Any]] = None
+        for entry in targets:
+            wy0, wx0, wy1, wx1 = entry["world_box"]
+            ih = max(0.0, min(ry1, wy1) - max(ry0, wy0))
+            iw = max(0.0, min(rx1, wx1) - max(rx0, wx0))
+            area = ih * iw
+            if area > best_area:
+                best_area = area
+                best_target = entry
+        if best_target is not None:
+            return best_target
+        rcy, rcx = 0.5 * (ry0 + ry1), 0.5 * (rx0 + rx1)
+        return min(
+            targets,
+            key=lambda e: (
+                0.5 * (e["world_box"][0] + e["world_box"][2]) - rcy
+            )
+            ** 2
+            + (0.5 * (e["world_box"][1] + e["world_box"][3]) - rcx) ** 2,
+        )
+
+    def _current_camera_center_2d(self) -> Optional[Tuple[float, float]]:
+        """Return ``(cy, cx)`` world coordinates of the camera center when finite."""
+        viewer = getattr(self, "viewer", None)
+        cam = getattr(viewer, "camera", None)
+        center = getattr(cam, "center", None)
+        if center is not None and len(center) >= 2:
+            cy, cx = float(center[-2]), float(center[-1])
+            if np.isfinite(cy) and np.isfinite(cx):
+                return (cy, cx)
+        return None
+
+    def _preview_layer_matches_sample(self, sample_name: Optional[str]) -> bool:
+        """Return True when ``Segmentation Preview ROI`` targets *sample_name*."""
+        roi_name = "Segmentation Preview ROI"
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or roi_name not in viewer.layers:
+            return False
+        targets = ViewerController._collect_multi_sample_roi_targets(self)
+        if not targets:
+            return True
+        r_wbox = ViewerController._world_bbox_from_preview_layer(self)
+        if r_wbox is None or r_wbox[2] <= r_wbox[0] or r_wbox[3] <= r_wbox[1]:
+            return False
+        matched = ViewerController._match_target_for_world_rect(targets, r_wbox)
+        return matched.get("sample_name") == sample_name
+
+    def _resolve_roi_target_entry(
+        self,
+        *,
+        prefer_existing_roi: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve active ROI target sample descriptor across single-sample and multi-sample modes."""
+        targets = ViewerController._collect_multi_sample_roi_targets(self)
+        if not targets:
+            raw_img = getattr(self.state, "raw_image", None)
+            if raw_img is None or len(getattr(raw_img, "shape", ())) < 2:
+                return None
+            h, w = int(raw_img.shape[-2]), int(raw_img.shape[-1])
+            sv = ViewerController._get_scale_val(self)
+            return {
+                "sample_name": getattr(self.state, "current_sample_name", None),
+                "image": raw_img,
+                "offset_px": (0.0, 0.0),
+                "world_box": (0.0, 0.0, h * sv, w * sv),
+                "vis_px_box": (0, 0, h, w),
+            }
+
+        viewer = getattr(self, "viewer", None)
+        cam_pt = ViewerController._current_camera_center_2d(self)
+        cam_y, cam_x = cam_pt if cam_pt is not None else (None, None)
+
+        cam_entry: Optional[Dict[str, Any]] = None
+        if cam_y is not None and cam_x is not None:
+            for entry in targets:
+                wy0, wx0, wy1, wx1 = entry["world_box"]
+                if wy0 <= cam_y <= wy1 and wx0 <= cam_x <= wx1:
+                    cam_entry = entry
+                    break
+
+        roi_name = "Segmentation Preview ROI"
+        if (
+            prefer_existing_roi
+            and viewer is not None
+            and roi_name in viewer.layers
+            and bool(getattr(viewer.layers[roi_name], "visible", True))
+        ):
+            r_wbox = ViewerController._world_bbox_from_preview_layer(self)
+            if r_wbox is not None and r_wbox[2] > r_wbox[0] and r_wbox[3] > r_wbox[1]:
+                roi_entry = ViewerController._match_target_for_world_rect(targets, r_wbox)
+                in_vp = ViewerController._is_world_box_in_viewport(self, r_wbox)
+                roi_meta = getattr(viewer.layers[roi_name], "metadata", None)
+                prev_cam = (
+                    roi_meta.get("camera_center_at_roi")
+                    if isinstance(roi_meta, dict)
+                    else None
+                )
+                cam_moved_since_roi = (
+                    prev_cam is not None
+                    and cam_y is not None
+                    and cam_x is not None
+                    and (
+                        abs(float(prev_cam[0]) - cam_y) > 1e-3
+                        or abs(float(prev_cam[1]) - cam_x) > 1e-3
+                    )
+                )
+                camera_switched_sample = (
+                    cam_entry is not None
+                    and cam_entry["sample_name"] != roi_entry["sample_name"]
+                    and (in_vp is False or (in_vp is None and cam_moved_since_roi))
+                )
+                if not camera_switched_sample:
+                    return roi_entry
+
+        if cam_entry is not None:
+            return cam_entry
+
+        by_name = {e["sample_name"]: e for e in targets}
+        lw = getattr(self, "legend_widget", None)
+        combo_ms = getattr(lw, "combo_mosaic_sample", None) if lw is not None else None
+        nav_name = (
+            str(combo_ms.currentText() or "").strip()
+            if (
+                combo_ms is not None
+                and hasattr(lw, "mosaic_samples_group")
+                and not lw.mosaic_samples_group.isHidden()
+            )
+            else ""
+        )
+        for cand_name in (getattr(self.state, "current_sample_name", None), nav_name):
+            if cand_name and cand_name in by_name:
+                cand_entry = by_name[str(cand_name)]
+                if ViewerController._is_world_box_in_viewport(self, cand_entry["world_box"]) is not False:
+                    return cand_entry
+
+        if cam_y is not None and cam_x is not None:
+            return min(
+                targets,
+                key=lambda e: (
+                    max(e["world_box"][0] - cam_y, 0.0, cam_y - e["world_box"][2]) ** 2
+                    + max(e["world_box"][1] - cam_x, 0.0, cam_x - e["world_box"][3]) ** 2
+                ),
+            )
+        return targets[0]
+
+    def _get_active_sample_and_offset_for_roi(
+        self,
+        *,
+        prefer_existing_roi: bool = False,
+    ) -> Tuple[Optional[np.ndarray], Optional[str], Tuple[float, float]]:
+        """Return ``(image, sample_name, (ty_px, tx_px))`` for the active ROI sample."""
+        entry = ViewerController._resolve_roi_target_entry(
+            self, prefer_existing_roi=prefer_existing_roi
+        )
+        if entry is None:
+            return None, None, (0.0, 0.0)
+        return entry["image"], entry["sample_name"], entry["offset_px"]
 
     def _get_active_image_for_roi(self) -> Optional[np.ndarray]:
         img, _sample_name, _offset = ViewerController._get_active_sample_and_offset_for_roi(
@@ -4090,15 +4375,25 @@ class ViewerController:
         self,
         image_hw: Optional[Tuple[int, int]],
         sample_offset_px: Tuple[float, float] = (0.0, 0.0),
+        vis_px_box: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[int, int, int, int]:
         scale_val = ViewerController._get_scale_val(self)
 
         h, w = image_hw if image_hw is not None else (1024, 1024)
-        box_h = min(512, max(1, int(h)))
-        box_w = min(512, max(1, int(w)))
+        vy0, vx0, vy1, vx1 = (
+            vis_px_box if vis_px_box is not None else (0, 0, max(1, int(h)), max(1, int(w)))
+        )
+        vy0 = max(0, min(vy0, max(0, int(h) - 1)))
+        vx0 = max(0, min(vx0, max(0, int(w) - 1)))
+        vy1 = max(vy0 + 1, min(int(h), vy1))
+        vx1 = max(vx0 + 1, min(int(w), vx1))
+        vis_h = max(1, vy1 - vy0)
+        vis_w = max(1, vx1 - vx0)
+        box_h = min(512, vis_h)
+        box_w = min(512, vis_w)
 
-        cy_px = float(h) / 2.0
-        cx_px = float(w) / 2.0
+        cy_px = 0.5 * float(vy0 + vy1)
+        cx_px = 0.5 * float(vx0 + vx1)
         ty_px, tx_px = float(sample_offset_px[0]), float(sample_offset_px[1])
         cam = getattr(self.viewer, "camera", None)
         center = getattr(cam, "center", None)
@@ -4109,36 +4404,51 @@ class ViewerController:
                 np.isfinite(cand_y)
                 and np.isfinite(cand_x)
                 and (float(center[-2]) != 0.0 or float(center[-1]) != 0.0)
-                and 0.0 <= cand_y < float(h)
-                and 0.0 <= cand_x < float(w)
+                and float(vy0) <= cand_y < float(vy1)
+                and float(vx0) <= cand_x < float(vx1)
             ):
                 cy_px, cx_px = cand_y, cand_x
 
         y0 = int(round(cy_px - box_h / 2.0))
         x0 = int(round(cx_px - box_w / 2.0))
-        y0 = max(0, min(y0, max(0, int(h) - box_h)))
-        x0 = max(0, min(x0, max(0, int(w) - box_w)))
-        y1 = min(int(h), y0 + box_h)
-        x1 = min(int(w), x0 + box_w)
+        y0 = max(vy0, min(y0, max(vy0, vy1 - box_h)))
+        x0 = max(vx0, min(x0, max(vx0, vx1 - box_w)))
+        y1 = min(vy1, y0 + box_h)
+        x1 = min(vx1, x0 + box_w)
         return (y0, x0, y1, x1)
 
     def _bbox_from_preview_layer(
-        self, image_hw: Optional[Tuple[int, int]]
+        self,
+        image_hw: Optional[Tuple[int, int]],
+        sample_offset_px: Optional[Tuple[float, float]] = None,
     ) -> Optional[Tuple[int, int, int, int]]:
         roi_name = "Segmentation Preview ROI"
         if roi_name not in self.viewer.layers:
             return None
         lyr = self.viewer.layers[roi_name]
-        data = getattr(lyr, "data", None)
-        if not data:
-            return None
-        pts = np.asarray(data[-1], dtype=float)
-        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
-            return None
-        y0 = int(np.floor(np.min(pts[:, -2])))
-        y1 = int(np.ceil(np.max(pts[:, -2])))
-        x0 = int(np.floor(np.min(pts[:, -1])))
-        x1 = int(np.ceil(np.max(pts[:, -1])))
+        if sample_offset_px is None:
+            w_box = None
+        else:
+            w_box = ViewerController._world_bbox_from_preview_layer(self)
+        if w_box is not None:
+            scale_val = ViewerController._get_scale_val(self)
+            ty_px, tx_px = float(sample_offset_px[0]), float(sample_offset_px[1])
+            wy0, wx0, wy1, wx1 = w_box
+            y0 = int(np.floor(wy0 / scale_val - ty_px + 1e-6))
+            y1 = int(np.ceil(wy1 / scale_val - ty_px - 1e-6))
+            x0 = int(np.floor(wx0 / scale_val - tx_px + 1e-6))
+            x1 = int(np.ceil(wx1 / scale_val - tx_px - 1e-6))
+        else:
+            data = getattr(lyr, "data", None)
+            if not data:
+                return None
+            pts = np.asarray(data[-1], dtype=float)
+            if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+                return None
+            y0 = int(np.floor(np.min(pts[:, -2]) + 1e-6))
+            y1 = int(np.ceil(np.max(pts[:, -2]) - 1e-6))
+            x0 = int(np.floor(np.min(pts[:, -1]) + 1e-6))
+            x1 = int(np.ceil(np.max(pts[:, -1]) - 1e-6))
         bbox = (y0, x0, y1, x1)
         if image_hw is not None:
             bbox = _clamp_roi_bbox(bbox, image_hw)
@@ -4148,8 +4458,11 @@ class ViewerController:
         self,
         image_hw: Tuple[int, int],
         sample_offset_px: Tuple[float, float] = (0.0, 0.0),
+        vis_px_box: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[int, int, int, int]:
-        from_layer = self._bbox_from_preview_layer(image_hw)
+        from_layer = ViewerController._bbox_from_preview_layer(
+            self, image_hw, sample_offset_px=sample_offset_px
+        )
         if (
             from_layer is not None
             and from_layer[2] > from_layer[0]
@@ -4160,48 +4473,62 @@ class ViewerController:
             clamped = _clamp_roi_bbox(self.state.preview_roi_bbox, image_hw)
             if clamped[2] > clamped[0] and clamped[3] > clamped[1]:
                 return clamped
-        return self._compute_default_preview_bbox(image_hw, sample_offset_px)
+        return ViewerController._compute_default_preview_bbox(
+            self, image_hw, sample_offset_px, vis_px_box=vis_px_box
+        )
 
-    def _create_or_focus_preview_roi(self) -> Tuple[int, int, int, int]:
-        """Create or focus editable 512x512 'Segmentation Preview ROI' on Napari Shapes."""
-        if hasattr(self, "_get_active_sample_and_offset_for_roi"):
-            img, _sample_name, (ty_px, tx_px) = self._get_active_sample_and_offset_for_roi()
-        else:
-            img = self._get_active_image_for_roi()
-            ty_px, tx_px = 0.0, 0.0
-        image_hw = (int(img.shape[-2]), int(img.shape[-1])) if img is not None else None
-        scale_val = ViewerController._get_scale_val(self)
-        translate = (float(ty_px) * scale_val, float(tx_px) * scale_val)
-
+    def _upsert_preview_roi_shape_layer(
+        self,
+        bbox: Tuple[int, int, int, int],
+        *,
+        sample_name: Optional[str],
+        scale_val: float,
+        translate: Tuple[float, float],
+        focus_layer: bool,
+    ) -> Any:
+        """Create or update ``Segmentation Preview ROI`` rectangle on *sample_name*."""
         roi_name = "Segmentation Preview ROI"
-        layer_moved_sample = False
-        if roi_name in self.viewer.layers:
-            old_t = tuple(getattr(self.viewer.layers[roi_name], "translate", (0.0, 0.0)))
-            if len(old_t) >= 2 and (
-                abs(float(old_t[-2]) - translate[0]) > 1e-3
-                or abs(float(old_t[-1]) - translate[1]) > 1e-3
-            ):
-                layer_moved_sample = True
-
-        existing = None if layer_moved_sample else self._bbox_from_preview_layer(image_hw)
-        if existing is not None and existing[2] > existing[0] and existing[3] > existing[1]:
-            bbox = existing
-        else:
-            try:
-                bbox = self._compute_default_preview_bbox(image_hw, (ty_px, tx_px))
-            except TypeError:
-                bbox = self._compute_default_preview_bbox(image_hw)
-
         y0, x0, y1, x1 = bbox
         rect = np.array([[y0, x0], [y0, x1], [y1, x1], [y1, x0]], dtype=float)
-
+        meta = {
+            "layer_type": "roi_preview",
+            "base_name": roi_name,
+            "sample_name": sample_name,
+            "camera_center_at_roi": ViewerController._current_camera_center_2d(self),
+        }
         if roi_name in self.viewer.layers:
             lyr = self.viewer.layers[roi_name]
-            if layer_moved_sample or not getattr(lyr, "data", None):
-                lyr.data = [rect]
-            lyr.visible = True
+            cur_data = getattr(lyr, "data", None)
+            old_t = tuple(getattr(lyr, "translate", (0.0, 0.0)))
+            moved = len(old_t) >= 2 and (
+                abs(float(old_t[-2]) - translate[0]) > 1e-3
+                or abs(float(old_t[-1]) - translate[1]) > 1e-3
+            )
+            need_rect = moved or not cur_data
+            if not need_rect:
+                try:
+                    pts = np.asarray(cur_data[-1], dtype=float)
+                    need_rect = not (
+                        pts.ndim == 2
+                        and pts.shape[0] >= 2
+                        and abs(float(np.min(pts[:, -2])) - y0) <= 1.0
+                        and abs(float(np.max(pts[:, -2])) - y1) <= 1.0
+                        and abs(float(np.min(pts[:, -1])) - x0) <= 1.0
+                        and abs(float(np.max(pts[:, -1])) - x1) <= 1.0
+                    )
+                except Exception:
+                    need_rect = True
             lyr.scale = (scale_val, scale_val)
             lyr.translate = translate
+            if need_rect:
+                self._updating_roi_shape = True
+                try:
+                    lyr.data = [rect]
+                finally:
+                    self._updating_roi_shape = False
+            lyr.visible = True
+            if isinstance(getattr(lyr, "metadata", None), dict):
+                lyr.metadata.update(meta)
         else:
             lyr = self.viewer.add_shapes(
                 [rect],
@@ -4212,12 +4539,8 @@ class ViewerController:
                 edge_width=2,
                 scale=(scale_val, scale_val),
                 translate=translate,
+                metadata=meta,
             )
-
-        try:
-            lyr.mode = "select"
-        except Exception:
-            pass
 
         if id(lyr) not in self._preview_roi_bound:
             events = getattr(lyr, "events", None)
@@ -4225,24 +4548,47 @@ class ViewerController:
             if data_ev is not None and hasattr(data_ev, "connect"):
 
                 def _on_roi_changed(_event=None):
-                    cur_img = self._get_active_image_for_roi()
-                    hw = (
-                        (int(cur_img.shape[-2]), int(cur_img.shape[-1]))
-                        if cur_img is not None
-                        else None
+                    if getattr(self, "_updating_roi_shape", False):
+                        return
+                    if isinstance(getattr(lyr, "metadata", None), dict):
+                        lyr.metadata["camera_center_at_roi"] = (
+                            ViewerController._current_camera_center_2d(self)
+                        )
+                    entry_now = ViewerController._resolve_roi_target_entry(
+                        self, prefer_existing_roi=True
                     )
-                    updated = self._bbox_from_preview_layer(hw)
-                    if updated is not None:
+                    if entry_now is not None:
+                        cur_img = entry_now["image"]
+                        hw = (int(cur_img.shape[-2]), int(cur_img.shape[-1]))
+                        updated = ViewerController._bbox_from_preview_layer(
+                            self, hw, sample_offset_px=entry_now["offset_px"]
+                        )
+                        if isinstance(getattr(lyr, "metadata", None), dict):
+                            lyr.metadata["sample_name"] = entry_now["sample_name"]
+                    else:
+                        cur_img = ViewerController._get_active_image_for_roi(self)
+                        hw = (
+                            (int(cur_img.shape[-2]), int(cur_img.shape[-1]))
+                            if cur_img is not None
+                            else None
+                        )
+                        updated = ViewerController._bbox_from_preview_layer(self, hw)
+                    if updated is not None and updated[2] > updated[0] and updated[3] > updated[1]:
                         self.state.preview_roi_bbox = updated
 
                 data_ev.connect(_on_roi_changed)
                 self._preview_roi_bound.add(id(lyr))
 
-        try:
-            self.viewer.layers.selection.clear()
-            self.viewer.layers.selection.add(lyr)
-        except Exception:
-            pass
+        if focus_layer:
+            try:
+                lyr.mode = "select"
+            except Exception:
+                pass
+            try:
+                self.viewer.layers.selection.clear()
+                self.viewer.layers.selection.add(lyr)
+            except Exception:
+                pass
 
         legend = getattr(self, "legend_widget", None)
         entries = getattr(self, "added_legend_entries", None)
@@ -4253,7 +4599,50 @@ class ViewerController:
                 legend.add_segmentation_row(lyr, roi_name, "#00E5FF")
             if isinstance(entries, set):
                 entries.add(roi_name)
+        return lyr
 
+    def _create_or_focus_preview_roi(self) -> Tuple[int, int, int, int]:
+        """Create or focus editable 512x512 'Segmentation Preview ROI' on Napari Shapes."""
+        entry = ViewerController._resolve_roi_target_entry(self, prefer_existing_roi=False)
+        if entry is not None:
+            img = entry["image"]
+            sample_name = entry["sample_name"]
+            ty_px, tx_px = entry["offset_px"]
+            vis_px_box = entry["vis_px_box"]
+        else:
+            img = None
+            sample_name = getattr(self.state, "current_sample_name", None)
+            ty_px, tx_px = 0.0, 0.0
+            vis_px_box = None
+        image_hw = (int(img.shape[-2]), int(img.shape[-1])) if img is not None else None
+        scale_val = ViewerController._get_scale_val(self)
+        translate = (float(ty_px) * scale_val, float(tx_px) * scale_val)
+
+        existing = (
+            ViewerController._bbox_from_preview_layer(
+                self, image_hw, sample_offset_px=(ty_px, tx_px)
+            )
+            if ViewerController._preview_layer_matches_sample(self, sample_name)
+            else None
+        )
+        if existing is not None and existing[2] > existing[0] and existing[3] > existing[1]:
+            bbox = existing
+        else:
+            try:
+                bbox = ViewerController._compute_default_preview_bbox(
+                    self, image_hw, (ty_px, tx_px), vis_px_box=vis_px_box
+                )
+            except TypeError:
+                bbox = ViewerController._compute_default_preview_bbox(self, image_hw)
+
+        ViewerController._upsert_preview_roi_shape_layer(
+            self,
+            bbox,
+            sample_name=sample_name,
+            scale_val=scale_val,
+            translate=translate,
+            focus_layer=True,
+        )
         self.state.preview_roi_bbox = bbox
         return bbox
 
@@ -4389,7 +4778,17 @@ class ViewerController:
         return False
 
     def _run_roi_preview(self, group_name: str, steps: list) -> None:
-        img, sample_name, (ty_px, tx_px) = self._get_active_sample_and_offset_for_roi()
+        entry = ViewerController._resolve_roi_target_entry(self, prefer_existing_roi=True)
+        if entry is not None:
+            img = entry["image"]
+            sample_name = entry["sample_name"]
+            ty_px, tx_px = entry["offset_px"]
+            vis_px_box = entry["vis_px_box"]
+        else:
+            img, sample_name, (ty_px, tx_px) = (
+                self._get_active_sample_and_offset_for_roi()
+            )
+            vis_px_box = None
         if img is None:
             QMessageBox.warning(
                 self.control_widget,
@@ -4408,24 +4807,49 @@ class ViewerController:
         scale_val = self._get_scale_val()
         self._roi_sample_offset = (float(ty_px), float(tx_px))
         image_hw = (int(img.shape[-2]), int(img.shape[-1]))
+        translate = (float(ty_px) * scale_val, float(tx_px) * scale_val)
 
         roi_name = "Segmentation Preview ROI"
-        translate = (float(ty_px) * scale_val, float(tx_px) * scale_val)
-        if roi_name in self.viewer.layers:
-            lyr = self.viewer.layers[roi_name]
-            old_t = tuple(getattr(lyr, "translate", (0.0, 0.0)))
-            if len(old_t) >= 2 and (
-                abs(float(old_t[-2]) - translate[0]) > 1e-3
-                or abs(float(old_t[-1]) - translate[1]) > 1e-3
+        has_roi_lyr = (
+            roi_name in self.viewer.layers
+            and bool(getattr(self.viewer.layers[roi_name], "visible", True))
+            and ViewerController._preview_layer_matches_sample(self, sample_name)
+        )
+        if has_roi_lyr:
+            from_layer = ViewerController._bbox_from_preview_layer(
+                self, image_hw, sample_offset_px=(ty_px, tx_px)
+            )
+            if (
+                from_layer is not None
+                and from_layer[2] > from_layer[0]
+                and from_layer[3] > from_layer[1]
             ):
-                bbox = self._create_or_focus_preview_roi()
+                bbox = from_layer
             else:
-                lyr.scale = (scale_val, scale_val)
-                lyr.translate = translate
-                bbox = self._compute_preview_roi_bbox(image_hw, (ty_px, tx_px))
+                bbox = ViewerController._compute_default_preview_bbox(
+                    self, image_hw, (ty_px, tx_px), vis_px_box=vis_px_box
+                )
         else:
-            bbox = self._compute_preview_roi_bbox(image_hw, (ty_px, tx_px))
+            # Multi-sample canvases ignore stale preview_roi_bbox from another sample when no ROI layer exists
+            if len(getattr(self.state, "multi_sample_images", None) or {}) > 1 or bool(
+                getattr(self.state, "mosaic_core_slots", None)
+            ):
+                bbox = ViewerController._compute_default_preview_bbox(
+                    self, image_hw, (ty_px, tx_px), vis_px_box=vis_px_box
+                )
+            else:
+                bbox = ViewerController._compute_preview_roi_bbox(
+                    self, image_hw, (ty_px, tx_px), vis_px_box=vis_px_box
+                )
 
+        ViewerController._upsert_preview_roi_shape_layer(
+            self,
+            bbox,
+            sample_name=sample_name,
+            scale_val=scale_val,
+            translate=translate,
+            focus_layer=False,
+        )
         self.state.preview_roi_bbox = bbox
 
         pb = getattr(self.segmentation_panel, "pipeline_builder", None)
@@ -4853,7 +5277,58 @@ class ViewerController:
         )
 
         cur_sample = getattr(self.state, "current_sample_name", None)
-        if cur_sample and cur_sample in discovered:
+        mosaic_slots = getattr(self.state, "mosaic_core_slots", None) or {}
+        msvc = getattr(self, "multi_sample_svc", None)
+        cached_cores = getattr(msvc, "_mosaic_cached_cores", None) if msvc is not None else None
+        if mosaic_slots and isinstance(cached_cores, dict) and cached_cores:
+            active_method = getattr(self.state, "active_segmentation_method", None)
+            updated_mosaic = False
+            for sn, c_entry in cached_cores.items():
+                if sn not in discovered:
+                    continue
+                s_loaded = self._load_saved_masks_into_sample(
+                    sn,
+                    add_layers=False,
+                    preserve_existing=False,
+                    target_dict={},
+                )
+                if not s_loaded:
+                    continue
+                self.state.batch_results[sn] = dict(s_loaded)
+                if sn == cur_sample:
+                    self.state.segmentation_results.clear()
+                    self.state.segmentation_results.update(s_loaded)
+                chosen_p = msvc._select_active_pipeline_name(s_loaded, active_method)
+                if chosen_p is not None:
+                    raw_n, raw_c = _unpack_mask_entry(s_loaded[chosen_p])
+                    has_n = _has_positive_labels(raw_n)
+                    has_c = _has_positive_labels(raw_c)
+                    c_entry["nuc_mask"] = raw_n if has_n else (raw_c if has_c else raw_n)
+                    c_entry["cyto_mask"] = raw_c if has_n else None
+                    updated_mosaic = True
+            if updated_mosaic:
+                msvc._on_samples_loaded_virtual_mosaic(
+                    [],
+                    list(cached_cores.keys()),
+                    ViewerController._get_scale_val(self),
+                )
+        elif len(getattr(self.state, "multi_sample_images", None) or {}) > 1:
+            for sn in list(getattr(self.state, "sample_layers_map", {}).keys()):
+                if sn not in discovered:
+                    continue
+                if sn == cur_sample:
+                    self._load_saved_masks_into_sample(
+                        sn, add_layers=True, preserve_existing=True
+                    )
+                else:
+                    s_dict = self.state.batch_results.setdefault(sn, {})
+                    self._load_saved_masks_into_sample(
+                        sn,
+                        add_layers=True,
+                        preserve_existing=True,
+                        target_dict=s_dict,
+                    )
+        elif cur_sample and cur_sample in discovered:
             self._load_saved_masks_into_sample(
                 cur_sample, add_layers=True, preserve_existing=True
             )

@@ -1609,7 +1609,7 @@ class ImageService:
                 elif ch == 1:
                     lname = "Cytoplasm Segmentation"
                     opac = 0.5
-                    def_vis = bool(not has_ch0 and has_ch1)
+                    def_vis = bool(has_ch1)
                 else:
                     lname = f"Segmentation Ch{ch}"
                     opac = 0.5

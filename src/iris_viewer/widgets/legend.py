@@ -459,9 +459,9 @@ def _parse_pipeline_and_compartment(
             or cand == "Curation Selection ROI"
         ):
             return None, None
-        if cand == "Nuclear Segmentation":
+        if cand in ("Nuclear Segmentation", "Nuclear Mask"):
             return "Loaded", "nuclear"
-        if cand == "Cytoplasm Segmentation":
+        if cand in ("Cytoplasm Segmentation", "Cyto Mask", "Cytoplasm Mask", "Whole-Cell Mask"):
             return "Loaded", "cytoplasm"
         if cand.startswith("Segmentation Ch"):
             return "Loaded", None

@@ -1095,10 +1095,24 @@ class ReviewService:
             from iris_viewer.core.layers import get_layer_base_name
 
             target_vis: Dict[str, bool] = {}
-            for m_name in state.segmentation_results.keys():
+            ps = getattr(state, "persistent_settings", None) or {}
+            for m_name, m_entry in state.segmentation_results.items():
                 is_active = m_name == method_name
                 for suffix in ("Nuclear Mask", "Cyto Mask"):
                     target_vis[f"{m_name} {suffix}"] = is_active
+                if m_name == "Loaded" and isinstance(m_entry, dict):
+                    has_l_nuc = m_entry.get("nuclear") is not None
+                    has_l_cyto = m_entry.get("cytoplasm") is not None
+                    target_vis["Nuclear Segmentation"] = bool(
+                        is_active
+                        and has_l_nuc
+                        and ps.get("Nuclear Segmentation", {}).get("visible", True)
+                    )
+                    target_vis["Cytoplasm Segmentation"] = bool(
+                        is_active
+                        and has_l_cyto
+                        and ps.get("Cytoplasm Segmentation", {}).get("visible", True)
+                    )
 
             for lyr in viewer.layers:
                 base = get_layer_base_name(lyr)

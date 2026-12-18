@@ -4361,11 +4361,14 @@ class MultiSampleService:
                 slot = slots[s_name]
                 nuc_m = core["nuc_mask"]
                 cyto_m = core["cyto_mask"]
-                max_local = 0
-                if nuc_m is not None or cyto_m is not None:
-                    max_local = _compute_fast_mask_max_id(
-                        nuc_m if nuc_m is not None else cyto_m, core["sub_df"]
-                    )
+                max_local = max(
+                    _compute_fast_mask_max_id(nuc_m, core["sub_df"])
+                    if nuc_m is not None
+                    else 0,
+                    _compute_fast_mask_max_id(cyto_m, core["sub_df"])
+                    if cyto_m is not None
+                    else 0,
+                )
                 if nuc_m is not None:
                     any_nuc_mask = True
                 if cyto_m is not None:
@@ -4711,13 +4714,16 @@ class MultiSampleService:
                     lw.add_grouped_channel_row(lyr, m_name, init_c, "Channels")
                     self._added_master_legends.add(m_name)
 
-            # 2. Global Nuclear Mask and optional Whole-Cell Mask Labels layers
+            # 2. Global Nuclear Mask and optional Cyto Mask Labels layers
+            ps_mosaic = getattr(ctx.state, "persistent_settings", None) or {}
             if nuc_mosaic_pyr:
                 is_ms_n = len(nuc_mosaic_pyr) > 1
+                nuc_vis = bool(ps_mosaic.get("Nuclear Mask", {}).get("visible", True))
+                nuc_opac = float(ps_mosaic.get("Nuclear Mask", {}).get("opacity", 0.8))
                 n_kw: Dict[str, Any] = {
                     "name": "Nuclear Mask",
-                    "opacity": 0.8,
-                    "visible": True,
+                    "opacity": nuc_opac,
+                    "visible": nuc_vis,
                     "scale": (scale_val, scale_val),
                     "metadata": {
                         "base_name": "Nuclear Mask",
@@ -4743,14 +4749,16 @@ class MultiSampleService:
 
             if cyto_mosaic_pyr:
                 is_ms_c = len(cyto_mosaic_pyr) > 1
+                cyto_vis = bool(ps_mosaic.get("Cyto Mask", {}).get("visible", True))
+                cyto_opac = float(ps_mosaic.get("Cyto Mask", {}).get("opacity", 0.5))
                 c_kw: Dict[str, Any] = {
-                    "name": "Whole-Cell Mask",
-                    "opacity": 0.5,
-                    "visible": False,
+                    "name": "Cyto Mask",
+                    "opacity": cyto_opac,
+                    "visible": cyto_vis,
                     "scale": (scale_val, scale_val),
                     "metadata": {
-                        "base_name": "Whole-Cell Mask",
-                        "segmentation_name": "Whole-Cell Mask",
+                        "base_name": "Cyto Mask",
+                        "segmentation_name": "Cyto Mask",
                         "layer_type": "segmentation",
                         "mosaic": True,
                     },
@@ -4765,10 +4773,10 @@ class MultiSampleService:
                 except Exception:
                     pass
                 global_layers.append(cyto_lyr)
-                self._register_layer(cyto_lyr, "Whole-Cell Mask")
-                if lw is not None and "Whole-Cell Mask" not in self._added_master_legends:
-                    lw.add_ref_row(cyto_lyr, "Whole-Cell Mask", "#888888")
-                    self._added_master_legends.add("Whole-Cell Mask")
+                self._register_layer(cyto_lyr, "Cyto Mask")
+                if lw is not None and "Cyto Mask" not in self._added_master_legends:
+                    lw.add_ref_row(cyto_lyr, "Cyto Mask", "#888888")
+                    self._added_master_legends.add("Cyto Mask")
 
             # 3. Single global Phenotypes Labels layer + optional global maskless Centroids
             all_global_dfs: List[pd.DataFrame] = []
@@ -5408,10 +5416,16 @@ class MultiSampleService:
                             seg_opacity = 0.5
                         m_pyr = _build_label_pyramid_levels(m_chan)
                         is_ms_m = len(m_pyr) > 1
+                        m_vis_default = i in (0, 1)
+                        m_vis = bool(
+                            ctx.state.persistent_settings.get(lname, {}).get(
+                                "visible", m_vis_default
+                            )
+                        )
                         m_kw: Dict[str, Any] = {
                             "name": lname,
                             "opacity": seg_opacity,
-                            "visible": (i == 0),
+                            "visible": m_vis,
                             "scale": (scale_val, scale_val),
                             "metadata": {
                                 "sample_name": sample_name,
@@ -6239,9 +6253,21 @@ class MultiSampleService:
             zoom = 600.0 / max(box_h, box_w)
 
         try:
-            cam.zoom = max(0.01, float(zoom))
+            cam.zoom = max(1e-5, float(zoom))
         except Exception:
             pass
+
+        if hasattr(ctx.state, "current_sample_name"):
+            ctx.state.current_sample_name = sample_name
+        lw = getattr(ctx, "legend_widget", None)
+        combo_ms = getattr(lw, "combo_mosaic_sample", None) if lw is not None else None
+        if combo_ms is not None and hasattr(combo_ms, "findText"):
+            idx_ms = combo_ms.findText(sample_name)
+            if idx_ms >= 0:
+                combo_ms.blockSignals(True)
+                combo_ms.setCurrentIndex(idx_ms)
+                combo_ms.setEditText(sample_name)
+                combo_ms.blockSignals(False)
 
         return True
 
