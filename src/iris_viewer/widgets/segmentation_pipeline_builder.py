@@ -50,7 +50,11 @@ from iris_common.widgets.sample_scope import (
     SampleScopeBar,
 )
 from iris_common.widgets.theme import DataComboBox, configure_dark_comboboxes
-from iris_viewer.engine.pipeline import SegmentationSequence, SegmentationStep
+from iris_viewer.engine.pipeline import (
+    _DILATION_RULES,
+    SegmentationSequence,
+    SegmentationStep,
+)
 from iris_viewer.widgets.styles import (
     BUTTON_CTA,
     BUTTON_DANGER,
@@ -626,7 +630,6 @@ class StepWidget(QFrame):
         "Nuclear (Base)",
         "Cytoplasm (Sequential)",
         "Independent (Whole-Cell / Dual)",
-        "Cytoplasm (Dilate Remaining)",
     ]
 
     def __init__(self, available_methods: List[str], markers: List[str], parent=None):
@@ -704,27 +707,6 @@ class StepWidget(QFrame):
         self.row_method.addWidget(self.lbl_algorithm)
         self.row_method.addWidget(self.combo_method, stretch=1)
 
-        # Dilation Radius & Mode (Only for Cytoplasm (Dilate Remaining))
-        self.lbl_dilate = QLabel("Radius (px):")
-        self.spin_dilate = QDoubleSpinBox()
-        self.spin_dilate.setDecimals(0)
-        self.spin_dilate.setRange(1.0, 200.0)
-        self.spin_dilate.setSingleStep(1.0)
-        self.spin_dilate.setValue(5.0)
-        self.lbl_dilate_mode = QLabel("Mode:")
-        self.combo_dilate_mode = DataComboBox()
-        self.combo_dilate_mode.addItem("Distance", "distance")
-        self.combo_dilate_mode.addItem("Watershed", "watershed")
-        self.combo_dilate_mode.currentTextChanged.connect(self._on_dilate_mode_changed)
-
-        self.row_method.addWidget(self.lbl_dilate)
-        self.row_method.addWidget(self.spin_dilate)
-        self.row_method.addWidget(self.lbl_dilate_mode)
-        self.row_method.addWidget(self.combo_dilate_mode)
-        self.lbl_dilate.hide()
-        self.spin_dilate.hide()
-        self.lbl_dilate_mode.hide()
-        self.combo_dilate_mode.hide()
         main_layout.addLayout(self.row_method)
 
         # Channels Row
@@ -1417,7 +1399,6 @@ class StepWidget(QFrame):
             self.combo_cp_model,
             self.combo_sd_model,
             self.combo_is_model,
-            self.combo_dilate_mode,
             self.combo_expansion_mode,
             self.combo_is_target,
             self.combo_cs_model,
@@ -1428,7 +1409,6 @@ class StepWidget(QFrame):
         self.combo_mem.selectionChanged.connect(emit_fn)
 
         for spin in (
-            self.spin_dilate,
             self.spin_cp_diam,
             self.spin_cp_flow,
             self.spin_cp_cellprob,
@@ -1579,9 +1559,7 @@ class StepWidget(QFrame):
             self.adv_stack.setCurrentWidget(self.adv_page_empty)
 
         step_type = self.combo_type.currentText()
-        if step_type == "Cytoplasm (Dilate Remaining)":
-            self._on_dilate_mode_changed(self.combo_dilate_mode.currentText())
-        elif step_type == "Nuclear (Base)":
+        if step_type == "Nuclear (Base)":
             self.lbl_mem.hide()
             self.combo_mem.hide()
         elif method_name == "StarDist":
@@ -1591,33 +1569,10 @@ class StepWidget(QFrame):
             self.lbl_mem.show()
             self.combo_mem.show()
 
-    def _on_dilate_mode_changed(self, mode: str) -> None:
-        if self.combo_type.currentText() == "Cytoplasm (Dilate Remaining)":
-            eff_mode = str(self.combo_dilate_mode.currentData() or mode).strip().lower()
-            show_mem = eff_mode == "watershed"
-            self.lbl_mem.setVisible(show_mem)
-            self.combo_mem.setVisible(show_mem)
-
-    def _on_type_changed(self, step_type: str) -> None:
-        is_dilate = step_type == "Cytoplasm (Dilate Remaining)"
-        self.combo_method.setVisible(not is_dilate)
-        self.lbl_algorithm.setVisible(not is_dilate)
-        self.lbl_dilate.setVisible(is_dilate)
-        self.spin_dilate.setVisible(is_dilate)
-        self.lbl_dilate_mode.setVisible(is_dilate)
-        self.combo_dilate_mode.setVisible(is_dilate)
-        self.lbl_nuc.setVisible(not is_dilate)
-        self.combo_nuc.setVisible(not is_dilate)
-        self.stack.setVisible(not is_dilate)
-        self.row_min_area_widget.setVisible(not is_dilate)
-        self.btn_toggle_advanced.setVisible(not is_dilate)
-        if is_dilate:
-            self.advanced_container.setVisible(False)
-            self._on_dilate_mode_changed(self.combo_dilate_mode.currentText())
-        else:
-            self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
-            self._sync_method_combo_for_step_type()
-            self._on_method_changed(self.combo_method.currentText())
+    def _on_type_changed(self, _step_type: str) -> None:
+        self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
+        self._sync_method_combo_for_step_type()
+        self._on_method_changed(self.combo_method.currentText())
 
     def update_markers(self, markers: List[str]) -> None:
         self.markers = list(markers)
@@ -1660,7 +1615,6 @@ class StepWidget(QFrame):
         self.lbl_cp_min_size.setText(
             "Min Size (µm²):" if new_cal else "Min Size (px²):"
         )
-        self.lbl_dilate.setText("Radius (µm):" if new_cal else "Radius (px):")
         self.lbl_expand_radius.setText("Expand (µm):" if new_cal else "Expand (px):")
         self.lbl_min_cell_area.setText(
             "Min Area (µm²):" if new_cal else "Min Area (px²):"
@@ -1672,7 +1626,6 @@ class StepWidget(QFrame):
         for spin, bmin, bmax, is_area in (
             (self.spin_cp_diam, 0.0, 500.0, False),
             (self.spin_cp_min_size, 0.0, 1000000.0, True),
-            (self.spin_dilate, 1.0, 200.0, False),
             (self.spin_expand_radius, 0.0, 200.0, False),
             (self.spin_min_cell_area, 0.0, 100000.0, True),
             (self.spin_max_cell_area, 0.0, 1000000.0, True),
@@ -1713,20 +1666,7 @@ class StepWidget(QFrame):
         checked_mems = self.combo_mem.get_checked_items()
         mem_indices = [markers_list.index(m) for m in checked_mems if m in markers_list]
 
-        if step_type == "Cytoplasm (Dilate Remaining)":
-            params: Dict[str, object] = {
-                "nuclear_channel": nuc_idx,
-                "membrane_channels": mem_indices,
-                "dilation_radius": max(
-                    1, int(round(float(self.spin_dilate.value()) / eff))
-                ),
-                "dilation_mode": str(
-                    self.combo_dilate_mode.currentData() or self.combo_dilate_mode.currentText()
-                ).strip().lower(),
-            }
-            return SegmentationStep(method_name=method, params=params, rule=rule)
-
-        params = {
+        params: Dict[str, object] = {
             "nuclear_channel": nuc_idx,
             "membrane_channels": mem_indices,
             "dilation_radius": 0,
@@ -1920,13 +1860,6 @@ class StepWidget(QFrame):
 
     def _apply_shared_params(self, params: Dict[str, Any]) -> None:
         eff = self._effective_scale()
-        if "dilation_radius" in params and params["dilation_radius"] is not None:
-            px_val = max(1, int(round(float(params["dilation_radius"]))))
-            self.spin_dilate.setValue(
-                px_val * eff if self._scale_calibrated else float(px_val)
-            )
-        if "dilation_mode" in params and params["dilation_mode"] is not None:
-            _set_combo_value(self.combo_dilate_mode, str(params["dilation_mode"]))
         if "min_cell_area" in params and params["min_cell_area"] is not None:
             px_val = max(0, int(round(float(params["min_cell_area"]))))
             self.spin_min_cell_area.setValue(
@@ -2149,6 +2082,10 @@ class PipelineGroupWidget(QWidget):
         comp_layout.setSpacing(4)
 
         self.chk_auto_complete_cyto = QCheckBox("Auto-dilate unmatched nuclei")
+        self.chk_auto_complete_cyto.setToolTip(
+            "Final step: grow a cytoplasm ring (radius below) around every nucleus\n"
+            "that no earlier step assigned cytoplasm to. Runs after all steps."
+        )
         self.chk_auto_complete_cyto.setChecked(True)
         self.chk_auto_complete_cyto.toggled.connect(self._on_auto_complete_toggled)
         comp_layout.addWidget(self.chk_auto_complete_cyto)
@@ -2426,15 +2363,40 @@ class PipelineGroupWidget(QWidget):
                     old_sw.deleteLater()
                 self.step_widgets.clear()
                 for step_cfg in cfg["steps"]:
-                    if isinstance(step_cfg, dict):
-                        sw = self._add_step()
-                        sw.apply_config_dict(step_cfg, self.markers)
+                    if not isinstance(step_cfg, dict):
+                        continue
+                    step_type = step_cfg.get("step_type") or step_cfg.get("rule")
+                    if step_type in _DILATION_RULES:
+                        # Legacy explicit dilation step == the end-of-pipeline auto-dilate bar.
+                        self._apply_legacy_dilation_step(step_cfg, eff)
+                        continue
+                    sw = self._add_step()
+                    sw.apply_config_dict(step_cfg, self.markers)
 
             self._sync_step_order_buttons()
             self._on_auto_complete_toggled(self.chk_auto_complete_cyto.isChecked())
             self._on_fallback_mode_changed(self.combo_fallback_mode.currentText())
         finally:
             self.blockSignals(prev_blocked)
+
+    def _apply_legacy_dilation_step(self, step_cfg: Dict[str, Any], eff: float) -> None:
+        """Map an old 'Cytoplasm (Dilate Remaining)' step onto the auto-dilate bar."""
+        params = step_cfg.get("params") if isinstance(step_cfg.get("params"), dict) else {}
+        self.chk_auto_complete_cyto.setChecked(True)
+        if params.get("dilation_radius") is not None:
+            px_val = max(1, int(round(float(params["dilation_radius"]))))
+            self.spin_fallback_dilate.setValue(
+                px_val * eff if self._scale_calibrated else float(px_val)
+            )
+        if params.get("dilation_mode") is not None:
+            _set_combo_value(self.combo_fallback_mode, str(params["dilation_mode"]).lower())
+        mem = _resolve_channel_names(
+            step_cfg.get("membrane_channel_names") or [],
+            step_cfg.get("membrane_channel_indices") or params.get("membrane_channels") or [],
+            self.markers,
+        )
+        if mem:
+            self.combo_fallback_mem.set_checked_items(mem)
 
 
 class PipelineBuilderWidget(QWidget):
@@ -2556,11 +2518,23 @@ class PipelineBuilderWidget(QWidget):
         # Disk-batch & saved-mask loading controls
         disk_row = QHBoxLayout()
         disk_row.setSpacing(6)
-        self.chk_save_masks_to_disk = QCheckBox(
-            "Save masks to disk (background batch / low-RAM)"
+        self.chk_save_masks_to_disk = QCheckBox("Save masks to disk")
+        self.chk_save_masks_to_disk.setToolTip(
+            "Write each pipeline's nuclear + cytoplasm masks to disk (low-RAM batch).\n"
+            "Default folder: iris_masks next to the images."
         )
         self.chk_save_masks_to_disk.setChecked(False)
         self.chk_save_masks_to_disk.toggled.connect(self._on_save_masks_toggled)
+
+        self._mask_save_dir: Optional[Path] = None
+        self.btn_mask_save_dir = QPushButton("Save Folder")
+        self.btn_mask_save_dir.setMinimumHeight(26)
+        self.btn_mask_save_dir.setStyleSheet(BUTTON_SECONDARY)
+        self.btn_mask_save_dir.setToolTip(
+            "Choose where masks are saved (default: iris_masks next to the images).\n"
+            "Use a new folder per parameter set to keep earlier results."
+        )
+        self.btn_mask_save_dir.clicked.connect(self._choose_mask_save_dir)
 
         self.btn_load_saved_masks = QPushButton("Load Saved Masks")
         self.btn_load_saved_masks.setMinimumHeight(26)
@@ -2569,6 +2543,7 @@ class PipelineBuilderWidget(QWidget):
             lambda: self.loadSavedMasksRequested.emit()
         )
         disk_row.addWidget(self.chk_save_masks_to_disk, 1)
+        disk_row.addWidget(self.btn_mask_save_dir)
         disk_row.addWidget(self.btn_load_saved_masks)
         main_layout.addLayout(disk_row)
 
@@ -2678,6 +2653,32 @@ class PipelineBuilderWidget(QWidget):
     def should_save_masks_to_disk(self) -> bool:
         """Return whether completed masks should be saved to disk during runs."""
         return bool(self.chk_save_masks_to_disk.isChecked())
+
+    def get_mask_save_dir(self) -> Optional[Path]:
+        """Return the user-chosen mask save folder, or None for the default location."""
+        return self._mask_save_dir
+
+    def set_mask_save_dir(self, folder: Optional[Any]) -> None:
+        """Set (or clear with None) the mask save folder and refresh the button label."""
+        self._mask_save_dir = Path(folder) if folder else None
+        if self._mask_save_dir is None:
+            self.btn_mask_save_dir.setText("Save Folder")
+            self.btn_mask_save_dir.setToolTip(
+                "Choose where masks are saved (default: iris_masks next to the images).\n"
+                "Use a new folder per parameter set to keep earlier results."
+            )
+            return
+        name = self._mask_save_dir.name or str(self._mask_save_dir)
+        self.btn_mask_save_dir.setText(name[:18])
+        self.btn_mask_save_dir.setToolTip(f"Masks are saved to:\n{self._mask_save_dir}")
+
+    def _choose_mask_save_dir(self) -> None:
+        start = str(self._mask_save_dir) if self._mask_save_dir is not None else ""
+        chosen = QFileDialog.getExistingDirectory(self, "Select Mask Save Folder", start)
+        if not chosen:
+            return
+        self.set_mask_save_dir(chosen)
+        self.chk_save_masks_to_disk.setChecked(True)
 
     def export_pipelines_config(self) -> List[Dict[str, Any]]:
         """Export all configured pipeline groups and steps as JSON-serializable dicts."""
@@ -2859,6 +2860,7 @@ class PipelineBuilderWidget(QWidget):
         self.btn_load_preset.setEnabled(not is_running)
         self.btn_load_saved_masks.setEnabled(not is_running)
         self.chk_save_masks_to_disk.setEnabled(not is_running)
+        self.btn_mask_save_dir.setEnabled(not is_running)
         self.btn_draw_roi.setEnabled(not is_running)
         self.btn_preview_roi.setEnabled(not is_running)
         self.btn_clear_preview_roi.setEnabled(not is_running)

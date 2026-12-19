@@ -4912,6 +4912,7 @@ class MultiSampleService:
             # 4. Single global Sample Bounds Shapes layer + compact mosaic sample navigator
             bounds_polys: List[np.ndarray] = []
             bounds_names: List[str] = []
+            boundary_layers: Dict[str, List[Any]] = {}
             for s_name, m_slot in ctx.state.mosaic_core_slots.items():
                 ty, tx = float(m_slot["ty"]), float(m_slot["tx"])
                 h, w = float(m_slot["h"]), float(m_slot["w"])
@@ -4924,9 +4925,22 @@ class MultiSampleService:
                     int(c_full.get("full_h", round(h))),
                     int(c_full.get("full_w", round(w))),
                 )
-                self._load_mosaic_saved_boundary_area(
-                    s_name, full_hw, scale_val
+                b_layers: List[Any] = []
+                self._try_load_saved_boundary(
+                    s_name,
+                    None,
+                    [],
+                    scale_val,
+                    b_layers,
+                    shape_hw=full_hw,
+                    translate=(
+                        (ty - float(m_slot.get("origin_y", 0.0))) * scale_val,
+                        (tx - float(m_slot.get("origin_x", 0.0))) * scale_val,
+                    ),
                 )
+                if b_layers:
+                    boundary_layers[s_name] = b_layers
+                    global_layers.extend(b_layers)
             if lw is not None:
                 if hasattr(lw, "set_mosaic_samples"):
                     lw.set_mosaic_samples(bounds_names)
@@ -4962,6 +4976,8 @@ class MultiSampleService:
             else:
                 for s_name in ctx.state.mosaic_core_slots.keys():
                     ctx.state.sample_layers_map[s_name] = []
+            for s_name, b_layers in boundary_layers.items():
+                ctx.state.sample_layers_map.setdefault(s_name, []).extend(b_layers)
 
         with _suspend_canvas_draws(ctx.viewer):
             ctx.viewer.layers.clear()
@@ -5967,50 +5983,16 @@ class MultiSampleService:
             boundary_json = cand if cand.exists() else None
         return boundary_json if (boundary_json is not None and boundary_json.exists()) else None
 
-    def _load_mosaic_saved_boundary_area(
-        self,
-        sample_name: str,
-        fallback_shape: Tuple[int, int],
-        scale_val: float,
-    ) -> None:
-        """Populate ``ctx.state.areas_map[sample_name]`` from ``*_boundary.json`` in Virtual Mosaic mode."""
-        ctx = self.ctx
-        boundary_json = self._resolve_saved_boundary_path(sample_name)
-        if boundary_json is None:
-            return
-        try:
-            from iris_viewer.engine.geometry import compute_viable_tissue_area
-
-            with open(boundary_json, "r", encoding="utf-8") as fh:
-                saved = json.load(fh)
-            incl_polys, excl_polys = _parse_saved_boundary_polygons(saved)
-            if not incl_polys:
-                return
-            is_cal = bool(getattr(ctx.state, "scale_calibrated", False))
-            excl_m = (
-                (getattr(ctx.state, "exclusion_masks", None) or {}).get(sample_name)
-                if bool(getattr(ctx.state, "apply_artifact_exclusion", True))
-                else None
-            )
-            verts_arg: Any = incl_polys[0] if len(incl_polys) == 1 else incl_polys
-            area_val, _, _ = compute_viable_tissue_area(
-                verts_arg,
-                fallback_shape,
-                excl_m,
-                scale_val,
-                calibrated=is_cal,
-                exclusion_polygons=excl_polys or None,
-            )
-            ctx.state.areas_map[sample_name] = float(area_val)
-        except Exception as exc:
-            log_warn(
-                "IRIS-Viewer",
-                "Boundary",
-                f"Failed to parse mosaic boundary area for {sample_name}: {exc}",
-            )
-
     def _try_load_saved_boundary(
-        self, sample_name, img_path, mask_channels, scale_val, sample_layers
+        self,
+        sample_name,
+        img_path,
+        mask_channels,
+        scale_val,
+        sample_layers,
+        *,
+        shape_hw: Optional[Tuple[int, int]] = None,
+        translate: Optional[Tuple[float, float]] = None,
     ) -> None:
         ctx = self.ctx
         boundary_json = self._resolve_saved_boundary_path(sample_name, img_path)
@@ -6046,7 +6028,9 @@ class MultiSampleService:
                     "exclusion_polygons": excl_polys,
                 },
             )
-            if bounds_lyr is not None:
+            if translate is not None:
+                t_lyr.translate = translate
+            elif bounds_lyr is not None:
                 t_lyr.translate = bounds_lyr.translate
             lw = getattr(ctx, "legend_widget", None)
             if lw is not None and hasattr(lw, "add_ref_row"):
@@ -6057,7 +6041,9 @@ class MultiSampleService:
                 sample_layers.append(t_lyr)
 
             ms_img = (getattr(ctx.state, "multi_sample_images", None) or {}).get(sample_name)
-            if mask_channels:
+            if shape_hw is not None:
+                m_shape = (int(shape_hw[0]), int(shape_hw[1]))
+            elif mask_channels:
                 m_shape = (
                     (int(mask_channels[0].shape[-2]), int(mask_channels[0].shape[-1]))
                     if mask_channels[0].ndim >= 2

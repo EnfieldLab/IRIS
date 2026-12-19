@@ -1,4 +1,4 @@
-"""Consolidated segmentation backends, pipeline execution, 4-mode StepWidget, Dask/ROI preview, and native parity tests."""
+"""Consolidated segmentation backends, pipeline execution, 3-mode StepWidget, Dask/ROI preview, and native parity tests."""
 from __future__ import annotations
 
 import json
@@ -1936,7 +1936,6 @@ def test_simplified_step_widget_ui_and_watershed_dilation(qapp):
             "Nuclear (Base)",
             "Cytoplasm (Sequential)",
             "Independent (Whole-Cell / Dual)",
-            "Cytoplasm (Dilate Remaining)",
         ]
 
         cp_models = [sw.combo_cp_model.itemText(i) for i in range(sw.combo_cp_model.count())]
@@ -2646,7 +2645,6 @@ def test_round5_pipeline_builder_terminology_and_controls(qapp):
             "Nuclear (Base)",
             "Cytoplasm (Sequential)",
             "Independent (Whole-Cell / Dual)",
-            "Cytoplasm (Dilate Remaining)",
         ]
         cp_items = [sw.combo_cp_model.itemText(i) for i in range(sw.combo_cp_model.count())]
         assert cp_items == get_supported_cellpose_models()
@@ -3255,12 +3253,11 @@ def test_round5_pipeline_completion_and_feature_extraction_matching():
 
 
 def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
-    """Verify 4-mode StepWidget dropdown, defaults, 'More Native Parameters', & UI visibility."""
+    """Verify 3-mode StepWidget dropdown, defaults, 'More Native Parameters', & UI visibility."""
     expected_types = [
         "Nuclear (Base)",
         "Cytoplasm (Sequential)",
         "Independent (Whole-Cell / Dual)",
-        "Cytoplasm (Dilate Remaining)",
     ]
     assert StepWidget.STEP_TYPES == expected_types
     markers = ["DAPI", "PanCK", "CD45"]
@@ -3338,35 +3335,6 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
         assert ind_cfg.params["min_size"] == 15
         assert ind_cfg.params["pre_normalize_clip"] is False
         assert ind_cfg.params["min_cell_area"] == 0
-
-        # Cytoplasm (Dilate Remaining) hides model/advanced controls and shows dilation controls
-        sw.combo_type.setCurrentText("Cytoplasm (Dilate Remaining)")
-        qapp.processEvents()
-        assert sw.combo_method.isVisible() is False
-        assert sw.lbl_algorithm.isVisible() is False
-        assert sw.stack.isVisible() is False
-        assert sw.row_min_area_widget.isVisible() is False
-        assert sw.btn_toggle_advanced.isVisible() is False
-        assert sw.advanced_container.isVisible() is False
-        assert sw.lbl_nuc.isVisible() is False
-        assert sw.combo_nuc.isVisible() is False
-        assert sw.lbl_dilate.isVisible() is True
-        assert sw.spin_dilate.isVisible() is True
-        assert sw.lbl_dilate_mode.isVisible() is True
-        assert sw.combo_dilate_mode.isVisible() is True
-
-        # Distance mode hides Mem:, Watershed mode shows Mem:
-        sw.combo_dilate_mode.setCurrentText("distance")
-        qapp.processEvents()
-        assert sw.lbl_mem.isVisible() is False
-        assert sw.combo_mem.isVisible() is False
-        sw.combo_dilate_mode.setCurrentText("watershed")
-        qapp.processEvents()
-        assert sw.lbl_mem.isVisible() is True
-        assert sw.combo_mem.isVisible() is True
-        dil_cfg = sw.get_step_config(markers)
-        assert dil_cfg.rule == "Cytoplasm (Dilate Remaining)"
-        assert dil_cfg.params["dilation_mode"] == "watershed"
 
         # Returning to Nuclear (Base) restores StarDist and model/advanced controls
         sw.combo_type.setCurrentText("Nuclear (Base)")
@@ -3515,7 +3483,7 @@ def test_round6_pipeline_group_watershed_fallback_membrane_end_to_end(qapp):
 def test_round18_segmentation_native_upstream_parity_and_step_widget(
     qapp, monkeypatch
 ):
-    """Verify unclipped native upstream parity across backends and 4-mode StepWidget."""
+    """Verify unclipped native upstream parity across backends and 3-mode StepWidget."""
     # Base _preprocess_channel clip=True vs clip=False (csbdeep.utils.normalize parity)
     cp_backend = CellposeBackend()
     raw_ch = np.full((32, 32), 25.0, dtype=np.float32)
@@ -3744,12 +3712,11 @@ def test_round18_segmentation_native_upstream_parity_and_step_widget(
     # CellSAM parity default
     assert CellSAMBackend().get_default_params()["pre_normalize_clip"] is False
 
-    # StepWidget 4-mode STEP_TYPES + native parity defaults + PipelineBuilderWidget button text
+    # StepWidget 3-mode STEP_TYPES + native parity defaults + PipelineBuilderWidget button text
     expected_types = [
         "Nuclear (Base)",
         "Cytoplasm (Sequential)",
         "Independent (Whole-Cell / Dual)",
-        "Cytoplasm (Dilate Remaining)",
     ]
     assert StepWidget.STEP_TYPES == expected_types
 
@@ -3777,18 +3744,6 @@ def test_round18_segmentation_native_upstream_parity_and_step_widget(
         assert cfg_ind.params["pixel_size"] is None
         assert cfg_ind.params["pre_normalize_clip"] is False
         assert sw.lbl_mem.isVisible() is True
-
-        sw.combo_type.setCurrentText("Cytoplasm (Dilate Remaining)")
-        sw.combo_dilate_mode.setCurrentText("expand")
-        qapp.processEvents()
-        assert sw.combo_method.isVisible() is False
-        assert sw.btn_toggle_advanced.isVisible() is False
-        assert sw.lbl_mem.isVisible() is False
-
-        sw.combo_dilate_mode.setCurrentText("watershed")
-        qapp.processEvents()
-        assert sw.lbl_mem.isVisible() is True
-        assert sw.combo_mem.isVisible() is True
 
         assert pb.btn_load_saved_masks.text() == "Load Saved Masks"
         assert "..." not in pb.btn_load_saved_masks.text()

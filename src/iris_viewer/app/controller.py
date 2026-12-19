@@ -4029,6 +4029,23 @@ class ViewerController:
                 return lyr
         return None
 
+    def _get_sample_world_translate(self, sample_name: Optional[str]) -> Tuple[float, float]:
+        """Return world ``(ty, tx)`` placing *sample_name*'s full-resolution masks on canvas."""
+        if not sample_name:
+            return (0.0, 0.0)
+        slot = (getattr(self.state, "mosaic_core_slots", None) or {}).get(sample_name)
+        if isinstance(slot, dict):
+            sv = ViewerController._get_scale_val(self)
+            return (
+                (float(slot.get("ty", 0.0)) - float(slot.get("origin_y", 0.0))) * sv,
+                (float(slot.get("tx", 0.0)) - float(slot.get("origin_x", 0.0))) * sv,
+            )
+        bbox_lyr = ViewerController._get_bounds_layer_for_sample(self, sample_name)
+        if bbox_lyr is None:
+            return (0.0, 0.0)
+        t = tuple(getattr(bbox_lyr, "translate", (0.0, 0.0)))
+        return (float(t[-2]), float(t[-1])) if len(t) >= 2 else (0.0, 0.0)
+
     def _resolve_multi_sample_image_for_roi(self, sample_name: str) -> Optional[Any]:
         """Resolve native ``(C, H, W)`` image array for *sample_name* across multi-sample modes."""
         if not sample_name:
@@ -5033,6 +5050,18 @@ class ViewerController:
                 if clean:
                     self.state.channel_groups[clean] = list(members)
 
+    def _user_mask_save_dir(self) -> Optional[Path]:
+        """Return the Segmentation tab's chosen mask save folder (created on demand), if any."""
+        sp = getattr(self, "segmentation_panel", None)
+        pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+        getter = getattr(pb, "get_mask_save_dir", None)
+        folder = getter() if callable(getter) else None
+        if folder is None:
+            return None
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
     def _resolve_mask_root(self, sample_name: Optional[str] = None) -> Optional[Path]:
         if getattr(self.state, "saved_masks_dir", None) is not None:
             return Path(self.state.saved_masks_dir)
@@ -5071,7 +5100,7 @@ class ViewerController:
     ) -> Optional[Path]:
         if not sample_name or (nuc is None and cyto is None):
             return None
-        mask_root = self._resolve_mask_root(sample_name)
+        mask_root = self._user_mask_save_dir() or self._resolve_mask_root(sample_name)
         if mask_root is None:
             return None
         saved_p = save_pipeline_mask_for_sample(mask_root, sample_name, group_name, nuc, cyto)
@@ -5135,15 +5164,9 @@ class ViewerController:
 
         out = target_dict if target_dict is not None else self.state.segmentation_results
         scale_val = ViewerController._get_scale_val(self)
-        translate: Tuple[float, float] = (0.0, 0.0)
-        viewer = getattr(self, "viewer", None)
-        bounds_name = f"Bounds - {sample_name}"
-        if (
-            len(self.state.sample_layers_map) > 1
-            and viewer is not None
-            and bounds_name in viewer.layers
-        ):
-            translate = tuple(viewer.layers[bounds_name].translate)
+        translate: Tuple[float, float] = ViewerController._get_sample_world_translate(
+            self, sample_name
+        )
         for p_name, p_masks in loaded.items():
             if preserve_existing and p_name in out:
                 existing = out[p_name]
@@ -5737,7 +5760,7 @@ class ViewerController:
             if self.state.current_sample_name in {s[0] for s in sample_sources}
             else (sample_sources[0][0] if sample_sources else None)
         )
-        default_mask_root = (
+        default_mask_root = self._user_mask_save_dir() or (
             Path(self.state.saved_masks_dir)
             if getattr(self.state, "saved_masks_dir", None) is not None
             else (
@@ -6059,8 +6082,7 @@ class ViewerController:
                     self.state.segmentation_results[group_name] = res
 
                 if sample_name in displayed_samples:
-                    bbox_lyr = self._get_bounds_layer_for_sample(sample_name)
-                    t = tuple(bbox_lyr.translate) if bbox_lyr is not None else (0.0, 0.0)
+                    t = self._get_sample_world_translate(sample_name)
                     is_vis = group_name == active_group
                     if nuc is not None:
                         _upsert_sample_mask_layer(

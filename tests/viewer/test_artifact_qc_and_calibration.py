@@ -1962,7 +1962,6 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         step0.spin_cp_diam.setValue(20)
         step0.spin_min_cell_area.setValue(100)
         step0.spin_expand_radius.setValue(4)
-        step0.spin_dilate.setValue(6)
         ap.spin_min_area.setValue(200)
         dp.spin_manual_cyto_radius.setValue(6)
         studio.spin_manual_cyto_radius.setValue(6)
@@ -1993,7 +1992,6 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         assert fp.morph_checkboxes["equivalent_diameter_area"].text() == "Equivalent Diameter (px)"
 
         assert step0.lbl_cp_diam.text() == "Diam (px):"
-        assert step0.lbl_dilate.text() == "Radius (px):"
         assert step0.lbl_expand_radius.text() == "Expand (px):"
         assert step0.lbl_min_cell_area.text() == "Min Area (px²):"
         assert step0.lbl_max_cell_area.text() == "Max Area (px²):"
@@ -2057,7 +2055,6 @@ def test_round10_platform_wide_scale_px_to_um_and_reset(qapp, tmp_path, monkeypa
         assert step0.lbl_cp_diam.text() == "Diam (µm):"
         assert step0.lbl_min_cell_area.text() == "Min Area (µm²):"
         assert step0.lbl_expand_radius.text() == "Expand (µm):"
-        assert step0.lbl_dilate.text() == "Radius (µm):"
         assert step0.spin_cp_diam.value() == pytest.approx(10.0)
         assert step0.spin_min_cell_area.value() == pytest.approx(25.0)
         assert step0.spin_expand_radius.value() == pytest.approx(2.0)
