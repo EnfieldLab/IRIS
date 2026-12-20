@@ -254,7 +254,7 @@ def test_end_to_end_multisample_raw_image_to_spatial_and_session_journey(
             [(4, 4), (4, 54), (54, 54), (54, 4)],
         )
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         qapp.processEvents()
         ctrl.image_svc.on_load_directory(
@@ -838,7 +838,7 @@ def test_features_pruned_morphometrics_mask_aware_compartments_and_flat_marker_r
     assert "GROUP" in list_phenotype_columns(df_legacy_group)
     assert "GROUP" in _discover_phenotype_columns(df_legacy_group)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         qapp.processEvents()
         ctrl.state.master_df = df_legacy_group.copy()
@@ -1126,7 +1126,7 @@ def test_dropdown_hygiene_offcanvas_boundaries_and_tissue_qc_compartment_rois(
             )
     spatial_df = pd.DataFrame(rows)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         qapp.processEvents()
         # Load directory so ONLY SampleA is on canvas while SampleB stays off-canvas

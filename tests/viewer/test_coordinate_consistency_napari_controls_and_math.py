@@ -432,7 +432,7 @@ def test_pillar_a_continuous_scalar_transparency_and_multicategory_protection(
     anno_csv = tmp_path / "cells.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -558,7 +558,7 @@ def test_pillar_b_off_canvas_isolation_and_unmatched_cohort_non_dump(
     anno_csv = tmp_path / "cohort.csv"
     df_cohort.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -703,7 +703,7 @@ def test_pillar_b_update_scale_and_tma_alignment_gap_consistency(
     anno_csv = tmp_path / "cohort.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -835,7 +835,7 @@ def test_pillar_b_update_scale_and_tma_alignment_gap_consistency(
         pix_yx = np.round(
             (pts_world - np.asarray(mask_c2.translate[-2:])) / np.asarray(mask_c2.scale[-2:])
         ).astype(int)
-        sampled_ids = mask_c2.data[pix_yx[:, 0], pix_yx[:, 1]]
+        sampled_ids = np.asarray(mask_c2.data)[pix_yx[:, 0], pix_yx[:, 1]]
         assert np.all(sampled_ids > 0)
     finally:
         _close_controller(qapp, ctrl)
@@ -852,7 +852,7 @@ def test_pillar_b_calibration_auto_import_and_coordinate_unit_conversion(
     )
 
     # 1. OME-TIFF PhysicalSizeX="0.45" auto-calibrates on load + QuPath um->px CSV conversion
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -933,7 +933,7 @@ def test_pillar_b_calibration_auto_import_and_coordinate_unit_conversion(
     ad_cal.uns["iris"] = {"scale_factor": 0.5, "scale_calibrated": True}
     ad_cal.write_h5ad(h5_path)
 
-    ctrl2 = ViewerController()
+    ctrl2 = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()

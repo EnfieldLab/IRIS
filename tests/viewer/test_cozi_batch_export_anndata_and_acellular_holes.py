@@ -423,7 +423,7 @@ def test_acellular_density_exclusion_holes_engine_and_widget_e2e(
     csv_path = tmp_path / "lumen_cells.csv"
     df_cells.to_csv(csv_path, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(220)
         qapp.processEvents()
@@ -471,7 +471,7 @@ def test_phenotype_alpha_sync_voronoi_centroids_and_no_density_centroids_e2e(
     masked_dir = tmp_path / "masked"
     img_dir, csv_path, _, _ = _create_masked_multisample_cohort(masked_dir)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(220)
         qapp.processEvents()
@@ -617,7 +617,7 @@ def test_phenotype_alpha_sync_voronoi_centroids_and_no_density_centroids_e2e(
     ml_csv = maskless_dir / "ml_cells.csv"
     df_ml.to_csv(ml_csv, index=False)
 
-    ctrl_ml = ViewerController()
+    ctrl_ml = ViewerController(show=False)
     try:
         QTest.qWait(220)
         qapp.processEvents()
@@ -665,7 +665,7 @@ def test_no_orange_cn_ghost_in_active_legend_and_multisample_topic_toggle_e2e(
     """Verify zero orange Cellular Neighborhoods ghost in Active Legend and multi-sample Topic toggle."""
     img_dir, csv_path, _, _ = _create_masked_multisample_cohort(tmp_path)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(220)
         qapp.processEvents()
@@ -1093,7 +1093,7 @@ def test_viewer_anndata_state_and_live_cn_sync_e2e(qapp: Any, tmp_path: Path) ->
     h5ad_path = tmp_path / "cohort.h5ad"
     write_spatial_anndata(adata_in, h5ad_path)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(220)
         qapp.processEvents()

@@ -370,8 +370,20 @@ def test_channel_subsetting_single_wsi_and_scale_reset_to_px_roundtrip(
         assert ctrl1.state.scale_calibrated is True
         assert ctrl1.state.scale_factor == pytest.approx(0.5)
 
-        # User explicitly clicks Reset to px
+        # User explicitly clicks Reset to px + configures custom mask dir, Selected Samples, and boundary
         ctrl1.control_widget.reset_scale_to_px()
+        custom_masks_a = proj_dir / "my_custom_masks"
+        custom_masks_a.mkdir(parents=True, exist_ok=True)
+        pb1 = ctrl1.segmentation_panel.pipeline_builder
+        pb1.set_mask_save_dir(custom_masks_a)
+        pb1.sample_scope_bar.set_scope_mode("Selected Samples", emit=False)
+        pb1.sample_scope_bar.set_checked_samples(["Sample2"], emit=False)
+        ctrl1.viewer.add_shapes(
+            [np.array([[4.0, 4.0], [4.0, 40.0], [40.0, 40.0], [40.0, 4.0]])],
+            shape_type="polygon",
+            name="Boundary - Sample2",
+            metadata={"layer_type": "tissue_boundary", "sample_name": "Sample2"},
+        )
         qapp.processEvents()
         assert ctrl1.state.scale_calibrated is False
         assert ctrl1.state.scale_factor == pytest.approx(1.0)
@@ -379,6 +391,8 @@ def test_channel_subsetting_single_wsi_and_scale_reset_to_px_roundtrip(
 
         sess_dir_a = proj_dir / "reset_px_subset.json"
         ctrl1._save_session(sess_dir_a)
+        with open(sess_dir_a, "r", encoding="utf-8") as fh:
+            assert json.load(fh)["saved_masks_dir"] is None
         _close_controller(qapp, ctrl1)
         ctrl1 = None
 
@@ -388,7 +402,20 @@ def test_channel_subsetting_single_wsi_and_scale_reset_to_px_roundtrip(
             shutil.rmtree(cache_a)
         monkeypatch.setenv("IRIS_DATA_DIR", str(tmp_path / "cache_subset_b"))
 
+        other_dir = _write_ome_tiffs(
+            tmp_path / "warm_other_folder",
+            ["OtherA", "OtherB"],
+            markers=("DAPI", "CD3"),
+            shape=(24, 24),
+        )
         ctrl2 = ViewerController(show=False)
+        ctrl2.image_svc.on_load_directory(
+            str(other_dir),
+            selected_indices=[0, 1],
+            markers_override=["DAPI", "CD3"],
+        )
+        _pump_until(qapp, lambda: len(ctrl2._active_workers) == 0 and ctrl2.state.raw_image is not None)
+
         ctrl2._load_session(relocated_dir / "reset_px_subset.json")
         _pump_until(qapp, lambda: len(ctrl2._active_workers) == 0)
         qapp.processEvents()
@@ -398,6 +425,19 @@ def test_channel_subsetting_single_wsi_and_scale_reset_to_px_roundtrip(
         assert ctrl2.state.scale_calibrated is False
         assert ctrl2.state.scale_user_overridden is True
         assert ctrl2.state.scale_factor == pytest.approx(1.0)
+        pb2 = ctrl2.segmentation_panel.pipeline_builder
+        assert pb2.get_mask_save_dir() == (relocated_dir / "my_custom_masks")
+        assert pb2.sample_scope_bar.get_scope_mode() == "Selected Samples"
+        assert pb2.sample_scope_bar.get_checked_samples() == ["Sample2"]
+
+        # Switch canvas to Sample1 only so Sample2 is off-canvas, then Save Session As
+        ctrl2.image_svc.on_sample_selected("Sample1")
+        _pump_until(qapp, lambda: len(ctrl2._active_workers) == 0)
+        save_as_json = relocated_dir / "saved_as_subset.json"
+        ctrl2._save_session(save_as_json)
+        assert (
+            get_session_bundle_dir(save_as_json) / "boundaries" / "Sample2_boundary.json"
+        ).is_file()
         _close_controller(qapp, ctrl2)
         ctrl2 = None
 

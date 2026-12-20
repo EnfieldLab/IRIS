@@ -1283,13 +1283,8 @@ class ImageControlWidget(QWidget):
         self._update_scale_unit_indicators()
         if getattr(self, "custom_scale_bar", None) is not None:
             self.custom_scale_bar.set_physical_scale(resolved, calibrated=True)
-        prev_act = self._user_scale_action
-        self._user_scale_action = True
-        try:
-            self.scaleFactorChanged.emit(resolved)
-            self.scaleCalibrationChanged.emit(resolved, True)
-        finally:
-            self._user_scale_action = prev_act
+        self.scaleFactorChanged.emit(resolved)
+        self.scaleCalibrationChanged.emit(resolved, True)
 
     def activate_um_calibration(self) -> None:
         """Activate calibrated micrometer mode at the current spin_scale factor."""

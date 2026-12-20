@@ -422,7 +422,7 @@ def test_napari_two_way_shapes_and_points_sync_e2e(qapp, tmp_path: Path) -> None
     anno_csv = tmp_path / "cells.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -594,7 +594,7 @@ def test_analyzer_mask_voronoi_centroid_hierarchy_and_shell_recolor_e2e(
     anno_csv = tmp_path / "cells.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -925,7 +925,7 @@ def test_outer_segmentation_contour_layer_e2e(qapp, tmp_path: Path) -> None:
     mask_path = tmp_path / "S1_mask.tiff"
     tifffile.imwrite(mask_path, mask_2d)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -1166,7 +1166,7 @@ def test_cli_apply_launch_options_e2e(qapp, tmp_path: Path) -> None:
 
     prev_verb = get_log_verbosity()
     prev_dev = os.environ.get("IRIS_COMPUTE_DEVICE")
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -1224,7 +1224,7 @@ def test_scale_calibration_px_um_and_reset_roundtrip_e2e(qapp) -> None:
     """Verify 1.0 um/px editingFinished/activate_um_calibration, 0.5 um/px rescaling, and Reset to px across all widgets."""
     df_cells, _ = _build_grid_cells_and_masks(["S1"], grid_n=4, spacing_px=16.0, shape=(80, 80))
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     gallery = None
     studio = None
     try:

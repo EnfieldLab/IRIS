@@ -422,7 +422,7 @@ def test_multisample_legend_theme_segmentation_and_dialog_sizes(qapp) -> None:
 @pytest.mark.slow_regression
 def test_live_controller_dock_titles_legend_tab_order_and_compute_sync(qapp) -> None:
     """Verify live ViewerController dock names, raised Legend tab, and compute device sync."""
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -500,7 +500,7 @@ def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
 
     prev_dev = os.environ.get("IRIS_COMPUTE_DEVICE")
     try:
-        ctrl1 = ViewerController()
+        ctrl1 = ViewerController(show=False)
         try:
             QTest.qWait(260)
             qapp.processEvents()
@@ -556,7 +556,7 @@ def test_save_and_load_session_restores_workspace_maskless_centroids_and_scale(
         finally:
             _close_controller(qapp, ctrl1)
 
-        ctrl2 = ViewerController()
+        ctrl2 = ViewerController(show=False)
         try:
             QTest.qWait(260)
             qapp.processEvents()
@@ -628,7 +628,7 @@ def test_maskless_centroids_single_and_multi_sample_legend_and_curation(
     anno_csv = tmp_path / "cells.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(260)
         qapp.processEvents()
@@ -898,7 +898,7 @@ def test_all_four_analyzer_canvas_overlays_maskless_multisample_e2e(
     anno_csv = tmp_path / "cohort.csv"
     df_ann.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     studio = None
     try:
         QTest.qWait(260)

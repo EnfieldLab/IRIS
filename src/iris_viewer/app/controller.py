@@ -70,7 +70,10 @@ from iris_viewer.core.layers import (
     refresh_consolidated_centroid_layer,
     update_phenotype_labels_colormap,
 )
-from iris_viewer.core.state import normalize_coordinate_units
+from iris_viewer.core.state import (
+    normalize_coordinate_units,
+    sanitize_df_attrs_inplace,
+)
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     QC_CLASS_COLORS,
@@ -112,10 +115,12 @@ from iris_viewer.io.loaders import (
     deduplicate_marker_names,
     discover_sample_sources,
     discover_single_file_sample_source,
+    is_subset_sample_source,
     load_existing_mask,
     load_multichannel_tiff,
     load_multichannel_tiff_pyramid,
     probe_panel_metadata,
+    strip_subset_suffix,
 )
 from iris_viewer.io.mask_store import (
     DEFAULT_MASK_SUBDIR,
@@ -280,27 +285,6 @@ def _update_feature_panel_cytoplasm_awareness(
     set_fn(bool(has_cyto))
 
 
-def _sanitize_df_attrs_inplace(df: Optional[pd.DataFrame]) -> None:
-    """Convert any ``np.ndarray`` or ``np.generic`` entries inside ``df.attrs`` to Python types."""
-    if not isinstance(df, pd.DataFrame) or not getattr(df, "attrs", None):
-        return
-
-    def _conv(val: Any) -> Any:
-        if isinstance(val, np.ndarray):
-            return val.tolist()
-        if isinstance(val, np.generic):
-            return val.item()
-        if isinstance(val, dict):
-            return {str(k): _conv(v) for k, v in val.items()}
-        if isinstance(val, list):
-            return [_conv(v) for v in val]
-        if isinstance(val, tuple):
-            return [_conv(v) for v in val]
-        return val
-
-    df.attrs = _conv(dict(df.attrs))
-
-
 def _restore_secondary_features_table(
     ctrl: Any,
     restored: Any,
@@ -343,7 +327,7 @@ def _restore_secondary_features_table(
     df_feat.attrs["scale_factor"] = sf
     df_feat.attrs["scale_calibrated"] = is_cal
     df_feat.attrs["coordinate_units"] = feat_cu
-    _sanitize_df_attrs_inplace(df_feat)
+    sanitize_df_attrs_inplace(df_feat)
     fp = getattr(ctrl, "feature_panel", None)
     if fp is not None and hasattr(fp, "populate_preview"):
         fp.populate_preview(df_feat)
@@ -415,7 +399,7 @@ def _restore_session_cohort_table(
             df_feat.attrs["scale_factor"] = sf
             df_feat.attrs["scale_calibrated"] = is_cal
             df_feat.attrs["coordinate_units"] = sess_tbl_cu
-            _sanitize_df_attrs_inplace(df_feat)
+            sanitize_df_attrs_inplace(df_feat)
 
             fp = getattr(ctrl, "feature_panel", None)
             if fp is not None and hasattr(fp, "populate_preview"):
@@ -446,9 +430,9 @@ def _restore_session_cohort_table(
                 for w in (cw, comp):
                     if w is not None and hasattr(w, "set_coordinate_units"):
                         w.set_coordinate_units(restored_units, emit=False)
-            _sanitize_df_attrs_inplace(getattr(state, "master_df", None))
+            sanitize_df_attrs_inplace(getattr(state, "master_df", None))
             for sub_r in (getattr(state, "resolved_dfs", None) or {}).values():
-                _sanitize_df_attrs_inplace(sub_r)
+                sanitize_df_attrs_inplace(sub_r)
             if restored_ann_path is not None:
                 state.annotation_path = restored_ann_path
                 ann_label = Path(restored_ann_path).name
@@ -1450,11 +1434,13 @@ class ViewerController:
         self._on_scale_calibration_changed(float(scale_val), calibrated)
 
     def _on_scale_calibration_changed(self, scale_val: float, calibrated: bool) -> None:
+        is_cal = bool(calibrated)
         cw = getattr(self, "control_widget", None)
         if cw is not None and bool(getattr(cw, "_user_scale_action", False)):
             if hasattr(self.state, "scale_user_overridden"):
-                self.state.scale_user_overridden = True
-        is_cal = bool(calibrated)
+                self.state.scale_user_overridden = not is_cal
+        elif is_cal and hasattr(self.state, "scale_user_overridden"):
+            self.state.scale_user_overridden = False
         eff_val = float(scale_val) if is_cal else 1.0
         if not np.isfinite(eff_val) or eff_val <= 0.0:
             eff_val = 1.0
@@ -8226,6 +8212,25 @@ class ViewerController:
         _apply("control", cw)
         _apply("legend", lw)
         _apply("artifact_qc", ap)
+        pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+        if pb is not None and callable(getattr(pb, "apply_ui_state", None)):
+            pb_cfg = ui_state.get("pipeline_builder")
+            if isinstance(pb_cfg, dict):
+                target_user_mask_dir = getattr(
+                    getattr(self, "state", None), "user_mask_save_dir", None
+                )
+                pb_cfg = {
+                    **pb_cfg,
+                    "mask_save_dir": (
+                        str(target_user_mask_dir)
+                        if target_user_mask_dir is not None
+                        else None
+                    ),
+                }
+                try:
+                    pb.apply_ui_state(pb_cfg)
+                except Exception:
+                    pass
         _apply("disagreement", dp)
         _apply("feature", fp)
         _apply("phenotyper", pp)
@@ -8499,7 +8504,7 @@ class ViewerController:
             out_p = Path(f"{stem_or_path_no_ext}.parquet")
             df_clean = df_obj.copy(deep=False)
             df_clean.attrs = dict(getattr(df_obj, "attrs", {}) or {})
-            _sanitize_df_attrs_inplace(df_clean)
+            sanitize_df_attrs_inplace(df_clean)
             df_clean.to_parquet(str(out_p), index=False)
             return out_p
 
@@ -8812,9 +8817,17 @@ class ViewerController:
                     and Path(restored.saved_masks_dir).name != "iris_masks"
                 ):
                     target_user_mask_dir = restored.saved_masks_dir
+                if hasattr(self.state, "user_mask_save_dir"):
+                    self.state.user_mask_save_dir = target_user_mask_dir
                 if isinstance(pb_cfg, dict) and hasattr(pb, "apply_ui_state"):
-                    if target_user_mask_dir is not None and not pb_cfg.get("mask_save_dir"):
-                        pb_cfg = {**pb_cfg, "mask_save_dir": str(target_user_mask_dir)}
+                    pb_cfg = {
+                        **pb_cfg,
+                        "mask_save_dir": (
+                            str(target_user_mask_dir)
+                            if target_user_mask_dir is not None
+                            else None
+                        ),
+                    }
                     pb.apply_ui_state(pb_cfg)
                 else:
                     if hasattr(pb, "set_mask_save_dir"):
@@ -8931,7 +8944,16 @@ class ViewerController:
                             except Exception:
                                 pass
                 else:
-                    sources = discover_sample_sources(img_dir_path)
+                    raw_sources = discover_sample_sources(img_dir_path)
+                    sources = {
+                        sn: src
+                        for sn, src in raw_sources.items()
+                        if sn in restored_file_map
+                        or not (
+                            is_subset_sample_source(sn, src)
+                            and strip_subset_suffix(sn) in raw_sources
+                        )
+                    }
                     for sn, f_path in restored_file_map.items():
                         if sn not in sources and f_path.is_file():
                             try:

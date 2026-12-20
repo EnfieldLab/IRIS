@@ -22,6 +22,26 @@ SESSION_SCHEMA_VERSION: int = 3
 _SUPPORTED_SESSION_VERSIONS = frozenset({1, 2, 3})
 
 
+def sanitize_attrs_value(val: Any) -> Any:
+    """Recursively convert ``np.ndarray`` and ``np.generic`` entries to native Python types."""
+    if isinstance(val, np.ndarray):
+        return val.tolist()
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, dict):
+        return {str(k): sanitize_attrs_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [sanitize_attrs_value(v) for v in val]
+    return val
+
+
+def sanitize_df_attrs_inplace(df: Optional[pd.DataFrame]) -> None:
+    """Convert any ``np.ndarray`` or ``np.generic`` entries inside ``df.attrs`` in-place."""
+    if not isinstance(df, pd.DataFrame) or not getattr(df, "attrs", None):
+        return
+    df.attrs = sanitize_attrs_value(dict(df.attrs))
+
+
 def _sanitize_value(val: Any) -> Any:
     """Recursively deep-copy *val* while stripping credential/secret keys."""
     if isinstance(val, dict):
@@ -827,9 +847,12 @@ class ViewerAppState:
         resolved_workspace = _resolve_workspace_dir_for_session(
             self.image_dir, self.writable_workspace_dir
         )
+        saved_masks_val = self.saved_masks_dir
+        if isinstance(saved_masks_val, Path) and not saved_masks_val.exists():
+            saved_masks_val = None
         path_values = {
             "image_dir": self.image_dir,
-            "saved_masks_dir": self.saved_masks_dir,
+            "saved_masks_dir": saved_masks_val,
             "user_mask_save_dir": getattr(self, "user_mask_save_dir", None),
             "annotation_path": self.annotation_path,
             "session_table_path": self.session_table_path,
@@ -878,7 +901,7 @@ class ViewerAppState:
         return {
             "version": SESSION_SCHEMA_VERSION,
             "image_dir": str(self.image_dir) if self.image_dir else None,
-            "saved_masks_dir": str(self.saved_masks_dir) if self.saved_masks_dir else None,
+            "saved_masks_dir": str(saved_masks_val) if saved_masks_val else None,
             "user_mask_save_dir": (
                 str(self.user_mask_save_dir)
                 if getattr(self, "user_mask_save_dir", None)

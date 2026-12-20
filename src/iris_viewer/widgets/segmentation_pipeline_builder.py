@@ -2141,7 +2141,6 @@ class PipelineGroupWidget(QWidget):
         self._scale_calibrated: bool = False
         self._groups_provider = None
         self._active_provider = None
-        self._is_target_locked: bool = False
         self.step_widgets: List[StepWidget] = []
 
         self.scroll_area = QScrollArea()
@@ -2206,9 +2205,6 @@ class PipelineGroupWidget(QWidget):
             "that no earlier step assigned cytoplasm to. Runs after all steps."
         )
         self.chk_auto_complete_cyto.setChecked(True)
-        self.chk_require_nuclear_match.toggled.connect(
-            lambda _checked: self.groupParamsChanged.emit()
-        )
         self.chk_auto_complete_cyto.toggled.connect(self._on_auto_complete_toggled)
         comp_layout.addWidget(self.chk_auto_complete_cyto)
 
@@ -2553,7 +2549,6 @@ class PipelineBuilderWidget(QWidget):
         self._scale_calibrated: bool = False
         self._groups_provider = None
         self._active_provider = None
-        self._is_target_locked: bool = False
         self._save_masks_user_overridden: bool = False
         self._syncing_save_masks_chk: bool = False
 

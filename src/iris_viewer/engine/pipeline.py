@@ -315,10 +315,13 @@ def _plane_percentiles(
     p_low: float,
     p_high: float,
 ) -> Tuple[float, float]:
-    """Compute ``(p_low, p_high)`` over all finite (or non-excluded) pixels."""
+    """Compute ``(p_low, p_high)`` over positive finite (or non-excluded) pixels."""
     support = np.isfinite(arr)
     if v_arr is not None and v_arr.shape == arr.shape:
         support &= v_arr
+    pos = support & (arr > 0)
+    if np.any(pos):
+        support = pos
     vals = arr[support]
     if vals.size == 0:
         return (0.0, 0.0)

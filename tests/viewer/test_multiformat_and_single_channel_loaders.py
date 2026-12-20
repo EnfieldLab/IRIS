@@ -588,7 +588,7 @@ def test_image_service_on_load_directory_standardizes_single_and_cohort(
 
     monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _auto_accept_dialog)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.image_svc.on_load_directory(str(cohort_dir))
         _pump_until(
@@ -813,7 +813,7 @@ def test_external_mask_directory_and_downstream_pipeline(
         assert loaded["Saved Mask"]["cytoplasm"] is None
         np.testing.assert_array_equal(loaded["Saved Mask"]["nuclear"], mask_2d)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         cw = ctrl.control_widget
         assert hasattr(cw, "btn_load_mask_dir")
@@ -935,7 +935,7 @@ def test_segmentation_completion_auto_saves_iris_masks_only(
         metadata={"axes": "CYX", "Channel": {"Name": ["DAPI", "CD8", "PanCK"]}},
     )
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.image_svc.on_load_directory(
             str(img_dir),
@@ -1031,7 +1031,7 @@ def test_live_examples_five_datasets_viewer_load_end_to_end(
         or QMessageBox.Ok,
     )
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     orig_img_err = ctrl.image_svc._on_image_load_error
 
     def _trap_img_err(exc: Exception, sample_name: str) -> None:
@@ -1263,7 +1263,7 @@ def test_single_image_native_scale_companion_panel_visibility_and_two_channel_ma
 
     monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _auto_accept)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.image_svc.on_load_file(str(img_path))
         _pump_until(

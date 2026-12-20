@@ -585,7 +585,11 @@ def _restore_curation_states(ctrl: Any, bundle_dir: Path) -> None:
                 dp._refresh_hotspot_curation_bar()
 
 
-def _flush_boundaries_and_subsets_to_bundle(ctrl: Any, bundle_dir: Path) -> None:
+def _flush_boundaries_and_subsets_to_bundle(
+    ctrl: Any,
+    bundle_dir: Path,
+    prev_bundle_dir: Optional[Union[str, Path]] = None,
+) -> None:
     """Flush live ``Boundary - <sample>`` shapes and copy sidecar boundaries/subsets into bundle."""
     state = getattr(ctrl, "state", None)
     if state is None:
@@ -636,14 +640,23 @@ def _flush_boundaries_and_subsets_to_bundle(ctrl: Any, bundle_dir: Path) -> None
             )
             saved_boundary_samples.add(sn)
 
+    prev_b_path = (
+        Path(prev_bundle_dir)
+        if prev_bundle_dir is not None and Path(prev_bundle_dir).is_dir()
+        else None
+    )
     img_dir = getattr(state, "image_dir", None)
     file_map = getattr(state, "file_map", None) or {}
     for sn in _collect_all_session_samples(ctrl):
         if sn in saved_boundary_samples:
             continue
         src_bnd: Optional[Path] = None
+        if prev_b_path is not None:
+            prev_cand = prev_b_path / "boundaries" / f"{sn}_boundary.json"
+            if prev_cand.is_file():
+                src_bnd = prev_cand
         f_p = file_map.get(sn)
-        if f_p is not None:
+        if src_bnd is None and f_p is not None:
             cand = Path(f_p).with_name(f"{sn}_boundary.json")
             if cand.is_file():
                 src_bnd = cand
@@ -653,13 +666,19 @@ def _flush_boundaries_and_subsets_to_bundle(ctrl: Any, bundle_dir: Path) -> None
             src_bnd = resolve_sidecar_read_path(Path(img_dir), f"{sn}_boundary.json")
         if src_bnd is not None and src_bnd.is_file():
             bnd_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src_bnd), str(bnd_dir / f"{sn}_boundary.json"))
+            dst_bnd = bnd_dir / f"{sn}_boundary.json"
+            if src_bnd.resolve() != dst_bnd.resolve():
+                shutil.copy2(str(src_bnd), str(dst_bnd))
 
     subsets_dir = bundle_dir / "subsets"
     for sn, f_p in list(file_map.items()):
         if f_p is None:
             continue
         fp = Path(f_p)
+        if not fp.is_file() and prev_b_path is not None:
+            prev_sub = prev_b_path / "subsets" / fp.name
+            if prev_sub.is_file():
+                fp = prev_sub
         if not fp.is_file():
             continue
         is_cached_subset = _is_inside_workspaces_cache(fp) or (
@@ -671,6 +690,16 @@ def _flush_boundaries_and_subsets_to_bundle(ctrl: Any, bundle_dir: Path) -> None
             dst = subsets_dir / fp.name
             if fp.resolve() != dst.resolve():
                 shutil.copy2(str(fp), str(dst))
+            if prev_b_path is not None and _is_subpath(fp, prev_b_path):
+                file_map[sn] = dst
+    if prev_b_path is not None and (prev_b_path / "subsets").is_dir():
+        for prev_sub in (prev_b_path / "subsets").iterdir():
+            if not prev_sub.is_file():
+                continue
+            subsets_dir.mkdir(parents=True, exist_ok=True)
+            dst = subsets_dir / prev_sub.name
+            if not dst.exists() and prev_sub.resolve() != dst.resolve():
+                shutil.copy2(str(prev_sub), str(dst))
 
 
 def _save_hitl_studio_to_bundle(ctrl: Any, bundle_dir: Path) -> None:
@@ -931,12 +960,17 @@ def save_session_bundle(ctrl: Any, session_file: Union[str, Path]) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     state = getattr(ctrl, "state", None)
+    prev_bundle_dir = (
+        getattr(state, "session_bundle_dir", None) if state is not None else None
+    )
     if state is not None:
         state.session_bundle_dir = bundle_dir
 
     bundle_masks_dir = _flush_masks_and_qc_to_bundle(ctrl, bundle_dir)
     _save_curation_states(ctrl, bundle_dir, bundle_masks_dir)
-    _flush_boundaries_and_subsets_to_bundle(ctrl, bundle_dir)
+    _flush_boundaries_and_subsets_to_bundle(
+        ctrl, bundle_dir, prev_bundle_dir=prev_bundle_dir
+    )
 
     if state is not None and getattr(state, "artifact_classifier", None) is not None:
         try:

@@ -32,7 +32,7 @@ def test_two_channel_mask_shows_nuclear_and_cytoplasm_layers(qapp, tmp_path):
     mask_path = tmp_path / "S1_mask.tiff"
     tifffile.imwrite(str(mask_path), mask)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.state.current_sample_name = "S1"
         ctrl.image_svc.load_and_display_mask(mask_path, "S1", 1.0)
@@ -59,7 +59,7 @@ def test_virtual_mosaic_roi_preview_targets_viewed_and_dragged_sample(qapp, monk
     }
 
     calls: List[Dict[str, Any]] = []
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.state.scale_calibrated = True
         ctrl.control_widget.spin_scale.setValue(scale)
@@ -216,7 +216,7 @@ def test_virtual_mosaic_loads_saved_tissue_boundaries_hidden_and_aligned(qapp, t
 
 def test_mask_save_folder_and_mosaic_mask_translate(qapp, tmp_path):
     """Chosen save folder receives pipeline masks; mosaic masks use slot offsets."""
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         pb = ctrl.segmentation_panel.pipeline_builder
         assert ctrl._user_mask_save_dir() is None

@@ -51,6 +51,7 @@ from iris_viewer.core.layers import (
     resolve_points_blending,
     update_phenotype_labels_colormap,
 )
+from iris_viewer.core.state import sanitize_attrs_value
 from iris_viewer.engine.artifact_qc import (
     CUSTOM_COMPARTMENT_PALETTE,
     RegionClassSpec,
@@ -87,25 +88,11 @@ except ImportError:
     FINAL_CURATED_MASK_NAME = "Final Curated Mask"
 
 
-def _sanitize_attrs_val(val: Any) -> Any:
-    if isinstance(val, np.ndarray):
-        return val.tolist()
-    if isinstance(val, np.generic):
-        return val.item()
-    if isinstance(val, dict):
-        return {k: _sanitize_attrs_val(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_sanitize_attrs_val(v) for v in val]
-    if isinstance(val, tuple):
-        return tuple(_sanitize_attrs_val(v) for v in val)
-    return val
-
-
 def _concat_dfs_safe(dfs: Sequence[pd.DataFrame]) -> pd.DataFrame:
     """Concatenate DataFrames without crashing on multi-element ``np.ndarray`` values in ``.attrs``."""
     if not dfs:
         return pd.DataFrame()
-    saved_attrs = _sanitize_attrs_val(dict(getattr(dfs[0], "attrs", {}) or {}))
+    saved_attrs = sanitize_attrs_value(dict(getattr(dfs[0], "attrs", {}) or {}))
     cleaned: List[pd.DataFrame] = []
     for d in dfs:
         if getattr(d, "attrs", None):

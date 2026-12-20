@@ -44,6 +44,12 @@ def reset_viewer_controller(
     _drain_controller_workers(ctrl, qapp)
 
     sp = getattr(ctrl, "segmentation_panel", None)
+    pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+    if pb is not None:
+        if hasattr(pb, "set_samples"):
+            pb.set_samples([])
+        if hasattr(pb, "set_mask_save_dir"):
+            pb.set_mask_save_dir(None)
     if sp is not None and getattr(sp, "popup_dialog", None) is not None:
         try:
             sp.popup_dialog.close()
@@ -168,6 +174,8 @@ def reset_viewer_controller(
         pp.df = None
 
     ctrl._propagate_scale_calibration(1.0, False)
+    if hasattr(ctrl.state, "scale_user_overridden"):
+        ctrl.state.scale_user_overridden = False
     qapp.processEvents()
 
 

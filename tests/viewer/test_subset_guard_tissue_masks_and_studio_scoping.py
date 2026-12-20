@@ -236,7 +236,7 @@ def test_zero_rewrite_loading_subset_reuse_and_conflict_guard(
 
     monkeypatch.setattr(ViewerPanelConfigDialog, "exec", _accept_all_17)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         ctrl.image_svc.on_load_directory(str(full_dir))
         _pump_until(
@@ -558,7 +558,7 @@ def test_density_tissue_mask_legend_editing_and_persistence_e2e(
     anno_csv = tmp_path / "cells.csv"
     pd.DataFrame(cell_rows).to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(240)
         qapp.processEvents()
@@ -775,7 +775,7 @@ def test_explicit_geometry_modes_voronoi_radius_and_shannon_diversity_e2e(
     anno_csv = tmp_path / "cells_shannon.csv"
     df_shannon.to_csv(anno_csv, index=False)
 
-    ctrl = ViewerController()
+    ctrl = ViewerController(show=False)
     try:
         QTest.qWait(240)
         qapp.processEvents()

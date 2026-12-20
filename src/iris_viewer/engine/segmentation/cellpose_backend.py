@@ -500,10 +500,10 @@ class CellposeBackend(SegmentationBackend):
 
         def _ensure_cpu_threads() -> None:
             nonlocal prev_num_threads
-            # macOS links duplicate libomp.dylib (PyTorch + conda), which segfaults above 1 thread.
+            # macOS and Windows link duplicate OpenMP runtimes (PyTorch + conda), risking crashes above 1 thread.
             if (
                 actual_device == "cpu"
-                and sys.platform != "darwin"
+                and sys.platform not in ("darwin", "win32")
                 and prev_num_threads is None
                 and os.environ.get("IRIS_DATA_DIR", "").find("iris_ci") < 0
                 and callable(get_threads_fn)
