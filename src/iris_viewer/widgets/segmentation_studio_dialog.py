@@ -44,6 +44,7 @@ from iris_common.widgets.theme import (
     BUTTON_STUDIO,
     COLOR_WELL_BG,
     DIALOG_DARK_THEME,
+    DataComboBox,
     configure_independent_window,
     configure_tab_widget,
     create_section_card,
@@ -54,6 +55,7 @@ from iris_viewer.engine.disagreement import (
     METHOD_QC_COLORS,
     _extract_masks_for_mode,
     compose_multichannel_patch_rgb,
+    compute_model_disagreement,
 )
 from iris_viewer.widgets.disagreement_panel import (
     MANUAL_CONTOUR_COLOR,
@@ -117,6 +119,7 @@ class SegmentationStudioDialog(QDialog):
         self._hotspot_channel_actions: Dict[int, QAction] = {}
         self._hotspot_marker_names: List[str] = []
         self._in_table_selection: bool = False
+        self._in_studio_qc_sample_switch: bool = False
         self._syncing_threshold: bool = False
         self._pending_threshold_emit: bool = False
         self._threshold_debounce_timer = QTimer(self)
@@ -146,8 +149,11 @@ class SegmentationStudioDialog(QDialog):
         top_bar.setSpacing(8)
 
         self.lbl_qc_sample = QLabel("Sample:")
-        self.combo_qc_sample = QComboBox()
+        self.combo_qc_sample = DataComboBox()
         self.combo_qc_sample.setToolTip("Switch Disagreement QC sample")
+        self.combo_qc_sample.currentIndexChanged.connect(
+            self._on_studio_qc_sample_index_changed
+        )
         self.combo_qc_sample.currentTextChanged.connect(self._on_studio_qc_sample_changed)
         self.lbl_qc_sample.setVisible(False)
         self.combo_qc_sample.setVisible(False)
@@ -918,17 +924,103 @@ class SegmentationStudioDialog(QDialog):
         self.lbl_qc_sample.setVisible(show_sample)
         self.combo_qc_sample.setVisible(show_sample)
 
+    def _on_studio_qc_sample_index_changed(self, idx: int) -> None:
+        if idx >= 0:
+            self._on_studio_qc_sample_changed(self.combo_qc_sample.itemText(idx))
+
+    def _refresh_switched_sample_qc_overlays(self) -> None:
+        if self.ctx is None:
+            return
+        state = getattr(self.ctx, "state", None)
+        if state is None:
+            return
+        review_svc = getattr(self.ctx, "review_svc", None)
+        raw_results = getattr(state, "segmentation_results", {}) or {}
+        selected = set(self._get_checked_active_methods())
+        seg_for_qc = {
+            k: v
+            for k, v in raw_results.items()
+            if k != FINAL_CURATED_MASK_NAME and (not selected or k in selected)
+        }
+        if len(seg_for_qc) < 2:
+            seg_for_qc = {
+                k: v for k, v in raw_results.items() if k != FINAL_CURATED_MASK_NAME
+            }
+        if len(seg_for_qc) < 2:
+            if review_svc is not None and hasattr(review_svc, "render_disagreement_overlays"):
+                review_svc.render_disagreement_overlays(None)
+            return
+
+        max_px = 0
+        for entry in seg_for_qc.values():
+            if isinstance(entry, dict):
+                for m_arr in (entry.get("nuclear"), entry.get("cytoplasm")):
+                    if (
+                        m_arr is not None
+                        and hasattr(m_arr, "shape")
+                        and len(m_arr.shape) >= 2
+                    ):
+                        max_px = max(max_px, int(m_arr.shape[-2]) * int(m_arr.shape[-1]))
+        if max_px > 16_000_000:
+            self._recompute_disagreements()
+            return
+
+        compare_mode = self.combo_compare.currentText() or "Nuclear Masks"
+        thresh = float(self.spin_threshold.value())
+        ref_cand = self.combo_ref_method.currentText().strip()
+        ref_method = ref_cand if ref_cand in seg_for_qc else next(iter(seg_for_qc))
+        rep = compute_model_disagreement(
+            seg_for_qc,
+            compare_mode=compare_mode,
+            reference_method=ref_method,
+            iou_threshold=thresh,
+        )
+        state.disagreement_report = rep
+        self.ctx.flagged_cells = list(rep.items)
+        self.ctx.current_issue_idx = -1
+        if self.disagreement_panel is not None and hasattr(
+            self.disagreement_panel, "update_statistics"
+        ):
+            self.disagreement_panel.update_statistics(
+                rep.total_ref_cells,
+                rep.agreed_cells,
+                rep.flagged_regions,
+                rep.mean_iou,
+            )
+        if review_svc is not None and hasattr(review_svc, "render_disagreement_overlays"):
+            review_svc.render_disagreement_overlays(rep)
+
     def _on_studio_qc_sample_changed(self, sample_name: str) -> None:
+        if self._in_studio_qc_sample_switch:
+            return
         clean = str(sample_name).strip()
         if not clean:
             return
-        if self.disagreement_panel is not None and hasattr(
-            self.disagreement_panel, "combo_qc_sample"
-        ):
-            if self.disagreement_panel.combo_qc_sample.currentText() != clean:
-                self.disagreement_panel.combo_qc_sample.setCurrentText(clean)
-        self._current_hotspot_item = None
-        self.refresh_data()
+        self._in_studio_qc_sample_switch = True
+        try:
+            viewer = getattr(self.ctx, "viewer", None) if self.ctx is not None else None
+            had_qc = (self._get_report() is not None) or (
+                viewer is not None
+                and (
+                    "Method Comparison Overlay" in viewer.layers
+                    or "Disagreement Heatmap" in viewer.layers
+                )
+            )
+            if self.disagreement_panel is not None and hasattr(
+                self.disagreement_panel, "combo_qc_sample"
+            ):
+                dp_cb = self.disagreement_panel.combo_qc_sample
+                dp_idx = dp_cb.findText(clean)
+                if dp_idx >= 0 and dp_cb.currentIndex() != dp_idx:
+                    dp_cb.setCurrentIndex(dp_idx)
+                elif dp_cb.currentText() != clean:
+                    dp_cb.setCurrentText(clean)
+            if had_qc and self._get_report() is None and self.ctx is not None:
+                self._refresh_switched_sample_qc_overlays()
+            self._current_hotspot_item = None
+            self.refresh_data()
+        finally:
+            self._in_studio_qc_sample_switch = False
 
     def _sync_method_combos(self) -> None:
         methods = self._get_available_methods()

@@ -186,12 +186,14 @@ def _coerce_sequence(val: object) -> SegmentationSequence:
     fb_rad = _find_param("fallback_dilation_radius", 5)
     fb_mode = _find_param("fallback_dilation_mode", "distance")
     fb_mem = _find_param("fallback_membrane_channels")
+    req_nuc = _find_param("require_nuclear_match")
     return SegmentationSequence(
         steps=steps_list,
         auto_complete_cytoplasm=bool(auto_comp) if auto_comp is not None else None,
         fallback_dilation_radius=int(fb_rad) if fb_rad is not None else 5,
         fallback_dilation_mode=str(fb_mode) if fb_mode is not None else "distance",
         fallback_membrane_channels=list(fb_mem) if fb_mem is not None else None,
+        require_nuclear_match=bool(req_nuc) if req_nuc is not None else None,
     )
 
 

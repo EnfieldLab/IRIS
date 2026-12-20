@@ -137,6 +137,8 @@ def _resolve_instanseg_model_and_target(
         resolved_explicit: Optional[str] = None
     else:
         resolved_explicit = norm_target
+    if skip_nuclear and resolved_explicit == "nuclei":
+        resolved_explicit = "cells"
 
     expanded = os.path.expanduser(clean)
     expanded_path = Path(expanded)
@@ -147,7 +149,9 @@ def _resolve_instanseg_model_and_target(
         return expanded, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
 
     if clean == "fluorescence_nuclei":
-        return "fluorescence_nuclei_and_cells", resolved_explicit or "nuclei"
+        return "fluorescence_nuclei_and_cells", (
+            "cells" if skip_nuclear else (resolved_explicit or "nuclei")
+        )
     if clean == "fluorescence_cells":
         return "fluorescence_nuclei_and_cells", resolved_explicit or "cells"
 
@@ -168,7 +172,7 @@ def _resolve_instanseg_model_and_target(
         if resolved_explicit in ("nuclei", "cells", "all_outputs"):
             return clean, resolved_explicit
         return clean, ("cells" if skip_nuclear else "all_outputs")
-    return clean, resolved_explicit or "all_outputs"
+    return clean, resolved_explicit or ("cells" if skip_nuclear else "all_outputs")
 
 
 def _load_instanseg_model(
@@ -244,8 +248,8 @@ class InstanSegBackend(SegmentationBackend):
             "overlap_threshold": None,
             "window_size": None,
             "gaussian_sigma": 0.0,
-            "norm_pmin": 1.0,
-            "norm_pmax": 99.8,
+            "norm_pmin": 0.1,
+            "norm_pmax": 99.9,
             "min_cell_area": 0,
             "max_cell_area": 0,
             "expand_radius": 0,
@@ -280,6 +284,7 @@ class InstanSegBackend(SegmentationBackend):
         requested_model = str(kwargs.get("model_name", "fluorescence_nuclei_and_cells"))
         explicit_target = kwargs.get("target")
         skip_nuclear = bool(kwargs.get("skip_nuclear", False))
+        require_nuclear_match = bool(kwargs.get("require_nuclear_match", True))
         raw_ps = kwargs.get("pixel_size", None)
         pixel_size = float(raw_ps) if (raw_ps is not None and float(raw_ps) > 0.0) else None
         resolve_cell_and_nucleus = bool(kwargs.get("resolve_cell_and_nucleus", True))
@@ -287,13 +292,15 @@ class InstanSegBackend(SegmentationBackend):
         normalise = bool(kwargs.get("normalise", True))
         pre_normalize_clip = bool(kwargs.get("pre_normalize_clip", False))
         rescale_output = bool(kwargs.get("rescale_output", True))
-        tile_size = max(64, int(kwargs.get("tile_size", 512) or 512))
+        raw_tile_size = kwargs.get("tile_size")
+        tile_size = max(64, int(raw_tile_size or 512))
+        tile_size_customized = raw_tile_size is not None and int(raw_tile_size or 512) != 512
         batch_size = max(1, int(kwargs.get("batch_size", 1) or 1))
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
         raw_norm_pmin = kwargs.get("norm_pmin")
         raw_norm_pmax = kwargs.get("norm_pmax")
-        norm_pmin = 1.0 if raw_norm_pmin is None else raw_norm_pmin
-        norm_pmax = 99.8 if raw_norm_pmax is None else raw_norm_pmax
+        norm_pmin = 0.1 if raw_norm_pmin is None else raw_norm_pmin
+        norm_pmax = 99.9 if raw_norm_pmax is None else raw_norm_pmax
         min_cell_area = int(kwargs.get("min_cell_area", 0) or 0)
         max_cell_area = int(kwargs.get("max_cell_area", 0) or 0)
         expand_radius = int(expand_radius or 0)
@@ -309,8 +316,15 @@ class InstanSegBackend(SegmentationBackend):
         resolved_model, target = _resolve_instanseg_model_and_target(
             requested_model,
             explicit_target=explicit_target,
-            skip_nuclear=(skip_nuclear and has_membrane),
+            skip_nuclear=skip_nuclear,
         )
+        if skip_nuclear and has_membrane:
+            target = "cells"
+        elif not has_membrane and resolved_model == "fluorescence_nuclei_and_cells":
+            if str(explicit_target or "").strip().lower() != "all_outputs":
+                target = "nuclei"
+        elif not has_membrane and target == "cells" and not skip_nuclear:
+            target = "nuclei"
 
         req_device = str(device or "").strip().lower()
         if not req_device or req_device == "auto":
@@ -377,15 +391,32 @@ class InstanSegBackend(SegmentationBackend):
         else:
             raw_channels = [(nuc_ch_int, 0, np.asarray(image[0] if image.ndim == 3 else image))]
 
-        norm_planes: list[np.ndarray] = []
-        for ch_key, slot_idx, ch_arr in raw_channels:
-            ch_lim = lookup_channel_norm_limits(
+        is_real_instanseg = not _is_mock_object(self._cached_model) and callable(
+            getattr(self._cached_model, "eval_small_image", None)
+        )
+        channel_limits = [
+            lookup_channel_norm_limits(
                 norm_limits_raw,
                 ch_key,
                 nuc_idx=nuc_ch_int,
                 mem_idx=mem_ch_int,
                 fallback_slot=slot_idx,
             )
+            for ch_key, slot_idx, _ch_arr in raw_channels
+        ]
+        has_any_norm_lim = any(lim is not None for lim in channel_limits)
+        delegate_upstream_normalise = (
+            is_real_instanseg
+            and normalise
+            and not has_any_norm_lim
+            and not pre_normalize_clip
+            and gaussian_sigma <= 0.0
+            and abs(float(norm_pmin) - 0.1) < 1e-6
+            and abs(float(norm_pmax) - 99.9) < 1e-6
+        )
+
+        norm_planes: list[np.ndarray] = []
+        for (_ch_key, _slot_idx, ch_arr), ch_lim in zip(raw_channels, channel_limits):
             if pre_normalize_clip:
                 norm_planes.append(
                     self._preprocess_channel(
@@ -404,7 +435,7 @@ class InstanSegBackend(SegmentationBackend):
                     norm_pmin=None,
                     norm_pmax=None,
                 )
-                if normalise:
+                if normalise and not delegate_upstream_normalise:
                     if ch_lim is not None:
                         p_low_f, p_high_f = float(ch_lim[0]), float(ch_lim[1])
                     else:
@@ -432,7 +463,7 @@ class InstanSegBackend(SegmentationBackend):
 
         eval_kw: Dict[str, Any] = {
             "pixel_size": pixel_size,
-            "normalise": False,
+            "normalise": bool(delegate_upstream_normalise),
             "tile_size": tile_size,
             "batch_size": batch_size,
             "rescale_output": rescale_output,
@@ -452,6 +483,25 @@ class InstanSegBackend(SegmentationBackend):
                 eval_kw[opt_key] = cast_fn(opt_val)
         eval_kw.update(extra_kw)
 
+        def _run_instanseg_eval(model_obj: Any) -> Any:
+            small_fn = getattr(model_obj, "eval_small_image", None)
+            small_thresh = int(
+                getattr(model_obj, "small_image_threshold", 6_750_000) or 6_750_000
+            )
+            if (
+                not _is_mock_object(model_obj)
+                and callable(small_fn)
+                and not tile_size_customized
+                and int(input_tensor.numel()) < small_thresh
+            ):
+                small_kw = {
+                    k: v
+                    for k, v in eval_kw.items()
+                    if k not in ("tile_size", "batch_size")
+                }
+                return small_fn(input_tensor, **small_kw)
+            return model_obj.eval_medium_image(input_tensor, **eval_kw)
+
         t0 = time.perf_counter()
         try:
             iris_log(
@@ -461,9 +511,7 @@ class InstanSegBackend(SegmentationBackend):
                 f"(shape={normalized_img.shape}, device={device})...",
             )
             try:
-                eval_result = self._cached_model.eval_medium_image(
-                    input_tensor, **eval_kw
-                )
+                eval_result = _run_instanseg_eval(self._cached_model)
             except _NON_DEVICE_ERRORS:
                 raise
             except Exception as exc:
@@ -478,9 +526,7 @@ class InstanSegBackend(SegmentationBackend):
                         InstanSeg, torch, resolved_model, "cpu"
                     )
                     self._cached_device = "cpu"
-                    eval_result = self._cached_model.eval_medium_image(
-                        input_tensor, **eval_kw
-                    )
+                    eval_result = _run_instanseg_eval(self._cached_model)
                 else:
                     raise
             labeled_output = eval_result[0]
@@ -538,17 +584,26 @@ class InstanSegBackend(SegmentationBackend):
             nuclear_mask = self._filter_mask_by_area(
                 labeled_output[0], min_area=min_cell_area, max_area=max_cell_area
             ).astype(np.uint32)
-            if max_cell_area > 0:
-                raw_cyto = self._filter_mask_by_area(
-                    labeled_output[1], min_area=0, max_area=max_cell_area
+            if require_nuclear_match:
+                if max_cell_area > 0:
+                    raw_cyto = self._filter_mask_by_area(
+                        labeled_output[1], min_area=0, max_area=max_cell_area
+                    )
+                else:
+                    raw_cyto = np.maximum(np.asarray(labeled_output[1]), 0).astype(
+                        np.uint32, copy=False
+                    )
+                nuclear_mask, cyto_mask = self.reconcile_nuclear_and_cytoplasm_masks(
+                    nuclear_mask, raw_cyto
                 )
+            elif min_cell_area > 0 or max_cell_area > 0:
+                cyto_mask = self._filter_mask_by_area(
+                    labeled_output[1], min_area=min_cell_area, max_area=max_cell_area
+                ).astype(np.uint32)
             else:
-                raw_cyto = np.maximum(np.asarray(labeled_output[1]), 0).astype(
+                cyto_mask = np.maximum(np.asarray(labeled_output[1]), 0).astype(
                     np.uint32, copy=False
                 )
-            nuclear_mask, cyto_mask = self.reconcile_nuclear_and_cytoplasm_masks(
-                nuclear_mask, raw_cyto
-            )
         elif target == "cells":
             nuclear_mask = np.zeros((orig_h, orig_w), dtype=np.uint32)
             cyto_mask = self._filter_mask_by_area(

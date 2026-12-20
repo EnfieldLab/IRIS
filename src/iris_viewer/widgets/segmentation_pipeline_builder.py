@@ -52,6 +52,7 @@ from iris_common.widgets.sample_scope import (
 from iris_common.widgets.theme import DataComboBox, configure_dark_comboboxes
 from iris_viewer.engine.pipeline import (
     _DILATION_RULES,
+    METHOD_DEFAULT_NORM_PERCENTILES,
     SegmentationSequence,
     SegmentationStep,
 )
@@ -81,6 +82,12 @@ from iris_viewer.widgets.styles import (
 
 _GENERIC_MARKER_RE = re.compile(r"^(?:ch|channel)[_\s-]*\d+$", re.IGNORECASE)
 _NUCLEAR_ONLY_METHODS = frozenset({"StarDist"})
+_ALL_INSTANSEG_PRESETS = (
+    "fluorescence_nuclei_and_cells",
+    "fluorescence_nuclei",
+    "fluorescence_cells",
+)
+_KNOWN_DEFAULT_NORM_PAIRS = frozenset(METHOD_DEFAULT_NORM_PERCENTILES.values())
 
 
 def _is_nuclear_marker(name: str) -> bool:
@@ -647,6 +654,7 @@ class StepWidget(QFrame):
         self._scale_calibrated: bool = False
         self._groups_provider = None
         self._active_provider = None
+        self._is_target_locked: bool = False
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(4, 4, 4, 4)
@@ -1506,7 +1514,7 @@ class StepWidget(QFrame):
 
     def _sync_method_combo_for_step_type(self) -> None:
         step_type = self.combo_type.currentText()
-        if step_type == "Cytoplasm (Sequential)":
+        if step_type in ("Cytoplasm (Sequential)", "Independent (Whole-Cell / Dual)"):
             effective = [
                 m for m in self.available_methods if m not in _NUCLEAR_ONLY_METHODS
             ]
@@ -1534,12 +1542,99 @@ class StepWidget(QFrame):
         finally:
             self.combo_method.blockSignals(False)
 
+    def _sync_model_options_for_step_type(self) -> None:
+        step_type = self.combo_type.currentText()
+
+        if step_type == "Nuclear (Base)":
+            is_allowed = ["fluorescence_nuclei_and_cells", "fluorescence_nuclei"]
+            locked_target: Optional[str] = "nuclei"
+        elif step_type == "Cytoplasm (Sequential)":
+            is_allowed = ["fluorescence_nuclei_and_cells", "fluorescence_cells"]
+            locked_target = "cells"
+        else:
+            is_allowed = list(_ALL_INSTANSEG_PRESETS)
+            locked_target = None
+
+        curr_is_model = self.combo_is_model.currentText().strip()
+        self.combo_is_model.blockSignals(True)
+        try:
+            self.combo_is_model.clear()
+            self.combo_is_model.addItems(is_allowed)
+            if curr_is_model in is_allowed:
+                self.combo_is_model.setCurrentText(curr_is_model)
+            elif curr_is_model and curr_is_model not in _ALL_INSTANSEG_PRESETS:
+                self.combo_is_model.setEditText(curr_is_model)
+            else:
+                self.combo_is_model.setCurrentText("fluorescence_nuclei_and_cells")
+        finally:
+            self.combo_is_model.blockSignals(False)
+
+        self.combo_is_target.blockSignals(True)
+        try:
+            if locked_target is not None:
+                _set_combo_value(self.combo_is_target, locked_target)
+                self.combo_is_target.setEnabled(False)
+                self._is_target_locked = True
+            else:
+                self.combo_is_target.setEnabled(True)
+                if self._is_target_locked:
+                    _set_combo_value(self.combo_is_target, "auto")
+                    self._is_target_locked = False
+        finally:
+            self.combo_is_target.blockSignals(False)
+
+        cp_models = get_supported_cellpose_models()
+        if step_type == "Cytoplasm (Sequential)":
+            cp_allowed = [m for m in cp_models if m != "nuclei"] or ["cpsam_v2"]
+        else:
+            cp_allowed = list(cp_models)
+        curr_cp = self.combo_cp_model.currentText().strip()
+        self.combo_cp_model.blockSignals(True)
+        try:
+            self.combo_cp_model.clear()
+            self.combo_cp_model.addItems(cp_allowed)
+            if step_type == "Cytoplasm (Sequential)" and curr_cp == "nuclei":
+                next_cp = "cpsam_v2" if "cpsam_v2" in cp_allowed else cp_allowed[0]
+                self.combo_cp_model.setCurrentText(next_cp)
+            elif curr_cp in cp_allowed:
+                self.combo_cp_model.setCurrentText(curr_cp)
+            elif curr_cp:
+                self.combo_cp_model.setEditText(curr_cp)
+            else:
+                next_cp = "cpsam_v2" if "cpsam_v2" in cp_allowed else cp_allowed[0]
+                self.combo_cp_model.setCurrentText(next_cp)
+        finally:
+            self.combo_cp_model.blockSignals(False)
+        self._on_cp_model_changed(self.combo_cp_model.currentText())
+
+    def _sync_default_norm_percentiles(self, method_name: str) -> None:
+        if self.chk_pre_normalize_clip.isChecked():
+            return
+        target_pair = METHOD_DEFAULT_NORM_PERCENTILES.get(method_name)
+        if target_pair is None:
+            return
+        curr_pair = (
+            round(float(self.spin_norm_pmin.value()), 1),
+            round(float(self.spin_norm_pmax.value()), 1),
+        )
+        if curr_pair not in _KNOWN_DEFAULT_NORM_PAIRS:
+            return
+        self.spin_norm_pmin.blockSignals(True)
+        self.spin_norm_pmax.blockSignals(True)
+        try:
+            self.spin_norm_pmin.setValue(float(target_pair[0]))
+            self.spin_norm_pmax.setValue(float(target_pair[1]))
+        finally:
+            self.spin_norm_pmin.blockSignals(False)
+            self.spin_norm_pmax.blockSignals(False)
+
     def update_available_methods(self, methods: List[str]) -> None:
         self.available_methods = list(methods)
         self._sync_method_combo_for_step_type()
+        self._sync_model_options_for_step_type()
         self._on_method_changed(self.combo_method.currentText())
 
-    def _on_method_changed(self, method_name: str) -> None:
+    def _on_method_changed(self, method_name: str, *, sync_norm: bool = True) -> None:
         if method_name:
             self._preferred_method = method_name
         if method_name == "Cellpose":
@@ -1558,6 +1653,9 @@ class StepWidget(QFrame):
             self.stack.setCurrentWidget(self.page_empty)
             self.adv_stack.setCurrentWidget(self.adv_page_empty)
 
+        if sync_norm:
+            self._sync_default_norm_percentiles(method_name)
+
         step_type = self.combo_type.currentText()
         if step_type == "Nuclear (Base)":
             self.lbl_mem.hide()
@@ -1572,6 +1670,7 @@ class StepWidget(QFrame):
     def _on_type_changed(self, _step_type: str) -> None:
         self.advanced_container.setVisible(self.btn_toggle_advanced.isChecked())
         self._sync_method_combo_for_step_type()
+        self._sync_model_options_for_step_type()
         self._on_method_changed(self.combo_method.currentText())
 
     def update_markers(self, markers: List[str]) -> None:
@@ -1807,11 +1906,17 @@ class StepWidget(QFrame):
 
         prev_blocked = self.blockSignals(True)
         try:
+            method = str(cfg.get("method_name") or "").strip()
             raw_type = str(cfg.get("step_type") or cfg.get("rule") or "Nuclear (Base)")
             if raw_type == "Independent" and self.combo_type.findText(
                 "Independent (Whole-Cell / Dual)"
             ) >= 0:
                 raw_type = "Independent (Whole-Cell / Dual)"
+            if method in _NUCLEAR_ONLY_METHODS and raw_type in (
+                "Independent",
+                "Independent (Whole-Cell / Dual)",
+            ):
+                raw_type = "Nuclear (Base)"
             if self.combo_type.findText(raw_type) >= 0:
                 self.combo_type.setCurrentText(raw_type)
             elif raw_type == "Cytoplasm (Sequential)":
@@ -1820,14 +1925,18 @@ class StepWidget(QFrame):
                 self.combo_type.setCurrentText("Nuclear (Base)")
 
             self._sync_method_combo_for_step_type()
+            self._sync_model_options_for_step_type()
 
-            method = str(cfg.get("method_name") or "")
             if method:
                 self._preferred_method = method
             if method and self.combo_method.findText(method) >= 0:
                 self.combo_method.setCurrentText(method)
             elif not method:
                 method = self.combo_method.currentText()
+            else:
+                method = self.combo_method.currentText()
+
+            self._on_method_changed(method, sync_norm=True)
 
             nuc_name = cfg.get("nuclear_channel_name")
             nuc_idx = cfg.get("nuclear_channel_index", params.get("nuclear_channel", 0))
@@ -1852,9 +1961,10 @@ class StepWidget(QFrame):
 
             if "advanced_expanded" in cfg:
                 self.btn_toggle_advanced.setChecked(bool(cfg["advanced_expanded"]))
+                self.advanced_container.setVisible(bool(cfg["advanced_expanded"]))
 
-            self._on_method_changed(self.combo_method.currentText())
-            self._on_type_changed(self.combo_type.currentText())
+            self._sync_model_options_for_step_type()
+            self._on_method_changed(self.combo_method.currentText(), sync_norm=False)
         finally:
             self.blockSignals(prev_blocked)
 
@@ -2031,6 +2141,7 @@ class PipelineGroupWidget(QWidget):
         self._scale_calibrated: bool = False
         self._groups_provider = None
         self._active_provider = None
+        self._is_target_locked: bool = False
         self.step_widgets: List[StepWidget] = []
 
         self.scroll_area = QScrollArea()
@@ -2081,12 +2192,23 @@ class PipelineGroupWidget(QWidget):
         comp_layout.setContentsMargins(6, 6, 6, 6)
         comp_layout.setSpacing(4)
 
+        self.chk_require_nuclear_match = QCheckBox("Require 1:1 nuclear match")
+        self.chk_require_nuclear_match.setToolTip(
+            "When checked, every cytoplasm mask must pair 1:1 with a nucleus.\n"
+            "Uncheck on Independent steps to keep native single-pass whole-cell masks untouched."
+        )
+        self.chk_require_nuclear_match.setChecked(True)
+        comp_layout.addWidget(self.chk_require_nuclear_match)
+
         self.chk_auto_complete_cyto = QCheckBox("Auto-dilate unmatched nuclei")
         self.chk_auto_complete_cyto.setToolTip(
             "Final step: grow a cytoplasm ring (radius below) around every nucleus\n"
             "that no earlier step assigned cytoplasm to. Runs after all steps."
         )
         self.chk_auto_complete_cyto.setChecked(True)
+        self.chk_require_nuclear_match.toggled.connect(
+            lambda _checked: self.groupParamsChanged.emit()
+        )
         self.chk_auto_complete_cyto.toggled.connect(self._on_auto_complete_toggled)
         comp_layout.addWidget(self.chk_auto_complete_cyto)
 
@@ -2119,6 +2241,9 @@ class PipelineGroupWidget(QWidget):
         self._on_auto_complete_toggled(self.chk_auto_complete_cyto.isChecked())
         self._on_fallback_mode_changed(self.combo_fallback_mode.currentText())
 
+        self.chk_require_nuclear_match.toggled.connect(
+            lambda _checked: self.groupParamsChanged.emit()
+        )
         self.chk_auto_complete_cyto.toggled.connect(
             lambda _checked: self.groupParamsChanged.emit()
         )
@@ -2276,6 +2401,7 @@ class PipelineGroupWidget(QWidget):
 
     def get_steps(self) -> List[SegmentationStep]:
         eff = self._effective_scale()
+        require_nuclear_match = bool(self.chk_require_nuclear_match.isChecked())
         auto_complete = bool(self.chk_auto_complete_cyto.isChecked())
         fallback_radius = max(
             1, int(round(float(self.spin_fallback_dilate.value()) / eff))
@@ -2285,6 +2411,7 @@ class PipelineGroupWidget(QWidget):
         steps: List[SegmentationStep] = []
         for sw in self.step_widgets:
             step = sw.get_step_config(self.markers)
+            step.params["require_nuclear_match"] = require_nuclear_match
             step.params["auto_complete_cytoplasm"] = auto_complete
             step.params["fallback_dilation_radius"] = fallback_radius
             step.params["fallback_dilation_mode"] = fallback_mode
@@ -2295,6 +2422,7 @@ class PipelineGroupWidget(QWidget):
     def get_sequence(self) -> SegmentationSequence:
         eff = self._effective_scale()
         steps = self.get_steps()
+        require_nuclear_match = bool(self.chk_require_nuclear_match.isChecked())
         auto_complete = bool(self.chk_auto_complete_cyto.isChecked())
         fallback_radius = max(
             1, int(round(float(self.spin_fallback_dilate.value()) / eff))
@@ -2308,6 +2436,7 @@ class PipelineGroupWidget(QWidget):
                 fallback_dilation_radius=fallback_radius,
                 fallback_dilation_mode=fallback_mode,
                 fallback_membrane_channels=fallback_mem_channels,
+                require_nuclear_match=require_nuclear_match,
             )
         except TypeError:
             seq = SegmentationSequence(steps=steps)
@@ -2315,6 +2444,7 @@ class PipelineGroupWidget(QWidget):
             seq.fallback_dilation_radius = fallback_radius
             seq.fallback_dilation_mode = fallback_mode
             seq.fallback_membrane_channels = fallback_mem_channels
+            seq.require_nuclear_match = require_nuclear_match
             return seq
 
     def to_config_dict(self) -> Dict[str, Any]:
@@ -2325,6 +2455,7 @@ class PipelineGroupWidget(QWidget):
         )
         return {
             "name": self.txt_name.text().strip() or "Pipeline",
+            "require_nuclear_match": bool(self.chk_require_nuclear_match.isChecked()),
             "auto_complete_cytoplasm": bool(self.chk_auto_complete_cyto.isChecked()),
             "fallback_dilation_radius": fallback_radius,
             "fallback_dilation_mode": self.combo_fallback_mode.currentText(),
@@ -2342,6 +2473,8 @@ class PipelineGroupWidget(QWidget):
         try:
             if cfg.get("name") is not None:
                 self.txt_name.setText(str(cfg["name"]))
+            if "require_nuclear_match" in cfg and cfg["require_nuclear_match"] is not None:
+                self.chk_require_nuclear_match.setChecked(bool(cfg["require_nuclear_match"]))
             if "auto_complete_cytoplasm" in cfg:
                 self.chk_auto_complete_cyto.setChecked(bool(cfg["auto_complete_cytoplasm"]))
             if "fallback_dilation_radius" in cfg and cfg["fallback_dilation_radius"] is not None:
@@ -2420,6 +2553,7 @@ class PipelineBuilderWidget(QWidget):
         self._scale_calibrated: bool = False
         self._groups_provider = None
         self._active_provider = None
+        self._is_target_locked: bool = False
         self._save_masks_user_overridden: bool = False
         self._syncing_save_masks_chk: bool = False
 
@@ -2715,6 +2849,63 @@ class PipelineBuilderWidget(QWidget):
             tab_idx = self.tab_widget.indexOf(group_widget)
             if tab_idx >= 0:
                 self.tab_widget.setTabText(tab_idx, final_name)
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export non-pipeline UI controls for session persistence."""
+        return {
+            "save_masks_to_disk": self.should_save_masks_to_disk(),
+            "save_masks_user_overridden": bool(self._save_masks_user_overridden),
+            "mask_save_dir": str(self._mask_save_dir) if self._mask_save_dir else None,
+            "auto_preview": bool(self.chk_auto_preview.isChecked()),
+            "active_tab_index": int(self.tab_widget.currentIndex()),
+            "sample_scope_mode": self.sample_scope_bar.get_scope_mode(),
+            "selected_samples": list(self.sample_scope_bar.get_checked_samples()),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore non-pipeline UI controls safely from a partial session dict."""
+        if not isinstance(cfg, dict):
+            return
+        if "mask_save_dir" in cfg:
+            raw_dir = cfg.get("mask_save_dir")
+            clean_dir = str(raw_dir).strip() if raw_dir else ""
+            self.set_mask_save_dir(clean_dir if clean_dir else None)
+
+        raw_selected = cfg.get("selected_samples")
+        if isinstance(raw_selected, (list, tuple, set)):
+            self.sample_scope_bar.set_checked_samples(
+                [str(s) for s in raw_selected], emit=False
+            )
+        raw_mode = cfg.get("sample_scope_mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            self.sample_scope_bar.set_scope_mode(raw_mode.strip(), emit=False)
+
+        if "save_masks_to_disk" in cfg and cfg["save_masks_to_disk"] is not None:
+            self._syncing_save_masks_chk = True
+            try:
+                self.chk_save_masks_to_disk.setChecked(bool(cfg["save_masks_to_disk"]))
+            finally:
+                self._syncing_save_masks_chk = False
+        if (
+            "save_masks_user_overridden" in cfg
+            and cfg["save_masks_user_overridden"] is not None
+        ):
+            self._save_masks_user_overridden = bool(cfg["save_masks_user_overridden"])
+
+        if "auto_preview" in cfg and cfg["auto_preview"] is not None:
+            self.chk_auto_preview.blockSignals(True)
+            try:
+                self.chk_auto_preview.setChecked(bool(cfg["auto_preview"]))
+            finally:
+                self.chk_auto_preview.blockSignals(False)
+
+        if "active_tab_index" in cfg and cfg["active_tab_index"] is not None:
+            try:
+                idx = int(cfg["active_tab_index"])
+            except (TypeError, ValueError):
+                idx = -1
+            if 0 <= idx < self.tab_widget.count():
+                self.tab_widget.setCurrentIndex(idx)
 
     def _on_save_preset(self) -> None:
         filepath, _ = QFileDialog.getSaveFileName(

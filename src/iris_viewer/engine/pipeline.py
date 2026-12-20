@@ -23,11 +23,19 @@ import numpy as np
 from iris_common.logging import iris_log, log_error, log_warn
 from iris_viewer.engine.segmentation import get_available_backends
 from iris_viewer.engine.segmentation.base import (
+    SegmentationBackend,
     compute_watershed_elevation,
     reconcile_nuclear_and_cytoplasm_masks,
     resolve_segmentation_device,
     tile_starts_1d,
 )
+
+METHOD_DEFAULT_NORM_PERCENTILES: Dict[str, Tuple[float, float]] = {
+    "Cellpose": (1.0, 99.0),
+    "StarDist": (1.0, 99.8),
+    "InstanSeg": (0.1, 99.9),
+    "CellSAM": (0.0, 99.9),
+}
 
 
 def resolve_device_safe(preferred: Optional[str] = None) -> str:
@@ -65,6 +73,23 @@ class SegmentationSequence:
     fallback_dilation_radius: Optional[int] = None
     fallback_dilation_mode: Optional[str] = None
     fallback_membrane_channels: Optional[List[int]] = None
+    require_nuclear_match: Optional[bool] = None
+
+
+def _resolve_require_nuclear_match(
+    sequence: SegmentationSequence,
+    step_params: Optional[dict] = None,
+) -> bool:
+    """Resolve pipeline-level ``require_nuclear_match`` flag, defaulting to True."""
+    if sequence.require_nuclear_match is not None:
+        return bool(sequence.require_nuclear_match)
+    if step_params and step_params.get("require_nuclear_match") is not None:
+        return bool(step_params["require_nuclear_match"])
+    for st in reversed(sequence.steps):
+        p = st.params or {}
+        if p.get("require_nuclear_match") is not None:
+            return bool(p["require_nuclear_match"])
+    return True
 
 
 def _resolve_sequence_fallback(
@@ -162,6 +187,33 @@ def _extract_channel_2d(
     return arr
 
 
+def _scale_plane_for_max_proj(
+    plane: np.ndarray,
+    valid_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Robust-scale one 2D membrane plane by [1.0, 99.5] percentiles into [0.0, 1.5]."""
+    p = np.nan_to_num(
+        np.asarray(plane, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    if p.size == 0:
+        return p
+    vals = p[valid_mask] if (valid_mask is not None and valid_mask.shape == p.shape) else p.ravel()
+    if vals.size == 0:
+        return np.zeros_like(p, dtype=np.float32)
+    lo_v, hi_v = np.percentile(vals, [1.0, 99.5])
+    lo, hi = float(lo_v), float(hi_v)
+    if hi <= lo:
+        hi = float(np.max(vals))
+    if hi <= lo:
+        return np.zeros_like(p, dtype=np.float32)
+    out = np.clip((p - np.float32(lo)) / np.float32(hi - lo), 0.0, 1.5).astype(
+        np.float32, copy=False
+    )
+    if valid_mask is not None and valid_mask.shape == out.shape:
+        out = np.where(valid_mask, out, np.float32(0.0))
+    return out
+
+
 def _extract_max_membrane_2d(
     image: np.ndarray,
     mem_cs: list,
@@ -179,7 +231,9 @@ def _extract_max_membrane_2d(
     ]
     if len(planes) == 1:
         return planes[0]
-    return np.max(np.stack(planes, axis=0), axis=0)
+    valid_mask = (~exclusion_mask) if exclusion_mask is not None else None
+    scaled = [_scale_plane_for_max_proj(p, valid_mask=valid_mask) for p in planes]
+    return np.max(np.stack(scaled, axis=0), axis=0)
 
 
 def _to_uint32_mask(mask: np.ndarray) -> np.ndarray:
@@ -237,12 +291,17 @@ def _sample_plane_2d_for_norm(
     """Sample up to *max_samples* pixels from a 2D plane cleanly without OOM."""
     h, w = expected_hw
     total_px = h * w
-    if total_px <= max_samples:
-        p_arr = plane.compute() if hasattr(plane, "compute") else plane
+    is_lazy = hasattr(plane, "compute")
+    if is_lazy and 16_384 < total_px <= max_samples:
+        eff_max = 4096 if total_px <= 262_144 else min(int(max_samples), 500_000)
+    else:
+        eff_max = int(max_samples)
+    if total_px <= eff_max:
+        p_arr = plane.compute() if is_lazy else plane
         arr = np.asarray(p_arr, dtype=np.float32)
         v_arr = valid_mask
     else:
-        stride = max(2, int(np.ceil(np.sqrt(float(total_px) / float(max_samples)))))
+        stride = max(2, int(np.ceil(np.sqrt(float(total_px) / float(eff_max)))))
         sub_p = plane[::stride, ::stride]
         p_arr = sub_p.compute() if hasattr(sub_p, "compute") else sub_p
         arr = np.asarray(p_arr, dtype=np.float32)
@@ -250,26 +309,17 @@ def _sample_plane_2d_for_norm(
     return arr, v_arr
 
 
-def _fg_percentiles(
+def _plane_percentiles(
     arr: np.ndarray,
     v_arr: Optional[np.ndarray],
-    expected_hw: Tuple[int, int],
     p_low: float,
     p_high: float,
-    tissue_support: Optional[np.ndarray],
-    tissue_plane: Any,
 ) -> Tuple[float, float]:
-    """Compute ``(p_low, p_high)`` over finite tissue support ``(nuc > 0) | (arr > 0)``."""
-    fg = arr > 0
-    if tissue_support is not None and tissue_support.shape == arr.shape:
-        fg = fg | tissue_support
-    elif tissue_plane is not None:
-        t_arr, _ = _sample_plane_2d_for_norm(tissue_plane, None, expected_hw)
-        fg = fg | (np.isfinite(t_arr) & (t_arr > 0))
-    fg = np.isfinite(arr) & fg
-    if v_arr is not None:
-        fg &= v_arr
-    vals = arr[fg]
+    """Compute ``(p_low, p_high)`` over all finite (or non-excluded) pixels."""
+    support = np.isfinite(arr)
+    if v_arr is not None and v_arr.shape == arr.shape:
+        support &= v_arr
+    vals = arr[support]
     if vals.size == 0:
         return (0.0, 0.0)
     lo = float(np.percentile(vals, float(p_low)))
@@ -283,15 +333,10 @@ def _compute_plane_fg_limits(
     expected_hw: Tuple[int, int],
     p_low: float = 1.0,
     p_high: float = 99.8,
-    *,
-    tissue_support: Optional[np.ndarray] = None,
-    tissue_plane: Any = None,
 ) -> Tuple[float, float]:
-    """Compute [p_low, p_high] over tissue support ``(nuc_plane > 0) | (channel > 0)``."""
+    """Compute [p_low, p_high] over all finite non-excluded pixels of *plane*."""
     arr, v_arr = _sample_plane_2d_for_norm(plane, valid_mask, expected_hw)
-    return _fg_percentiles(
-        arr, v_arr, expected_hw, p_low, p_high, tissue_support, tissue_plane
-    )
+    return _plane_percentiles(arr, v_arr, p_low, p_high)
 
 
 def _compute_max_membrane_fg_limits(
@@ -301,11 +346,8 @@ def _compute_max_membrane_fg_limits(
     expected_hw: Tuple[int, int],
     p_low: float = 1.0,
     p_high: float = 99.8,
-    *,
-    tissue_support: Optional[np.ndarray] = None,
-    tissue_plane: Any = None,
 ) -> Optional[Tuple[float, float]]:
-    """Compute [p_low, p_high] over tissue support of max-projected membrane channels."""
+    """Compute [p_low, p_high] over finite non-excluded pixels of max-projected membrane."""
     if not mem_cs or image.ndim < 3:
         return None
     n_c = int(image.shape[0])
@@ -318,14 +360,12 @@ def _compute_max_membrane_fg_limits(
         arr, v_arr = _sample_plane_2d_for_norm(image[idx, :, :], valid_mask, expected_hw)
         sampled_planes.append(np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0))
         sampled_valid = v_arr
-    proj = (
-        sampled_planes[0]
-        if len(sampled_planes) == 1
-        else np.max(np.stack(sampled_planes, axis=0), axis=0)
-    )
-    return _fg_percentiles(
-        proj, sampled_valid, expected_hw, p_low, p_high, tissue_support, tissue_plane
-    )
+    if len(sampled_planes) == 1:
+        proj = sampled_planes[0]
+    else:
+        scaled = [_scale_plane_for_max_proj(p, valid_mask=sampled_valid) for p in sampled_planes]
+        proj = np.max(np.stack(scaled, axis=0), axis=0)
+    return _plane_percentiles(proj, sampled_valid, p_low, p_high)
 
 
 def _get_2d_plane_view(image: np.ndarray, ch_idx: int) -> Any:
@@ -353,42 +393,22 @@ def _precompute_sequence_norm_limits(
     excl_active = excl_bool is not None and bool(np.any(excl_bool))
     valid_mask = (~excl_bool) if excl_active else None
     step_limits: Dict[int, Dict[int, Tuple[float, float]]] = {}
-    channel_cache: Dict[Tuple[int, Optional[int], float, float], Tuple[float, float]] = {}
-    support_cache: Dict[int, np.ndarray] = {}
-
-    def _nuc_support(nuc_ch: int) -> np.ndarray:
-        eff_nuc = 0 if image.ndim == 2 else max(0, min(int(nuc_ch), int(image.shape[0]) - 1))
-        if eff_nuc not in support_cache:
-            n_arr, _ = _sample_plane_2d_for_norm(
-                _get_2d_plane_view(image, eff_nuc), None, hw
-            )
-            support_cache[eff_nuc] = np.isfinite(n_arr) & (n_arr > 0)
-        return support_cache[eff_nuc]
+    channel_cache: Dict[Tuple[int, float, float], Tuple[float, float]] = {}
 
     def _ch_lim(
         ch: int,
         p_low_val: float,
         p_high_val: float,
-        ref_nuc_ch: Optional[int] = None,
     ) -> Tuple[float, float]:
         eff_ch = 0 if image.ndim == 2 else max(0, min(int(ch), int(image.shape[0]) - 1))
-        eff_ref = (
-            None
-            if (ref_nuc_ch is None or image.ndim == 2)
-            else max(0, min(int(ref_nuc_ch), int(image.shape[0]) - 1))
-        )
-        if eff_ref == eff_ch:
-            eff_ref = None
-        cache_key = (eff_ch, eff_ref, p_low_val, p_high_val)
+        cache_key = (eff_ch, p_low_val, p_high_val)
         if cache_key not in channel_cache:
-            t_sup = _nuc_support(eff_ref) if eff_ref is not None else None
             channel_cache[cache_key] = _compute_plane_fg_limits(
                 _get_2d_plane_view(image, eff_ch),
                 valid_mask,
                 hw,
                 p_low=p_low_val,
                 p_high=p_high_val,
-                tissue_support=t_sup,
             )
         return channel_cache[cache_key]
 
@@ -411,13 +431,16 @@ def _precompute_sequence_norm_limits(
             if step.method_name == "StarDist" and params.get("normalize_input") is False:
                 continue
 
-        is_native_instanseg = step.method_name == "InstanSeg" and not pre_clip
-        def_pmin = 0.1 if is_native_instanseg else 1.0
-        def_pmax = 99.9 if is_native_instanseg else 99.8
-        raw_pmin = params.get("norm_pmin")
-        raw_pmax = params.get("norm_pmax")
-        p_low = float(def_pmin if raw_pmin is None else raw_pmin)
-        p_high = float(def_pmax if raw_pmax is None else raw_pmax)
+        def_pmin, def_pmax = METHOD_DEFAULT_NORM_PERCENTILES.get(
+            step.method_name, (1.0, 99.8)
+        )
+        if not pre_clip and step.method_name in ("Cellpose", "CellSAM"):
+            p_low, p_high = float(def_pmin), float(def_pmax)
+        else:
+            raw_pmin = params.get("norm_pmin")
+            raw_pmax = params.get("norm_pmax")
+            p_low = float(def_pmin if raw_pmin is None else raw_pmin)
+            p_high = float(def_pmax if raw_pmax is None else raw_pmax)
         nuc_c = int(params.get("nuclear_channel", 0))
 
         if step.rule == "Nuclear (Base)":
@@ -426,7 +449,6 @@ def _precompute_sequence_norm_limits(
             mem_cs = list(params.get("membrane_channels", []) or [])
             if not mem_cs and params.get("membrane_channel") is not None:
                 mem_cs = [int(params["membrane_channel"])]
-            t_sup = _nuc_support(nuc_c) if image.ndim >= 3 else None
             mem_lim = _compute_max_membrane_fg_limits(
                 image,
                 mem_cs,
@@ -434,14 +456,12 @@ def _precompute_sequence_norm_limits(
                 hw,
                 p_low=p_low,
                 p_high=p_high,
-                tissue_support=t_sup,
             )
             lims: Dict[int, Tuple[float, float]] = {0: _ch_lim(nuc_c, p_low, p_high)}
             lims[1] = mem_lim if mem_lim is not None else (0.0, 0.0)
             step_limits[step_idx] = lims
         else:
             mem_cs = params.get("membrane_channels", []) or []
-            t_sup = _nuc_support(nuc_c) if image.ndim >= 3 else None
             mem_lim = (
                 _compute_max_membrane_fg_limits(
                     image,
@@ -450,7 +470,6 @@ def _precompute_sequence_norm_limits(
                     hw,
                     p_low=p_low,
                     p_high=p_high,
-                    tissue_support=t_sup,
                 )
                 if mem_cs
                 else None
@@ -463,18 +482,18 @@ def _precompute_sequence_norm_limits(
                 n_c = int(image.shape[0])
                 eff_nuc = max(0, min(nuc_c, n_c - 1))
                 if bool(params.get("use_all_channels", False)):
-                    lims = {c: _ch_lim(c, p_low, p_high, ref_nuc_ch=eff_nuc) for c in range(n_c)}
+                    lims = {c: _ch_lim(c, p_low, p_high) for c in range(n_c)}
                 else:
                     lims = {eff_nuc: _ch_lim(eff_nuc, p_low, p_high)}
                     mc_raw = params.get("membrane_channel")
                     if mc_raw is not None and 0 <= int(mc_raw) < n_c:
                         mc_idx = int(mc_raw)
-                        lims[mc_idx] = _ch_lim(mc_idx, p_low, p_high, ref_nuc_ch=eff_nuc)
+                        lims[mc_idx] = _ch_lim(mc_idx, p_low, p_high)
                     for ck in ("chan1_idx", "chan2_idx", "chan3_idx"):
                         cv = params.get(ck)
                         if cv is not None and 0 <= int(cv) < n_c:
                             c_idx = int(cv)
-                            lims[c_idx] = _ch_lim(c_idx, p_low, p_high, ref_nuc_ch=eff_nuc)
+                            lims[c_idx] = _ch_lim(c_idx, p_low, p_high)
                 step_limits[step_idx] = lims
     return step_limits
 
@@ -490,9 +509,10 @@ def _prepare_nuclear_inputs(
     nuc_c = int(kw.get("nuclear_channel", 0))
     kw.pop("membrane_channels", None)
     kw["membrane_channel"] = None
-    if (
-        kw.get("target") in (None, "", "auto")
-        and str(kw.get("model_name", "")).strip() == "fluorescence_nuclei_and_cells"
+    if "target" in kw or str(kw.get("model_name", "")).strip() in (
+        "fluorescence_nuclei_and_cells",
+        "fluorescence_nuclei",
+        "fluorescence_cells",
     ):
         kw["target"] = "nuclei"
     nuc_plane = _extract_channel_2d(image, nuc_c, exclusion_mask=exclusion_mask)
@@ -734,8 +754,9 @@ def _assign_sequential_cytoplasm(
     global_nuc: np.ndarray,
     global_cyto: Optional[np.ndarray],
     new_cyto: Optional[np.ndarray],
+    membrane_image: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], np.ndarray]:
-    """Reconcile sequential cytoplasm strictly in unclaimed space and prune severed islands."""
+    """Reconcile sequential cytoplasm strictly in unclaimed space and gate nuclear fallbacks."""
     if global_cyto is None:
         out_dtype = (
             global_nuc.dtype if np.issubdtype(global_nuc.dtype, np.integer) else np.uint32
@@ -797,6 +818,29 @@ def _assign_sequential_cytoplasm(
             np.searchsorted(matched_ids, step_cyto[pos_s]).astype(np.int32) + 1
         )
 
+    mem_f: Optional[np.ndarray] = None
+    min_signal = 0.0
+    if membrane_image is not None:
+        mem_arr = np.asarray(membrane_image)
+        if mem_arr.shape == global_nuc.shape and mem_arr.size > 0:
+            mem_f = np.nan_to_num(
+                mem_arr.astype(np.float32, copy=False),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            mem_ptp = float(np.ptp(mem_f))
+            if mem_ptp > 0.0:
+                p60 = float(np.percentile(mem_f, 60.0))
+                bg_pool = mem_f[mem_f <= p60]
+                if bg_pool.size == 0:
+                    bg_pool = mem_f.ravel()
+                bg_med = float(np.median(bg_pool))
+                bg_mad = float(np.median(np.abs(bg_pool - bg_med))) * 1.4826
+                min_signal = bg_med + max(2.0 * bg_mad, 1e-4 * mem_ptp)
+            else:
+                min_signal = float(mem_f.flat[0]) + 1.0
+
     struct8 = np.ones((3, 3), dtype=np.int32)
     for k, slc in enumerate(find_objects(comp_step), start=1):
         if slc is None:
@@ -812,6 +856,19 @@ def _assign_sequential_cytoplasm(
             else:
                 drop = sub_cyto & (~np.isin(cc, seed_cc))
                 step_cyto[slc][drop] = 0
+        if mem_f is not None:
+            c_mask = step_cyto[slc] == cid
+            if np.any(c_mask):
+                n_mask = unclaimed_nuc[slc] == cid
+                nuc_area = int(np.count_nonzero(n_mask))
+                ring_mask = c_mask & (~n_mask)
+                ring_area = int(np.count_nonzero(ring_mask))
+                min_ring_area = max(8, int(np.floor(0.25 * nuc_area)))
+                if (
+                    ring_area < min_ring_area
+                    or float(np.percentile(mem_f[slc][ring_mask], 75.0)) < min_signal
+                ):
+                    step_cyto[slc][c_mask] = 0
 
     write_mask = step_cyto > 0
     global_cyto[write_mask] = step_cyto[write_mask]
@@ -1057,6 +1114,7 @@ def _execute_single_step(
     verbose: bool,
     warned_steps: Optional[set[int]] = None,
     return_dilation_step_mask: bool = True,
+    require_nuclear_match: bool = True,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[dict], Optional[str]]:
     """Execute one segmentation or dilation step on *image* (full FOV or single WSI tile)."""
     params = step.params or {}
@@ -1074,25 +1132,39 @@ def _execute_single_step(
                 f"Mem:{params.get('membrane_channels', [])})...",
             )
         seg_img, kw = _prepare_independent_inputs(image, params, exclusion_mask=excl)
+        eff_req_match = (
+            bool(params["require_nuclear_match"])
+            if params.get("require_nuclear_match") is not None
+            else bool(require_nuclear_match)
+        )
+        kw["require_nuclear_match"] = eff_req_match
         res_step = dict(call_segment(backend, seg_img, kw, step_idx))
         is_cells_only = (
             bool(params.get("skip_nuclear", False))
             or str(params.get("target", "")).strip() == "cells"
             or str(params.get("model_name", "")).strip() == "fluorescence_cells"
         )
-        if (
-            not is_cells_only
-            and res_step.get("nuclear") is not None
-            and res_step.get("cytoplasm") is not None
-        ):
-            rnuc, rcyto = reconcile_nuclear_and_cytoplasm_masks(
-                res_step["nuclear"], res_step["cytoplasm"]
-            )
-            res_step["nuclear"] = rnuc
-            res_step["cytoplasm"] = rcyto
+        had_prior = (nuc_mask is not None) or (cyto_mask is not None)
+        if eff_req_match and not is_cells_only:
+            if (
+                not isinstance(backend, SegmentationBackend)
+                and res_step.get("nuclear") is not None
+                and res_step.get("cytoplasm") is not None
+            ):
+                rnuc, rcyto = reconcile_nuclear_and_cytoplasm_masks(
+                    res_step["nuclear"], res_step["cytoplasm"]
+                )
+                res_step["nuclear"] = rnuc
+                res_step["cytoplasm"] = rcyto
         nuc_mask = _merge_label_masks(nuc_mask, res_step.get("nuclear"))
         cyto_mask = _merge_label_masks(cyto_mask, res_step.get("cytoplasm"))
-        if not is_cells_only and nuc_mask is not None and cyto_mask is not None:
+        if (
+            eff_req_match
+            and had_prior
+            and not is_cells_only
+            and nuc_mask is not None
+            and cyto_mask is not None
+        ):
             nuc_mask, cyto_mask = reconcile_nuclear_and_cytoplasm_masks(nuc_mask, cyto_mask)
         return nuc_mask, cyto_mask, res_step, None
 
@@ -1114,6 +1186,13 @@ def _execute_single_step(
         return nuc_mask, cyto_mask, res_step, None
 
     if step.rule == "Cytoplasm (Sequential)":
+        if step.method_name == "StarDist":
+            return (
+                nuc_mask,
+                cyto_mask,
+                None,
+                "StarDist is a nuclear-only model and cannot run as Cytoplasm (Sequential)",
+            )
         backend = backends.get(step.method_name)
         if not backend:
             return nuc_mask, cyto_mask, None, f"Backend {step.method_name} not available"
@@ -1154,8 +1233,9 @@ def _execute_single_step(
             )
         res = call_segment(backend, synth_img, kw, step_idx)
         assert nuc_mask is not None
+        mem_plane = synth_img[1] if (synth_img.ndim == 3 and synth_img.shape[0] > 1) else None
         step_cyto, cyto_mask = _assign_sequential_cytoplasm(
-            nuc_mask, cyto_mask, res.get("cytoplasm")
+            nuc_mask, cyto_mask, res.get("cytoplasm"), membrane_image=mem_plane
         )
         res_step = dict(res)
         res_step["cytoplasm"] = step_cyto
@@ -1210,8 +1290,16 @@ def _finalize_sequence_masks(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """Run end-of-sequence auto-completion dilation and exclusion filtering on full canvas."""
     auto_complete, fb_radius, fb_mode, fb_mem_cs = _resolve_sequence_fallback(sequence)
+    req_nuc_match = _resolve_require_nuclear_match(sequence)
+    skip_unpaired_ind_dilate = (
+        not req_nuc_match
+        and _has_positive_labels(global_cyto)
+        and bool(sequence.steps)
+        and all(st.rule == "Independent" for st in sequence.steps)
+    )
     if (
         auto_complete
+        and not skip_unpaired_ind_dilate
         and _has_positive_labels(global_nuc)
         and (global_cyto is None or _count_labels(global_cyto) < _count_labels(global_nuc))
     ):
@@ -1287,6 +1375,7 @@ def _iter_canvas_steps(
     warned_steps: set[int],
     return_dilation_step_mask: bool,
     masks_out: Dict[str, Optional[np.ndarray]],
+    require_nuclear_match: bool = True,
 ) -> Iterator[Any]:
     """Execute *steps* sequentially on canvas masks, yielding ``step_start``, ``step``, or ``error``."""
     for offset, step in enumerate(steps):
@@ -1299,6 +1388,7 @@ def _iter_canvas_steps(
                 step_idx, n_steps, step, image, excl, nuc_mask, cyto_mask, backends,
                 call_segment, group_name=group_name, tag=tag, verbose=True,
                 warned_steps=warned_steps, return_dilation_step_mask=return_dilation_step_mask,
+                require_nuclear_match=require_nuclear_match,
             )
             if err is not None:
                 log_error("IRIS-Viewer", "Segmentation", f"{tag}[{group_name}] Step {step_idx + 1}/{n_steps} failed: {err}")
@@ -1355,6 +1445,9 @@ def _execute_wsi_tiled_sequence(
     global_cyto: Optional[np.ndarray] = None
     global_areas: Dict[int, int] = {}
     next_global_id = 1
+    cyto_areas: Dict[int, int] = {}
+    next_cyto_id = 1
+    req_nuc_match = _resolve_require_nuclear_match(sequence)
     tile_errors: set[Tuple[int, str, str]] = set()
     warned_steps: set[int] = set()
 
@@ -1373,16 +1466,27 @@ def _execute_wsi_tiled_sequence(
                     step_idx, n_steps, step, tile_img, tile_excl, t_nuc, t_cyto, backends,
                     call_segment, group_name=group_name, tag=tag, verbose=False,
                     warned_steps=warned_steps, return_dilation_step_mask=False,
+                    require_nuclear_match=req_nuc_match,
                 )
                 if err is not None:
                     tile_errors.add((step_idx, step_label, err))
             except Exception as exc:
                 tile_errors.add((step_idx, step_label, str(exc)))
 
-        global_cyto, next_global_id = _stitch_tile_into_canvas(
-            global_nuc, global_cyto, t_nuc, t_cyto, tile_box, (h, w),
-            tile_overlap, global_areas, next_global_id, seam_iou_threshold=0.40,
-        )
+        if not req_nuc_match and _has_positive_labels(t_nuc) and _has_positive_labels(t_cyto):
+            _, next_global_id = _stitch_tile_into_canvas(
+                global_nuc, None, t_nuc, None, tile_box, (h, w),
+                tile_overlap, global_areas, next_global_id, seam_iou_threshold=0.40,
+            )
+            global_cyto, next_cyto_id = _stitch_tile_into_canvas(
+                global_nuc, global_cyto, None, t_cyto, tile_box, (h, w),
+                tile_overlap, cyto_areas, next_cyto_id, seam_iou_threshold=0.40,
+            )
+        else:
+            global_cyto, next_global_id = _stitch_tile_into_canvas(
+                global_nuc, global_cyto, t_nuc, t_cyto, tile_box, (h, w),
+                tile_overlap, global_areas, next_global_id, seam_iou_threshold=0.40,
+            )
         pct = int(round(100.0 * tile_idx / max(1, n_tiles)))
         yield _ProgressEvent(
             type="tile_progress", group=group_name, tile=tile_idx, total_tiles=n_tiles,
@@ -1405,6 +1509,7 @@ def _execute_wsi_tiled_sequence(
             post_stitch_steps, split_idx, n_steps, image, excl, global_nuc, global_cyto,
             backends, call_segment, group_name=group_name, tag=tag,
             warned_steps=warned_steps, return_dilation_step_mask=False, masks_out=holder,
+            require_nuclear_match=req_nuc_match,
         )
         if holder.get("nuclear") is not None:
             global_nuc = holder["nuclear"]  # type: ignore[assignment]
@@ -1453,11 +1558,13 @@ def iter_execute_sequence(
     call_segment = _make_segment_caller(device, gpu_lock, norm_by_step)
     tag = f"{log_prefix} " if log_prefix and log_prefix != "[Pipeline]" else ""
     iris_log("IRIS-Viewer", "Segmentation", f"{tag}[{group_name}] Starting group ({n_steps} step(s), device={device})...")
+    req_nuc_match = _resolve_require_nuclear_match(sequence)
     holder: Dict[str, Optional[np.ndarray]] = {}
     yield from _iter_canvas_steps(
         sequence.steps, 0, n_steps, image, excl, None, None, backends,
         call_segment, group_name=group_name, tag=tag, warned_steps=set(),
         return_dilation_step_mask=True, masks_out=holder,
+        require_nuclear_match=req_nuc_match,
     )
     global_nuc, global_cyto = _finalize_sequence_masks(
         sequence, image, excl, holder.get("nuclear"), holder.get("cytoplasm"), group_name=group_name, tag=tag,

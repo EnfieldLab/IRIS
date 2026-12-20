@@ -430,10 +430,9 @@ def reconcile_nuclear_and_cytoplasm_masks(
         nids = nids[valid]
         counts = counts[valid]
 
-        blob_area = int(px.sum())
         thresholds = np.maximum(
             min_ov,
-            np.floor(0.25 * np.minimum(nuc_areas[nids], blob_area)).astype(np.int64),
+            np.floor(0.25 * nuc_areas[nids]).astype(np.int64),
         )
         strong = counts >= thresholds
         if not np.any(strong):
@@ -561,11 +560,10 @@ class SegmentationBackend(ABC):
             else:
                 assert norm_pmin is not None and norm_pmax is not None
                 p_low, p_high = np.percentile(arr, [float(norm_pmin), float(norm_pmax)])
-            if clip:
-                if p_high <= p_low:
-                    arr = np.zeros_like(arr, dtype=np.float32)
-                else:
-                    arr = np.clip((arr - p_low) / (p_high - p_low), 0.0, 1.0).astype(np.float32)
+            if p_high <= p_low:
+                arr = np.zeros_like(arr, dtype=np.float32)
+            elif clip:
+                arr = np.clip((arr - p_low) / (p_high - p_low), 0.0, 1.0).astype(np.float32)
             else:
                 p_low_f = np.float32(p_low)
                 p_high_f = np.float32(p_high)

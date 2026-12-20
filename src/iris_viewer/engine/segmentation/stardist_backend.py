@@ -1094,6 +1094,10 @@ class StardistBackend(SegmentationBackend):
         - Runs real TensorFlow/StarDist inference inside an isolated worker subprocess
         - Expands nuclei via distance transform or watershed when ``expand_radius > 0``
         """
+        if bool(kwargs.get("skip_nuclear", False)):
+            raise ValueError(
+                "StarDist is a nuclear-only model and cannot run as Cytoplasm (Sequential)"
+            )
         model_name_raw = str(kwargs.get("model_name") or "2D_versatile_fluo").strip()
         expanded_dir = os.path.expanduser(model_name_raw)
         try:

@@ -1115,7 +1115,7 @@ def test_stardist_native_upstream_parity(parity_crop, tmp_path):
 
 @pytest.mark.slow_regression
 def test_instanseg_native_upstream_parity(parity_crop):
-    """InstanSegBackend matches native InstanSeg.eval_medium_image with pixel_size=None."""
+    """InstanSegBackend matches native InstanSeg.eval_small_image with pixel_size=None."""
     backend = InstanSegBackend()
     if not backend.is_available():
         pytest.skip("InstanSeg not installed")
@@ -1123,13 +1123,15 @@ def test_instanseg_native_upstream_parity(parity_crop):
     defaults = backend.get_default_params()
     assert defaults["pixel_size"] is None
     assert defaults["pre_normalize_clip"] is False
+    assert defaults["norm_pmin"] == pytest.approx(0.1)
+    assert defaults["norm_pmax"] == pytest.approx(99.9)
 
     import torch
     from instanseg import InstanSeg
 
     native_model = InstanSeg("fluorescence_nuclei_and_cells", device="cpu", verbosity=0)
     nat_nuc = (
-        native_model.eval_medium_image(
+        native_model.eval_small_image(
             torch.from_numpy(parity_crop[:1].astype(np.float32)).unsqueeze(0),
             pixel_size=None,
             normalise=True,
@@ -1139,7 +1141,7 @@ def test_instanseg_native_upstream_parity(parity_crop):
         .numpy()[0, 0]
     )
     nat_all = (
-        native_model.eval_medium_image(
+        native_model.eval_small_image(
             torch.from_numpy(parity_crop.astype(np.float32)).unsqueeze(0),
             pixel_size=None,
             normalise=True,
@@ -1375,11 +1377,24 @@ class TestHeadlessEngineDecoupling:
         assert captured["nuc_ch"] == 0
         assert captured["mem_ch"] == 1
         assert captured["image"].shape == (2, 16, 16)
-        assert captured["image"][1, 2, 2] == 30.0
-        assert captured["image"][1, 5, 5] == 70.0
+        assert captured["image"][1, 2, 2] == pytest.approx(1.0)
+        assert captured["image"][1, 5, 5] == pytest.approx(1.0)
         np.testing.assert_array_equal(res["nuclear"], nuc_mask)
         # Nuclear-anchored pairing reconciles cyto label 2 to overlapping nuclear ID 1
         np.testing.assert_array_equal(res["cytoplasm"], nuc_mask)
+
+        # Single membrane channel (len == 1) remains raw and untouched
+        seq_single = SegmentationSequence(
+            steps=[
+                SegmentationStep(
+                    "MockWholeCell",
+                    {"nuclear_channel": 0, "membrane_channels": [1]},
+                    rule="Independent",
+                )
+            ]
+        )
+        execute_group_sync("grp1_single", seq_single, img, {"MockWholeCell": backend}, device="cpu")
+        assert captured["image"][1, 2, 2] == pytest.approx(30.0)
 
     def test_pipeline_independent_rule_sync_no_membrane(self):
         img = np.zeros((2, 12, 12), dtype=np.float32)
@@ -1837,7 +1852,7 @@ def test_live_roi_preview_lazy_dask_and_multi_sample_offset(qapp, monkeypatch):
         )
 
         assert len(computed_shapes) >= 1
-        assert all(s == (128, 128) for s in computed_shapes)
+        assert all(s in {(64, 64), (128, 128)} for s in computed_shapes)
         assert (2, 256, 256) not in computed_shapes
         assert (256, 256) not in computed_shapes
 
@@ -1907,7 +1922,9 @@ def test_live_roi_preview_lazy_dask_and_multi_sample_offset(qapp, monkeypatch):
         )
 
         assert len(computed_shapes) >= 1
-        assert all(s == (128, 128) for s in computed_shapes)
+        assert all(s in {(64, 64), (128, 128)} for s in computed_shapes)
+        assert (2, 256, 256) not in computed_shapes
+        assert (256, 256) not in computed_shapes
         tma_preview_lyr = ctrl.viewer.layers["ROI Preview - Nuclear"]
         assert tma_preview_lyr.visible is True
         assert tma_preview_lyr.contour == 0
@@ -2655,10 +2672,10 @@ def test_round5_pipeline_builder_terminology_and_controls(qapp):
             "2D_versatile_fluo",
             "2D_paper_dsb2018",
         ]
+        assert group.chk_require_nuclear_match.isChecked() is True
         assert [sw.combo_is_model.itemText(i) for i in range(sw.combo_is_model.count())] == [
             "fluorescence_nuclei_and_cells",
             "fluorescence_nuclei",
-            "fluorescence_cells",
         ]
         assert [sw.combo_cs_model.itemText(i) for i in range(sw.combo_cs_model.count())] == [
             "cellsam_general",
@@ -2753,6 +2770,10 @@ def test_round5_stepwidget_serializes_native_params_and_extra_kwargs(qapp, tmp_p
         # InstanSeg
         sw.combo_type.setCurrentText("Cytoplasm (Sequential)")
         sw.combo_method.setCurrentText("InstanSeg")
+        assert sw.combo_is_target.isEnabled() is False
+        assert sw.get_step_config(markers).params["target"] == "cells"
+        sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
+        assert sw.combo_is_target.isEnabled() is True
         sw.combo_is_target.setCurrentText("all_outputs")
         sw.chk_is_normalise.setChecked(False)
         sw.chk_is_rescale_output.setChecked(False)
@@ -3311,23 +3332,19 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
             assert sw.lbl_mem.isVisible() is True
             assert sw.combo_mem.isVisible() is True
 
-        # Independent (Whole-Cell / Dual) restores StarDist, keeps Mem hidden for StarDist & maps rule -> 'Independent'
+        # Independent (Whole-Cell / Dual) excludes nuclear-only StarDist & maps rule -> 'Independent'
         sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
         qapp.processEvents()
         assert sw.btn_toggle_advanced.isHidden() is False
         assert sw.advanced_container.isVisible() is True
         ind_methods = [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())]
-        assert "StarDist" in ind_methods
-        assert ind_methods == ["Cellpose", "StarDist", "InstanSeg", "CellSAM"]
+        assert "StarDist" not in ind_methods
+        assert ind_methods == ["Cellpose", "InstanSeg", "CellSAM"]
         for method in ("Cellpose", "InstanSeg", "CellSAM"):
             sw.combo_method.setCurrentText(method)
             qapp.processEvents()
             assert sw.lbl_mem.isVisible() is True
             assert sw.combo_mem.isVisible() is True
-        sw.combo_method.setCurrentText("StarDist")
-        qapp.processEvents()
-        assert sw.lbl_mem.isVisible() is False
-        assert sw.combo_mem.isVisible() is False
         sw.combo_method.setCurrentText("Cellpose")
         qapp.processEvents()
         ind_cfg = sw.get_step_config(markers)
@@ -3335,6 +3352,21 @@ def test_round6_step_widget_four_modes_and_more_native_parameters(qapp):
         assert ind_cfg.params["min_size"] == 15
         assert ind_cfg.params["pre_normalize_clip"] is False
         assert ind_cfg.params["min_cell_area"] == 0
+
+        # Legacy StarDist + Independent config coerces cleanly to Nuclear (Base)
+        sw.apply_config_dict(
+            {
+                "step_type": "Independent",
+                "rule": "Independent",
+                "method_name": "StarDist",
+                "params": {"nuclear_channel": 0},
+            },
+            markers,
+        )
+        assert sw.combo_type.currentText() == "Nuclear (Base)"
+        assert sw.combo_method.currentText() == "StarDist"
+        assert sw.lbl_mem.isVisible() is False
+        assert sw.combo_mem.isVisible() is False
 
         # Returning to Nuclear (Base) restores StarDist and model/advanced controls
         sw.combo_type.setCurrentText("Nuclear (Base)")
@@ -5993,3 +6025,747 @@ def test_windows_reparse_broken_symlink_materialization_and_cache_probe_oserror_
         mp.setattr(Path, "is_file", _raise_reparse_oserror)
         CellposeBackend()._build_model(fake_cp_models, "cpu", False, "cpsam_v2", True)
         assert cp_calls == [{"gpu": False, "device": "cpu", "pretrained_model": "cpsam_v2"}]
+
+
+def test_sequential_membrane_support_gating_and_normalized_max_projection():
+    """Reject DAPI-only nuclear-fallback masks in sequential steps and balance dim markers."""
+    rng = np.random.default_rng(42)
+    h, w = 80, 120
+    # Channels: 0=DAPI, 1=PanCK (bright: 2500), 2=CD45 (25x dimmer: 100)
+    img = rng.normal(loc=10.0, scale=1.0, size=(3, h, w)).clip(0.0, None).astype(np.float32)
+
+    # 3 nuclei: ID 1 (PanCK+ epithelial), ID 2 (CD45+ immune), ID 3 (stromal marker-negative)
+    img[0, 15:25, 15:25] = 800.0
+    img[0, 15:25, 55:65] = 800.0
+    img[0, 15:25, 95:105] = 800.0
+
+    # PanCK cytoplasmic ring around cell 1 only
+    img[1, 10:30, 10:30] = 2500.0
+    img[1, 15:25, 15:25] = 400.0
+
+    # CD45 cytoplasmic ring (25x dimmer than PanCK) around cell 2 only
+    img[2, 11:29, 51:69] = 100.0
+    img[2, 15:25, 55:65] = 25.0
+
+    nuc_gt = np.zeros((h, w), dtype=np.uint32)
+    nuc_gt[15:25, 15:25] = 1
+    nuc_gt[15:25, 55:65] = 2
+    nuc_gt[15:25, 95:105] = 3
+
+    class _BaseNucBackend(SegmentationBackend):
+        name = "BaseNuc"
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, **kwargs):
+            return {"nuclear": nuc_gt.copy(), "cytoplasm": None}
+
+    class _PanCkFallbackBackend(SegmentationBackend):
+        name = "PanCkSeq"
+        supports_cytoplasm = True
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, **kwargs):
+            cyto = np.zeros(image.shape[-2:], dtype=np.uint32)
+            # True whole-cell mask on PanCK+ cell 1
+            cyto[10:30, 10:30] = 10
+            # Hallucinated DAPI-only nuclear-fallback blobs on PanCK- cells 2 & 3:
+            # Cell 2 has tight nuclear-only contour (ring_area < 25% nuc_area)
+            cyto[15:25, 55:65] = 20
+            # Cell 3 has expanded halo over pure background noise (p75 < min_signal)
+            cyto[11:29, 91:109] = 30
+            return {"nuclear": np.zeros_like(cyto), "cytoplasm": cyto}
+
+    class _Cd45FallbackBackend(SegmentationBackend):
+        name = "Cd45Seq"
+        supports_cytoplasm = True
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, **kwargs):
+            cyto = np.zeros(image.shape[-2:], dtype=np.uint32)
+            # True CD45+ whole-cell mask on cell 2 + background hallucination on cell 3
+            cyto[11:29, 51:69] = 21
+            cyto[11:29, 91:109] = 31
+            return {"nuclear": np.zeros_like(cyto), "cytoplasm": cyto}
+
+    backends = {
+        "BaseNuc": _BaseNucBackend(),
+        "PanCkSeq": _PanCkFallbackBackend(),
+        "Cd45Seq": _Cd45FallbackBackend(),
+    }
+    seq_step1 = SegmentationSequence(
+        steps=[
+            SegmentationStep("BaseNuc", {"nuclear_channel": 0}, rule="Nuclear (Base)"),
+            SegmentationStep(
+                "PanCkSeq",
+                {"nuclear_channel": 0, "membrane_channels": [1]},
+                rule="Cytoplasm (Sequential)",
+            ),
+        ],
+        auto_complete_cytoplasm=False,
+    )
+    seq_step2 = SegmentationSequence(
+        steps=[
+            *seq_step1.steps,
+            SegmentationStep(
+                "Cd45Seq",
+                {"nuclear_channel": 0, "membrane_channels": [2]},
+                rule="Cytoplasm (Sequential)",
+            ),
+        ],
+        auto_complete_cytoplasm=False,
+    )
+    seq_full = SegmentationSequence(
+        steps=list(seq_step2.steps),
+        auto_complete_cytoplasm=True,
+        fallback_dilation_radius=4,
+    )
+    res_s1 = execute_group_sync("MultiPop1", seq_step1, img, backends, device="cpu")
+    res_s2 = execute_group_sync("MultiPop2", seq_step2, img, backends, device="cpu")
+    res = execute_group_sync("MultiPopFull", seq_full, img, backends, device="cpu")
+    # Step 1 claims ONLY PanCK+ cell 1; cells 2 and 3 are rejected for Step 2 / Auto-dilate
+    assert set(np.unique(res_s1["cytoplasm"]).tolist()) - {0} == {1}
+    # Step 2 claims CD45+ cell 2 ({1, 2}); stromal cell 3 is rejected and left for Auto-dilate
+    assert set(np.unique(res_s2["cytoplasm"]).tolist()) - {0} == {1, 2}
+    # Final mask contains all 3 cells (cell 3 completed by fallback dilation radius=4)
+    assert set(np.unique(res["cytoplasm"]).tolist()) - {0} == {1, 2, 3}
+    assert int(np.count_nonzero(res["cytoplasm"] == 3)) > int(np.count_nonzero(nuc_gt == 3))
+
+    # Multi-channel normalized max-projection ([1, 2]) rescues 25x dimmer CD45 in a combined step
+    class _CombinedSeqBackend(SegmentationBackend):
+        name = "CombinedSeq"
+        supports_cytoplasm = True
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, **kwargs):
+            # Both PanCK ring and 25x dimmer CD45 ring are scaled to ~1.0 in synth_img[1]
+            assert float(image[1, 12, 12]) > 0.8
+            assert float(image[1, 12, 52]) > 0.8
+            cyto = np.zeros(image.shape[-2:], dtype=np.uint32)
+            cyto[10:30, 10:30] = 1
+            cyto[11:29, 51:69] = 2
+            cyto[11:29, 91:109] = 3
+            return {"nuclear": np.zeros_like(cyto), "cytoplasm": cyto}
+
+    seq_combined = SegmentationSequence(
+        steps=[
+            SegmentationStep("BaseNuc", {"nuclear_channel": 0}, rule="Nuclear (Base)"),
+            SegmentationStep(
+                "CombinedSeq",
+                {"nuclear_channel": 0, "membrane_channels": [1, 2]},
+                rule="Cytoplasm (Sequential)",
+            ),
+        ],
+        auto_complete_cytoplasm=False,
+    )
+    res_comb = execute_group_sync(
+        "CombinedPop",
+        seq_combined,
+        img,
+        {"BaseNuc": _BaseNucBackend(), "CombinedSeq": _CombinedSeqBackend()},
+        device="cpu",
+    )
+    # Cells 1 & 2 pass membrane gate; marker-negative cell 3 is rejected
+    assert set(np.unique(res_comb["cytoplasm"]).tolist()) - {0} == {1, 2}
+
+    # Nuclear-anchored overlap in reconcile_nuclear_and_cytoplasm_masks rejects tiny <25% fragments
+    nuc_100 = np.zeros((32, 32), dtype=np.uint32)
+    nuc_100[10:20, 10:20] = 1  # 100 px nucleus
+    tiny_frag = np.zeros((32, 32), dtype=np.uint32)
+    tiny_frag[10:12, 10:12] = 7  # 4 px fragment (100% of blob, but only 4% of nucleus!)
+    rec_n, rec_c = reconcile_nuclear_and_cytoplasm_masks(nuc_100, tiny_frag)
+    np.testing.assert_array_equal(rec_n, nuc_100)
+    assert int(rec_c.max()) == 0
+
+
+def test_compartment_mismatch_guards_and_stepwidget_filtering(qapp, monkeypatch, tmp_path):
+    """Verify all 4 compartment-mismatch guards, StepWidget filtering, and norm percentile sync."""
+    markers = ["DAPI", "PanCK"]
+    sw = StepWidget(["Cellpose", "StarDist", "InstanSeg", "CellSAM"], markers)
+    try:
+        # 1. StepWidget default norm percentile syncing when Pre-clip Percentiles is OFF
+        sw.combo_type.setCurrentText("Nuclear (Base)")
+        sw.combo_method.setCurrentText("Cellpose")
+        assert (sw.spin_norm_pmin.value(), sw.spin_norm_pmax.value()) == pytest.approx((1.0, 99.0))
+        sw.combo_method.setCurrentText("InstanSeg")
+        assert (sw.spin_norm_pmin.value(), sw.spin_norm_pmax.value()) == pytest.approx((0.1, 99.9))
+        assert [sw.combo_is_model.itemText(i) for i in range(sw.combo_is_model.count())] == [
+            "fluorescence_nuclei_and_cells",
+            "fluorescence_nuclei",
+        ]
+        assert sw.combo_is_target.isEnabled() is False
+        assert sw.get_step_config(markers).params["target"] == "nuclei"
+
+        sw.combo_method.setCurrentText("StarDist")
+        assert (sw.spin_norm_pmin.value(), sw.spin_norm_pmax.value()) == pytest.approx((1.0, 99.8))
+        sw.combo_method.setCurrentText("CellSAM")
+        assert (sw.spin_norm_pmin.value(), sw.spin_norm_pmax.value()) == pytest.approx((0.0, 99.9))
+
+        # Cytoplasm (Sequential) filtering
+        sw.combo_type.setCurrentText("Cytoplasm (Sequential)")
+        sw.combo_method.setCurrentText("InstanSeg")
+        assert [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())] == [
+            "Cellpose",
+            "InstanSeg",
+            "CellSAM",
+        ]
+        assert [sw.combo_is_model.itemText(i) for i in range(sw.combo_is_model.count())] == [
+            "fluorescence_nuclei_and_cells",
+            "fluorescence_cells",
+        ]
+        assert sw.combo_is_target.isEnabled() is False
+        assert sw.get_step_config(markers).params["target"] == "cells"
+        assert "nuclei" not in [
+            sw.combo_cp_model.itemText(i) for i in range(sw.combo_cp_model.count())
+        ]
+
+        # Switching to Independent unlocks target and resets locked target to 'auto'
+        sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
+        assert [sw.combo_method.itemText(i) for i in range(sw.combo_method.count())] == [
+            "Cellpose",
+            "InstanSeg",
+            "CellSAM",
+        ]
+        sw.combo_method.setCurrentText("InstanSeg")
+        assert sw.combo_is_target.isEnabled() is True
+        assert sw.get_step_config(markers).params["target"] == "auto"
+
+        # Pre-clip Percentiles ON locks custom user percentiles across method changes
+        sw.chk_pre_normalize_clip.setChecked(True)
+        sw.spin_norm_pmin.setValue(2.5)
+        sw.spin_norm_pmax.setValue(98.5)
+        sw.combo_method.setCurrentText("Cellpose")
+        assert (sw.spin_norm_pmin.value(), sw.spin_norm_pmax.value()) == pytest.approx((2.5, 98.5))
+    finally:
+        sw.close()
+        qapp.processEvents()
+
+    # 2. InstanSegBackend compartment coercion: fluorescence_cells in Nuclear & fluorescence_nuclei in Sequential
+    import torch
+
+    seen_targets: List[str] = []
+
+    class _FakeISModel:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def eval_medium_image(self, inp, target="all_outputs", **_kw):
+            seen_targets.append(target)
+            out = torch.zeros((1, 1, inp.shape[-2], inp.shape[-1]), dtype=torch.int32)
+            out[0, 0, 4:14, 4:14] = 1
+            return (out,)
+
+    fake_is_mod = types.ModuleType("instanseg")
+    fake_is_mod.InstanSeg = _FakeISModel
+    monkeypatch.setitem(sys.modules, "instanseg", fake_is_mod)
+
+    img2 = np.ones((2, 24, 24), dtype=np.float32) * 50.0
+    is_be = InstanSegBackend()
+    res_nuc = is_be.segment(
+        img2[:1],
+        nuclear_channel=0,
+        membrane_channel=None,
+        device="cpu",
+        model_name="fluorescence_cells",
+    )
+    res_seq = is_be.segment(
+        img2,
+        nuclear_channel=0,
+        membrane_channel=1,
+        device="cpu",
+        model_name="fluorescence_nuclei",
+        skip_nuclear=True,
+    )
+    assert seen_targets == ["nuclei", "cells"]
+    assert int(res_nuc["nuclear"].max()) == 1
+    assert int(res_seq["cytoplasm"].max()) == 1
+
+    # 3. Cellpose v4 model_type='nuclei' + skip_nuclear=True runs whole-cell pass & boosts CPU threads
+    cp_eval_shapes: List[tuple] = []
+    thread_history: List[int] = []
+    orig_get_threads = torch.get_num_threads
+    orig_set_threads = torch.set_num_threads
+    import iris_viewer.engine.segmentation.cellpose_backend as cp_mod
+
+    monkeypatch.setenv("IRIS_DATA_DIR", str(tmp_path / "workstation_cache"))
+    monkeypatch.setattr(cp_mod.sys, "platform", "linux")
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: thread_history.append(int(n)))
+
+    class _FakeCPv4Model:
+        def __init__(self, **_kw):
+            pass
+
+        def eval(self, img, channel_axis=None, **_kw):
+            cp_eval_shapes.append(tuple(img.shape))
+            out = np.zeros(img.shape[-2:], dtype=np.int32)
+            out[3:15, 3:15] = 1
+            return (out,)
+
+    fake_cp_models = types.ModuleType("cellpose.models")
+    fake_cp_models.CellposeModel = _FakeCPv4Model
+    fake_cp_models.MODEL_NAMES = ["cpsam_v2"]
+    fake_cp_pkg = types.ModuleType("cellpose")
+    fake_cp_pkg.models = fake_cp_models
+    monkeypatch.setitem(sys.modules, "cellpose", fake_cp_pkg)
+    monkeypatch.setitem(sys.modules, "cellpose.models", fake_cp_models)
+
+    try:
+        cp_res = CellposeBackend().segment(
+            img2,
+            nuclear_channel=0,
+            membrane_channel=1,
+            device="cpu",
+            model_type="nuclei",
+            skip_nuclear=True,
+        )
+    finally:
+        monkeypatch.setattr(torch, "get_num_threads", orig_get_threads)
+        monkeypatch.setattr(torch, "set_num_threads", orig_set_threads)
+
+    assert cp_eval_shapes == [(2, 24, 24)]
+    assert int(cp_res["cytoplasm"].max()) == 1
+    if (os.cpu_count() or 1) > 1:
+        assert thread_history == [min(4, os.cpu_count() or 1), 1]
+
+    # 4. StarDist guard in pipeline.py & StardistBackend
+    errs_sd: List[str] = []
+    nuc_seed = np.zeros((24, 24), dtype=np.uint32)
+    nuc_seed[5:12, 5:12] = 1
+
+    class _SeedNuc(SegmentationBackend):
+        name = "SeedNuc"
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_default_params(self) -> dict:
+            return {}
+
+        def segment(self, image, nuclear_channel, membrane_channel=None, **kwargs):
+            return {"nuclear": nuc_seed.copy(), "cytoplasm": None}
+
+    seq_bad_sd = SegmentationSequence(
+        steps=[
+            SegmentationStep("SeedNuc", {"nuclear_channel": 0}, rule="Nuclear (Base)"),
+            SegmentationStep(
+                "StarDist",
+                {"nuclear_channel": 0, "membrane_channels": [1]},
+                rule="Cytoplasm (Sequential)",
+            ),
+        ],
+        auto_complete_cytoplasm=False,
+    )
+    execute_group_sync(
+        "BadSD",
+        seq_bad_sd,
+        img2,
+        {"SeedNuc": _SeedNuc(), "StarDist": StardistBackend()},
+        device="cpu",
+        errors_out=errs_sd,
+    )
+    assert any("StarDist is a nuclear-only model" in e for e in errs_sd)
+    with pytest.raises(ValueError, match="StarDist is a nuclear-only model"):
+        StardistBackend().segment(img2, 0, 1, skip_nuclear=True)
+
+    # 5. CellSAM norm_limits clips [0, 1] while preserving normalize=True CLAHE & Gauge Size import
+    cs_seg_calls: List[Dict[str, Any]] = []
+    cs_gaging_calls: List[int] = []
+
+    class _FakeCSModel:
+        def to(self, _dev):
+            return self
+
+    fake_cs_mod = types.ModuleType("cellSAM")
+    fake_cs_mod.get_model = lambda **_kw: _FakeCSModel()
+
+    def _fake_seg_cell(comp, _model, **kw):
+        cs_seg_calls.append({"min": float(comp.min()), "max": float(comp.max()), "kw": dict(kw)})
+        out = np.zeros(comp.shape[:2], dtype=np.int32)
+        out[2:10, 2:10] = 1
+        return out, None, None
+
+    fake_cs_mod.segment_cellular_image = _fake_seg_cell
+    fake_cs_wsi = types.ModuleType("cellSAM.wsi")
+    fake_cs_wsi.segment_wsi = lambda *a, **k: np.zeros((24, 24), dtype=np.int32)
+    fake_cs_pipe = types.ModuleType("cellSAM.cellsam_pipeline")
+    fake_cs_pipe.normalize_image = lambda arr: arr
+    fake_cs_pipe.use_cellsize_gaging = (
+        lambda *_a, **_k: (cs_gaging_calls.append(1) or np.ones((24, 24), dtype=np.int32))
+    )
+    monkeypatch.setitem(sys.modules, "cellSAM", fake_cs_mod)
+    monkeypatch.setitem(sys.modules, "cellSAM.wsi", fake_cs_wsi)
+    monkeypatch.delitem(sys.modules, "cellSAM.cellsam_pipeline", raising=False)
+
+    import importlib
+
+    orig_import_module = importlib.import_module
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, package=None: (
+            fake_cs_pipe
+            if name == "cellSAM.cellsam_pipeline"
+            else orig_import_module(name, package)
+        ),
+    )
+    hot_img = np.linspace(-50.0, 500.0, 24 * 24, dtype=np.float32).reshape(1, 24, 24)
+    CellSAMBackend().segment(
+        hot_img,
+        nuclear_channel=0,
+        membrane_channel=None,
+        device="cpu",
+        use_wsi=False,
+        norm_limits={0: (0.0, 100.0)},
+    )
+    assert len(cs_seg_calls) == 1
+    assert cs_seg_calls[0]["min"] >= 0.0
+    assert cs_seg_calls[0]["max"] <= 1.0
+    assert cs_seg_calls[0]["kw"]["normalize"] is True
+
+    CellSAMBackend().segment(
+        hot_img,
+        nuclear_channel=0,
+        membrane_channel=None,
+        device="cpu",
+        use_wsi=True,
+        gauge_cell_size=True,
+    )
+    assert cs_gaging_calls == [1]
+
+
+def test_require_nuclear_match_toggle_and_standalone_parity_mocks(qapp, monkeypatch):
+    """Verify Require 1:1 nuclear match ON vs OFF across UI, batch_service, and backends."""
+    from iris_viewer.app.services.batch_service import _coerce_sequence
+
+    markers = ["DAPI", "PanCK"]
+    group = PipelineGroupWidget(["Cellpose", "InstanSeg", "CellSAM"], markers)
+    try:
+        assert group.chk_require_nuclear_match.isChecked() is True
+        assert group.to_config_dict()["require_nuclear_match"] is True
+        assert group.get_sequence().require_nuclear_match is True
+        assert group.get_steps()[0].params["require_nuclear_match"] is True
+
+        group.chk_require_nuclear_match.setChecked(False)
+        cfg = group.to_config_dict()
+        assert cfg["require_nuclear_match"] is False
+        seq_off = group.get_sequence()
+        assert seq_off.require_nuclear_match is False
+        assert _coerce_sequence(seq_off).require_nuclear_match is False
+        assert _coerce_sequence(group.get_steps()).require_nuclear_match is False
+
+        group2 = PipelineGroupWidget(["Cellpose", "InstanSeg", "CellSAM"], markers)
+        try:
+            group2.apply_config_dict(cfg)
+            assert group2.chk_require_nuclear_match.isChecked() is False
+        finally:
+            group2.close()
+    finally:
+        group.close()
+        qapp.processEvents()
+
+    # Anucleate whole-cell label 2 (no overlapping nucleus) is pruned when ON, preserved when OFF
+    import torch
+
+    img = np.ones((2, 32, 32), dtype=np.float32) * 100.0
+    native_nuc = np.zeros((32, 32), dtype=np.int32)
+    native_nuc[4:12, 4:12] = 1
+    native_wc = np.zeros((32, 32), dtype=np.int32)
+    native_wc[2:14, 2:14] = 1
+    native_wc[18:28, 18:28] = 2  # Anucleate cell 2
+
+    # InstanSeg ON vs OFF
+    class _FakeDualIS:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def eval_medium_image(self, inp, **_kw):
+            stacked = np.stack([native_nuc, native_wc], axis=0)[np.newaxis, ...]
+            return (torch.from_numpy(stacked),)
+
+    fake_is = types.ModuleType("instanseg")
+    fake_is.InstanSeg = _FakeDualIS
+    monkeypatch.setitem(sys.modules, "instanseg", fake_is)
+
+    seq_is_on = SegmentationSequence(
+        steps=[
+            SegmentationStep(
+                "InstanSeg",
+                {"nuclear_channel": 0, "membrane_channels": [1]},
+                rule="Independent",
+            )
+        ],
+        require_nuclear_match=True,
+    )
+    seq_is_off = SegmentationSequence(
+        steps=[
+            SegmentationStep(
+                "InstanSeg",
+                {"nuclear_channel": 0, "membrane_channels": [1]},
+                rule="Independent",
+            )
+        ],
+        require_nuclear_match=False,
+    )
+    res_is_on = execute_group_sync(
+        "IS_ON", seq_is_on, img, {"InstanSeg": InstanSegBackend()}, device="cpu"
+    )
+    res_is_off = execute_group_sync(
+        "IS_OFF", seq_is_off, img, {"InstanSeg": InstanSegBackend()}, device="cpu"
+    )
+    assert set(np.unique(res_is_on["cytoplasm"]).tolist()) - {0} == {1}
+    assert set(np.unique(res_is_off["cytoplasm"]).tolist()) - {0} == {1, 2}
+    np.testing.assert_array_equal(res_is_off["cytoplasm"], native_wc.astype(np.uint32))
+
+    # Cellpose single-pass eval([mem, nuc]) when require_nuclear_match=False
+    cp_calls: List[int] = []
+
+    class _FakeDualCP:
+        def __init__(self, **_kw):
+            pass
+
+        def eval(self, arr, channel_axis=None, **_kw):
+            cp_calls.append(arr.ndim)
+            if arr.ndim == 2:
+                return (native_nuc.copy(),)
+            return (native_wc.copy(),)
+
+    fake_cp_m = types.ModuleType("cellpose.models")
+    fake_cp_m.CellposeModel = _FakeDualCP
+    fake_cp_m.MODEL_NAMES = ["cpsam_v2"]
+    fake_cp_p = types.ModuleType("cellpose")
+    fake_cp_p.models = fake_cp_m
+    monkeypatch.setitem(sys.modules, "cellpose", fake_cp_p)
+    monkeypatch.setitem(sys.modules, "cellpose.models", fake_cp_m)
+
+    seq_cp_off = SegmentationSequence(
+        steps=[
+            SegmentationStep(
+                "Cellpose",
+                {"nuclear_channel": 0, "membrane_channels": [1]},
+                rule="Independent",
+            )
+        ],
+        require_nuclear_match=False,
+    )
+    res_cp_off = execute_group_sync(
+        "CP_OFF", seq_cp_off, img, {"Cellpose": CellposeBackend()}, device="cpu"
+    )
+    assert cp_calls == [3]  # Single 2-channel pass only!
+    np.testing.assert_array_equal(res_cp_off["cytoplasm"], native_wc.astype(np.uint32))
+
+    # CellSAM single-pass [0, nuc, mem] when require_nuclear_match=False
+    cs_passes: List[bool] = []
+
+    class _FakeCS:
+        def to(self, _d):
+            return self
+
+    fake_cs = types.ModuleType("cellSAM")
+    fake_cs.get_model = lambda **_kw: _FakeCS()
+    fake_cs.segment_cellular_image = lambda comp, _m, **_kw: (
+        cs_passes.append(bool(np.any(comp[..., 2] > 0)))
+        or (native_wc.copy(), None, None)
+    )
+    monkeypatch.setitem(sys.modules, "cellSAM", fake_cs)
+
+    seq_cs_off = SegmentationSequence(
+        steps=[
+            SegmentationStep(
+                "CellSAM",
+                {"nuclear_channel": 0, "membrane_channels": [1], "use_wsi": "false"},
+                rule="Independent",
+            )
+        ],
+        require_nuclear_match=False,
+    )
+    res_cs_off = execute_group_sync(
+        "CS_OFF", seq_cs_off, img, {"CellSAM": CellSAMBackend()}, device="cpu"
+    )
+    assert cs_passes == [True]
+    np.testing.assert_array_equal(res_cs_off["cytoplasm"], native_wc.astype(np.uint32))
+
+
+@pytest.mark.slow_regression
+def test_stepwidget_defaults_standalone_ari_parity_live_backends(qapp, parity_crop):
+    """StepWidget UI defaults achieve ARI == 1.0 parity against standalone upstream APIs."""
+    from sklearn.metrics import adjusted_rand_score
+
+    cp = CellposeBackend()
+    sd = StardistBackend()
+    ins = InstanSegBackend()
+    if not (cp.is_available() and sd.is_available() and ins.is_available()):
+        pytest.skip("Cellpose, StarDist, and InstanSeg required for live ARI parity test")
+
+    markers = ["DAPI", "Membrane"]
+    backends = {"Cellpose": cp, "StarDist": sd, "InstanSeg": ins}
+
+    # 1. StarDist Nuclear (Base) via StepWidget defaults
+    group = PipelineGroupWidget(["Cellpose", "StarDist", "InstanSeg"], markers)
+    try:
+        group.chk_auto_complete_cyto.setChecked(False)
+        sw = group.step_widgets[0]
+        sw.combo_type.setCurrentText("Nuclear (Base)")
+        sw.combo_method.setCurrentText("StarDist")
+        res_sd = execute_group_sync(
+            "SD_UI", group.get_sequence(), parity_crop, backends, device="cpu"
+        )
+
+        # 2. InstanSeg Nuclear (Base) & Independent (require_nuclear_match=False) via StepWidget
+        sw.combo_type.setCurrentText("Nuclear (Base)")
+        sw.combo_method.setCurrentText("InstanSeg")
+        res_is_nuc = execute_group_sync(
+            "IS_NUC_UI", group.get_sequence(), parity_crop, backends, device="cpu"
+        )
+
+        group.chk_require_nuclear_match.setChecked(False)
+        sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
+        sw.combo_method.setCurrentText("InstanSeg")
+        sw.combo_mem.set_checked_items(["Membrane"])
+        res_is_ind = execute_group_sync(
+            "IS_IND_UI", group.get_sequence(), parity_crop, backends, device="cpu"
+        )
+
+        # 3. Cellpose Independent (require_nuclear_match=False) via StepWidget defaults
+        cp_dev = resolve_segmentation_device()
+        sw.combo_type.setCurrentText("Independent (Whole-Cell / Dual)")
+        sw.combo_method.setCurrentText("Cellpose")
+        sw.combo_mem.set_checked_items(["Membrane"])
+        res_cp_ind = execute_group_sync(
+            "CP_IND_UI", group.get_sequence(), parity_crop, backends, device=cp_dev
+        )
+    finally:
+        group.close()
+        qapp.processEvents()
+
+    import torch
+    from cellpose import models as cp_models
+    from instanseg import InstanSeg
+
+    # Standalone InstanSeg
+    nat_is = InstanSeg("fluorescence_nuclei_and_cells", device="cpu", verbosity=0)
+    nat_is_nuc = (
+        nat_is.eval_small_image(
+            torch.from_numpy(parity_crop[:1].astype(np.float32)).unsqueeze(0),
+            pixel_size=None,
+            normalise=True,
+            target="nuclei",
+        )[0]
+        .cpu()
+        .numpy()[0, 0]
+        .astype(np.int32)
+    )
+    nat_is_all = (
+        nat_is.eval_small_image(
+            torch.from_numpy(parity_crop.astype(np.float32)).unsqueeze(0),
+            pixel_size=None,
+            normalise=True,
+            target="all_outputs",
+        )[0]
+        .cpu()
+        .numpy()[0]
+        .astype(np.int32)
+    )
+    assert adjusted_rand_score(nat_is_nuc.ravel(), res_is_nuc["nuclear"].ravel()) == pytest.approx(
+        1.0
+    )
+    assert adjusted_rand_score(
+        nat_is_all[0].ravel(), res_is_ind["nuclear"].ravel()
+    ) == pytest.approx(1.0)
+    assert adjusted_rand_score(
+        nat_is_all[1].ravel(), res_is_ind["cytoplasm"].ravel()
+    ) == pytest.approx(1.0)
+
+    # Standalone Cellpose single-pass eval([mem, nuc])
+    nat_cp_model = cp_models.CellposeModel(
+        gpu=(cp_dev in ("cuda", "mps")),
+        device=torch.device(cp_dev),
+        pretrained_model="cpsam_v2",
+    )
+    nat_cp_wc = nat_cp_model.eval(
+        np.stack([parity_crop[1], parity_crop[0]], axis=0).astype(np.float32),
+        channel_axis=0,
+    )[0]
+    assert adjusted_rand_score(nat_cp_wc.ravel(), res_cp_ind["cytoplasm"].ravel()) == pytest.approx(
+        1.0
+    )
+
+    # Standalone StarDist via StardistBackend direct native call
+    nat_sd = sd.segment(
+        parity_crop[:1],
+        nuclear_channel=0,
+        membrane_channel=None,
+        device="cpu",
+        use_model_default_thresholds=True,
+        pre_normalize_clip=False,
+        norm_pmin=1.0,
+        norm_pmax=99.8,
+    )["nuclear"]
+    assert adjusted_rand_score(nat_sd.ravel(), res_sd["nuclear"].ravel()) == pytest.approx(1.0)
+
+
+def test_pipeline_builder_export_and_apply_ui_state(qapp, tmp_path):
+    """PipelineBuilderWidget.export_ui_state / apply_ui_state round-trips & tolerates partial dicts."""
+    pb = PipelineBuilderWidget()
+    pb2 = PipelineBuilderWidget()
+    try:
+        pb.set_samples(["S1", "S2", "S3"], active_samples=["S1"])
+        pb._add_group()
+        mask_dir = tmp_path / "custom_masks"
+        pb.set_mask_save_dir(mask_dir)
+        pb.chk_save_masks_to_disk.setChecked(True)
+        pb.chk_auto_preview.setChecked(True)
+        pb.tab_widget.setCurrentIndex(1)
+        pb.sample_scope_bar.set_checked_samples(["S2", "S3"], emit=False)
+        pb.sample_scope_bar.set_scope_mode("selected", emit=False)
+
+        exported = pb.export_ui_state()
+        assert exported == {
+            "save_masks_to_disk": True,
+            "save_masks_user_overridden": True,
+            "mask_save_dir": str(mask_dir),
+            "auto_preview": True,
+            "active_tab_index": 1,
+            "sample_scope_mode": "Selected Samples",
+            "selected_samples": ["S2", "S3"],
+        }
+
+        pb2.set_samples(["S1", "S2", "S3"], active_samples=["S1"])
+        pb2._add_group()
+        pb2.apply_ui_state(exported)
+        assert pb2.export_ui_state() == exported
+        assert pb2.get_mask_save_dir() == mask_dir
+
+        # Partial / malformed dicts never raise and preserve _save_masks_user_overridden=False
+        pb3 = PipelineBuilderWidget()
+        try:
+            pb3.apply_ui_state({})
+            pb3.apply_ui_state({"active_tab_index": 99, "save_masks_to_disk": False})
+            assert pb3._save_masks_user_overridden is False
+            assert pb3.should_save_masks_to_disk() is False
+            assert pb3.tab_widget.currentIndex() == 0
+        finally:
+            pb3.close()
+    finally:
+        pb.close()
+        pb2.close()
+        qapp.processEvents()

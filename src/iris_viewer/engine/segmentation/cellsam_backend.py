@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import gc
+import importlib
 import inspect
 import os
 import sys
@@ -234,6 +235,7 @@ class CellSAMBackend(SegmentationBackend):
         iou_threshold = float(kwargs.get("iou_threshold", 0.5))
         use_all_channels = bool(kwargs.get("use_all_channels", False))
         skip_nuclear = bool(kwargs.get("skip_nuclear", False))
+        require_nuclear_match = bool(kwargs.get("require_nuclear_match", True))
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
         norm_pmin = kwargs.get("norm_pmin", 1.0)
         norm_pmax = kwargs.get("norm_pmax", 99.8)
@@ -346,7 +348,7 @@ class CellSAMBackend(SegmentationBackend):
                     norm_pmin=norm_pmin,
                     norm_pmax=norm_pmax,
                     norm_limits=ch_lim,
-                    clip=bool(pre_normalize_clip),
+                    clip=True,
                 )
                 if (
                     ch_lim is None
@@ -383,21 +385,7 @@ class CellSAMBackend(SegmentationBackend):
                 return _prep_channel(np.asarray(image[int(idx)]), int(idx))
             return np.zeros((h, w), dtype=nuc_ch.dtype)
 
-        has_active_norm_limits = (
-            _lookup_cs_lim(nuc_idx, 0) is not None
-            or (mem_cand_idx is not None and _lookup_cs_lim(mem_cand_idx, 1) is not None)
-            or any(
-                _lookup_cs_lim(int(cx)) is not None
-                for cx in (c1_idx, c2_idx, c3_idx)
-                if cx is not None
-            )
-            or (
-                use_all_channels
-                and image.ndim == 3
-                and any(_lookup_cs_lim(i) is not None for i in range(image.shape[0]))
-            )
-        )
-        eff_cs_normalize = False if has_active_norm_limits else normalize
+        eff_cs_normalize = bool(normalize)
         seg_kw: Dict[str, Any] = {
             "bbox_threshold": bbox_threshold,
             "normalize": eff_cs_normalize,
@@ -461,7 +449,10 @@ class CellSAMBackend(SegmentationBackend):
                     wsi_kw = dict(seg_kw)
                     wsi_kw["model"] = model
                     if gauge_cell_size:
-                        pipeline_mod = sys.modules.get("cellSAM.cellsam_pipeline")
+                        try:
+                            pipeline_mod = importlib.import_module("cellSAM.cellsam_pipeline")
+                        except ImportError:
+                            pipeline_mod = sys.modules.get("cellSAM.cellsam_pipeline")
                         gaging_fn = (
                             getattr(pipeline_mod, "use_cellsize_gaging", None)
                             if pipeline_mod is not None
@@ -607,7 +598,7 @@ class CellSAMBackend(SegmentationBackend):
                     f"device={actual_device}, wsi={use_wsi})...",
                 )
                 explicit_mask = _run_cellsam_pass(explicit_comp)
-                if skip_nuclear:
+                if skip_nuclear or (c3_idx is not None and not require_nuclear_match):
                     nuc_mask = np.zeros((h, w), dtype=np.uint32)
                     cyto_mask: Optional[np.ndarray] = explicit_mask
                 elif c3_idx is not None:
@@ -654,7 +645,7 @@ class CellSAMBackend(SegmentationBackend):
                         )
 
                 has_wc_pass = mem_ch is not None
-                if skip_nuclear and has_wc_pass:
+                if (skip_nuclear or not require_nuclear_match) and has_wc_pass:
                     nuc_mask = np.zeros((h, w), dtype=np.uint32)
                 else:
                     # Multiplexed CellSAM channel ordering: (blank, nuclear, whole-cell)
@@ -677,7 +668,7 @@ class CellSAMBackend(SegmentationBackend):
                         f"device={actual_device}, wsi={use_wsi})...",
                     )
                     wc_mask = _run_cellsam_pass(wc_comp)
-                    if not skip_nuclear:
+                    if not skip_nuclear and require_nuclear_match:
                         nuc_mask, cyto_mask = self.reconcile_nuclear_and_cytoplasm_masks(
                             nuc_mask, wc_mask
                         )

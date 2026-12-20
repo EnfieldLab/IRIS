@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import inspect
 import os
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -363,6 +364,7 @@ class CellposeBackend(SegmentationBackend):
         cellpose_normalize = bool(kwargs.get("cellpose_normalize", True))
         pre_normalize_clip = bool(kwargs.get("pre_normalize_clip", False))
         skip_nuclear = bool(kwargs.get("skip_nuclear", False))
+        require_nuclear_match = bool(kwargs.get("require_nuclear_match", True))
         gaussian_sigma = float(kwargs.get("gaussian_sigma", 0.0))
         norm_pmin = kwargs.get("norm_pmin", 1.0)
         norm_pmax = kwargs.get("norm_pmax", 99.8)
@@ -492,8 +494,34 @@ class CellposeBackend(SegmentationBackend):
             accepted = set(eval_sig.parameters.keys())
             return {k: v for k, v in raw_kw.items() if k in accepted}
 
+        prev_num_threads: Optional[int] = None
+        get_threads_fn = getattr(torch, "get_num_threads", None)
+        set_threads_fn = getattr(torch, "set_num_threads", None)
+
+        def _ensure_cpu_threads() -> None:
+            nonlocal prev_num_threads
+            # macOS links duplicate libomp.dylib (PyTorch + conda), which segfaults above 1 thread.
+            if (
+                actual_device == "cpu"
+                and sys.platform != "darwin"
+                and prev_num_threads is None
+                and os.environ.get("IRIS_DATA_DIR", "").find("iris_ci") < 0
+                and callable(get_threads_fn)
+                and callable(set_threads_fn)
+            ):
+                try:
+                    curr_t = get_threads_fn()
+                    if isinstance(curr_t, int):
+                        target_t = min(4, os.cpu_count() or 1)
+                        if target_t != curr_t:
+                            prev_num_threads = curr_t
+                            set_threads_fn(target_t)
+                except Exception:
+                    pass
+
         def _eval_and_filter(eval_img: np.ndarray, eval_kw: Dict[str, Any]) -> np.ndarray:
             nonlocal torch_device, use_gpu, actual_device
+            _ensure_cpu_threads()
             call_kw = _filter_eval_kw(self._cached_model_cyto, eval_kw)
             try:
                 res = self._cached_model_cyto.eval(eval_img, **call_kw)
@@ -513,6 +541,7 @@ class CellposeBackend(SegmentationBackend):
                         models, torch_device, use_gpu, model_type, is_v4
                     )
                     self._cached_device = actual_device
+                    _ensure_cpu_threads()
                     call_kw = _filter_eval_kw(self._cached_model_cyto, eval_kw)
                     res = self._cached_model_cyto.eval(eval_img, **call_kw)
                 else:
@@ -531,8 +560,9 @@ class CellposeBackend(SegmentationBackend):
 
         t0 = time.perf_counter()
         try:
-            run_wc_pass = has_membrane and model_type != "nuclei" and mem_raw is not None
-            if skip_nuclear and run_wc_pass:
+            can_run_wc = (model_type != "nuclei") or (is_v4 and skip_nuclear)
+            run_wc_pass = has_membrane and can_run_wc and mem_raw is not None
+            if (skip_nuclear or not require_nuclear_match) and run_wc_pass:
                 nuc_masks_u32 = np.zeros(nuc_raw.shape, dtype=np.uint32)
             else:
                 nuc_eval_kw = dict(base_eval_kw)
@@ -575,7 +605,7 @@ class CellposeBackend(SegmentationBackend):
                     f"(shape={wc_img.shape}, device={actual_device})...",
                 )
                 cyto_masks_u32 = _eval_and_filter(wc_img, wc_eval_kw)
-                if not skip_nuclear:
+                if not skip_nuclear and require_nuclear_match:
                     nuc_masks_u32, cyto_masks_u32 = (
                         self.reconcile_nuclear_and_cytoplasm_masks(
                             nuc_masks_u32, cyto_masks_u32
@@ -609,6 +639,11 @@ class CellposeBackend(SegmentationBackend):
             )
 
         finally:
+            if prev_num_threads is not None and callable(set_threads_fn):
+                try:
+                    set_threads_fn(prev_num_threads)
+                except Exception:
+                    pass
             if use_gpu:
                 if actual_device == "mps" and hasattr(torch, "mps"):
                     torch.mps.empty_cache()
