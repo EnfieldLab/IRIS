@@ -190,6 +190,7 @@ def _extract_channel_2d(
 def _scale_plane_for_max_proj(
     plane: np.ndarray,
     valid_mask: Optional[np.ndarray] = None,
+    tissue_support: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Robust-scale one 2D membrane plane by [1.0, 99.5] percentiles into [0.0, 1.5]."""
     p = np.nan_to_num(
@@ -197,7 +198,16 @@ def _scale_plane_for_max_proj(
     )
     if p.size == 0:
         return p
-    vals = p[valid_mask] if (valid_mask is not None and valid_mask.shape == p.shape) else p.ravel()
+    mask: Optional[np.ndarray] = None
+    if tissue_support is not None and tissue_support.shape == p.shape:
+        fg = (p > 0) | tissue_support
+        if valid_mask is not None and valid_mask.shape == p.shape:
+            fg &= valid_mask
+        if np.any(fg):
+            mask = fg
+    if mask is None and valid_mask is not None and valid_mask.shape == p.shape:
+        mask = valid_mask
+    vals = p[mask] if mask is not None else p.ravel()
     if vals.size == 0:
         return np.zeros_like(p, dtype=np.float32)
     lo_v, hi_v = np.percentile(vals, [1.0, 99.5])
@@ -314,12 +324,18 @@ def _plane_percentiles(
     v_arr: Optional[np.ndarray],
     p_low: float,
     p_high: float,
+    tissue_support: Optional[np.ndarray] = None,
 ) -> Tuple[float, float]:
-    """Compute ``(p_low, p_high)`` over positive finite (or non-excluded) pixels."""
+    """Compute ``(p_low, p_high)`` over finite tissue support ``(arr > 0) | tissue_support``."""
     support = np.isfinite(arr)
     if v_arr is not None and v_arr.shape == arr.shape:
         support &= v_arr
-    pos = support & (arr > 0)
+    fg = (
+        (arr > 0) | tissue_support
+        if (tissue_support is not None and tissue_support.shape == arr.shape)
+        else (arr > 0)
+    )
+    pos = support & fg
     if np.any(pos):
         support = pos
     vals = arr[support]
@@ -336,10 +352,12 @@ def _compute_plane_fg_limits(
     expected_hw: Tuple[int, int],
     p_low: float = 1.0,
     p_high: float = 99.8,
+    *,
+    tissue_support: Optional[np.ndarray] = None,
 ) -> Tuple[float, float]:
-    """Compute [p_low, p_high] over all finite non-excluded pixels of *plane*."""
+    """Compute [p_low, p_high] over tissue support ``(nuc_plane > 0) | (channel > 0)``."""
     arr, v_arr = _sample_plane_2d_for_norm(plane, valid_mask, expected_hw)
-    return _plane_percentiles(arr, v_arr, p_low, p_high)
+    return _plane_percentiles(arr, v_arr, p_low, p_high, tissue_support=tissue_support)
 
 
 def _compute_max_membrane_fg_limits(
@@ -349,8 +367,10 @@ def _compute_max_membrane_fg_limits(
     expected_hw: Tuple[int, int],
     p_low: float = 1.0,
     p_high: float = 99.8,
+    *,
+    tissue_support: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[float, float]]:
-    """Compute [p_low, p_high] over finite non-excluded pixels of max-projected membrane."""
+    """Compute [p_low, p_high] over tissue support of max-projected membrane channels."""
     if not mem_cs or image.ndim < 3:
         return None
     n_c = int(image.shape[0])
@@ -366,9 +386,16 @@ def _compute_max_membrane_fg_limits(
     if len(sampled_planes) == 1:
         proj = sampled_planes[0]
     else:
-        scaled = [_scale_plane_for_max_proj(p, valid_mask=sampled_valid) for p in sampled_planes]
+        scaled = [
+            _scale_plane_for_max_proj(
+                p, valid_mask=sampled_valid, tissue_support=tissue_support
+            )
+            for p in sampled_planes
+        ]
         proj = np.max(np.stack(scaled, axis=0), axis=0)
-    return _plane_percentiles(proj, sampled_valid, p_low, p_high)
+    return _plane_percentiles(
+        proj, sampled_valid, p_low, p_high, tissue_support=tissue_support
+    )
 
 
 def _get_2d_plane_view(image: np.ndarray, ch_idx: int) -> Any:
@@ -396,22 +423,42 @@ def _precompute_sequence_norm_limits(
     excl_active = excl_bool is not None and bool(np.any(excl_bool))
     valid_mask = (~excl_bool) if excl_active else None
     step_limits: Dict[int, Dict[int, Tuple[float, float]]] = {}
-    channel_cache: Dict[Tuple[int, float, float], Tuple[float, float]] = {}
+    channel_cache: Dict[Tuple[int, Optional[int], float, float], Tuple[float, float]] = {}
+    support_cache: Dict[int, np.ndarray] = {}
+
+    def _nuc_support(nuc_ch: int) -> np.ndarray:
+        eff_nuc = 0 if image.ndim == 2 else max(0, min(int(nuc_ch), int(image.shape[0]) - 1))
+        if eff_nuc not in support_cache:
+            n_arr, _ = _sample_plane_2d_for_norm(
+                _get_2d_plane_view(image, eff_nuc), None, hw
+            )
+            support_cache[eff_nuc] = np.isfinite(n_arr) & (n_arr > 0)
+        return support_cache[eff_nuc]
 
     def _ch_lim(
         ch: int,
         p_low_val: float,
         p_high_val: float,
+        ref_nuc_ch: Optional[int] = None,
     ) -> Tuple[float, float]:
         eff_ch = 0 if image.ndim == 2 else max(0, min(int(ch), int(image.shape[0]) - 1))
-        cache_key = (eff_ch, p_low_val, p_high_val)
+        eff_ref = (
+            None
+            if (ref_nuc_ch is None or image.ndim == 2)
+            else max(0, min(int(ref_nuc_ch), int(image.shape[0]) - 1))
+        )
+        if eff_ref == eff_ch:
+            eff_ref = None
+        cache_key = (eff_ch, eff_ref, p_low_val, p_high_val)
         if cache_key not in channel_cache:
+            t_sup = _nuc_support(eff_ref) if eff_ref is not None else None
             channel_cache[cache_key] = _compute_plane_fg_limits(
                 _get_2d_plane_view(image, eff_ch),
                 valid_mask,
                 hw,
                 p_low=p_low_val,
                 p_high=p_high_val,
+                tissue_support=t_sup,
             )
         return channel_cache[cache_key]
 
@@ -452,6 +499,7 @@ def _precompute_sequence_norm_limits(
             mem_cs = list(params.get("membrane_channels", []) or [])
             if not mem_cs and params.get("membrane_channel") is not None:
                 mem_cs = [int(params["membrane_channel"])]
+            t_sup = _nuc_support(nuc_c) if (mem_cs and image.ndim >= 3) else None
             mem_lim = _compute_max_membrane_fg_limits(
                 image,
                 mem_cs,
@@ -459,12 +507,14 @@ def _precompute_sequence_norm_limits(
                 hw,
                 p_low=p_low,
                 p_high=p_high,
+                tissue_support=t_sup,
             )
             lims: Dict[int, Tuple[float, float]] = {0: _ch_lim(nuc_c, p_low, p_high)}
             lims[1] = mem_lim if mem_lim is not None else (0.0, 0.0)
             step_limits[step_idx] = lims
         else:
             mem_cs = params.get("membrane_channels", []) or []
+            t_sup = _nuc_support(nuc_c) if (mem_cs and image.ndim >= 3) else None
             mem_lim = (
                 _compute_max_membrane_fg_limits(
                     image,
@@ -473,6 +523,7 @@ def _precompute_sequence_norm_limits(
                     hw,
                     p_low=p_low,
                     p_high=p_high,
+                    tissue_support=t_sup,
                 )
                 if mem_cs
                 else None
@@ -485,18 +536,21 @@ def _precompute_sequence_norm_limits(
                 n_c = int(image.shape[0])
                 eff_nuc = max(0, min(nuc_c, n_c - 1))
                 if bool(params.get("use_all_channels", False)):
-                    lims = {c: _ch_lim(c, p_low, p_high) for c in range(n_c)}
+                    lims = {
+                        c: _ch_lim(c, p_low, p_high, ref_nuc_ch=eff_nuc)
+                        for c in range(n_c)
+                    }
                 else:
                     lims = {eff_nuc: _ch_lim(eff_nuc, p_low, p_high)}
                     mc_raw = params.get("membrane_channel")
                     if mc_raw is not None and 0 <= int(mc_raw) < n_c:
                         mc_idx = int(mc_raw)
-                        lims[mc_idx] = _ch_lim(mc_idx, p_low, p_high)
+                        lims[mc_idx] = _ch_lim(mc_idx, p_low, p_high, ref_nuc_ch=eff_nuc)
                     for ck in ("chan1_idx", "chan2_idx", "chan3_idx"):
                         cv = params.get(ck)
                         if cv is not None and 0 <= int(cv) < n_c:
                             c_idx = int(cv)
-                            lims[c_idx] = _ch_lim(c_idx, p_low, p_high)
+                            lims[c_idx] = _ch_lim(c_idx, p_low, p_high, ref_nuc_ch=eff_nuc)
                 step_limits[step_idx] = lims
     return step_limits
 
