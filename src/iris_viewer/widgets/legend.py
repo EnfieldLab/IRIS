@@ -5174,7 +5174,7 @@ class ViewerLegendWidget(QWidget):
                     if not hasattr(lyr, "visible"):
                         continue
                     v = bool(lyr.visible)
-                    if is_phenotype_labels_layer(lyr):
+                    if is_phenotype_labels_layer(lyr) or is_consolidated_centroid_layer(lyr):
                         v = v and bool(
                             ((getattr(lyr, "metadata", None) or {}).get("phenotype_visible") or {}).get(
                                 name, True
@@ -5257,6 +5257,11 @@ class ViewerLegendWidget(QWidget):
             if getattr(row, "_cn_id", None) is not None:
                 return
             vis = bool(is_vis)
+            if target_list is self.ref_ct_rows:
+                ctx_obj = getattr(self, "ctx", None)
+                st_obj = getattr(ctx_obj, "state", None) if ctx_obj is not None else None
+                if st_obj is not None and isinstance(getattr(st_obj, "phenotype_visible", None), dict):
+                    st_obj.phenotype_visible[n] = vis
             cur_bound = list(getattr(row, "_bound_layers", ()) or ())
             use_explicit = bool(getattr(row, "_explicit_layers", False))
             toggled_ids: set[int] = set()
@@ -6293,3 +6298,45 @@ class ViewerLegendWidget(QWidget):
             ):
                 ctx.multi_sample_svc._added_master_legends.clear()
         self.set_centroid_mode_active(False)
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Legend render mode, group expansion, active filter, and phenotype visibility."""
+        return {
+            "mask_render_mode": str(self._mask_render_mode),
+            "group_expanded": {str(k): bool(v) for k, v in self._group_expanded.items()},
+            "filter_active_channels": bool(self.btn_filter_active_channels.isChecked()),
+            "phenotype_visible": {
+                str(r.name): bool(r.checkbox.isChecked())
+                for r in self.ref_ct_rows
+                if str(getattr(r, "name", "") or "").strip()
+            },
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Legend render mode, group expansion, active filter, and phenotype visibility."""
+        if not isinstance(cfg, dict):
+            return
+        raw_exp = cfg.get("group_expanded")
+        if isinstance(raw_exp, dict):
+            for g_k, g_v in raw_exp.items():
+                self._group_expanded[str(g_k)] = bool(g_v)
+            for g_name, sec in self._channel_group_widgets.items():
+                if g_name in self._group_expanded and hasattr(sec, "set_expanded"):
+                    sec.set_expanded(self._group_expanded[g_name])
+        if "filter_active_channels" in cfg:
+            self.btn_filter_active_channels.setChecked(bool(cfg["filter_active_channels"]))
+            self._apply_channel_filters()
+        if "mask_render_mode" in cfg and cfg["mask_render_mode"]:
+            self.set_mask_render_mode(str(cfg["mask_render_mode"]))
+        raw_pvis = cfg.get("phenotype_visible")
+        if isinstance(raw_pvis, dict) and raw_pvis:
+            ctx_obj = getattr(self, "ctx", None)
+            st_obj = getattr(ctx_obj, "state", None) if ctx_obj is not None else None
+            if st_obj is not None and isinstance(getattr(st_obj, "phenotype_visible", None), dict):
+                for pk, pv in raw_pvis.items():
+                    st_obj.phenotype_visible[str(pk)] = bool(pv)
+            for row in self.ref_ct_rows:
+                if row.name in raw_pvis:
+                    want = bool(raw_pvis[row.name])
+                    if bool(row.checkbox.isChecked()) != want:
+                        row.checkbox.setChecked(want)

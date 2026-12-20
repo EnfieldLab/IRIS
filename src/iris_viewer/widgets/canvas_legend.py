@@ -410,6 +410,7 @@ class CanvasLegendOverlay(QWidget):
 
         self._opacity = 0.0
         self._font_size = 16
+        self._custom_pos: tuple[int, int] | None = None
         self.update_style()
 
         # We need to position it manually on resize events of the viewer window
@@ -441,8 +442,38 @@ class CanvasLegendOverlay(QWidget):
     def _reposition(self):
         if not self.parent():
             return
-        self.move(20, 20)
+        if self._custom_pos is not None:
+            px, py = int(self._custom_pos[0]), int(self._custom_pos[1])
+            pw = max(20, int(self.parent().width()) - 20)
+            ph = max(20, int(self.parent().height()) - 20)
+            self.move(max(0, min(px, pw)), max(0, min(py, ph)))
+        else:
+            self.move(20, 20)
         self.raise_()
+
+    def export_ui_state(self) -> dict:
+        """Return JSON-serializable on-canvas legend state."""
+        return {
+            "opacity": float(self._opacity),
+            "font_size": int(self._font_size),
+            "custom_pos": list(self._custom_pos) if self._custom_pos is not None else None,
+        }
+
+    def apply_ui_state(self, cfg: dict) -> None:
+        """Restore on-canvas legend state from *cfg*."""
+        if not isinstance(cfg, dict):
+            return
+        if "custom_pos" in cfg:
+            raw_pos = cfg.get("custom_pos")
+            if isinstance(raw_pos, (list, tuple)) and len(raw_pos) >= 2:
+                self._custom_pos = (int(round(float(raw_pos[0]))), int(round(float(raw_pos[1]))))
+            else:
+                self._custom_pos = None
+        if "opacity" in cfg and cfg["opacity"] is not None:
+            self.set_opacity(float(cfg["opacity"]))
+        if "font_size" in cfg and cfg["font_size"] is not None:
+            self.set_font_size(int(cfg["font_size"]))
+        self._reposition()
 
     def paintEvent(self, event):  # noqa: N802
         if self._opacity > 0.0:

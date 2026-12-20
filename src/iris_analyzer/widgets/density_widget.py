@@ -739,7 +739,9 @@ def _resolve_sample_boundary_json_path(state: Any, sample_name: Optional[str]) -
 
     img_dir, _ = _resolve_sample_source_and_mask_dirs(state, sname)
     cand_dirs: List[Path] = []
+    bundle_dir = getattr(state, "session_bundle_dir", None)
     for raw_d in (
+        (Path(bundle_dir) / "boundaries") if bundle_dir is not None else None,
         img_dir,
         getattr(state, "image_dir", None),
         getattr(state, "writable_workspace_dir", None),
@@ -6233,6 +6235,177 @@ class CellDensityWidget(QWidget):
         self.figure.clear()
         super().closeEvent(event)
 
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Density area mode, ROI polygons, unit selection, and overlay settings."""
+        return {
+            "area_mode": self.combo_area_mode.currentText(),
+            "user_selected_area_mode": bool(self._user_selected_area_mode),
+            "roi_source_mode": self._roi_source_mode,
+            "alpha": float(self.spin_alpha.value()),
+            "subtract_qc": bool(self.chk_subtract_qc.isChecked()),
+            "subtract_qc_compartments": bool(self.chk_subtract_qc_compartments.isChecked()),
+            "selected_tissue_channels": [int(i) for i in self.get_selected_tissue_channels()],
+            "thresh_method": self.combo_thresh.currentText(),
+            "thresh_scale": float(self.spin_thresh_scale.value()),
+            "tissue_sigma": float(self.spin_tissue_sigma.value()),
+            "min_tissue_area": float(self.spin_min_tissue_area.value()),
+            "min_hole_area": float(self.spin_min_hole_area.value()),
+            "exclude_cell_holes": bool(self.chk_exclude_cell_holes.isChecked()),
+            "unit_code": str(self.combo_unit.currentData() or ""),
+            "unit_text": self.combo_unit.currentText(),
+            "render_geometry": self.combo_render_geometry.currentText(),
+            "user_selected_geometry": bool(self._user_selected_geometry),
+            "voronoi_radius": float(self.spin_voronoi_radius.value()),
+            "canvas_celltype": self.combo_canvas_celltype.currentText(),
+            "rois": serialize_roi_specs(self.rois),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Density area mode, ROI polygons, unit selection, and overlay settings."""
+        if not isinstance(cfg, dict):
+            return
+        if "user_selected_area_mode" in cfg:
+            self._user_selected_area_mode = bool(cfg["user_selected_area_mode"])
+        if "area_mode" in cfg and cfg["area_mode"]:
+            self._select_area_mode_silent(str(cfg["area_mode"]))
+
+        for key, spin in (
+            ("alpha", self.spin_alpha),
+            ("thresh_scale", self.spin_thresh_scale),
+            ("tissue_sigma", self.spin_tissue_sigma),
+            ("min_tissue_area", self.spin_min_tissue_area),
+            ("min_hole_area", self.spin_min_hole_area),
+            ("voronoi_radius", self.spin_voronoi_radius),
+        ):
+            if key in cfg and cfg[key] is not None:
+                spin.blockSignals(True)
+                spin.setValue(float(cfg[key]))
+                spin.blockSignals(False)
+
+        for key, chk in (
+            ("subtract_qc", self.chk_subtract_qc),
+            ("subtract_qc_compartments", self.chk_subtract_qc_compartments),
+            ("exclude_cell_holes", self.chk_exclude_cell_holes),
+        ):
+            if key in cfg:
+                chk.blockSignals(True)
+                chk.setChecked(bool(cfg[key]))
+                chk.blockSignals(False)
+
+        if "thresh_method" in cfg and self.combo_thresh.findText(str(cfg["thresh_method"])) >= 0:
+            self.combo_thresh.blockSignals(True)
+            self.combo_thresh.setCurrentText(str(cfg["thresh_method"]))
+            self.combo_thresh.blockSignals(False)
+
+        if isinstance(cfg.get("selected_tissue_channels"), list):
+            chosen = [
+                int(i)
+                for i in cfg["selected_tissue_channels"]
+                if 0 <= int(i) < max(1, len(self._tissue_channel_actions) or self.combo_channel.count())
+            ]
+            if chosen:
+                chosen_set = set(chosen)
+                for act in self._tissue_channel_actions:
+                    act.blockSignals(True)
+                    act.setChecked(int(act.data()) in chosen_set)
+                    act.blockSignals(False)
+                self._selected_tissue_channels = list(chosen)
+                self.combo_channel.blockSignals(True)
+                self.combo_channel.setCurrentIndex(chosen[0])
+                self.combo_channel.blockSignals(False)
+                if hasattr(self, "_sync_tissue_channel_button_label"):
+                    self._sync_tissue_channel_button_label()
+
+        u_code = str(cfg.get("unit_code") or "")
+        u_idx = self.combo_unit.findData(u_code) if u_code else -1
+        if u_idx < 0 and cfg.get("unit_text"):
+            u_idx = self.combo_unit.findText(str(cfg["unit_text"]))
+        if u_idx >= 0:
+            self.combo_unit.blockSignals(True)
+            self.combo_unit.setCurrentIndex(u_idx)
+            self.combo_unit.blockSignals(False)
+
+        if "user_selected_geometry" in cfg:
+            self._user_selected_geometry = bool(cfg["user_selected_geometry"])
+        if "render_geometry" in cfg and cfg["render_geometry"]:
+            if self._user_selected_geometry:
+                self.combo_render_geometry.blockSignals(True)
+                self.combo_render_geometry.setCurrentText(str(cfg["render_geometry"]))
+                self.combo_render_geometry.blockSignals(False)
+            else:
+                self._auto_select_render_geometry()
+
+        ct_txt = str(cfg.get("canvas_celltype") or "")
+        if ct_txt and self.combo_canvas_celltype.findText(ct_txt) >= 0:
+            self.combo_canvas_celltype.blockSignals(True)
+            self.combo_canvas_celltype.setCurrentText(ct_txt)
+            self.combo_canvas_celltype.blockSignals(False)
+
+        if isinstance(cfg.get("rois"), list) and cfg["rois"]:
+            loaded_rois = deserialize_roi_specs(cfg["rois"])
+            self.rois = loaded_rois
+            self._roi_source_mode = str(cfg.get("roi_source_mode") or "explicit")
+            if self.ctx is not None:
+                self.ctx.density_rois = list(loaded_rois)
+            self._update_roi_status_label()
+            self.roisChanged.emit(list(loaded_rois))
+
+
+def serialize_roi_specs(rois: Sequence[ROISpec]) -> List[Dict[str, Any]]:
+    """Serialize ``ROISpec`` polygon definitions to JSON-safe dicts."""
+    out: List[Dict[str, Any]] = []
+    for roi in rois or ():
+        out.append(
+            {
+                "name": str(roi.name),
+                "sample": str(roi.sample) if roi.sample is not None else None,
+                "inclusion_polygons": [
+                    np.asarray(p, dtype=float).tolist()
+                    for p in (roi.inclusion_polygons or [])
+                    if p is not None and len(p) >= 3
+                ],
+                "exclusion_polygons": [
+                    np.asarray(p, dtype=float).tolist()
+                    for p in (roi.exclusion_polygons or [])
+                    if p is not None and len(p) >= 3
+                ],
+                "microns_per_pixel": (
+                    float(roi.microns_per_pixel) if roi.microns_per_pixel is not None else None
+                ),
+                "coordinate_unit": str(getattr(roi, "coordinate_unit", "px") or "px"),
+            }
+        )
+    return out
+
+
+def deserialize_roi_specs(items: Sequence[Mapping[str, Any]]) -> List[ROISpec]:
+    """Reconstruct ``ROISpec`` objects from ``serialize_roi_specs`` output."""
+    loaded: List[ROISpec] = []
+    for idx, item in enumerate(items or ()):
+        if not isinstance(item, Mapping):
+            continue
+        raw_mpp = item.get("microns_per_pixel")
+        mpp = float(raw_mpp) if raw_mpp is not None else None
+        loaded.append(
+            ROISpec(
+                name=str(item.get("name") or f"ROI_{idx + 1}"),
+                sample=str(item["sample"]) if item.get("sample") is not None else None,
+                inclusion_polygons=[
+                    np.asarray(p, dtype=float)
+                    for p in (item.get("inclusion_polygons") or [])
+                    if p is not None and len(p) >= 3
+                ],
+                exclusion_polygons=[
+                    np.asarray(p, dtype=float)
+                    for p in (item.get("exclusion_polygons") or [])
+                    if p is not None and len(p) >= 3
+                ],
+                microns_per_pixel=mpp,
+                coordinate_unit=str(item.get("coordinate_unit", "px") or "px"),
+            )
+        )
+    return loaded
+
 
 __all__ = [
     "AREA_MODE_CHOICES",
@@ -6274,6 +6447,8 @@ __all__ = [
     "extract_viewer_roi_polygons",
     "extract_viewer_rois_by_sample",
     "density_unit_code_from_label",
+    "serialize_roi_specs",
+    "deserialize_roi_specs",
     "CellDensityStudioDialog",
     "CellDensityWidget",
 ]

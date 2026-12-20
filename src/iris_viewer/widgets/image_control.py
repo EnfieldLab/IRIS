@@ -220,6 +220,7 @@ class ImageControlWidget(QWidget):
         self.custom_scale_bar = None
         self.canvas_legend = None
         self._scale_calibrated: bool = False
+        self._user_scale_action: bool = False
         self._suppress_scale_editing_finished: bool = False
         self._scale_user_edited_text: bool = False
         self._scale_return_pressed: bool = False
@@ -1282,8 +1283,13 @@ class ImageControlWidget(QWidget):
         self._update_scale_unit_indicators()
         if getattr(self, "custom_scale_bar", None) is not None:
             self.custom_scale_bar.set_physical_scale(resolved, calibrated=True)
-        self.scaleFactorChanged.emit(resolved)
-        self.scaleCalibrationChanged.emit(resolved, True)
+        prev_act = self._user_scale_action
+        self._user_scale_action = True
+        try:
+            self.scaleFactorChanged.emit(resolved)
+            self.scaleCalibrationChanged.emit(resolved, True)
+        finally:
+            self._user_scale_action = prev_act
 
     def activate_um_calibration(self) -> None:
         """Activate calibrated micrometer mode at the current spin_scale factor."""
@@ -1390,7 +1396,105 @@ class ImageControlWidget(QWidget):
 
     def reset_scale_to_px(self) -> None:
         """Reset spatial calibration back to uncalibrated pixel units (px)."""
-        self.set_scale_calibration(1.0, False, emit=True)
+        prev_act = self._user_scale_action
+        self._user_scale_action = True
+        try:
+            self.set_scale_calibration(1.0, False, emit=True)
+        finally:
+            self._user_scale_action = prev_act
+
+    def export_ui_state(self) -> dict:
+        """Export scale bar, on-canvas legend, canvas size, quick curation, and export settings."""
+        leg_state = (
+            self.canvas_legend.export_ui_state()
+            if self.canvas_legend is not None and hasattr(self.canvas_legend, "export_ui_state")
+            else {}
+        )
+        return {
+            "show_scalebar": bool(self.chk_show_scalebar.isChecked()),
+            "scalebar_in_export": bool(self.chk_scalebar_in_export.isChecked()),
+            "show_scalebar_text": bool(self.chk_show_scalebar_text.isChecked()),
+            "sb_position": self.get_scale_bar_position(),
+            "sb_opacity": float(self.spin_sb_opacity.value()),
+            "sb_size": int(self.spin_sb_size.value()),
+            "sb_thickness": int(self.spin_sb_thick.value()),
+            "show_canvas_legend": bool(self.chk_canvas_legend.isChecked()),
+            "legend_in_export": bool(self.chk_legend_in_export.isChecked()),
+            "legend_opacity": float(self.spin_legend_opacity.value()),
+            "legend_font_size": int(self.spin_legend_font.value()),
+            "legend_custom_pos": leg_state.get("custom_pos"),
+            "canvas_size_preset": str(self.combo_canvas_size.currentText()),
+            "canvas_w": int(self.spin_canvas_w.value()),
+            "canvas_h": int(self.spin_canvas_h.value()),
+            "quick_curate_enabled": bool(self.chk_quick_curate.isChecked()),
+            "quick_curate_type": str(self.combo_quick_type.currentText()),
+            "export_format": str(self.combo_export_format.currentData() or ""),
+        }
+
+    def apply_ui_state(self, cfg: dict) -> None:
+        """Restore scale bar, on-canvas legend, canvas size, quick curation, and export settings."""
+        if not isinstance(cfg, dict):
+            return
+        if "show_scalebar" in cfg:
+            self.chk_show_scalebar.setChecked(bool(cfg["show_scalebar"]))
+        if "scalebar_in_export" in cfg:
+            self.chk_scalebar_in_export.setChecked(bool(cfg["scalebar_in_export"]))
+        if "show_scalebar_text" in cfg:
+            self.chk_show_scalebar_text.setChecked(bool(cfg["show_scalebar_text"]))
+        if "sb_position" in cfg and cfg["sb_position"]:
+            sb_pos = str(cfg["sb_position"])
+            idx_sb = self.combo_sb_pos.findData(_normalize_sb_pos_key(sb_pos))
+            if idx_sb < 0:
+                idx_sb = self.combo_sb_pos.findText(sb_pos)
+            if idx_sb >= 0:
+                self.combo_sb_pos.setCurrentIndex(idx_sb)
+        if "sb_opacity" in cfg and cfg["sb_opacity"] is not None:
+            self.spin_sb_opacity.setValue(float(cfg["sb_opacity"]))
+        if "sb_size" in cfg and cfg["sb_size"] is not None:
+            self.spin_sb_size.setValue(int(cfg["sb_size"]))
+        if "sb_thickness" in cfg and cfg["sb_thickness"] is not None:
+            self.spin_sb_thick.setValue(int(cfg["sb_thickness"]))
+
+        if "show_canvas_legend" in cfg:
+            self.chk_canvas_legend.setChecked(bool(cfg["show_canvas_legend"]))
+        if "legend_in_export" in cfg:
+            self.chk_legend_in_export.setChecked(bool(cfg["legend_in_export"]))
+        if "legend_opacity" in cfg and cfg["legend_opacity"] is not None:
+            self.spin_legend_opacity.setValue(float(cfg["legend_opacity"]))
+        if "legend_font_size" in cfg and cfg["legend_font_size"] is not None:
+            self.spin_legend_font.setValue(int(cfg["legend_font_size"]))
+        if self.canvas_legend is not None and hasattr(self.canvas_legend, "apply_ui_state"):
+            self.canvas_legend.apply_ui_state(
+                {
+                    "opacity": float(self.spin_legend_opacity.value()),
+                    "font_size": int(self.spin_legend_font.value()),
+                    "custom_pos": cfg.get("legend_custom_pos"),
+                }
+            )
+
+        if "canvas_w" in cfg and cfg["canvas_w"] is not None:
+            self.spin_canvas_w.setValue(int(cfg["canvas_w"]))
+        if "canvas_h" in cfg and cfg["canvas_h"] is not None:
+            self.spin_canvas_h.setValue(int(cfg["canvas_h"]))
+        preset = str(cfg.get("canvas_size_preset") or "").strip()
+        if preset == "Custom Size":
+            self._apply_canvas_size()
+        elif preset and self.combo_canvas_size.findText(preset) >= 0:
+            self.combo_canvas_size.setCurrentText(preset)
+
+        if "quick_curate_enabled" in cfg:
+            self.chk_quick_curate.setChecked(bool(cfg["quick_curate_enabled"]))
+        q_type = str(cfg.get("quick_curate_type") or "").strip()
+        if q_type:
+            q_idx = self.combo_quick_type.findText(q_type)
+            if q_idx >= 0:
+                self.combo_quick_type.setCurrentIndex(q_idx)
+
+        if "export_format" in cfg:
+            fmt_val = str(cfg.get("export_format") or "")
+            f_idx = self.combo_export_format.findData(fmt_val)
+            if f_idx >= 0:
+                self.combo_export_format.setCurrentIndex(f_idx)
 
     def update_sample_list(self, sample_names: List[str]):
         """Populate the sample selector dropdown."""

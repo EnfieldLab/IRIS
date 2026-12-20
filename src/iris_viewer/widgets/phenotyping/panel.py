@@ -3562,6 +3562,45 @@ class PhenotyperPanelWidget(QWidget):
                 unique_types=unique_cts,
                 markers=resolved_markers,
             )
+            state = getattr(self.ctx, "state", None) if self.ctx is not None else None
+            dlg = getattr(self, "ensemble_studio_dialog", None)
+            dlg_adata = getattr(dlg, "adata", None) if dlg is not None else None
+            if state is not None and dlg_adata is not None:
+                if getattr(state, "master_df", None) is not None and callable(
+                    getattr(state, "sync_master_anndata", None)
+                ):
+                    if getattr(state, "master_adata", None) is None:
+                        state.sync_master_anndata()
+                elif getattr(state, "features_df", None) is not None and callable(
+                    getattr(state, "sync_features_anndata", None)
+                ):
+                    if getattr(state, "features_adata", None) is None:
+                        state.sync_features_anndata()
+                for ad_attr in ("master_adata", "features_adata"):
+                    dst_ad = getattr(state, ad_attr, None)
+                    if dst_ad is None or not hasattr(dst_ad, "uns"):
+                        continue
+                    src_uns = getattr(dlg_adata, "uns", None)
+                    if isinstance(src_uns, dict):
+                        for k_uns, v_uns in src_uns.items():
+                            if str(k_uns) != "iris":
+                                dst_ad.uns[str(k_uns)] = v_uns
+                    if len(dst_ad) == len(dlg_adata) and hasattr(dlg_adata, "obsm"):
+                        for k_obsm, v_obsm in dlg_adata.obsm.items():
+                            if str(k_obsm) != "spatial":
+                                dst_ad.obsm[str(k_obsm)] = v_obsm
+                    if (
+                        hasattr(dlg_adata, "var")
+                        and hasattr(dst_ad, "var")
+                        and "used_for_phenotyping" in dlg_adata.var.columns
+                    ):
+                        common_vars = [v for v in dlg_adata.var_names if v in dst_ad.var_names]
+                        if common_vars:
+                            if "used_for_phenotyping" not in dst_ad.var.columns:
+                                dst_ad.var["used_for_phenotyping"] = False
+                            dst_ad.var.loc[common_vars, "used_for_phenotyping"] = (
+                                dlg_adata.var.loc[common_vars, "used_for_phenotyping"].to_numpy()
+                            )
         finally:
             self._applying_hitl_predictions = False
 
@@ -6926,6 +6965,134 @@ class PhenotyperPanelWidget(QWidget):
             if child is not None and hasattr(child, "set_scale_calibration"):
                 child.set_scale_calibration(sf, is_cal)
 
+    def _rebuild_cluster_profiles_from_df(self, raw_df: Optional[pd.DataFrame]) -> None:
+        """Rebuild ``cluster_profiles`` and ``list_clusters`` cards from an existing ``Cluster`` column."""
+        if not hasattr(self, "list_clusters"):
+            return
+        if raw_df is None or raw_df.empty or "Cluster" not in raw_df.columns:
+            self.cluster_profiles = {}
+            self.list_clusters.clear()
+            return
+
+        c_ser = raw_df["Cluster"].where(raw_df["Cluster"].notna(), "").astype(str).str.strip()
+        valid_mask = (~c_ser.str.lower().isin(_UNLABELED_SENTINELS)).to_numpy(dtype=bool)
+        if not np.any(valid_mask):
+            self.cluster_profiles = {}
+            self.list_clusters.clear()
+            return
+
+        markers = (
+            getattr(self, "last_clustered_markers", None)
+            or self._get_checked_clustering_markers()
+            or self._resolve_panel_markers(raw_df)
+        )
+        marker_pairs = [
+            (m, col)
+            for m in markers
+            for col in (resolve_marker_col(raw_df, m),)
+            if col is not None and pd.api.types.is_numeric_dtype(raw_df[col])
+        ]
+        display_markers = [m for m, _ in marker_pairs]
+        marker_cols = [c for _, c in marker_pairs]
+
+        valid_labels = c_ser.to_numpy()[valid_mask]
+        total_cells = len(valid_labels)
+
+        def _cluster_sort_key(lbl: str) -> Tuple[int, int, str]:
+            if lbl == "Noise / Outlier":
+                return (2, 0, lbl)
+            m_num = re.search(r"(-?\d+)", lbl)
+            if m_num:
+                return (0, int(m_num.group(1)), lbl)
+            return (1, 0, lbl)
+
+        unique_c = sorted(set(str(x) for x in valid_labels), key=_cluster_sort_key)
+
+        z_mat: Optional[np.ndarray] = None
+        if marker_cols:
+            mg = getattr(self, "manual_gating_widget", None) or getattr(self, "manual_gating", None)
+            spin_cf = getattr(mg, "spin_cofactor", None) if mg is not None else None
+            cofactor = (
+                max(float(spin_cf.value()), 0.1)
+                if spin_cf is not None and hasattr(spin_cf, "value")
+                else 5.0
+            )
+            raw_mat = raw_df.loc[valid_mask, marker_cols].to_numpy(dtype=np.float64, copy=True)
+            finite_vals = np.where(np.isfinite(raw_mat), raw_mat, 0.0)
+            df_attrs = getattr(raw_df, "attrs", None) or {}
+            attr_scale = str(df_attrs.get("intensity_scale") or "").strip().lower()
+            is_pre = (
+                bool(
+                    hasattr(self, "chk_cluster_input_transformed")
+                    and self.chk_cluster_input_transformed.isChecked()
+                )
+                or bool(df_attrs.get("input_already_transformed", False))
+                or attr_scale
+                in ("arcsinh", "asinh", "log1p", "log10", "log", "zscore", "z-score", "standardized")
+                or bool(finite_vals.size > 0 and float(np.min(finite_vals)) < -1e-6)
+            )
+            x_mat = finite_vals if is_pre else arcsinh_transform(finite_vals, cofactor=cofactor)
+            ddof = 1 if len(x_mat) > 1 else 0
+            m_means = x_mat.mean(axis=0)
+            m_stds = x_mat.std(axis=0, ddof=ddof)
+            m_stds = np.where(m_stds == 0.0, 1.0, m_stds) + 1e-6
+            z_mat = (x_mat - m_means) / m_stds
+
+        profiles: Dict[str, Dict[str, Any]] = {}
+        for c_name in unique_c:
+            c_mask = valid_labels == c_name
+            c_cnt = int(np.count_nonzero(c_mask))
+            c_pct = (c_cnt / total_cells) * 100.0 if total_cells > 0 else 0.0
+            if z_mat is not None and display_markers and c_cnt > 0:
+                c_mean_z = pd.Series(z_mat[c_mask].mean(axis=0), index=display_markers)
+                top_z = c_mean_z.sort_values(ascending=False).head(4)
+                pos_markers = [m for m, val in top_z.items() if val > 0.35]
+                if not pos_markers:
+                    pos_markers = list(top_z.head(2).index)
+                profile_desc = ", ".join([f"{m}+ (z={c_mean_z[m]:+.1f})" for m in pos_markers[:3]])
+                short_names = [f"{m}+" for m in pos_markers[:2]]
+                top_z_dict = c_mean_z.to_dict()
+            else:
+                profile_desc = "No marker profile available"
+                short_names = []
+                top_z_dict = {}
+            profiles[c_name] = {
+                "name": c_name,
+                "count": c_cnt,
+                "pct": c_pct,
+                "profile_desc": profile_desc,
+                "short_names": short_names,
+                "suggested_label": (
+                    f"{' '.join(short_names)} Population"
+                    if short_names
+                    else f"{c_name} Population"
+                ),
+                "top_z": top_z_dict,
+            }
+
+        self.cluster_profiles = profiles
+        self.list_clusters.blockSignals(True)
+        self.list_clusters.clear()
+        for c in unique_c:
+            prof = profiles[c]
+            suffix = f" \u2014 {', '.join(prof['short_names'])}" if prof["short_names"] else ""
+            item = QListWidgetItem(
+                f"{c}: {prof['count']:,} cells ({prof['pct']:.1f}%){suffix}"
+            )
+            item.setData(Qt.UserRole, c)
+            item.setData(Qt.UserRole + 1, prof)
+            self.list_clusters.addItem(item)
+        self.list_clusters.blockSignals(False)
+        if self.list_clusters.count() > 0:
+            self.list_clusters.setCurrentRow(0)
+        if hasattr(self, "lbl_cluster_status"):
+            self.lbl_cluster_status.setText(
+                f"Loaded {len(unique_c)} clusters ({total_cells:,} cells)."
+            )
+            self.lbl_cluster_status.setStyleSheet(
+                f"color: {CONFIDENCE_HIGH_COLOR}; font-weight: bold; font-size: 11px;"
+            )
+
     def set_data(self, df: Optional[pd.DataFrame] = None, markers: Optional[List[str]] = None):
         """Update child phenotyping sub-panels and scope controls for new cell data.
 
@@ -6952,6 +7119,7 @@ class PhenotyperPanelWidget(QWidget):
                 else None
             )
         )
+        self._rebuild_cluster_profiles_from_df(raw_df)
         if (
             getattr(self, "ensemble_studio_dialog", None) is not None
             and self.ensemble_studio_dialog.isVisible()
@@ -6962,6 +7130,311 @@ class PhenotyperPanelWidget(QWidget):
             except Exception:
                 pass
         self._refresh_hitl_dock_summary_from_df(raw_df)
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export active Phenotyping sub-tab, scope, clustering, HITL dock, and ML controls."""
+        mg_state = (
+            self.manual_gating.export_ui_state()
+            if hasattr(self, "manual_gating") and hasattr(self.manual_gating, "export_ui_state")
+            else {}
+        )
+        return {
+            "active_tab": int(self.stack.currentIndex()),
+            "scope_mode": self.sample_scope_bar.get_scope_mode(),
+            "scoped_samples": self.sample_scope_bar.get_checked_samples(),
+            "manual_gating": mg_state,
+            "clustering": {
+                "scope": self.combo_cluster_scope.currentText(),
+                "method": self.combo_cluster_method.currentText(),
+                "checked_markers": self._get_checked_clustering_markers(),
+                "markers_expanded": bool(self.btn_toggle_cluster_markers.isChecked()),
+                "leiden_knn": int(self.spin_leiden_knn.value()),
+                "leiden_res": float(self.spin_leiden_res.value()),
+                "pheno_k": int(self.spin_pheno_k.value()),
+                "pheno_min_size": int(self.spin_pheno_min_size.value()),
+                "kmeans_k": int(self.spin_kmeans_k.value()),
+                "kmeans_batch": int(self.spin_kmeans_batch.value()),
+                "input_transformed": bool(self.chk_cluster_input_transformed.isChecked()),
+                "label_name": self.txt_cluster_pheno.text(),
+            },
+            "hitl_dock": {
+                "output_col": self.txt_hitl_col.text(),
+                "include_morph": bool(self.chk_hitl_morph.isChecked()),
+                "eb_align": bool(self.chk_hitl_eb.isChecked()),
+                "mode": self.combo_hitl_mode.currentText(),
+                "bundle_path": self.edit_hitl_bundle.text(),
+                "grid_mode": self.combo_dock_grid_mode.currentText(),
+                "grid_rows": int(self.spin_hitl_dock_rows.value()),
+                "grid_cols": int(self.spin_hitl_dock_cols.value()),
+                "target_w": float(self.spin_hitl_dock_target_w.value()),
+                "neighbor_w": float(self.spin_hitl_dock_neighbor_w.value()),
+                "nuc_style": self.combo_hitl_dock_nuc_style.currentText(),
+                "cyto_style": self.combo_hitl_dock_cyto_style.currentText(),
+            },
+            "astir": {
+                "yaml_path": self.edit_astir_yaml.text(),
+                "epochs": int(self.spin_astir_epochs.value()),
+                "lr": float(self.spin_astir_lr.value()),
+                "batch": int(self.spin_astir_batch.value()),
+                "cutoff": float(self.spin_astir_cutoff.value()),
+                "unk_cutoff": float(self.spin_astir_unk.value()),
+                "output_col": self.txt_astir_col.text(),
+            },
+            "maps": {
+                "mode": self.combo_maps_mode.currentText(),
+                "ref_col": self.combo_maps_ref_col.currentText(),
+                "ckpt": self.edit_maps_ckpt.text(),
+                "hidden": int(self.spin_maps_hidden.value()),
+                "dropout": float(self.spin_maps_dropout.value()),
+                "epochs": int(self.spin_maps_epochs.value()),
+                "lr": float(self.spin_maps_lr.value()),
+                "batch": int(self.spin_maps_batch.value()),
+                "output_col": self.txt_maps_col.text(),
+            },
+            "stellar": {
+                "ref_col": self.combo_stellar_ref_col.currentText(),
+                "ref_samples": self._checked_list_items(self.list_stellar_ref_samples),
+                "target_samples": self._checked_list_items(self.list_stellar_target_samples),
+                "dist": float(self.spin_stellar_dist.value()),
+                "epochs": int(self.spin_stellar_epochs.value()),
+                "lr": float(self.spin_stellar_lr.value()),
+                "seed_classes": int(self.spin_stellar_seed_classes.value()),
+                "novel_thresh": float(self.spin_stellar_novel_thresh.value()),
+                "ckpt": self.edit_stellar_ckpt.text(),
+                "output_col": self.txt_stellar_col.text(),
+            },
+            "cellsighter": {
+                "mode": self.combo_cs_mode.currentText(),
+                "ref_col": self.combo_cs_ref_col.currentText(),
+                "ckpt": self.edit_cs_ckpt.text(),
+                "crop_size": float(self.spin_cs_crop_size.value()),
+                "input_size": int(self.spin_cs_crop_input_size.value()),
+                "norm": str(self.combo_cs_norm.currentData() or self.combo_cs_norm.currentText()),
+                "epochs": int(self.spin_cs_epochs.value()),
+                "lr": float(self.spin_cs_lr.value()),
+                "output_col": self.txt_cs_col.text(),
+            },
+            "nimbus": {
+                "ckpt": self.edit_nimbus_ckpt.text(),
+                "quantile": float(self.spin_nimbus_quantile.value()),
+                "pos_thresh": float(self.spin_nimbus_pos_thresh.value()),
+                "tta": bool(self.chk_nimbus_tta.isChecked()),
+                "mode": self.combo_nimbus_mode.currentText(),
+                "rules": self.edit_nimbus_rules.text(),
+                "clusters": int(self.spin_nimbus_clusters.value()),
+                "output_col": self.txt_nimbus_col.text(),
+            },
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Phenotyping sub-tab, scope, clustering, HITL dock, and ML controls."""
+        if not isinstance(cfg, dict):
+            return
+
+        if "scoped_samples" in cfg and isinstance(cfg["scoped_samples"], list):
+            self.sample_scope_bar.set_checked_samples(
+                [str(s) for s in cfg["scoped_samples"]], emit=False
+            )
+        if "scope_mode" in cfg and cfg["scope_mode"]:
+            try:
+                self.sample_scope_bar.set_scope_mode(str(cfg["scope_mode"]), emit=False)
+            except Exception:
+                pass
+
+        mg_cfg = cfg.get("manual_gating")
+        if (
+            isinstance(mg_cfg, dict)
+            and hasattr(self, "manual_gating")
+            and hasattr(self.manual_gating, "apply_ui_state")
+        ):
+            self.manual_gating.apply_ui_state(mg_cfg)
+
+        cl = cfg.get("clustering")
+        if isinstance(cl, dict):
+            if "scope" in cl and cl["scope"]:
+                self.combo_cluster_scope.blockSignals(True)
+                self.combo_cluster_scope.setCurrentText(str(cl["scope"]))
+                self.combo_cluster_scope.blockSignals(False)
+            if "method" in cl and self.combo_cluster_method.findText(str(cl["method"])) >= 0:
+                self.combo_cluster_method.setCurrentText(str(cl["method"]))
+            if isinstance(cl.get("checked_markers"), list) and self.list_cluster_markers.count() > 0:
+                target_m = {str(m) for m in cl["checked_markers"]}
+                self.list_cluster_markers.blockSignals(True)
+                for i in range(self.list_cluster_markers.count()):
+                    it = self.list_cluster_markers.item(i)
+                    it.setCheckState(Qt.Checked if it.text().strip() in target_m else Qt.Unchecked)
+                self.list_cluster_markers.blockSignals(False)
+                self._update_cluster_marker_count()
+            if "markers_expanded" in cl:
+                self.btn_toggle_cluster_markers.setChecked(bool(cl["markers_expanded"]))
+                self._toggle_cluster_markers_panel()
+            for key, spin, cast_fn in (
+                ("leiden_knn", self.spin_leiden_knn, int),
+                ("leiden_res", self.spin_leiden_res, float),
+                ("pheno_k", self.spin_pheno_k, int),
+                ("pheno_min_size", self.spin_pheno_min_size, int),
+                ("kmeans_k", self.spin_kmeans_k, int),
+                ("kmeans_batch", self.spin_kmeans_batch, int),
+            ):
+                if key in cl and cl[key] is not None:
+                    spin.setValue(cast_fn(cl[key]))
+            if "input_transformed" in cl:
+                self.chk_cluster_input_transformed.setChecked(bool(cl["input_transformed"]))
+            if "label_name" in cl and cl["label_name"] is not None:
+                self.txt_cluster_pheno.setText(str(cl["label_name"]))
+
+        hd = cfg.get("hitl_dock")
+        if isinstance(hd, dict):
+            if "output_col" in hd and hd["output_col"] is not None:
+                self.txt_hitl_col.setText(str(hd["output_col"]))
+            if "include_morph" in hd:
+                self.chk_hitl_morph.setChecked(bool(hd["include_morph"]))
+            if "eb_align" in hd:
+                self.chk_hitl_eb.setChecked(bool(hd["eb_align"]))
+            if "mode" in hd and self.combo_hitl_mode.findText(str(hd["mode"])) >= 0:
+                self.combo_hitl_mode.setCurrentText(str(hd["mode"]))
+            if "bundle_path" in hd and hd["bundle_path"] is not None:
+                self.edit_hitl_bundle.setText(str(hd["bundle_path"]))
+            if "grid_mode" in hd and self.combo_dock_grid_mode.findText(str(hd["grid_mode"])) >= 0:
+                self.combo_dock_grid_mode.blockSignals(True)
+                self.combo_dock_grid_mode.setCurrentText(str(hd["grid_mode"]))
+                self.combo_dock_grid_mode.blockSignals(False)
+            for key, spin, cast_fn in (
+                ("grid_rows", self.spin_hitl_dock_rows, int),
+                ("grid_cols", self.spin_hitl_dock_cols, int),
+                ("target_w", self.spin_hitl_dock_target_w, float),
+                ("neighbor_w", self.spin_hitl_dock_neighbor_w, float),
+            ):
+                if key in hd and hd[key] is not None:
+                    spin.blockSignals(True)
+                    spin.setValue(cast_fn(hd[key]))
+                    spin.blockSignals(False)
+            for key, combo in (
+                ("nuc_style", self.combo_hitl_dock_nuc_style),
+                ("cyto_style", self.combo_hitl_dock_cyto_style),
+            ):
+                if key in hd and combo.findText(str(hd[key])) >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentText(str(hd[key]))
+                    combo.blockSignals(False)
+
+        ast = cfg.get("astir")
+        if isinstance(ast, dict):
+            yp = str(ast.get("yaml_path") or "").strip()
+            if yp:
+                self.edit_astir_yaml.setText(yp)
+                if Path(yp).is_file():
+                    try:
+                        self.load_astir_yaml(yp)
+                    except Exception:
+                        pass
+            for key, spin, cast_fn in (
+                ("epochs", self.spin_astir_epochs, int),
+                ("lr", self.spin_astir_lr, float),
+                ("batch", self.spin_astir_batch, int),
+                ("cutoff", self.spin_astir_cutoff, float),
+                ("unk_cutoff", self.spin_astir_unk, float),
+            ):
+                if key in ast and ast[key] is not None:
+                    spin.setValue(cast_fn(ast[key]))
+            if "output_col" in ast and ast["output_col"] is not None:
+                self.txt_astir_col.setText(str(ast["output_col"]))
+
+        mp = cfg.get("maps")
+        if isinstance(mp, dict):
+            if "mode" in mp and self.combo_maps_mode.findText(str(mp["mode"])) >= 0:
+                self.combo_maps_mode.setCurrentText(str(mp["mode"]))
+            if "ref_col" in mp and self.combo_maps_ref_col.findText(str(mp["ref_col"])) >= 0:
+                self.combo_maps_ref_col.setCurrentText(str(mp["ref_col"]))
+            if "ckpt" in mp and mp["ckpt"] is not None:
+                self.edit_maps_ckpt.setText(str(mp["ckpt"]))
+            for key, spin, cast_fn in (
+                ("hidden", self.spin_maps_hidden, int),
+                ("dropout", self.spin_maps_dropout, float),
+                ("epochs", self.spin_maps_epochs, int),
+                ("lr", self.spin_maps_lr, float),
+                ("batch", self.spin_maps_batch, int),
+            ):
+                if key in mp and mp[key] is not None:
+                    spin.setValue(cast_fn(mp[key]))
+            if "output_col" in mp and mp["output_col"] is not None:
+                self.txt_maps_col.setText(str(mp["output_col"]))
+
+        st = cfg.get("stellar")
+        if isinstance(st, dict):
+            if "ref_col" in st and self.combo_stellar_ref_col.findText(str(st["ref_col"])) >= 0:
+                self.combo_stellar_ref_col.setCurrentText(str(st["ref_col"]))
+            for key, lw in (
+                ("ref_samples", self.list_stellar_ref_samples),
+                ("target_samples", self.list_stellar_target_samples),
+            ):
+                if isinstance(st.get(key), list):
+                    sel_set = {str(s) for s in st[key]}
+                    for i in range(lw.count()):
+                        it = lw.item(i)
+                        it.setCheckState(Qt.Checked if it.text().strip() in sel_set else Qt.Unchecked)
+            for key, spin, cast_fn in (
+                ("dist", self.spin_stellar_dist, float),
+                ("epochs", self.spin_stellar_epochs, int),
+                ("lr", self.spin_stellar_lr, float),
+                ("seed_classes", self.spin_stellar_seed_classes, int),
+                ("novel_thresh", self.spin_stellar_novel_thresh, float),
+            ):
+                if key in st and st[key] is not None:
+                    spin.setValue(cast_fn(st[key]))
+            if "ckpt" in st and st["ckpt"] is not None:
+                self.edit_stellar_ckpt.setText(str(st["ckpt"]))
+            if "output_col" in st and st["output_col"] is not None:
+                self.txt_stellar_col.setText(str(st["output_col"]))
+
+        cs = cfg.get("cellsighter")
+        if isinstance(cs, dict):
+            if "mode" in cs and self.combo_cs_mode.findText(str(cs["mode"])) >= 0:
+                self.combo_cs_mode.setCurrentText(str(cs["mode"]))
+            if "ref_col" in cs and self.combo_cs_ref_col.findText(str(cs["ref_col"])) >= 0:
+                self.combo_cs_ref_col.setCurrentText(str(cs["ref_col"]))
+            if "ckpt" in cs and cs["ckpt"] is not None:
+                self.edit_cs_ckpt.setText(str(cs["ckpt"]))
+            for key, spin, cast_fn in (
+                ("crop_size", self.spin_cs_crop_size, float),
+                ("input_size", self.spin_cs_crop_input_size, int),
+                ("epochs", self.spin_cs_epochs, int),
+                ("lr", self.spin_cs_lr, float),
+            ):
+                if key in cs and cs[key] is not None:
+                    spin.setValue(cast_fn(cs[key]))
+            if "norm" in cs:
+                idx_n = self.combo_cs_norm.findData(str(cs["norm"]))
+                if idx_n < 0:
+                    idx_n = self.combo_cs_norm.findText(str(cs["norm"]))
+                if idx_n >= 0:
+                    self.combo_cs_norm.setCurrentIndex(idx_n)
+            if "output_col" in cs and cs["output_col"] is not None:
+                self.txt_cs_col.setText(str(cs["output_col"]))
+
+        nb = cfg.get("nimbus")
+        if isinstance(nb, dict):
+            if "ckpt" in nb and nb["ckpt"] is not None:
+                self.edit_nimbus_ckpt.setText(str(nb["ckpt"]))
+            for key, spin, cast_fn in (
+                ("quantile", self.spin_nimbus_quantile, float),
+                ("pos_thresh", self.spin_nimbus_pos_thresh, float),
+                ("clusters", self.spin_nimbus_clusters, int),
+            ):
+                if key in nb and nb[key] is not None:
+                    spin.setValue(cast_fn(nb[key]))
+            if "tta" in nb:
+                self.chk_nimbus_tta.setChecked(bool(nb["tta"]))
+            if "mode" in nb and self.combo_nimbus_mode.findText(str(nb["mode"])) >= 0:
+                self.combo_nimbus_mode.setCurrentText(str(nb["mode"]))
+            if "rules" in nb and nb["rules"] is not None:
+                self.edit_nimbus_rules.setText(str(nb["rules"]))
+            if "output_col" in nb and nb["output_col"] is not None:
+                self.txt_nimbus_col.setText(str(nb["output_col"]))
+
+        active_tab = cfg.get("active_tab")
+        if isinstance(active_tab, int) and 0 <= active_tab < self.stack.count():
+            self._switch_sub_panel(active_tab)
 
     def closeEvent(self, event) -> None:
         """Close child diagnostics and studio windows and tear down canvas patch grids.

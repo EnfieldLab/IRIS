@@ -580,3 +580,52 @@ class IrisMarkerExpressionWidget(QWidget):
         self.popup_dialog.show()
         self.popup_dialog.raise_()
         self.popup_dialog.activateWindow()
+
+    def export_ui_state(self) -> dict:
+        """Export Marker Expression heatmap UI settings."""
+        return {
+            "scope_mode": "None" if self._dataset_none else str(self.sample_scope_bar.get_scope_mode()),
+            "checked_samples": list(self.sample_scope_bar.get_checked_samples()),
+            "selected_subset": sorted(str(s) for s in self.selected_subset),
+            "user_customized_subset": bool(self._user_customized_subset),
+            "group_by": str(self.combo_group_by.currentText() or self.celltype_col),
+            "mode": str(self.combo_mode.currentText()),
+            "cmap": str(self.combo_cmap.currentText()),
+        }
+
+    def apply_ui_state(self, cfg: dict) -> None:
+        """Restore Marker Expression heatmap UI settings from *cfg*."""
+        if not isinstance(cfg, dict):
+            return
+        mode_txt = str(cfg.get("mode") or "").strip()
+        if mode_txt and self.combo_mode.findText(mode_txt) >= 0:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentText(mode_txt)
+            self.combo_mode.blockSignals(False)
+        cmap_txt = str(cfg.get("cmap") or "").strip()
+        if cmap_txt and self.combo_cmap.findText(cmap_txt) >= 0:
+            self.combo_cmap.blockSignals(True)
+            self.combo_cmap.setCurrentText(cmap_txt)
+            self.combo_cmap.blockSignals(False)
+        grp = str(cfg.get("group_by") or "").strip()
+        if grp:
+            self.celltype_col = grp
+            if self.combo_group_by.findText(grp) >= 0:
+                self.combo_group_by.blockSignals(True)
+                self.combo_group_by.setCurrentText(grp)
+                self.combo_group_by.blockSignals(False)
+        raw_sub = cfg.get("selected_subset")
+        if isinstance(raw_sub, (list, tuple)):
+            self.selected_subset = {str(s) for s in raw_sub if str(s).strip()}
+        if "user_customized_subset" in cfg:
+            self._user_customized_subset = bool(cfg["user_customized_subset"])
+        raw_chk = cfg.get("checked_samples")
+        if isinstance(raw_chk, (list, tuple)) and raw_chk:
+            self.sample_scope_bar.set_checked_samples([str(s) for s in raw_chk], emit=False)
+        s_mode = str(cfg.get("scope_mode") or "").strip()
+        if s_mode == "None":
+            self._dataset_none = True
+        elif s_mode:
+            self._dataset_none = False
+            self.sample_scope_bar.set_scope_mode(s_mode, emit=False)
+        self.update_plot()

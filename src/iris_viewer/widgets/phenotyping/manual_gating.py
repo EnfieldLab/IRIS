@@ -664,6 +664,8 @@ class ManualGatingWidget(QWidget):
                 else []
             )
 
+        prev_mode = self.combo_scope.currentText() if hasattr(self, "combo_scope") else ""
+        prev_selected = tuple(self._get_selected_samples())
         self._syncing_scope = True
         try:
             if samples_provided:
@@ -701,7 +703,11 @@ class ManualGatingWidget(QWidget):
 
         if emit:
             self.scopeChanged.emit(self.combo_scope.currentText())
-        self._on_params_changed()
+        if (
+            self.combo_scope.currentText() != prev_mode
+            or tuple(self._get_selected_samples()) != prev_selected
+        ):
+            self._on_params_changed()
 
     def _collect_known_samples(self, df: Optional[pd.DataFrame] = None) -> List[str]:
         samples: List[str] = []
@@ -784,8 +790,28 @@ class ManualGatingWidget(QWidget):
         active = self._get_active_samples()
         return active[0] if active else None
 
+    def _hierarchy_compatible_with_df(self, df: pd.DataFrame) -> bool:
+        """Return True when existing child gates can be re-evaluated on *df*."""
+        if self.hierarchy_root is None or not self.hierarchy_root.children:
+            return False
+        for node in self.hierarchy_root.get_all_nodes():
+            if node.parent is None:
+                continue
+            req_markers: List[str] = [str(m) for m in (node.markers or ()) if str(m).strip()]
+            gdef = node.gate_definition
+            if gdef is not None:
+                for gm in (gdef.marker, gdef.marker_y, getattr(gdef, "marker_z", None)):
+                    if gm and str(gm) not in req_markers:
+                        req_markers.append(str(gm))
+            for m_name in req_markers:
+                if resolve_marker_col(df, m_name) is None:
+                    return False
+            if gdef is None and (node.cell_mask is None or len(node.cell_mask) != len(df)):
+                return False
+        return True
+
     def set_data(self, df: Optional[pd.DataFrame] = None, markers: Optional[List[str]] = None):
-        """Populate available markers, reset hierarchy if a new DataFrame arrives, and redraw.
+        """Populate available markers, preserve compatible gate hierarchy, and redraw.
 
         Args:
             df: Optional single-cell feature DataFrame.
@@ -793,6 +819,16 @@ class ManualGatingWidget(QWidget):
         """
         if getattr(self, "_updating_canvas", False):
             return
+        preserve_axes = bool(
+            (self.hierarchy_root is not None and self.hierarchy_root.children)
+            or getattr(self, "_restored_from_session", False)
+        )
+        had_prior_df = self._df is not None and not self._df.empty
+        prev_x = self.combo_x.currentText() if preserve_axes else ""
+        prev_y = self.combo_y.currentText() if preserve_axes else ""
+        prev_z = self.combo_z.currentText() if preserve_axes else ""
+        prev_tx = float(self.spin_tx.value()) if (preserve_axes and had_prior_df) else None
+        prev_ty = float(self.spin_ty.value()) if (preserve_axes and had_prior_df) else None
         if markers is not None:
             self.available_markers = list(markers)
             for combo in (self.combo_x, self.combo_y, self.combo_z):
@@ -800,21 +836,41 @@ class ManualGatingWidget(QWidget):
                 combo.clear()
                 combo.addItems(self.available_markers)
                 combo.blockSignals(False)
-            if len(self.available_markers) > 0:
+            if prev_x and prev_x in self.available_markers:
+                self.combo_x.blockSignals(True)
+                self.combo_x.setCurrentText(prev_x)
+                self.combo_x.blockSignals(False)
+            elif len(self.available_markers) > 0:
                 self.combo_x.setCurrentIndex(0)
-            if len(self.available_markers) > 1:
+            if prev_y and prev_y in self.available_markers:
+                self.combo_y.blockSignals(True)
+                self.combo_y.setCurrentText(prev_y)
+                self.combo_y.blockSignals(False)
+            elif len(self.available_markers) > 1:
                 self.combo_y.setCurrentIndex(1)
-            if len(self.available_markers) > 2:
+            if prev_z and prev_z in self.available_markers:
+                self.combo_z.blockSignals(True)
+                self.combo_z.setCurrentText(prev_z)
+                self.combo_z.blockSignals(False)
+            elif len(self.available_markers) > 2:
                 self.combo_z.setCurrentIndex(2)
 
         if df is not None:
             self._df = df
             self._active_samples_override = []
-            self.hierarchy_root = GatingHierarchyNode(
-                "Root (All Cells)",
-                total_cells_count=len(df),
-                cell_mask=np.ones(len(df), dtype=bool),
-            )
+            if self._hierarchy_compatible_with_df(df):
+                self.hierarchy_root.total_cells_count = len(df)
+                self.hierarchy_root.cell_mask = np.ones(len(df), dtype=bool)
+                for node in self.hierarchy_root.get_all_nodes():
+                    if node.scope_mask is not None and len(node.scope_mask) != len(df):
+                        node.scope_mask = None
+                self.hierarchy_root.recompute_masks(df)
+            else:
+                self.hierarchy_root = GatingHierarchyNode(
+                    "Root (All Cells)",
+                    total_cells_count=len(df),
+                    cell_mask=np.ones(len(df), dtype=bool),
+                )
             self._invalidate_caches(clear_samples=True)
             self._ensure_auto_mode_for_df(df)
             self._refresh_parent_combo()
@@ -842,6 +898,20 @@ class ManualGatingWidget(QWidget):
 
         self._update_marker_quadrant_labels()
         self._on_params_changed()
+        if (
+            prev_tx is not None
+            and prev_ty is not None
+            and prev_x
+            and prev_x == self.combo_x.currentText()
+            and prev_y == self.combo_y.currentText()
+        ):
+            self.spin_tx.blockSignals(True)
+            self.spin_tx.setValue(prev_tx)
+            self.spin_tx.blockSignals(False)
+            self.spin_ty.blockSignals(True)
+            self.spin_ty.setValue(prev_ty)
+            self.spin_ty.blockSignals(False)
+            self._on_threshold_changed()
 
     def _resolve_parent_node(self) -> Optional[GatingHierarchyNode]:
         key = self.combo_parent_pop.currentData()
@@ -1828,3 +1898,253 @@ class ManualGatingWidget(QWidget):
         self.impact_dialog.show()
         self.impact_dialog.raise_()
         self.impact_dialog.activateWindow()
+
+    def export_ui_state(self) -> dict:
+        """Export Manual Gating hierarchy tree, scale/cofactor, axes, and cutoffs."""
+        nodes_out: List[dict] = []
+        root_name = "Root (All Cells)"
+        if self.hierarchy_root is not None:
+            root_name = str(self.hierarchy_root.name or "Root (All Cells)")
+            for node in self.hierarchy_root.get_all_nodes():
+                if node.parent is None:
+                    continue
+                parent_path = (
+                    None
+                    if node.parent is self.hierarchy_root
+                    else node.parent.get_path_string()
+                )
+                gdef_dict = (
+                    node.gate_definition.to_dict()
+                    if node.gate_definition is not None
+                    else None
+                )
+                pos_idx = (
+                    np.flatnonzero(node.cell_mask).astype(int).tolist()
+                    if (gdef_dict is None and node.cell_mask is not None)
+                    else None
+                )
+                scope_idx = (
+                    np.flatnonzero(node.scope_mask).astype(int).tolist()
+                    if (
+                        node.scope_mask is not None
+                        and not bool(np.all(node.scope_mask))
+                    )
+                    else None
+                )
+                mask_len = (
+                    int(len(node.cell_mask))
+                    if node.cell_mask is not None
+                    else int(node.total_cells_count or 0)
+                )
+                nodes_out.append(
+                    {
+                        "name": str(node.name),
+                        "parent_path": parent_path,
+                        "color": str(node.color),
+                        "markers": [str(m) for m in (node.markers or ())],
+                        "criteria_desc": str(node.criteria_desc or ""),
+                        "gate_definition": gdef_dict,
+                        "positive_indices": pos_idx,
+                        "scope_indices": scope_idx,
+                        "mask_len": mask_len,
+                    }
+                )
+
+        scope_mode = (
+            self.scope_bar.get_scope_mode()
+            if hasattr(self, "scope_bar")
+            else self.combo_scope.currentText()
+        )
+        scoped_samples = (
+            self.scope_bar.get_checked_samples()
+            if hasattr(self, "scope_bar")
+            else list(self._scoped_samples)
+        )
+        return {
+            "hierarchy": {
+                "root_name": root_name,
+                "nodes": nodes_out,
+            },
+            "mode": self.combo_mode.currentText(),
+            "user_selected_mode": bool(self._user_selected_mode),
+            "marker_x": self.combo_x.currentText(),
+            "marker_y": self.combo_y.currentText(),
+            "marker_z": self.combo_z.currentText(),
+            "scale": self.combo_scale.currentText(),
+            "cofactor": float(self.spin_cofactor.value()),
+            "auto_method": self.combo_auto_method.currentText(),
+            "tx": float(self.spin_tx.value()),
+            "ty": float(self.spin_ty.value()),
+            "parent_pop": str(
+                self.combo_parent_pop.currentData()
+                or self.combo_parent_pop.currentText()
+                or ""
+            ),
+            "target_pop": self.combo_target_pop.currentText(),
+            "phenotype_name": self.txt_phenotype_name.text(),
+            "selected_color": str(self.selected_color),
+            "output_col": self.combo_col.currentText(),
+            "user_edited_output_col": bool(self._user_edited_output_col),
+            "scope_mode": scope_mode,
+            "scoped_samples": list(scoped_samples),
+        }
+
+    def apply_ui_state(self, cfg: dict) -> None:
+        """Restore Manual Gating hierarchy tree, scale/cofactor, axes, and cutoffs."""
+        if not isinstance(cfg, dict):
+            return
+        self._restored_from_session = True
+        raw_df = self.get_active_dataframe()
+        n_rows = len(raw_df) if raw_df is not None else 0
+
+        h_cfg = cfg.get("hierarchy")
+        if isinstance(h_cfg, dict):
+            h_nodes = h_cfg.get("nodes") or []
+            if h_nodes or not (self.hierarchy_root and self.hierarchy_root.children):
+                root = GatingHierarchyNode(
+                    str(h_cfg.get("root_name") or "Root (All Cells)"),
+                    total_cells_count=n_rows,
+                    cell_mask=np.ones(n_rows, dtype=bool) if n_rows > 0 else None,
+                )
+                for item in h_nodes:
+                    if not isinstance(item, dict):
+                        continue
+                    p_path = item.get("parent_path")
+                    p_node = root.find_by_path(str(p_path)) if p_path else root
+                    if p_node is None:
+                        p_node = root
+                    gdef_raw = item.get("gate_definition")
+                    gdef = (
+                        GateDefinition.from_dict(gdef_raw)
+                        if isinstance(gdef_raw, dict)
+                        else None
+                    )
+                    item_len = int(item.get("mask_len", n_rows) or 0)
+                    scope_mask: Optional[np.ndarray] = None
+                    if (
+                        isinstance(item.get("scope_indices"), list)
+                        and n_rows > 0
+                        and item_len == n_rows
+                    ):
+                        scope_mask = np.zeros(n_rows, dtype=bool)
+                        valid_s = [int(i) for i in item["scope_indices"] if 0 <= int(i) < n_rows]
+                        if valid_s:
+                            scope_mask[valid_s] = True
+                    cell_mask: Optional[np.ndarray] = None
+                    if (
+                        gdef is None
+                        and isinstance(item.get("positive_indices"), list)
+                        and n_rows > 0
+                        and item_len == n_rows
+                    ):
+                        cell_mask = np.zeros(n_rows, dtype=bool)
+                        valid_p = [
+                            int(i) for i in item["positive_indices"] if 0 <= int(i) < n_rows
+                        ]
+                        if valid_p:
+                            cell_mask[valid_p] = True
+                    markers_tup = tuple(str(m) for m in (item.get("markers") or ()) if str(m))
+                    GatingHierarchyNode(
+                        name=str(item.get("name") or "Gate"),
+                        parent=p_node,
+                        cell_mask=cell_mask,
+                        color=str(item.get("color") or "#00E5FF"),
+                        markers=markers_tup,
+                        criteria_desc=str(item.get("criteria_desc") or ""),
+                        total_cells_count=n_rows,
+                        gate_definition=gdef,
+                        scope_mask=scope_mask,
+                    )
+                if raw_df is not None and not raw_df.empty:
+                    root.recompute_masks(raw_df)
+                self.hierarchy_root = root
+                self._refresh_dock_hierarchy_tree()
+
+        if "scale" in cfg and self.combo_scale.findText(str(cfg["scale"])) >= 0:
+            self.combo_scale.blockSignals(True)
+            self.combo_scale.setCurrentText(str(cfg["scale"]))
+            self.combo_scale.blockSignals(False)
+            self.spin_cofactor.setEnabled("arcsinh" in str(cfg["scale"]).lower())
+        if "cofactor" in cfg and cfg["cofactor"] is not None:
+            self.spin_cofactor.blockSignals(True)
+            self.spin_cofactor.setValue(float(cfg["cofactor"]))
+            self.spin_cofactor.blockSignals(False)
+
+        if "user_selected_mode" in cfg:
+            self._user_selected_mode = bool(cfg["user_selected_mode"])
+        if "mode" in cfg and self.combo_mode.findText(str(cfg["mode"])) >= 0:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentText(str(cfg["mode"]))
+            self.combo_mode.blockSignals(False)
+
+        for key, combo in (
+            ("marker_x", self.combo_x),
+            ("marker_y", self.combo_y),
+            ("marker_z", self.combo_z),
+        ):
+            val = str(cfg.get(key) or "")
+            if val and combo.findText(val) >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentText(val)
+                combo.blockSignals(False)
+
+        if "auto_method" in cfg and self.combo_auto_method.findText(str(cfg["auto_method"])) >= 0:
+            self.combo_auto_method.blockSignals(True)
+            self.combo_auto_method.setCurrentText(str(cfg["auto_method"]))
+            self.combo_auto_method.blockSignals(False)
+
+        p_pop = str(cfg.get("parent_pop") or "")
+        if p_pop:
+            idx_p = self.combo_parent_pop.findData(p_pop)
+            if idx_p < 0:
+                idx_p = self.combo_parent_pop.findText(p_pop)
+            if idx_p >= 0:
+                self.combo_parent_pop.blockSignals(True)
+                self.combo_parent_pop.setCurrentIndex(idx_p)
+                self.combo_parent_pop.blockSignals(False)
+
+        if "scope_mode" in cfg:
+            try:
+                self.set_scope_samples(
+                    str(cfg["scope_mode"]),
+                    cfg.get("scoped_samples"),
+                    emit=False,
+                )
+            except Exception:
+                pass
+
+        self._invalidate_caches(clear_samples=False)
+        self._on_params_changed()
+
+        t_pop = str(cfg.get("target_pop") or "")
+        if t_pop and self.combo_target_pop.findText(t_pop) >= 0:
+            self.combo_target_pop.blockSignals(True)
+            self.combo_target_pop.setCurrentText(t_pop)
+            self.combo_target_pop.blockSignals(False)
+
+        if "phenotype_name" in cfg and cfg["phenotype_name"] is not None:
+            self.txt_phenotype_name.setText(str(cfg["phenotype_name"]))
+        if "selected_color" in cfg and cfg["selected_color"]:
+            self.selected_color = str(cfg["selected_color"])
+            self._update_color_btn()
+
+        if "user_edited_output_col" in cfg:
+            self._user_edited_output_col = bool(cfg["user_edited_output_col"])
+        if "output_col" in cfg and cfg["output_col"]:
+            self._set_output_col_text(str(cfg["output_col"]))
+
+        if "tx" in cfg and cfg["tx"] is not None:
+            self.spin_tx.blockSignals(True)
+            self.spin_tx.setValue(float(cfg["tx"]))
+            self.spin_tx.blockSignals(False)
+        if "ty" in cfg and cfg["ty"] is not None:
+            self.spin_ty.blockSignals(True)
+            self.spin_ty.setValue(float(cfg["ty"]))
+            self.spin_ty.blockSignals(False)
+        self._on_threshold_changed()
+
+        if self.popup_dialog is not None and hasattr(self.popup_dialog, "_sync_from_host"):
+            try:
+                self.popup_dialog._sync_from_host()
+            except Exception:
+                pass

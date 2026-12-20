@@ -18,6 +18,8 @@ from iris_common.schema import COL_CELL_ID, find_sample_column, normalize_sample
 from iris_viewer.engine.artifact_qc import coerce_region_classes, default_region_classes
 
 _SECRET_PARAM_KEYS = frozenset({"token", "api_key", "hf_token", "password"})
+SESSION_SCHEMA_VERSION: int = 3
+_SUPPORTED_SESSION_VERSIONS = frozenset({1, 2, 3})
 
 
 def _sanitize_value(val: Any) -> Any:
@@ -98,15 +100,76 @@ def _resolve_session_path(
             rel_candidate = None
 
     if abs_raw:
+        raw_str = str(abs_raw)
         try:
-            abs_candidate = Path(str(abs_raw))
+            abs_candidate = Path(raw_str)
+            if not abs_candidate.is_absolute() and session_dir is not None:
+                sess_rel = _join_relative_path(session_dir, raw_str)
+                if sess_rel.exists():
+                    return sess_rel
             if abs_candidate.exists():
                 return abs_candidate
+            if not abs_candidate.is_absolute() and session_dir is not None:
+                return _join_relative_path(session_dir, raw_str)
         except OSError:
-            abs_candidate = Path(str(abs_raw))
+            abs_candidate = Path(raw_str)
         return abs_candidate
 
     return rel_candidate
+
+
+def _resolve_session_file_map(
+    data: dict,
+    *,
+    session_dir: Optional[Path],
+    image_dir: Optional[Path],
+    bundle_dir: Optional[Path],
+) -> Dict[str, Path]:
+    """Resolve portable per-sample ``file_map`` entries across moved folders or bundles."""
+    raw_fmap = data.get("file_map")
+    if not isinstance(raw_fmap, dict) or not raw_fmap:
+        return {}
+    raw_rel_meta = data.get("file_map_rel")
+    rel_meta = raw_rel_meta if isinstance(raw_rel_meta, dict) else {}
+    resolved: Dict[str, Path] = {}
+    for sn_raw, p_raw in raw_fmap.items():
+        if p_raw is None:
+            continue
+        sn = str(sn_raw)
+        entry = rel_meta.get(sn) if isinstance(rel_meta.get(sn), dict) else {}
+        rel_sess = entry.get("rel_to_session")
+        rel_img = entry.get("rel_to_image_dir")
+        bname = str(entry.get("basename") or Path(str(p_raw).replace("\\", "/")).name)
+
+        candidates: List[Path] = []
+        if bundle_dir is not None and bname:
+            candidates.append(bundle_dir / "subsets" / bname)
+        if rel_sess and session_dir is not None:
+            candidates.append(_join_relative_path(session_dir, str(rel_sess)))
+        if rel_img and image_dir is not None:
+            candidates.append(_join_relative_path(image_dir, str(rel_img)))
+        if image_dir is not None and bname:
+            candidates.append(Path(image_dir) / bname)
+
+        chosen: Optional[Path] = None
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    chosen = cand
+                    break
+            except OSError:
+                continue
+        if chosen is None:
+            abs_cand = Path(str(p_raw))
+            try:
+                if abs_cand.is_file():
+                    chosen = abs_cand
+            except OSError:
+                pass
+            if chosen is None:
+                chosen = candidates[1] if len(candidates) > 1 and rel_sess else abs_cand
+        resolved[sn] = chosen
+    return resolved
 
 
 def _coerce_channel_indices(raw: Any) -> Optional[List[int]]:
@@ -244,6 +307,7 @@ class ViewerAppState:
         self.pipeline_configs: List[Dict[str, Any]] = []
         self.saved_mask_index: Dict[str, Dict[str, Path]] = {}
         self.saved_masks_dir: Optional[Path] = None
+        self.user_mask_save_dir: Optional[Path] = None
 
         # Workspace Session & Centroid Representation Settings
         self.writable_workspace_dir: Optional[Path] = None
@@ -251,6 +315,10 @@ class ViewerAppState:
         self.session_table_path: Optional[Path] = None
         self.session_table_source: Optional[str] = None
         self.session_table_coord_unit: str = "px"
+        self.session_features_table_path: Optional[Path] = None
+        self.session_features_coord_unit: str = "px"
+        self.session_bundle_dir: Optional[Path] = None
+        self.single_image_mode: bool = False
         self.active_canvas_samples: List[str] = []
         self.canvas_grid_cols: int = 4
         self.canvas_grid_gap: int = 10
@@ -272,13 +340,18 @@ class ViewerAppState:
         # Spatial Scale Calibration
         self.scale_factor: float = 1.0
         self.scale_calibrated: bool = False
+        self.scale_user_overridden: bool = False
         self.scale_placeholder_from_table: bool = False
         self._applying_table_scale_placeholder: bool = False
         self.coordinate_units: str = "auto"
 
-        # Phenotype Curation Provenance
+        # Phenotype Curation Provenance & Visibility
         self.verified_celltype_source_col: Optional[str] = None
         self._replaced_phenotype_cols: set[str] = set()
+        self.phenotype_visible: Dict[str, bool] = {}
+
+        # Restorable UI Panel State
+        self.ui_state: Dict[str, Any] = {}
 
         # Independent Outer Segmentation Contour
         self.outer_contour_enabled: bool = False
@@ -757,8 +830,11 @@ class ViewerAppState:
         path_values = {
             "image_dir": self.image_dir,
             "saved_masks_dir": self.saved_masks_dir,
+            "user_mask_save_dir": getattr(self, "user_mask_save_dir", None),
             "annotation_path": self.annotation_path,
             "session_table_path": self.session_table_path,
+            "session_features_table_path": getattr(self, "session_features_table_path", None),
+            "session_bundle_dir": getattr(self, "session_bundle_dir", None),
             "writable_workspace_dir": resolved_workspace,
         }
         portable_paths = {
@@ -768,6 +844,23 @@ class ViewerAppState:
             }
             for key, val in path_values.items()
         }
+        serialized_file_map: Dict[str, str] = {}
+        serialized_file_map_rel: Dict[str, Dict[str, Optional[str]]] = {}
+        for sn, fpath in (getattr(self, "file_map", None) or {}).items():
+            if fpath is None:
+                continue
+            p_obj = fpath if isinstance(fpath, Path) else Path(str(fpath))
+            sn_str = str(sn)
+            serialized_file_map[sn_str] = str(fpath)
+            serialized_file_map_rel[sn_str] = {
+                "rel_to_session": _compute_relative_path_str(p_obj, session_dir),
+                "rel_to_image_dir": (
+                    _compute_relative_path_str(p_obj, self.image_dir)
+                    if isinstance(self.image_dir, Path)
+                    else None
+                ),
+                "basename": Path(str(fpath).replace("\\", "/")).name,
+            }
         sanitized_pipelines = [
             _sanitize_value(cfg)
             for cfg in (self.pipeline_configs or [])
@@ -783,17 +876,38 @@ class ViewerAppState:
                 pass
         is_calibrated = bool(self.scale_calibrated)
         return {
-            "version": 2,
+            "version": SESSION_SCHEMA_VERSION,
             "image_dir": str(self.image_dir) if self.image_dir else None,
             "saved_masks_dir": str(self.saved_masks_dir) if self.saved_masks_dir else None,
+            "user_mask_save_dir": (
+                str(self.user_mask_save_dir)
+                if getattr(self, "user_mask_save_dir", None)
+                else None
+            ),
             "annotation_path": str(self.annotation_path) if self.annotation_path else None,
             "session_table_path": (
                 str(self.session_table_path) if self.session_table_path else None
             ),
             "session_table_source": self.session_table_source,
             "session_table_coord_unit": str(self.session_table_coord_unit or "px"),
+            "session_features_table_path": (
+                str(self.session_features_table_path)
+                if getattr(self, "session_features_table_path", None)
+                else None
+            ),
+            "session_features_coord_unit": str(
+                getattr(self, "session_features_coord_unit", "px") or "px"
+            ),
+            "session_bundle_dir": (
+                str(self.session_bundle_dir)
+                if getattr(self, "session_bundle_dir", None)
+                else None
+            ),
             "writable_workspace_dir": str(resolved_workspace) if resolved_workspace else None,
             "paths": portable_paths,
+            "file_map": serialized_file_map,
+            "file_map_rel": serialized_file_map_rel,
+            "single_image_mode": bool(getattr(self, "single_image_mode", False)),
             "areas_map": serialized_areas,
             "markers": list(self.markers),
             "current_sample_name": self.current_sample_name,
@@ -830,9 +944,20 @@ class ViewerAppState:
             ),
             "scale_calibrated": is_calibrated,
             "scale_is_calibrated": is_calibrated,
+            "scale_user_overridden": bool(getattr(self, "scale_user_overridden", False)),
             "coordinate_units": normalize_coordinate_units(
                 getattr(self, "coordinate_units", "auto")
             ),
+            "verified_celltype_source_col": getattr(
+                self, "verified_celltype_source_col", None
+            ),
+            "replaced_phenotype_cols": sorted(
+                str(c) for c in (getattr(self, "_replaced_phenotype_cols", None) or set())
+            ),
+            "phenotype_visible": {
+                str(k): bool(v)
+                for k, v in (getattr(self, "phenotype_visible", None) or {}).items()
+            },
             "outer_contour_enabled": bool(self.outer_contour_enabled),
             "outer_contour_color": str(self.outer_contour_color or "#111111"),
             "outer_contour_width": max(1, min(5, int(self.outer_contour_width))),
@@ -845,6 +970,7 @@ class ViewerAppState:
                 str(sn): [int(i) for i in idx]
                 for sn, idx in (self.selected_channel_indices_map or {}).items()
             },
+            "ui_state": _sanitize_value(getattr(self, "ui_state", None) or {}),
         }
 
     @classmethod
@@ -854,16 +980,37 @@ class ViewerAppState:
         session_dir: Optional[Path] = None,
     ) -> "ViewerAppState":
         """Restore a ``ViewerAppState`` from a plain dict (loaded from JSON)."""
+        raw_ver = data.get("version", 2)
+        if raw_ver is not None:
+            try:
+                ver_int = int(raw_ver)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid session schema version: {raw_ver!r}") from exc
+            if ver_int not in _SUPPORTED_SESSION_VERSIONS:
+                raise ValueError(
+                    f"Unsupported session schema version {ver_int}; supported: {sorted(_SUPPORTED_SESSION_VERSIONS)}."
+                )
         state = cls()
         state.image_dir = _resolve_session_path(data, "image_dir", session_dir=session_dir)
         state.saved_masks_dir = _resolve_session_path(
             data, "saved_masks_dir", session_dir=session_dir
+        )
+        state.user_mask_save_dir = _resolve_session_path(
+            data, "user_mask_save_dir", session_dir=session_dir
         )
         state.annotation_path = _resolve_session_path(
             data, "annotation_path", session_dir=session_dir
         )
         state.session_table_path = _resolve_session_path(
             data, "session_table_path", session_dir=session_dir
+        )
+        state.session_features_table_path = _resolve_session_path(
+            data, "session_features_table_path", session_dir=session_dir
+        )
+        raw_feat_cu = str(data.get("session_features_coord_unit") or "px").strip().lower()
+        state.session_features_coord_unit = "um" if raw_feat_cu == "um" else "px"
+        state.session_bundle_dir = _resolve_session_path(
+            data, "session_bundle_dir", session_dir=session_dir
         )
         raw_table_src = data.get("session_table_source")
         state.session_table_source = (
@@ -874,6 +1021,13 @@ class ViewerAppState:
         state.writable_workspace_dir = _resolve_session_path(
             data, "writable_workspace_dir", session_dir=session_dir
         )
+        state.file_map = _resolve_session_file_map(
+            data,
+            session_dir=session_dir,
+            image_dir=state.image_dir,
+            bundle_dir=state.session_bundle_dir,
+        )
+        state.single_image_mode = bool(data.get("single_image_mode", False))
         raw_areas = data.get("areas_map")
         if isinstance(raw_areas, dict):
             for s_key, a_val in raw_areas.items():
@@ -941,7 +1095,27 @@ class ViewerAppState:
             data.get("scale_factor", 1.0),
             bool(raw_calibrated),
         )
+        if "scale_user_overridden" in data:
+            state.scale_user_overridden = bool(data.get("scale_user_overridden", False))
+        elif ("scale_calibrated" in data or "scale_is_calibrated" in data) and not bool(
+            raw_calibrated
+        ):
+            state.scale_user_overridden = False
         state.set_coordinate_units(data.get("coordinate_units", "auto"))
+        raw_ver_src = data.get("verified_celltype_source_col")
+        state.verified_celltype_source_col = (
+            str(raw_ver_src).strip() if raw_ver_src else None
+        )
+        raw_repl = data.get("replaced_phenotype_cols")
+        if isinstance(raw_repl, (list, tuple, set)):
+            state._replaced_phenotype_cols = {
+                str(c).strip() for c in raw_repl if str(c).strip()
+            }
+        raw_pvis = data.get("phenotype_visible")
+        if isinstance(raw_pvis, dict):
+            state.phenotype_visible = {
+                str(k): bool(v) for k, v in raw_pvis.items() if str(k).strip()
+            }
         state.outer_contour_enabled = bool(data.get("outer_contour_enabled", False))
         raw_oc_color = data.get("outer_contour_color")
         state.outer_contour_color = (
@@ -961,6 +1135,9 @@ class ViewerAppState:
                 idx = _coerce_channel_indices(raw_idx)
                 if idx:
                     state.selected_channel_indices_map[str(sn)] = idx
+        raw_ui = data.get("ui_state")
+        if isinstance(raw_ui, dict):
+            state.ui_state = _sanitize_value(raw_ui)
         return state
 
     def save_session(self, path: Path, disagreement_threshold: float = 0.65) -> None:

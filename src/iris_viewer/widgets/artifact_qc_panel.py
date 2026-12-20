@@ -1143,5 +1143,58 @@ class ArtifactQCPanelWidget(QWidget):
         else:
             self.lbl_exclusion_summary.setStyleSheet(SECTION_SUBTITLE_STYLE)
 
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Step 1 Tissue QC UI settings to a JSON-safe dictionary."""
+        return {
+            "classifier": str(self.combo_classifier.currentText()),
+            "checked_channels": list(self.combo_channels.get_checked_items()),
+            "downsample": str(self.combo_downsample.currentText()),
+            "prob_threshold": float(self.spin_prob_threshold.value()),
+            "min_area": float(self.spin_min_area.value()),
+            "active_qc_class": str(self._active_qc_class),
+            "active_tool_mode": str(self._active_tool_mode),
+            "scope_mode": str(self.sample_scope_bar.get_scope_mode()),
+            "checked_samples": list(self.sample_scope_bar.get_checked_samples()),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Step 1 Tissue QC UI settings from *cfg*."""
+        if not isinstance(cfg, dict):
+            return
+        clf = str(cfg.get("classifier") or "").strip()
+        if clf and self.combo_classifier.findText(clf) >= 0:
+            self.combo_classifier.setCurrentText(clf)
+        ch_list = cfg.get("checked_channels")
+        if isinstance(ch_list, (list, tuple)) and ch_list:
+            valid = [str(m) for m in ch_list if not self._markers or str(m) in self._markers]
+            if valid:
+                self.combo_channels.set_checked_items(valid)
+        ds = str(cfg.get("downsample") or "").strip()
+        if ds and self.combo_downsample.findText(ds) >= 0:
+            self.combo_downsample.setCurrentText(ds)
+        if "prob_threshold" in cfg and cfg["prob_threshold"] is not None:
+            self.spin_prob_threshold.setValue(float(cfg["prob_threshold"]))
+        if "min_area" in cfg and cfg["min_area"] is not None:
+            self.spin_min_area.setValue(float(cfg["min_area"]))
+        cls_name = str(cfg.get("active_qc_class") or "").strip()
+        if cls_name and cls_name in self.class_buttons:
+            self._active_qc_class = cls_name
+            self._rebuild_class_buttons()
+        t_mode = str(cfg.get("active_tool_mode") or "").strip()
+        if t_mode and t_mode in self.tool_buttons:
+            self._active_tool_mode = t_mode
+            for m, btn in self.tool_buttons.items():
+                is_act = m == t_mode
+                btn.blockSignals(True)
+                btn.setChecked(is_act)
+                btn.blockSignals(False)
+                btn.setStyleSheet(_tool_btn_style(is_act))
+        checked_s = cfg.get("checked_samples")
+        if isinstance(checked_s, (list, tuple)):
+            self.sample_scope_bar.set_checked_samples([str(s) for s in checked_s], emit=False)
+        s_mode = str(cfg.get("scope_mode") or "").strip()
+        if s_mode:
+            self.sample_scope_bar.set_scope_mode(s_mode, emit=False)
+
 
 __all__ = ["ArtifactQCPanelWidget"]

@@ -1659,13 +1659,11 @@ class ReviewService:
             if cand_state is not None and cand_sample == cur_sample:
                 existing = cand_state
 
-        if (
-            existing is not None
-            and FINAL_CURATED_MASK_NAME in state.segmentation_results
-            and existing.base_method in state.segmentation_results
-        ):
+        if existing is not None and FINAL_CURATED_MASK_NAME in state.segmentation_results:
             cur_nuc = state.segmentation_results[FINAL_CURATED_MASK_NAME].get("nuclear")
             if cur_nuc is not None and cur_nuc.shape == existing.nuclear.shape:
+                state.curated_mask_state = existing
+                state._curated_sample_name = cur_sample
                 return existing
         return None
 

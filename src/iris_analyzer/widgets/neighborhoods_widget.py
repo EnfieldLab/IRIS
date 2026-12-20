@@ -4354,6 +4354,134 @@ class CellularNeighborhoodsWidget(QWidget):
         self.figure.clear()
         super().closeEvent(event)
 
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Cellular Neighborhoods algorithm parameters, overlay settings, and CN metadata."""
+        return {
+            "method": self.combo_method.currentText(),
+            "mw_mode": self.combo_mw_mode.currentText(),
+            "mw_k": int(self.spin_mw_k.value()),
+            "mw_radius": float(self.spin_mw_radius.value()),
+            "mw_cluster": self.combo_mw_cluster.currentText(),
+            "mw_niches": int(self.spin_mw_niches.value()),
+            "mw_resolution": float(self.spin_mw_resolution.value()),
+            "mw_include_self": bool(self.chk_mw_include_self.isChecked()),
+            "mw_coordination": bool(self.chk_mw_coordination.isChecked()),
+            "lda_topics": int(self.spin_lda_topics.value()),
+            "lda_penalty": float(self.spin_lda_penalty.value()),
+            "lda_window": self.combo_lda_window.currentText(),
+            "lda_radius": float(self.spin_lda_radius.value()),
+            "lda_k": int(self.spin_lda_k.value()),
+            "lda_iters": int(self.spin_lda_iters.value()),
+            "cozi_window": self.combo_cozi_window.currentText(),
+            "cozi_k": int(self.spin_cozi_k.value()),
+            "cozi_radius": float(self.spin_cozi_radius.value()),
+            "cozi_cluster": self.combo_cozi_cluster.currentText(),
+            "cozi_niches": int(self.spin_cozi_niches.value()),
+            "cozi_resolution": float(self.spin_cozi_resolution.value()),
+            "coord_method": self.combo_coord_method.currentText(),
+            "overlay_mode": self.combo_overlay_mode.currentText(),
+            "render_geometry": self.combo_render_geometry.currentText(),
+            "user_selected_geometry": bool(self._user_selected_geometry),
+            "voronoi_radius": float(self.spin_voronoi_radius.value()),
+            "overlay_topic": self.combo_overlay_topic.currentText(),
+            "niche_metadata": {
+                str(int(k)): {"name": str(v.get("name", f"CN {k}")), "color": str(v.get("color", ""))}
+                for k, v in (self.niche_metadata or {}).items()
+                if isinstance(v, dict)
+            },
+            "hidden_cn_ids": [int(x) for x in sorted(self._hidden_cn_ids)],
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Cellular Neighborhoods algorithm parameters, overlay settings, and CN metadata."""
+        if not isinstance(cfg, dict):
+            return
+        if "method" in cfg and cfg["method"]:
+            self.set_method(str(cfg["method"]))
+
+        for key, combo in (
+            ("mw_mode", self.combo_mw_mode),
+            ("mw_cluster", self.combo_mw_cluster),
+            ("lda_window", self.combo_lda_window),
+            ("cozi_window", self.combo_cozi_window),
+            ("cozi_cluster", self.combo_cozi_cluster),
+        ):
+            if key in cfg and cfg[key]:
+                combo.blockSignals(True)
+                combo.setCurrentText(str(cfg[key]))
+                combo.blockSignals(False)
+
+        if "coord_method" in cfg and self.combo_coord_method.findText(str(cfg["coord_method"])) >= 0:
+            self.combo_coord_method.blockSignals(True)
+            self.combo_coord_method.setCurrentText(str(cfg["coord_method"]))
+            self.combo_coord_method.blockSignals(False)
+
+        for key, spin, cast_fn in (
+            ("mw_k", self.spin_mw_k, int),
+            ("mw_radius", self.spin_mw_radius, float),
+            ("mw_niches", self.spin_mw_niches, int),
+            ("mw_resolution", self.spin_mw_resolution, float),
+            ("lda_topics", self.spin_lda_topics, int),
+            ("lda_penalty", self.spin_lda_penalty, float),
+            ("lda_radius", self.spin_lda_radius, float),
+            ("lda_k", self.spin_lda_k, int),
+            ("lda_iters", self.spin_lda_iters, int),
+            ("cozi_k", self.spin_cozi_k, int),
+            ("cozi_radius", self.spin_cozi_radius, float),
+            ("cozi_niches", self.spin_cozi_niches, int),
+            ("cozi_resolution", self.spin_cozi_resolution, float),
+            ("voronoi_radius", self.spin_voronoi_radius, float),
+        ):
+            if key in cfg and cfg[key] is not None:
+                spin.blockSignals(True)
+                spin.setValue(cast_fn(cfg[key]))
+                spin.blockSignals(False)
+
+        if "mw_include_self" in cfg:
+            self.chk_mw_include_self.setChecked(bool(cfg["mw_include_self"]))
+        if "mw_coordination" in cfg:
+            self.chk_mw_coordination.blockSignals(True)
+            self.chk_mw_coordination.setChecked(bool(cfg["mw_coordination"]))
+            self.chk_mw_coordination.blockSignals(False)
+
+        if "overlay_mode" in cfg and self.combo_overlay_mode.findText(str(cfg["overlay_mode"])) >= 0:
+            self.combo_overlay_mode.blockSignals(True)
+            self.combo_overlay_mode.setCurrentText(str(cfg["overlay_mode"]))
+            self.combo_overlay_mode.blockSignals(False)
+
+        if "user_selected_geometry" in cfg:
+            self._user_selected_geometry = bool(cfg["user_selected_geometry"])
+        if "render_geometry" in cfg and cfg["render_geometry"]:
+            if self._user_selected_geometry:
+                self.combo_render_geometry.blockSignals(True)
+                self.combo_render_geometry.setCurrentText(str(cfg["render_geometry"]))
+                self.combo_render_geometry.blockSignals(False)
+            else:
+                self._auto_select_render_geometry()
+
+        if "overlay_topic" in cfg and cfg["overlay_topic"]:
+            t_str = str(cfg["overlay_topic"])
+            if self.combo_overlay_topic.findText(t_str) >= 0:
+                self.combo_overlay_topic.blockSignals(True)
+                self.combo_overlay_topic.setCurrentText(t_str)
+                self.combo_overlay_topic.blockSignals(False)
+
+        if isinstance(cfg.get("hidden_cn_ids"), list):
+            self._hidden_cn_ids = {int(x) for x in cfg["hidden_cn_ids"]}
+
+        nm_cfg = cfg.get("niche_metadata")
+        if isinstance(nm_cfg, dict) and nm_cfg:
+            for k_str, v_dict in nm_cfg.items():
+                if not isinstance(v_dict, dict):
+                    continue
+                cid = int(k_str)
+                self.niche_metadata[cid] = {
+                    "name": str(v_dict.get("name", f"CN {cid}")),
+                    "color": str(v_dict.get("color", CN_PALETTE[cid % len(CN_PALETTE)])),
+                }
+
+        self._sync_parameter_visibility()
+
 
 __all__ = [
     "CN_PALETTE",

@@ -2954,6 +2954,14 @@ class HITLEnsembleStudioDialog(QDialog):
 
         self._refresh_adjudicate_label_combo()
         self._refresh_stage2_gallery_selectors()
+        if (
+            self.df_working is not None
+            and not self.df_working.empty
+            and not self._all_clusters
+            and not self._all_filtered_queue_indices
+        ):
+            self._refresh_review_filters_and_queue()
+        self._sync_stepper_buttons()
         self._update_header_status("Synced cohort")
         self._emit_review_state()
 
@@ -9185,6 +9193,162 @@ class HITLEnsembleStudioDialog(QDialog):
         return self.studio_dialog
 
     open_figure_studio = open_publication_studio
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export active HITL Ensemble Studio stage tab, hyperparameters, and review filters."""
+        return {
+            "active_stage_tab": int(self.tabs.currentIndex()),
+            "target_col": self.txt_target_col.text(),
+            "cofactor": float(self.spin_cofactor.value()),
+            "top_pct": int(self.spin_top_pct.value()),
+            "min_margin": float(self.spin_min_margin.value()),
+            "min_seeds": int(self.spin_min_seeds.value()),
+            "spillover_q": float(self.spin_spillover_q.value()),
+            "eb_align": bool(self.chk_eb_align.isChecked()),
+            "include_morph": bool(self.chk_stage1_morph.isChecked()),
+            "selected_models": self._selected_model_names(),
+            "stage2_mode": self.combo_stage2_mode.currentText(),
+            "optuna_trials": int(self.spin_optuna_trials.value()),
+            "random_iter": int(self.spin_random_iter.value()),
+            "imbalance": str(
+                self.combo_imbalance.currentData() or self.combo_imbalance.currentText()
+            ),
+            "outer_cv": bool(self.chk_outer_cv.isChecked()),
+            "cv_group_col": self.combo_cv_group_col.currentText(),
+            "user_selected_cv_group": bool(self._user_selected_cv_group),
+            "input_transformed": bool(self.chk_input_transformed.isChecked()),
+            "user_toggled_input_transformed": bool(self._user_toggled_input_transformed),
+            "auto_pan_neg": bool(self.chk_auto_pan_neg.isChecked()),
+            "agree_thresh": float(self.spin_agree_thresh.value()),
+            "max_jsd": float(self.spin_max_jsd.value()),
+            "min_prob": float(self.spin_min_prob.value()),
+            "top2_margin": float(self.spin_top2_margin.value()),
+            "pan_neg_ratio": float(self.spin_pan_neg_ratio.value()),
+            "conflict_thresh": float(self.spin_conflict_thresh.value()),
+            "unanimous_relief": bool(self.chk_unanimous_relief.isChecked()),
+            "queue_mode": self.combo_queue_mode.currentText(),
+            "cluster_granularity": self.combo_cluster_granularity.currentText(),
+            "review_status": self.combo_review_status.currentText(),
+            "review_sort": self.combo_review_sort.currentText(),
+            "triage_category": self.combo_triage_category.currentText(),
+            "grid_rows": int(self._grid_rows),
+            "grid_cols": int(self._grid_cols),
+            "patch_radius": float(self.spin_patch_radius.value()),
+            "predictions_applied_once": bool(self._predictions_applied_once),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore HITL Ensemble Studio stage tab, hyperparameters, and review filters."""
+        if not isinstance(cfg, dict):
+            return
+        if "target_col" in cfg and cfg["target_col"] is not None:
+            self.txt_target_col.setText(str(cfg["target_col"]))
+        for key, spin, cast_fn in (
+            ("cofactor", self.spin_cofactor, float),
+            ("top_pct", self.spin_top_pct, int),
+            ("min_margin", self.spin_min_margin, float),
+            ("min_seeds", self.spin_min_seeds, int),
+            ("spillover_q", self.spin_spillover_q, float),
+            ("optuna_trials", self.spin_optuna_trials, int),
+            ("random_iter", self.spin_random_iter, int),
+            ("agree_thresh", self.spin_agree_thresh, float),
+            ("max_jsd", self.spin_max_jsd, float),
+            ("min_prob", self.spin_min_prob, float),
+            ("top2_margin", self.spin_top2_margin, float),
+            ("pan_neg_ratio", self.spin_pan_neg_ratio, float),
+            ("conflict_thresh", self.spin_conflict_thresh, float),
+            ("patch_radius", self.spin_patch_radius, float),
+        ):
+            if key in cfg and cfg[key] is not None:
+                spin.blockSignals(True)
+                spin.setValue(cast_fn(cfg[key]))
+                spin.blockSignals(False)
+
+        if "eb_align" in cfg:
+            self.chk_eb_align.setChecked(bool(cfg["eb_align"]))
+        if "include_morph" in cfg:
+            self.chk_stage1_morph.setChecked(bool(cfg["include_morph"]))
+            self.chk_stage2_morph.setChecked(bool(cfg["include_morph"]))
+
+        if isinstance(cfg.get("selected_models"), list):
+            sel_m = {str(m) for m in cfg["selected_models"]}
+            for mname, chk in self.chk_models.items():
+                chk.setChecked(mname in sel_m)
+
+        if "stage2_mode" in cfg and self.combo_stage2_mode.findText(str(cfg["stage2_mode"])) >= 0:
+            self.combo_stage2_mode.blockSignals(True)
+            self.combo_stage2_mode.setCurrentText(str(cfg["stage2_mode"]))
+            self.combo_stage2_mode.blockSignals(False)
+            self._on_stage2_mode_changed()
+
+        if "imbalance" in cfg:
+            idx_imb = self.combo_imbalance.findData(str(cfg["imbalance"]))
+            if idx_imb < 0:
+                idx_imb = self.combo_imbalance.findText(str(cfg["imbalance"]))
+            if idx_imb >= 0:
+                self.combo_imbalance.setCurrentIndex(idx_imb)
+
+        if "outer_cv" in cfg:
+            self.chk_outer_cv.setChecked(bool(cfg["outer_cv"]))
+        if "user_selected_cv_group" in cfg:
+            self._user_selected_cv_group = bool(cfg["user_selected_cv_group"])
+        if "cv_group_col" in cfg and cfg["cv_group_col"]:
+            cv_val = str(cfg["cv_group_col"])
+            if self.combo_cv_group_col.findText(cv_val) < 0 and cv_val != _CV_GROUP_NONE_LABEL:
+                self.combo_cv_group_col.addItem(cv_val, cv_val)
+            if self.combo_cv_group_col.findText(cv_val) >= 0:
+                self.combo_cv_group_col.blockSignals(True)
+                self.combo_cv_group_col.setCurrentText(cv_val)
+                self.combo_cv_group_col.blockSignals(False)
+
+        if "user_toggled_input_transformed" in cfg:
+            self._user_toggled_input_transformed = bool(cfg["user_toggled_input_transformed"])
+        if "input_transformed" in cfg:
+            self.chk_input_transformed.blockSignals(True)
+            self.chk_input_transformed.setChecked(bool(cfg["input_transformed"]))
+            self.chk_input_transformed.blockSignals(False)
+
+        if "auto_pan_neg" in cfg:
+            self.chk_auto_pan_neg.blockSignals(True)
+            self.chk_auto_pan_neg.setChecked(bool(cfg["auto_pan_neg"]))
+            self.chk_auto_pan_neg.blockSignals(False)
+        if "unanimous_relief" in cfg:
+            self.chk_unanimous_relief.setChecked(bool(cfg["unanimous_relief"]))
+
+        for key, combo in (
+            ("queue_mode", self.combo_queue_mode),
+            ("cluster_granularity", self.combo_cluster_granularity),
+            ("review_status", self.combo_review_status),
+            ("review_sort", self.combo_review_sort),
+            ("triage_category", self.combo_triage_category),
+        ):
+            if key in cfg and cfg[key]:
+                combo.blockSignals(True)
+                combo.setCurrentText(str(cfg[key]))
+                combo.blockSignals(False)
+
+        if "grid_rows" in cfg and "grid_cols" in cfg:
+            self._grid_rows = max(1, min(8, int(cfg["grid_rows"])))
+            self._grid_cols = max(1, min(10, int(cfg["grid_cols"])))
+            for spin_r, spin_c in (
+                (self.spin_grid_rows, self.spin_grid_cols),
+                (self.spin_stage2_grid_rows, self.spin_stage2_grid_cols),
+            ):
+                spin_r.blockSignals(True)
+                spin_c.blockSignals(True)
+                spin_r.setValue(self._grid_rows)
+                spin_c.setValue(self._grid_cols)
+                spin_r.blockSignals(False)
+                spin_c.blockSignals(False)
+            if hasattr(self.canvas_grid_ctrl, "set_grid_dimensions"):
+                self.canvas_grid_ctrl.set_grid_dimensions(self._grid_rows, self._grid_cols)
+
+        if "predictions_applied_once" in cfg:
+            self._predictions_applied_once = bool(cfg["predictions_applied_once"])
+
+        stage_tab = cfg.get("active_stage_tab")
+        if isinstance(stage_tab, int):
+            self.show_stage_tab(stage_tab)
 
     def closeEvent(self, event: Any) -> None:
         """Disconnect active workers, stop timers, exit canvas patch grid, and close dialogs.

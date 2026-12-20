@@ -138,6 +138,13 @@ from iris_viewer.io.mask_store import (
     save_region_annotations_for_sample,
     write_batch_segmentation_summary,
 )
+from iris_viewer.io.session_bundle import (
+    adata_requires_h5ad,
+    merge_bundle_masks_into_index,
+    restore_session_bundle_post_canvas,
+    restore_session_bundle_pre_canvas,
+    save_session_bundle,
+)
 from iris_viewer.widgets import (
     ImageControlWidget,
     IrisCanvasLogoOverlay,
@@ -273,6 +280,75 @@ def _update_feature_panel_cytoplasm_awareness(
     set_fn(bool(has_cyto))
 
 
+def _sanitize_df_attrs_inplace(df: Optional[pd.DataFrame]) -> None:
+    """Convert any ``np.ndarray`` or ``np.generic`` entries inside ``df.attrs`` to Python types."""
+    if not isinstance(df, pd.DataFrame) or not getattr(df, "attrs", None):
+        return
+
+    def _conv(val: Any) -> Any:
+        if isinstance(val, np.ndarray):
+            return val.tolist()
+        if isinstance(val, np.generic):
+            return val.item()
+        if isinstance(val, dict):
+            return {str(k): _conv(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_conv(v) for v in val]
+        if isinstance(val, tuple):
+            return [_conv(v) for v in val]
+        return val
+
+    df.attrs = _conv(dict(df.attrs))
+
+
+def _restore_secondary_features_table(
+    ctrl: Any,
+    restored: Any,
+    raw_data: dict,
+    missing_paths: List[str],
+) -> None:
+    """Restore companion ``session_features_table_path`` when ``master_df`` is also loaded."""
+    state = getattr(ctrl, "state", None)
+    if state is None:
+        return
+    feat_p_raw = getattr(restored, "session_features_table_path", None)
+    if feat_p_raw is None:
+        return
+    feat_p = Path(feat_p_raw)
+    if not feat_p.is_file():
+        missing_paths.append(str(feat_p))
+        return
+    feat_cu = str(
+        getattr(restored, "session_features_coord_unit", None)
+        or raw_data.get("session_features_coord_unit")
+        or "px"
+    )
+    state.session_features_table_path = feat_p
+    state.session_features_coord_unit = feat_cu
+    if feat_p.suffix.lower() == ".h5ad":
+        from iris_common.anndata_io import anndata_to_dataframe, read_spatial_anndata
+
+        ad = read_spatial_anndata(feat_p)
+        df_feat = anndata_to_dataframe(ad)
+        state.features_df = df_feat
+        state.features_adata = ad
+    else:
+        df_feat = pd.read_parquet(feat_p)
+        state.features_df = df_feat
+        state.features_adata = None
+        if hasattr(state, "sync_features_anndata"):
+            state.sync_features_anndata()
+    is_cal = bool(getattr(state, "scale_calibrated", False))
+    sf = float(getattr(state, "scale_factor", 1.0) or 1.0) if is_cal else 1.0
+    df_feat.attrs["scale_factor"] = sf
+    df_feat.attrs["scale_calibrated"] = is_cal
+    df_feat.attrs["coordinate_units"] = feat_cu
+    _sanitize_df_attrs_inplace(df_feat)
+    fp = getattr(ctrl, "feature_panel", None)
+    if fp is not None and hasattr(fp, "populate_preview"):
+        fp.populate_preview(df_feat)
+
+
 def _restore_session_cohort_table(
     ctrl: Any,
     restored: Any,
@@ -339,6 +415,7 @@ def _restore_session_cohort_table(
             df_feat.attrs["scale_factor"] = sf
             df_feat.attrs["scale_calibrated"] = is_cal
             df_feat.attrs["coordinate_units"] = sess_tbl_cu
+            _sanitize_df_attrs_inplace(df_feat)
 
             fp = getattr(ctrl, "feature_panel", None)
             if fp is not None and hasattr(fp, "populate_preview"):
@@ -369,6 +446,9 @@ def _restore_session_cohort_table(
                 for w in (cw, comp):
                     if w is not None and hasattr(w, "set_coordinate_units"):
                         w.set_coordinate_units(restored_units, emit=False)
+            _sanitize_df_attrs_inplace(getattr(state, "master_df", None))
+            for sub_r in (getattr(state, "resolved_dfs", None) or {}).values():
+                _sanitize_df_attrs_inplace(sub_r)
             if restored_ann_path is not None:
                 state.annotation_path = restored_ann_path
                 ann_label = Path(restored_ann_path).name
@@ -376,6 +456,7 @@ def _restore_session_cohort_table(
                     cw.lbl_annotation.setText(ann_label)
                 if comp is not None and hasattr(comp, "lbl_annotation"):
                     comp.lbl_annotation.setText(ann_label)
+            _restore_secondary_features_table(ctrl, restored, raw_data, missing_paths)
             ViewerController._apply_restored_phenotype_col(
                 ctrl, restored_pheno_col, refresh_canvas=refresh_canvas
             )
@@ -390,10 +471,12 @@ def _restore_session_cohort_table(
         ctrl.annotation_svc.load_annotation_file(
             str(restored_ann_path), show_dialog=False
         )
+        _restore_secondary_features_table(ctrl, restored, raw_data, missing_paths)
         ViewerController._apply_restored_phenotype_col(
             ctrl, restored_pheno_col, refresh_canvas=refresh_canvas
         )
     elif restored_pheno_col:
+        _restore_secondary_features_table(ctrl, restored, raw_data, missing_paths)
         has_df = _resolve_state_active_df(state) is not None
         ViewerController._apply_restored_phenotype_col(
             ctrl,
@@ -409,7 +492,8 @@ class ViewerController:
     - Drives pipelines, ROI preview, disagreement QC, feature extraction, and sessions
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, show: bool = True) -> None:
+        self._show_window: bool = bool(show)
         self.state = ViewerAppState()
         self.pipeline_service = PipelineService()
         self.added_legend_entries: set = set()
@@ -439,7 +523,7 @@ class ViewerController:
         self._refreshing_outer_contours: bool = False
 
         # napari Viewer
-        self.viewer = napari.Viewer(title="IRIS")
+        self.viewer = napari.Viewer(title="IRIS", show=show)
         orig_layers_clear = getattr(getattr(self.viewer, "layers", None), "clear", None)
         if callable(orig_layers_clear):
 
@@ -589,13 +673,16 @@ class ViewerController:
             self._sync_iris_welcome_overlay()
 
         # Delay the resize slightly so it overrides napari's internal settings restoration
-        try:
-            self._window_size_timer = QTimer(qt)
-            self._window_size_timer.setSingleShot(True)
-            self._window_size_timer.timeout.connect(enforce_window_size)
-            self._window_size_timer.start(200)
-        except TypeError:
-            QTimer.singleShot(200, enforce_window_size)
+        if show:
+            try:
+                self._window_size_timer = QTimer(qt)
+                self._window_size_timer.setSingleShot(True)
+                self._window_size_timer.timeout.connect(enforce_window_size)
+                self._window_size_timer.start(200)
+            except TypeError:
+                QTimer.singleShot(200, enforce_window_size)
+        else:
+            self._sync_iris_welcome_overlay()
 
         # Shared Context namespace
         self._ctx = AppContext(
@@ -1363,6 +1450,10 @@ class ViewerController:
         self._on_scale_calibration_changed(float(scale_val), calibrated)
 
     def _on_scale_calibration_changed(self, scale_val: float, calibrated: bool) -> None:
+        cw = getattr(self, "control_widget", None)
+        if cw is not None and bool(getattr(cw, "_user_scale_action", False)):
+            if hasattr(self.state, "scale_user_overridden"):
+                self.state.scale_user_overridden = True
         is_cal = bool(calibrated)
         eff_val = float(scale_val) if is_cal else 1.0
         if not np.isfinite(eff_val) or eff_val <= 0.0:
@@ -5425,7 +5516,7 @@ class ViewerController:
             ui_seq = ui_seqs.get(g_name)
             if isinstance(ui_seq, SegmentationSequence) and len(ui_seq.steps) == len(steps_list):
                 fb_mem = getattr(ui_seq, "fallback_membrane_channels", None)
-                resolved[g_name] = SegmentationSequence(
+                seq_obj = SegmentationSequence(
                     steps=steps_list,
                     auto_complete_cytoplasm=getattr(ui_seq, "auto_complete_cytoplasm", None),
                     fallback_dilation_radius=int(getattr(ui_seq, "fallback_dilation_radius", 5)),
@@ -5434,6 +5525,9 @@ class ViewerController:
                     ),
                     fallback_membrane_channels=list(fb_mem) if fb_mem is not None else None,
                 )
+                if hasattr(ui_seq, "require_nuclear_match"):
+                    seq_obj.require_nuclear_match = getattr(ui_seq, "require_nuclear_match", None)
+                resolved[g_name] = seq_obj
             else:
                 resolved[g_name] = SegmentationSequence(steps=steps_list)
         return resolved
@@ -7001,6 +7095,7 @@ class ViewerController:
         is_single_active = (
             scope_mode == SCOPE_ACTIVE
             and not self.state.multi_sample_images
+            and not getattr(self.state, "mosaic_core_slots", None)
         )
 
         if is_single_active:
@@ -7116,7 +7211,10 @@ class ViewerController:
 
         # Multi-sample canvas or Folder Scope (Selected Samples / All Samples)
         if scope_mode == SCOPE_ACTIVE:
-            target_samples = list(self.state.multi_sample_images.keys())
+            target_samples = list(
+                self.state.multi_sample_images.keys()
+                or getattr(self.state, "mosaic_core_slots", {}).keys()
+            )
 
         if not target_samples:
             QMessageBox.warning(
@@ -7943,6 +8041,9 @@ class ViewerController:
                         lo, hi = float(clims[0]), float(clims[1])
                         if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
                             lyr.contrast_limits = [lo, hi]
+                            meta_lyr = getattr(lyr, "metadata", None)
+                            if isinstance(meta_lyr, dict):
+                                meta_lyr.pop("_iris_pending_clims", None)
                 except Exception:
                     pass
             if "opacity" in cfg and hasattr(lyr, "opacity"):
@@ -8009,6 +8110,185 @@ class ViewerController:
             else:
                 ViewerController._on_phenotype_column_changed(self, clean_col)
 
+    def _export_all_ui_state(self) -> Dict[str, Any]:
+        """Collect JSON-safe ``export_ui_state()`` snapshots across all dock widgets and camera."""
+        ui: Dict[str, Any] = {}
+
+        def _collect(key: str, widget: Any) -> None:
+            fn = getattr(widget, "export_ui_state", None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if isinstance(res, dict):
+                        ui[key] = ViewerController._sanitize_value_for_json(res)
+                except Exception:
+                    pass
+
+        cw = getattr(self, "control_widget", None)
+        lw = getattr(self, "legend_widget", None)
+        ap = getattr(self, "artifact_qc_panel", None)
+        sp = getattr(self, "segmentation_panel", None)
+        pb = getattr(sp, "pipeline_builder", None) if sp is not None else None
+        dp = getattr(self, "disagreement_panel", None)
+        fp = getattr(self, "feature_panel", None)
+        pp = getattr(self, "phenotyper_panel", None)
+        mw = getattr(self, "marker_widget", None) or getattr(self, "expression_widget", None)
+        az = getattr(self, "analyzer_panel", None)
+
+        _collect("control", cw)
+        _collect("legend", lw)
+        _collect("artifact_qc", ap)
+        _collect("pipeline_builder", pb)
+        if "pipeline_builder" not in ui and pb is not None:
+            pb_fallback: Dict[str, Any] = {}
+            if hasattr(pb, "should_save_masks_to_disk"):
+                try:
+                    sv = pb.should_save_masks_to_disk()
+                    if isinstance(sv, bool):
+                        pb_fallback["save_masks_to_disk"] = sv
+                except Exception:
+                    pass
+            u_dir = ViewerController._user_mask_save_dir(self) if hasattr(self, "_user_mask_save_dir") else None
+            if u_dir is not None:
+                pb_fallback["mask_save_dir"] = str(u_dir)
+            if pb_fallback:
+                ui["pipeline_builder"] = pb_fallback
+        _collect("disagreement", dp)
+        _collect("feature", fp)
+        _collect("phenotyper", pp)
+        _collect("expression", mw)
+        _collect("analyzer", az)
+
+        viewer_ui: Dict[str, Any] = {}
+        if sp is not None and hasattr(sp, "tabs") and hasattr(sp.tabs, "currentIndex"):
+            try:
+                seg_idx = sp.tabs.currentIndex()
+                if isinstance(seg_idx, int):
+                    viewer_ui["segmentation_step_index"] = seg_idx
+            except Exception:
+                pass
+        docks = getattr(self, "_iris_docks", None)
+        if isinstance(docks, dict):
+            for d_name in ("Control", "Canvas", "Segmentation", "Phenotyper", "Expression", "Analyzer"):
+                d_obj = docks.get(d_name)
+                if d_obj is not None and hasattr(d_obj, "visibleRegion"):
+                    try:
+                        if not d_obj.visibleRegion().isEmpty():
+                            viewer_ui["active_right_dock"] = d_name
+                            break
+                    except Exception:
+                        pass
+        viewer = getattr(self, "viewer", None)
+        cam = getattr(viewer, "camera", None) if viewer is not None else None
+        if cam is not None and len(getattr(viewer, "layers", [])) > 0:
+            try:
+                center = [float(v) for v in tuple(getattr(cam, "center", ()))]
+                zoom = float(getattr(cam, "zoom", 1.0))
+                if center and all(np.isfinite(c) for c in center) and np.isfinite(zoom) and zoom > 0.0:
+                    viewer_ui["camera_center"] = center
+                    viewer_ui["camera_zoom"] = zoom
+                    viewer_ui["camera_locked"] = not bool(getattr(cam, "mouse_zoom", True))
+            except Exception:
+                pass
+        if viewer_ui:
+            ui["viewer"] = viewer_ui
+        return ui
+
+    def _apply_all_ui_state(
+        self,
+        ui_state: Optional[Dict[str, Any]],
+        *,
+        include_camera: bool = True,
+    ) -> None:
+        """Restore saved ``ui_state`` across all dock panels, active dock tab, and camera."""
+        if not isinstance(ui_state, dict) or not ui_state:
+            return
+
+        def _apply(key: str, widget: Any) -> None:
+            cfg = ui_state.get(key)
+            fn = getattr(widget, "apply_ui_state", None)
+            if isinstance(cfg, dict) and callable(fn):
+                try:
+                    fn(cfg)
+                except Exception:
+                    pass
+
+        cw = getattr(self, "control_widget", None)
+        lw = getattr(self, "legend_widget", None)
+        ap = getattr(self, "artifact_qc_panel", None)
+        sp = getattr(self, "segmentation_panel", None)
+        dp = getattr(self, "disagreement_panel", None)
+        fp = getattr(self, "feature_panel", None)
+        pp = getattr(self, "phenotyper_panel", None)
+        mw = getattr(self, "marker_widget", None) or getattr(self, "expression_widget", None)
+        az = getattr(self, "analyzer_panel", None)
+
+        _apply("control", cw)
+        _apply("legend", lw)
+        _apply("artifact_qc", ap)
+        _apply("disagreement", dp)
+        _apply("feature", fp)
+        _apply("phenotyper", pp)
+        _apply("expression", mw)
+        _apply("analyzer", az)
+
+        v_cfg = ui_state.get("viewer")
+        if isinstance(v_cfg, dict):
+            seg_idx = v_cfg.get("segmentation_step_index")
+            if (
+                isinstance(seg_idx, int)
+                and sp is not None
+                and hasattr(sp, "tabs")
+                and 0 <= seg_idx < sp.tabs.count()
+            ):
+                sp.tabs.setCurrentIndex(seg_idx)
+            active_dock = v_cfg.get("active_right_dock")
+            docks = getattr(self, "_iris_docks", None)
+            if isinstance(active_dock, str) and isinstance(docks, dict):
+                d_obj = docks.get(active_dock)
+                if d_obj is not None and hasattr(d_obj, "raise_"):
+                    try:
+                        d_obj.raise_()
+                    except Exception:
+                        pass
+            if include_camera:
+                ViewerController._apply_camera_ui_state(self, ui_state)
+
+    def _apply_camera_ui_state(self, ui_state: Any) -> None:
+        if not isinstance(ui_state, dict):
+            return
+        v_cfg = ui_state.get("viewer")
+        if not isinstance(v_cfg, dict):
+            return
+        cw = getattr(self, "control_widget", None)
+        viewer = getattr(self, "viewer", None)
+        cam = getattr(viewer, "camera", None) if viewer is not None else None
+        if cam is None:
+            return
+        c_center = v_cfg.get("camera_center")
+        c_zoom = v_cfg.get("camera_zoom")
+        try:
+            if isinstance(c_center, (list, tuple)) and len(c_center) >= 2:
+                cur_c = list(getattr(cam, "center", (0.0, 0.0, 0.0)))
+                if len(c_center) == len(cur_c):
+                    cam.center = tuple(float(v) for v in c_center)
+                elif len(cur_c) >= 2:
+                    cur_c[-2] = float(c_center[-2])
+                    cur_c[-1] = float(c_center[-1])
+                    cam.center = tuple(cur_c)
+            if c_zoom is not None and float(c_zoom) > 0.0 and np.isfinite(float(c_zoom)):
+                cam.zoom = float(c_zoom)
+        except Exception:
+            pass
+        if "camera_locked" in v_cfg:
+            locked = bool(v_cfg["camera_locked"])
+            if cw is not None and hasattr(cw, "chk_lock_camera"):
+                cw.chk_lock_camera.blockSignals(True)
+                cw.chk_lock_camera.setChecked(locked)
+                cw.chk_lock_camera.blockSignals(False)
+            if hasattr(self, "_toggle_view_lock"):
+                self._toggle_view_lock(locked)
+
     def _save_session(self, filepath: Optional[Union[str, Path]] = None) -> None:
         interactive = not filepath or isinstance(filepath, bool)
         if interactive:
@@ -8039,11 +8319,36 @@ class ViewerController:
                 self.state.pipeline_configs.extend(configs)
 
         if hasattr(self.state, "active_canvas_samples"):
+            mosaic_slots = getattr(self.state, "mosaic_core_slots", None) or {}
             sample_layers_map = getattr(self.state, "sample_layers_map", {}) or {}
-            active_samples = [str(s) for s in sample_layers_map.keys()]
+            if mosaic_slots:
+                active_samples = [str(s) for s in mosaic_slots.keys()]
+            elif getattr(self.state, "multi_sample_images", None):
+                active_samples = [str(s) for s in self.state.multi_sample_images.keys()]
+            else:
+                active_samples = [str(s) for s in sample_layers_map.keys()]
             if not active_samples and getattr(self.state, "current_sample_name", None):
                 active_samples = [str(self.state.current_sample_name)]
             self.state.active_canvas_samples = active_samples
+
+        if hasattr(self.state, "user_mask_save_dir") and hasattr(self, "_user_mask_save_dir"):
+            self.state.user_mask_save_dir = self._user_mask_save_dir()
+
+        if hasattr(self.state, "phenotype_visible"):
+            pvis_acc: Dict[str, bool] = dict(getattr(self.state, "phenotype_visible", None) or {})
+            viewer_now = getattr(self, "viewer", None)
+            if viewer_now is not None:
+                for lyr in getattr(viewer_now, "layers", []):
+                    lmeta = getattr(lyr, "metadata", None)
+                    if isinstance(lmeta, dict) and isinstance(lmeta.get("phenotype_visible"), dict):
+                        for ct_k, ct_v in lmeta["phenotype_visible"].items():
+                            pvis_acc[str(ct_k)] = bool(ct_v)
+            if lw is not None and isinstance(getattr(lw, "ref_ct_rows", None), list):
+                for row in lw.ref_ct_rows:
+                    rname = str(getattr(row, "name", "") or "").strip()
+                    if rname and hasattr(row, "checkbox"):
+                        pvis_acc[rname] = bool(row.checkbox.isChecked())
+            self.state.phenotype_visible = pvis_acc
 
         comp = getattr(self, "comparison_widget", None)
         if comp is not None:
@@ -8144,17 +8449,73 @@ class ViewerController:
                 orig_persistent
             )
         session_file = Path(filepath)
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+
+        pp = getattr(self, "phenotyper_panel", None)
+        hitl_dlg = getattr(pp, "ensemble_studio_dialog", None) if pp is not None else None
+        hitl_adata = (
+            getattr(hitl_dlg, "adata", None)
+            if hitl_dlg is not None and isinstance(getattr(hitl_dlg, "review_round", None), int)
+            else None
+        )
+
+        has_master = (
+            isinstance(getattr(self.state, "master_df", None), pd.DataFrame)
+            and not self.state.master_df.empty
+        )
+        has_features = (
+            isinstance(getattr(self.state, "features_df", None), pd.DataFrame)
+            and not self.state.features_df.empty
+        )
+
+        def _table_coord_unit(df_obj: pd.DataFrame) -> str:
+            df_attrs = getattr(df_obj, "attrs", {}) or {}
+            return (
+                "um"
+                if (
+                    df_attrs.get("coordinate_units") == "um"
+                    and not df_attrs.get("coordinates_converted_from_um", False)
+                )
+                else "px"
+            )
+
+        def _write_companion_table(
+            stem_or_path_no_ext: Path,
+            df_obj: pd.DataFrame,
+            adata_obj: Any,
+        ) -> Path:
+            eff_adata = adata_obj
+            if (
+                hitl_adata is not None
+                and hasattr(hitl_adata, "n_obs")
+                and int(hitl_adata.n_obs) == len(df_obj)
+                and not adata_requires_h5ad(eff_adata)
+            ):
+                eff_adata = hitl_adata
+            if adata_requires_h5ad(eff_adata):
+                out_p = Path(f"{stem_or_path_no_ext}.h5ad")
+                ViewerController._write_h5ad_export(out_p, df_obj, base_adata=eff_adata)
+                return out_p
+            out_p = Path(f"{stem_or_path_no_ext}.parquet")
+            df_clean = df_obj.copy(deep=False)
+            df_clean.attrs = dict(getattr(df_obj, "attrs", {}) or {})
+            _sanitize_df_attrs_inplace(df_clean)
+            df_clean.to_parquet(str(out_p), index=False)
+            return out_p
+
+        if has_master:
+            if hasattr(self.state, "sync_master_anndata"):
+                self.state.sync_master_anndata()
+        if has_features:
+            if hasattr(self.state, "sync_features_anndata"):
+                self.state.sync_features_anndata()
+
+        bundle_dir = save_session_bundle(self, session_file)
+
         active_df = _resolve_state_active_df(self.state)
         if isinstance(active_df, pd.DataFrame) and not active_df.empty:
-            is_master = (
-                isinstance(getattr(self.state, "master_df", None), pd.DataFrame)
-                and not self.state.master_df.empty
-            )
+            is_master = has_master
             table_source = "master_df" if is_master else "features_df"
-            if is_master and hasattr(self.state, "sync_master_anndata"):
-                self.state.sync_master_anndata()
-            elif not is_master and hasattr(self.state, "sync_features_anndata"):
-                self.state.sync_features_anndata()
             active_adata = (
                 getattr(
                     self.state,
@@ -8163,44 +8524,40 @@ class ViewerController:
                 )
                 or _resolve_state_active_adata(self.state)
             )
-            has_multi_layers = (
-                active_adata is not None
-                and bool(getattr(active_adata, "layers", None))
-                and len(active_adata.layers) > 0
-            )
-            session_file.parent.mkdir(parents=True, exist_ok=True)
-            df_attrs = getattr(active_df, "attrs", {}) or {}
-            table_cu = (
-                "um"
-                if (
-                    df_attrs.get("coordinate_units") == "um"
-                    and not df_attrs.get("coordinates_converted_from_um", False)
-                )
-                else "px"
-            )
-            if has_multi_layers:
-                companion_path = session_file.with_name(
-                    f"{session_file.stem}.iris_cells.h5ad"
-                )
-                ViewerController._write_h5ad_export(
-                    companion_path, active_df, base_adata=active_adata
-                )
-            else:
-                companion_path = session_file.with_name(
-                    f"{session_file.stem}.iris_cells.parquet"
-                )
-                active_df.to_parquet(str(companion_path), index=False)
+            companion_base = session_file.with_name(f"{session_file.stem}.iris_cells")
+            companion_path = _write_companion_table(companion_base, active_df, active_adata)
             if hasattr(self.state, "session_table_path"):
                 self.state.session_table_path = companion_path
             if hasattr(self.state, "session_table_source"):
                 self.state.session_table_source = table_source
             if hasattr(self.state, "session_table_coord_unit"):
-                self.state.session_table_coord_unit = table_cu
+                self.state.session_table_coord_unit = _table_coord_unit(active_df)
+
+            if has_master and has_features:
+                feat_base = bundle_dir / "features_cells"
+                feat_companion = _write_companion_table(
+                    feat_base,
+                    self.state.features_df,
+                    getattr(self.state, "features_adata", None),
+                )
+                if hasattr(self.state, "session_features_table_path"):
+                    self.state.session_features_table_path = feat_companion
+                if hasattr(self.state, "session_features_coord_unit"):
+                    self.state.session_features_coord_unit = _table_coord_unit(
+                        self.state.features_df
+                    )
+            elif hasattr(self.state, "session_features_table_path"):
+                self.state.session_features_table_path = None
         else:
             if hasattr(self.state, "session_table_path"):
                 self.state.session_table_path = None
             if hasattr(self.state, "session_table_source"):
                 self.state.session_table_source = None
+            if hasattr(self.state, "session_features_table_path"):
+                self.state.session_features_table_path = None
+
+        if hasattr(self.state, "ui_state"):
+            self.state.ui_state = ViewerController._export_all_ui_state(self)
 
         try:
             threshold = self.disagreement_panel.get_threshold()
@@ -8361,8 +8718,69 @@ class ViewerController:
             )
             if hasattr(self.state, "saved_masks_dir"):
                 self.state.saved_masks_dir = restored.saved_masks_dir
+            if hasattr(self.state, "user_mask_save_dir"):
+                self.state.user_mask_save_dir = getattr(restored, "user_mask_save_dir", None)
+            if hasattr(self.state, "single_image_mode"):
+                self.state.single_image_mode = bool(getattr(restored, "single_image_mode", False))
+            if hasattr(self.state, "verified_celltype_source_col"):
+                self.state.verified_celltype_source_col = getattr(
+                    restored, "verified_celltype_source_col", None
+                )
+            if hasattr(self.state, "_replaced_phenotype_cols"):
+                self.state._replaced_phenotype_cols = set(
+                    getattr(restored, "_replaced_phenotype_cols", set()) or set()
+                )
+            if hasattr(self.state, "phenotype_visible"):
+                self.state.phenotype_visible = dict(
+                    getattr(restored, "phenotype_visible", None) or {}
+                )
+            if hasattr(self.state, "ui_state"):
+                self.state.ui_state = dict(getattr(restored, "ui_state", None) or {})
             if hasattr(self.state, "annotation_path"):
                 self.state.annotation_path = restored.annotation_path
+
+            bundle_dir = restore_session_bundle_pre_canvas(self, filepath, restored)
+
+            restored_cal = bool(getattr(restored, "scale_calibrated", False))
+            restored_scale = (
+                float(getattr(restored, "scale_factor", 1.0) or 1.0)
+                if restored_cal
+                else 1.0
+            )
+            explicit_uncalibrated = (
+                "scale_calibrated" in raw_data or "scale_is_calibrated" in raw_data
+            ) and not restored_cal
+            if hasattr(self.state, "scale_user_overridden"):
+                self.state.scale_user_overridden = bool(
+                    getattr(restored, "scale_user_overridden", False)
+                    or explicit_uncalibrated
+                )
+            if hasattr(self.state, "set_scale_calibration"):
+                self.state.set_scale_calibration(restored_scale, restored_cal)
+            else:
+                self.state.scale_factor = restored_scale
+                self.state.scale_calibrated = restored_cal
+
+            restored_units = str(
+                getattr(restored, "coordinate_units", "auto") or "auto"
+            )
+            if hasattr(self.state, "set_coordinate_units"):
+                restored_units = self.state.set_coordinate_units(restored_units)
+            for w in (cw, comp):
+                if w is not None and hasattr(w, "set_coordinate_units"):
+                    w.set_coordinate_units(restored_units, emit=False)
+
+            if cw is not None and hasattr(cw, "set_scale_calibration"):
+                cw.set_scale_calibration(
+                    self.state.scale_factor,
+                    self.state.scale_calibrated,
+                    emit=True,
+                )
+            elif hasattr(self, "_propagate_scale_calibration"):
+                self._propagate_scale_calibration(
+                    self.state.scale_factor,
+                    self.state.scale_calibrated,
+                )
 
             sp = getattr(self, "segmentation_panel", None)
             if self.state.markers:
@@ -8384,6 +8802,27 @@ class ViewerController:
                 and getattr(self.state, "pipeline_configs", None)
             ):
                 pb.import_pipelines_config(self.state.pipeline_configs)
+            if pb is not None:
+                pb_cfg = (getattr(self.state, "ui_state", None) or {}).get("pipeline_builder")
+                target_user_mask_dir = getattr(self.state, "user_mask_save_dir", None)
+                if (
+                    target_user_mask_dir is None
+                    and int(raw_data.get("version", 2) or 2) < 3
+                    and restored.saved_masks_dir is not None
+                    and Path(restored.saved_masks_dir).name != "iris_masks"
+                ):
+                    target_user_mask_dir = restored.saved_masks_dir
+                if isinstance(pb_cfg, dict) and hasattr(pb, "apply_ui_state"):
+                    if target_user_mask_dir is not None and not pb_cfg.get("mask_save_dir"):
+                        pb_cfg = {**pb_cfg, "mask_save_dir": str(target_user_mask_dir)}
+                    pb.apply_ui_state(pb_cfg)
+                else:
+                    if hasattr(pb, "set_mask_save_dir"):
+                        pb.set_mask_save_dir(target_user_mask_dir)
+                    if isinstance(pb_cfg, dict) and "save_masks_to_disk" in pb_cfg:
+                        chk_disk = getattr(pb, "chk_save_masks_to_disk", None)
+                        if chk_disk is not None and hasattr(chk_disk, "setChecked"):
+                            chk_disk.setChecked(bool(pb_cfg["save_masks_to_disk"]))
 
             raw_thresh = raw_data.get("disagreement_threshold", 0.65)
             thresh = max(
@@ -8413,39 +8852,6 @@ class ViewerController:
                     ap.chk_apply_exclusion.blockSignals(False)
                 if restored_classes and hasattr(ap, "set_region_classes"):
                     ap.set_region_classes(self.state.region_classes, emit=False)
-
-            restored_cal = bool(getattr(restored, "scale_calibrated", False))
-            restored_scale = (
-                float(getattr(restored, "scale_factor", 1.0) or 1.0)
-                if restored_cal
-                else 1.0
-            )
-            if hasattr(self.state, "set_scale_calibration"):
-                self.state.set_scale_calibration(restored_scale, restored_cal)
-            else:
-                self.state.scale_factor = restored_scale
-                self.state.scale_calibrated = restored_cal
-
-            restored_units = str(
-                getattr(restored, "coordinate_units", "auto") or "auto"
-            )
-            if hasattr(self.state, "set_coordinate_units"):
-                restored_units = self.state.set_coordinate_units(restored_units)
-            for w in (cw, comp):
-                if w is not None and hasattr(w, "set_coordinate_units"):
-                    w.set_coordinate_units(restored_units, emit=False)
-
-            if cw is not None and hasattr(cw, "set_scale_calibration"):
-                cw.set_scale_calibration(
-                    self.state.scale_factor,
-                    self.state.scale_calibrated,
-                    emit=True,
-                )
-            elif hasattr(self, "_propagate_scale_calibration"):
-                self._propagate_scale_calibration(
-                    self.state.scale_factor,
-                    self.state.scale_calibrated,
-                )
 
             if lw is not None and hasattr(lw, "set_centroid_size_px"):
                 lw.set_centroid_size_px(float(restored_pt_size), emit=False)
@@ -8481,17 +8887,57 @@ class ViewerController:
             samples_to_load: List[str] = []
             missing_paths: List[str] = []
 
+            def _standardize_restored_sources(
+                src_dict: Dict[str, Any],
+                fmap_hint: Dict[str, Path],
+            ) -> Dict[str, Path]:
+                sel_idx = self.state.selected_channel_indices
+                out_map: Dict[str, Path] = {}
+                need_std: Dict[str, Any] = {}
+                for s_key, s_obj in src_dict.items():
+                    hint_p = fmap_hint.get(s_key)
+                    if (
+                        hint_p is not None
+                        and hint_p.is_file()
+                        and hint_p.name.endswith(("_subset_image.tiff", "_standardized_image.tiff"))
+                    ):
+                        out_map[s_key] = hint_p
+                    else:
+                        need_std[s_key] = s_obj
+                if need_std:
+                    out_map.update(
+                        standardize_directory_samples(
+                            need_std,
+                            sel_idx,
+                            self.state.markers,
+                        )
+                    )
+                return out_map
+
+            is_single_mode = bool(getattr(self.state, "single_image_mode", False))
             if restored.image_dir and Path(restored.image_dir).is_dir():
                 img_dir_path = Path(restored.image_dir)
                 if hasattr(self, "_on_directory_loaded_artifact_qc"):
                     self._on_directory_loaded_artifact_qc(str(img_dir_path))
-                sources = discover_sample_sources(img_dir_path)
-                for sn, f_path in restored_file_map.items():
-                    if sn not in sources and f_path.is_file():
-                        try:
-                            sources[sn] = discover_single_file_sample_source(f_path)
-                        except Exception:
-                            pass
+                if is_single_mode and restored_file_map:
+                    all_dir_sources = discover_sample_sources(img_dir_path)
+                    sources = {}
+                    for sn, f_path in restored_file_map.items():
+                        if sn in all_dir_sources:
+                            sources[sn] = all_dir_sources[sn]
+                        elif f_path.is_file():
+                            try:
+                                sources[sn] = discover_single_file_sample_source(f_path)
+                            except Exception:
+                                pass
+                else:
+                    sources = discover_sample_sources(img_dir_path)
+                    for sn, f_path in restored_file_map.items():
+                        if sn not in sources and f_path.is_file():
+                            try:
+                                sources[sn] = discover_single_file_sample_source(f_path)
+                            except Exception:
+                                pass
                 self.state.image_dir = img_dir_path
                 self.state.sample_sources = sources
                 sample_names = sorted(sources.keys())
@@ -8507,8 +8953,8 @@ class ViewerController:
                         else:
                             n_ch = int(meta.get("num_channels") or 1)
                             self.state.markers = [f"Ch_{i + 1}" for i in range(n_ch)]
-                    self.state.file_map = standardize_directory_samples(
-                        sources, None, self.state.markers
+                    self.state.file_map = _standardize_restored_sources(
+                        sources, restored_file_map
                     )
                     self.state._directory_loaded_once = True
                 else:
@@ -8544,8 +8990,8 @@ class ViewerController:
                         else:
                             n_ch = int(meta.get("num_channels") or 1)
                             self.state.markers = [f"Ch_{i + 1}" for i in range(n_ch)]
-                    self.state.file_map = standardize_directory_samples(
-                        existing_sources, None, self.state.markers
+                    self.state.file_map = _standardize_restored_sources(
+                        existing_sources, restored_file_map
                     )
                     self.state._directory_loaded_once = True
                 else:
@@ -8571,7 +9017,10 @@ class ViewerController:
             if sample_names and self.state.file_map:
                 if cw is not None:
                     if hasattr(cw, "lbl_dir_path"):
-                        cw.lbl_dir_path.setText(str(self.state.image_dir))
+                        if is_single_mode and len(self.state.file_map) == 1:
+                            cw.lbl_dir_path.setText(str(next(iter(self.state.file_map.values()))))
+                        else:
+                            cw.lbl_dir_path.setText(str(self.state.image_dir))
                     if hasattr(cw, "update_sample_list"):
                         cw.update_sample_list(sample_names)
                 if comp is not None and hasattr(comp, "update_sample_list"):
@@ -8609,6 +9058,7 @@ class ViewerController:
                     and hasattr(self, "_on_load_saved_masks_requested")
                 ):
                     self._on_load_saved_masks_requested(Path(restored_mask_dir))
+                    merge_bundle_masks_into_index(self, bundle_dir, sample_names)
                 else:
                     mask_root, discovered_masks = _discover_masks_safe(
                         self.state.image_dir, sample_names=sample_names
@@ -8618,6 +9068,8 @@ class ViewerController:
                     if hasattr(self.state, "saved_mask_index"):
                         self.state.saved_mask_index.clear()
                         self.state.saved_mask_index.update(discovered_masks)
+                    merge_bundle_masks_into_index(self, bundle_dir, sample_names)
+                    discovered_masks = dict(getattr(self.state, "saved_mask_index", {}) or {})
                     if dp is not None and hasattr(dp, "update_available_samples"):
                         qc_s = sorted(discovered_masks.keys())
                         dp.update_available_samples(
@@ -8644,6 +9096,13 @@ class ViewerController:
                 and not (restored_sess_tbl is not None and Path(restored_sess_tbl).is_file())
             ):
                 missing_paths.append(str(restored_ann_path))
+
+            saved_ui_state = dict(getattr(self.state, "ui_state", None) or {})
+            has_saved_cam = isinstance(saved_ui_state.get("viewer"), dict) and (
+                "camera_center" in saved_ui_state["viewer"]
+                or "camera_zoom" in saved_ui_state["viewer"]
+            )
+            self.state._restoring_session_camera = has_saved_cam
 
             if len(samples_to_load) > 1 and hasattr(self, "multi_sample_svc"):
                 if hasattr(self, "viewer") and self.viewer is not None:
@@ -8682,19 +9141,27 @@ class ViewerController:
                 )
 
                 def _on_multi_session_loaded() -> None:
-                    if isinstance(getattr(self.state, "areas_map", None), dict):
-                        for a_k, a_v in restored_areas_map.items():
-                            self.state.areas_map.setdefault(a_k, a_v)
-                    self.state.persistent_settings.update(
-                        copy.deepcopy(saved_persistent)
-                    )
-                    self._apply_persistent_settings_to_layers(saved_persistent)
-                    if lw is not None and hasattr(lw, "set_channel_groups"):
-                        lw.set_channel_groups(self.state.channel_groups, emit=False)
-                    if hasattr(self, "_sync_iris_welcome_overlay"):
-                        self._sync_iris_welcome_overlay()
-                    if hasattr(self, "_refresh_outer_contour_layers"):
-                        self._refresh_outer_contour_layers()
+                    try:
+                        if isinstance(getattr(self.state, "areas_map", None), dict):
+                            for a_k, a_v in restored_areas_map.items():
+                                self.state.areas_map.setdefault(a_k, a_v)
+                        self.state.persistent_settings.update(
+                            copy.deepcopy(saved_persistent)
+                        )
+                        self._apply_persistent_settings_to_layers(saved_persistent)
+                        if lw is not None and hasattr(lw, "set_channel_groups"):
+                            lw.set_channel_groups(self.state.channel_groups, emit=False)
+                        ViewerController._apply_all_ui_state(
+                            self, saved_ui_state, include_camera=False
+                        )
+                        restore_session_bundle_post_canvas(self, bundle_dir)
+                        ViewerController._apply_camera_ui_state(self, saved_ui_state)
+                        if hasattr(self, "_sync_iris_welcome_overlay"):
+                            self._sync_iris_welcome_overlay()
+                        if hasattr(self, "_refresh_outer_contour_layers"):
+                            self._refresh_outer_contour_layers()
+                    finally:
+                        self.state._restoring_session_camera = False
 
                 try:
                     self.multi_sample_svc.add_samples_to_canvas(
@@ -8731,7 +9198,18 @@ class ViewerController:
 
                 single_img_path = Path(self.state.file_map[single_s])
                 if single_img_path.is_file():
-                    pyramid, _ = load_multichannel_tiff_pyramid(single_img_path)
+                    sel_ch_single = (
+                        getattr(self.state, "selected_channel_indices_map", None) or {}
+                    ).get(single_s)
+                    try:
+                        pyramid, _ = load_multichannel_tiff_pyramid(
+                            single_img_path,
+                            selected_channels=sel_ch_single,
+                        )
+                    except TypeError:
+                        pyramid, _ = load_multichannel_tiff_pyramid(single_img_path)
+                        if sel_ch_single is not None:
+                            pyramid = [lvl[sel_ch_single] for lvl in pyramid]
                     res = (pyramid, int(pyramid[0].shape[0]))
                     self.image_svc._on_image_loaded(res, single_s)
                 else:
@@ -8751,11 +9229,20 @@ class ViewerController:
                     missing_paths,
                     refresh_canvas=True,
                 )
-
                 self.state.persistent_settings.update(copy.deepcopy(saved_persistent))
                 self._apply_persistent_settings_to_layers(saved_persistent)
                 if lw is not None and hasattr(lw, "set_channel_groups"):
                     lw.set_channel_groups(self.state.channel_groups, emit=False)
+                ViewerController._apply_all_ui_state(
+                    self, saved_ui_state, include_camera=False
+                )
+                restore_session_bundle_post_canvas(self, bundle_dir)
+                if FINAL_CURATED_MASK_NAME in getattr(self.state, "segmentation_results", {}) and hasattr(
+                    self, "_sync_segmentation_sources"
+                ):
+                    self._sync_segmentation_sources()
+                ViewerController._apply_camera_ui_state(self, saved_ui_state)
+                self.state._restoring_session_camera = False
             else:
                 _restore_session_cohort_table(
                     self,
@@ -8767,6 +9254,12 @@ class ViewerController:
                     refresh_canvas=True,
                 )
                 self._apply_persistent_settings_to_layers(saved_persistent)
+                ViewerController._apply_all_ui_state(
+                    self, saved_ui_state, include_camera=False
+                )
+                restore_session_bundle_post_canvas(self, bundle_dir)
+                ViewerController._apply_camera_ui_state(self, saved_ui_state)
+                self.state._restoring_session_camera = False
 
             if hasattr(self, "_sync_iris_welcome_overlay"):
                 self._sync_iris_welcome_overlay()
@@ -8977,6 +9470,8 @@ class ViewerController:
     def _resolve_active_qc_samples(self) -> List[str]:
         if getattr(self.state, "multi_sample_images", None):
             return list(self.state.multi_sample_images.keys())
+        if getattr(self.state, "mosaic_core_slots", None):
+            return list(self.state.mosaic_core_slots.keys())
         cur = getattr(self.state, "current_sample_name", None)
         if cur:
             return [cur]
@@ -8985,6 +9480,9 @@ class ViewerController:
         return []
 
     def _resolve_sample_shape(self, sample_name: str) -> Optional[Tuple[int, int]]:
+        slot = (getattr(self.state, "mosaic_core_slots", None) or {}).get(sample_name)
+        if isinstance(slot, dict) and slot.get("h") and slot.get("w"):
+            return (int(round(float(slot["h"]))), int(round(float(slot["w"]))))
         candidates = [
             getattr(self.state, "multi_sample_images", {}).get(sample_name),
             (
@@ -9008,6 +9506,13 @@ class ViewerController:
         return None
 
     def _get_sample_offset_px(self, sample_name: str) -> Tuple[float, float]:
+        mosaic_slots = getattr(self.state, "mosaic_core_slots", None) or {}
+        if sample_name in mosaic_slots:
+            m_slot = mosaic_slots[sample_name]
+            return (
+                float(m_slot.get("ty", 0.0)) - float(m_slot.get("origin_y", 0.0)),
+                float(m_slot.get("tx", 0.0)) - float(m_slot.get("origin_x", 0.0)),
+            )
         if not getattr(self.state, "multi_sample_images", None):
             return (0.0, 0.0)
         bbox_lyr = self._get_bounds_layer_for_sample(sample_name)
@@ -9022,6 +9527,21 @@ class ViewerController:
     def _infer_sample_for_polygon(
         self, poly_yx: np.ndarray
     ) -> Tuple[str, Tuple[float, float]]:
+        mosaic_slots = getattr(self.state, "mosaic_core_slots", None) or {}
+        if mosaic_slots:
+            cy_px = float(np.mean(poly_yx[:, 0]))
+            cx_px = float(np.mean(poly_yx[:, 1]))
+            for sn, m_slot in mosaic_slots.items():
+                ty = float(m_slot.get("ty", 0.0))
+                tx = float(m_slot.get("tx", 0.0))
+                h = float(m_slot.get("h", 0.0))
+                w = float(m_slot.get("w", 0.0))
+                if ty <= cy_px <= ty + h and tx <= cx_px <= tx + w:
+                    return sn, self._get_sample_offset_px(sn)
+            cur_m = getattr(self.state, "current_sample_name", None)
+            if cur_m not in mosaic_slots:
+                cur_m = next(iter(mosaic_slots))
+            return cur_m, self._get_sample_offset_px(cur_m)
         if not getattr(self.state, "multi_sample_images", None):
             sn = getattr(self.state, "current_sample_name", None) or "Sample"
             return sn, (0.0, 0.0)
@@ -9209,8 +9729,12 @@ class ViewerController:
                 except Exception:
                     pass
 
-            if getattr(self.state, "multi_sample_images", None):
-                for sn in list(self.state.multi_sample_images.keys()):
+            multi_keys = list(
+                getattr(self.state, "multi_sample_images", {}).keys()
+                or getattr(self.state, "mosaic_core_slots", {}).keys()
+            )
+            if multi_keys:
+                for sn in multi_keys:
                     if sn in self.state.artifact_annotations:
                         affected_samples.add(sn)
                     self.state.artifact_annotations.pop(sn, None)
@@ -9470,7 +9994,10 @@ class ViewerController:
             getattr(self.state, "region_classes", None)
         )
 
-        is_multi = bool(getattr(self.state, "multi_sample_images", None))
+        is_multi = bool(
+            getattr(self.state, "multi_sample_images", None)
+            or getattr(self.state, "mosaic_core_slots", None)
+        )
         layer_name = (
             f"{self._ANNOTATED_REGIONS_LAYER} - {sample_name}"
             if is_multi
@@ -9550,7 +10077,10 @@ class ViewerController:
 
     def _remove_sample_exclusion_layer(self, sample_name: str) -> None:
         viewer = getattr(self, "viewer", None)
-        is_multi = bool(getattr(self.state, "multi_sample_images", None))
+        is_multi = bool(
+            getattr(self.state, "multi_sample_images", None)
+            or getattr(self.state, "mosaic_core_slots", None)
+        )
         removed_any = False
         if viewer is not None:
             for lyr in list(getattr(viewer, "layers", [])):
@@ -9634,7 +10164,10 @@ class ViewerController:
             getattr(self.state, "region_classes", None)
         )
 
-        is_multi = bool(getattr(self.state, "multi_sample_images", None))
+        is_multi = bool(
+            getattr(self.state, "multi_sample_images", None)
+            or getattr(self.state, "mosaic_core_slots", None)
+        )
         layer_name = (
             f"{self._ARTIFACT_EXCLUSION_LAYER} - {sample_name}"
             if is_multi
@@ -9794,7 +10327,13 @@ class ViewerController:
         if img_dir is None and sample_name in getattr(self.state, "file_map", {}):
             img_dir = Path(self.state.file_map[sample_name]).parent
         mask_root = getattr(self.state, "saved_masks_dir", None)
-        if img_dir is None and mask_root is None:
+        raw_bdir = getattr(self.state, "session_bundle_dir", None)
+        bundle_mask_root = (
+            Path(raw_bdir) / "iris_masks"
+            if raw_bdir is not None and (Path(raw_bdir) / "iris_masks").is_dir()
+            else None
+        )
+        if img_dir is None and mask_root is None and bundle_mask_root is None:
             return
 
         fallback_dir = (
@@ -9812,6 +10351,10 @@ class ViewerController:
                 loaded_anns, ann_cls = load_region_annotations_for_sample(
                     img_dir, sample_name, mask_root=mask_root
                 )
+                if not loaded_anns and not ann_cls and bundle_mask_root is not None:
+                    loaded_anns, ann_cls = load_region_annotations_for_sample(
+                        img_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if not loaded_anns and not ann_cls and fallback_dir is not None:
                     loaded_anns, ann_cls = load_region_annotations_for_sample(
                         fallback_dir,
@@ -9831,6 +10374,10 @@ class ViewerController:
                 loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
                     img_dir, sample_name, mask_root=mask_root
                 )
+                if loaded_ann_mask is None and bundle_mask_root is not None:
+                    loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
+                        img_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if loaded_ann_mask is None and fallback_dir is not None:
                     loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
                         fallback_dir,
@@ -9849,6 +10396,10 @@ class ViewerController:
                 loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
                     img_dir, sample_name, mask_root=mask_root
                 )
+                if loaded_excl is None and bundle_mask_root is not None:
+                    loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
+                        img_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if loaded_excl is None and fallback_dir is not None:
                     loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
                         fallback_dir,
@@ -9910,7 +10461,10 @@ class ViewerController:
         self._refresh_artifact_qc_summaries()
 
     def _sync_artifact_qc_canvas_multi(self) -> None:
-        multi_samples = list(getattr(self.state, "multi_sample_images", {}).keys())
+        multi_samples = list(
+            getattr(self.state, "multi_sample_images", {}).keys()
+            or getattr(self.state, "mosaic_core_slots", {}).keys()
+        )
         for sn in multi_samples:
             self._autoload_sample_artifact_qc_from_disk(sn)
 
@@ -10127,7 +10681,10 @@ class ViewerController:
         )
         specs_dicts = [s.to_dict() for s in merged_specs]
 
-        is_multi = bool(getattr(self.state, "multi_sample_images", None))
+        is_multi = bool(
+            getattr(self.state, "multi_sample_images", None)
+            or getattr(self.state, "mosaic_core_slots", None)
+        )
         known_samples = set(getattr(self.state, "file_map", {}).keys()) | set(active_samples)
         for sn, items in loaded_by_sample.items():
             target_sn = sn

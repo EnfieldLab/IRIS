@@ -8,9 +8,13 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
     QComboBox,
@@ -33,7 +37,9 @@ from iris_analyzer.widgets.density_widget import (
     _resolve_state_active_df,
     compute_dataset_fingerprint,
     configure_dark_comboboxes,
+    deserialize_roi_specs,
     resolve_spatial_canvas_context,
+    serialize_roi_specs,
 )
 from iris_analyzer.widgets.interactions_widget import PairwiseInteractionsWidget
 from iris_analyzer.widgets.neighborhoods_widget import CellularNeighborhoodsWidget
@@ -1260,6 +1266,559 @@ class IrisAnalyzerPanelWidget(QWidget):
                 pass
         super().closeEvent(event)
         return None
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Spatial Analyzer active sub-panel, scope, replicate, group_map, and child configs."""
+        return {
+            "active_tab": int(self.stack.currentIndex()),
+            "scope_mode": self.sample_scope_bar.get_scope_mode(),
+            "scoped_samples": self.sample_scope_bar.get_checked_samples(),
+            "donor_col": self.donor_col,
+            "donor_col_user_selected": bool(self._donor_col_user_selected),
+            "group_map": (
+                {str(k): str(v) for k, v in self.group_map.items()}
+                if isinstance(self.group_map, dict)
+                else None
+            ),
+            "density": self.density_widget.export_ui_state(),
+            "proportion": self.proportion_widget.export_ui_state(),
+            "interactions": self.interactions_widget.export_ui_state(),
+            "neighborhoods": self.neighborhoods_widget.export_ui_state(),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Spatial Analyzer active sub-panel, scope, replicate, group_map, and child configs."""
+        if not isinstance(cfg, dict):
+            return
+        if "scoped_samples" in cfg and isinstance(cfg["scoped_samples"], list):
+            self.sample_scope_bar.set_checked_samples(
+                [str(s) for s in cfg["scoped_samples"]], emit=False
+            )
+        if "scope_mode" in cfg and cfg["scope_mode"]:
+            try:
+                self.sample_scope_bar.set_scope_mode(str(cfg["scope_mode"]), emit=False)
+            except Exception:
+                pass
+
+        if "group_map" in cfg:
+            gm = cfg["group_map"]
+            self.group_map = (
+                {str(k): str(v) for k, v in gm.items()} if isinstance(gm, dict) else None
+            )
+
+        if "donor_col_user_selected" in cfg:
+            self._donor_col_user_selected = bool(cfg["donor_col_user_selected"])
+        if "donor_col" in cfg:
+            d_val = cfg["donor_col"]
+            self.combo_donor_col.blockSignals(True)
+            try:
+                if d_val is None:
+                    self.combo_donor_col.setCurrentIndex(0)
+                    self.donor_col = None
+                else:
+                    d_str = str(d_val).strip()
+                    idx_d = self.combo_donor_col.findData(d_str)
+                    if idx_d < 0:
+                        idx_d = self.combo_donor_col.findText(d_str)
+                    if (
+                        idx_d < 0
+                        and self._full_df is not None
+                        and d_str in self._full_df.columns
+                    ):
+                        self.combo_donor_col.addItem(d_str, userData=d_str)
+                        idx_d = self.combo_donor_col.findData(d_str)
+                    if idx_d >= 0:
+                        self.combo_donor_col.setCurrentIndex(idx_d)
+                        self.donor_col = self.combo_donor_col.currentData()
+            finally:
+                self.combo_donor_col.blockSignals(False)
+
+        self._apply_current_scope(log_change=False, markers_updated=False)
+
+        for key, child in (
+            ("density", self.density_widget),
+            ("proportion", self.proportion_widget),
+            ("interactions", self.interactions_widget),
+            ("neighborhoods", self.neighborhoods_widget),
+        ):
+            sub_cfg = cfg.get(key)
+            if isinstance(sub_cfg, dict) and hasattr(child, "apply_ui_state"):
+                child.apply_ui_state(sub_cfg)
+
+        active_tab = cfg.get("active_tab")
+        if isinstance(active_tab, int) and 0 <= active_tab < self.stack.count():
+            self._switch_sub_panel(active_tab)
+
+    @staticmethod
+    def _json_safe_metadata(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in (meta or {}).items():
+            if isinstance(v, (pd.DataFrame, pd.Series, np.ndarray)):
+                continue
+            if isinstance(v, (np.floating, float)):
+                fv = float(v)
+                out[str(k)] = fv if np.isfinite(fv) else None
+            elif isinstance(v, (np.integer, int)) and not isinstance(v, bool):
+                out[str(k)] = int(v)
+            elif isinstance(v, (np.bool_, bool)):
+                out[str(k)] = bool(v)
+            elif v is None or isinstance(v, str):
+                out[str(k)] = v
+            elif isinstance(v, (list, tuple)):
+                try:
+                    json.dumps(v)
+                    out[str(k)] = list(v)
+                except TypeError:
+                    pass
+            elif isinstance(v, dict):
+                out[str(k)] = IrisAnalyzerPanelWidget._json_safe_metadata(v)
+        return out
+
+    def _detect_active_spatial_overlay_spec(self) -> Optional[Dict[str, Any]]:
+        viewer = getattr(self._ctx, "viewer", None) if self._ctx is not None else None
+        if viewer is None:
+            return None
+        for lyr in reversed(list(getattr(viewer, "layers", []) or [])):
+            if str(getattr(lyr, "name", "")) == "HITL Selected Cell":
+                continue
+            meta = getattr(lyr, "metadata", None)
+            if not isinstance(meta, dict):
+                continue
+            tab_key: Optional[str] = None
+            if meta.get("iris_neighborhood_overlay") or meta.get("analyzer_tab") == "neighborhoods":
+                tab_key = "neighborhoods"
+            elif meta.get("analyzer_tab") in ("density", "proportion", "interactions"):
+                tab_key = str(meta["analyzer_tab"])
+            if tab_key:
+                return {
+                    "tab": tab_key,
+                    "visible": bool(getattr(lyr, "visible", True)),
+                    "opacity": float(getattr(lyr, "opacity", 0.85)),
+                }
+        return None
+
+    def export_session_bundle(self, az_dir: Union[str, Path]) -> None:
+        """Persist Spatial Analyzer ROIs, cached result tables, and active canvas overlay spec."""
+        from iris_analyzer.neighborhoods import MovingWindowCNResult, SpatialLDAResult
+
+        target_dir = Path(az_dir)
+        manifest: Dict[str, Any] = {
+            "ui_state": self.export_ui_state(),
+            "rois": serialize_roi_specs(self.density_widget.rois),
+            "active_overlay": self._detect_active_spatial_overlay_spec(),
+        }
+
+        d_res = self.density_widget.last_result
+        if d_res is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            d_res.summary_df.to_parquet(str(target_dir / "density_summary.parquet"), index=False)
+            d_res.replicates_df.to_parquet(str(target_dir / "density_replicates.parquet"), index=False)
+            d_res.roi_areas_df.to_parquet(str(target_dir / "density_roi_areas.parquet"), index=False)
+            d_res.stats_df.to_parquet(str(target_dir / "density_stats.parquet"), index=False)
+            if isinstance(d_res.metadata.get("local_density"), np.ndarray):
+                np.savez_compressed(
+                    str(target_dir / "density_arrays.npz"),
+                    local_density=np.asarray(d_res.metadata["local_density"], dtype=np.float64),
+                )
+            manifest["density_result"] = {
+                "cell_types": [str(c) for c in d_res.cell_types],
+                "unit_label": str(d_res.unit_label),
+                "metadata": self._json_safe_metadata(d_res.metadata),
+            }
+
+        p_res = self.proportion_widget.last_result
+        if p_res is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            p_res.summary_df.to_parquet(str(target_dir / "prop_summary.parquet"), index=False)
+            p_res.replicates_df.to_parquet(str(target_dir / "prop_replicates.parquet"), index=False)
+            p_res.diversity_df.to_parquet(str(target_dir / "prop_diversity.parquet"), index=False)
+            p_res.clr_df.to_parquet(str(target_dir / "prop_clr.parquet"), index=True)
+            p_res.stats_df.to_parquet(str(target_dir / "prop_stats.parquet"), index=False)
+            if isinstance(p_res.metadata.get("local_shannon"), np.ndarray):
+                np.savez_compressed(
+                    str(target_dir / "prop_arrays.npz"),
+                    local_shannon=np.asarray(p_res.metadata["local_shannon"], dtype=np.float64),
+                )
+            manifest["proportion_result"] = {
+                "cell_types": [str(c) for c in p_res.cell_types],
+                "denominator_mode": str(p_res.denominator_mode),
+                "metadata": self._json_safe_metadata(p_res.metadata),
+            }
+
+        i_res = self.interactions_widget.last_result
+        if i_res is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            i_res.pairwise_df.to_parquet(str(target_dir / "inter_pairwise.parquet"), index=False)
+            i_res.z_matrix.to_parquet(str(target_dir / "inter_z.parquet"), index=True)
+            i_res.log2fc_matrix.to_parquet(str(target_dir / "inter_log2fc.parquet"), index=True)
+            i_res.q_matrix.to_parquet(str(target_dir / "inter_q.parquet"), index=True)
+            i_res.mean_count_matrix.to_parquet(str(target_dir / "inter_counts.parquet"), index=True)
+            i_res.replicates_df.to_parquet(str(target_dir / "inter_replicates.parquet"), index=False)
+            i_res.cohort_stats_df.to_parquet(str(target_dir / "inter_stats.parquet"), index=False)
+            has_ccr = isinstance(i_res.ccr_matrix, pd.DataFrame) and not i_res.ccr_matrix.empty
+            if has_ccr:
+                i_res.ccr_matrix.to_parquet(str(target_dir / "inter_ccr.parquet"), index=True)
+            g_res = i_res.graph_result
+            sp.save_npz(str(target_dir / "inter_adj.npz"), g_res.adjacency.tocsr())
+            g_arrays: Dict[str, np.ndarray] = {}
+            slice_keys: List[str] = []
+            for s_idx, (s_name, s_arr) in enumerate((g_res.sample_slices or {}).items()):
+                k_name = f"slice_{s_idx}"
+                slice_keys.append(str(s_name))
+                g_arrays[k_name] = np.asarray(s_arr, dtype=np.int64)
+            if g_res.edge_lengths_um is not None:
+                g_arrays["edge_lengths_um"] = np.asarray(g_res.edge_lengths_um, dtype=np.float64)
+            if g_res.coords_yx is not None:
+                g_arrays["coords_yx"] = np.asarray(g_res.coords_yx, dtype=np.float64)
+            if g_arrays:
+                np.savez_compressed(str(target_dir / "inter_graph_arrays.npz"), **g_arrays)
+            manifest["interactions_result"] = {
+                "cell_types": [str(c) for c in i_res.cell_types],
+                "has_ccr": has_ccr,
+                "metadata": self._json_safe_metadata(i_res.metadata),
+                "graph": {
+                    "n_cells": int(g_res.n_cells),
+                    "mode": str(g_res.mode),
+                    "params": self._json_safe_metadata(g_res.params),
+                    "mean_degree": float(g_res.mean_degree),
+                    "edge_count": int(g_res.edge_count),
+                    "slice_keys": slice_keys,
+                },
+            }
+
+        n_res = self.neighborhoods_widget.last_result
+        if n_res is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            n_res.updated_df.to_parquet(str(target_dir / "cn_updated_df.parquet"), index=False)
+            n_meta_raw = getattr(n_res, "metadata", None) or {}
+            if isinstance(n_res, SpatialLDAResult):
+                lda_arrays: Dict[str, np.ndarray] = {
+                    "topic_probabilities": np.asarray(n_res.topic_probabilities, dtype=np.float64),
+                    "topic_word_matrix": np.asarray(n_res.topic_word_matrix, dtype=np.float64),
+                    "topic_entropy": np.asarray(n_res.topic_entropy, dtype=np.float64),
+                }
+                if isinstance(n_meta_raw.get("log2_enrichment"), np.ndarray):
+                    lda_arrays["log2_enrichment"] = np.asarray(
+                        n_meta_raw["log2_enrichment"], dtype=np.float64
+                    )
+                np.savez_compressed(str(target_dir / "cn_arrays.npz"), **lda_arrays)
+                if isinstance(n_meta_raw.get("inter_cn_coordination"), pd.DataFrame):
+                    n_meta_raw["inter_cn_coordination"].to_parquet(
+                        str(target_dir / "cn_coord.parquet"), index=True
+                    )
+                if isinstance(n_meta_raw.get("inter_cn_ccr"), pd.DataFrame):
+                    n_meta_raw["inter_cn_ccr"].to_parquet(
+                        str(target_dir / "cn_ccr.parquet"), index=True
+                    )
+                if isinstance(n_meta_raw.get("replicates_df"), pd.DataFrame):
+                    n_meta_raw["replicates_df"].to_parquet(
+                        str(target_dir / "cn_replicates.parquet"), index=False
+                    )
+                st_df = n_res.stats_df
+                if isinstance(st_df, pd.DataFrame) and not st_df.empty:
+                    st_df.to_parquet(str(target_dir / "cn_stats.parquet"), index=False)
+                manifest["neighborhoods_result"] = {
+                    "kind": "spatial_lda",
+                    "cell_types": [str(c) for c in n_res.cell_types],
+                    "difference_l1_norm": float(n_res.difference_l1_norm),
+                    "elbo_history": [float(v) for v in n_res.elbo_history],
+                    "metadata": self._json_safe_metadata(n_meta_raw),
+                }
+            elif isinstance(n_res, MovingWindowCNResult):
+                n_res.replicates_df.to_parquet(
+                    str(target_dir / "cn_replicates.parquet"), index=False
+                )
+                mw_arrays: Dict[str, np.ndarray] = {
+                    "centers": np.asarray(n_res.centers, dtype=np.float64),
+                    "log2_enrichment": np.asarray(n_res.log2_enrichment, dtype=np.float64),
+                }
+                if n_res.baseline_proportions is not None:
+                    mw_arrays["baseline_proportions"] = np.asarray(
+                        n_res.baseline_proportions, dtype=np.float64
+                    )
+                np.savez_compressed(str(target_dir / "cn_arrays.npz"), **mw_arrays)
+                if isinstance(n_res.inter_cn_coordination, pd.DataFrame):
+                    n_res.inter_cn_coordination.to_parquet(
+                        str(target_dir / "cn_coord.parquet"), index=True
+                    )
+                if isinstance(n_res.inter_cn_ccr, pd.DataFrame):
+                    n_res.inter_cn_ccr.to_parquet(
+                        str(target_dir / "cn_ccr.parquet"), index=True
+                    )
+                st_df = n_meta_raw.get("cohort_stats_df")
+                if not isinstance(st_df, pd.DataFrame) or st_df.empty:
+                    st_df = n_meta_raw.get("stats_df")
+                if isinstance(st_df, pd.DataFrame) and not st_df.empty:
+                    st_df.to_parquet(str(target_dir / "cn_stats.parquet"), index=False)
+                manifest["neighborhoods_result"] = {
+                    "kind": "moving_window",
+                    "cell_types": [str(c) for c in n_res.cell_types],
+                    "metadata": self._json_safe_metadata(n_meta_raw),
+                }
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with open(target_dir / "analyzer_meta.json", "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+
+    def restore_session_bundle(self, az_dir: Union[str, Path]) -> None:
+        """Rehydrate Spatial Analyzer ROIs, cached results, and active spatial canvas overlay."""
+        from iris_analyzer.density import DensityResult
+        from iris_analyzer.graph import SpatialGraphResult
+        from iris_analyzer.interactions import InteractionResult
+        from iris_analyzer.neighborhoods import MovingWindowCNResult, SpatialLDAResult
+        from iris_analyzer.proportion import ProportionResult
+
+        src_dir = Path(az_dir)
+        meta_path = src_dir / "analyzer_meta.json"
+        if not meta_path.is_file():
+            return
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except Exception:
+            return
+        if not isinstance(manifest, dict):
+            return
+
+        ui_cfg = manifest.get("ui_state")
+        if isinstance(ui_cfg, dict):
+            self.apply_ui_state(ui_cfg)
+
+        if isinstance(manifest.get("rois"), list) and manifest["rois"]:
+            rois_loaded = deserialize_roi_specs(manifest["rois"])
+            self.density_widget.rois = rois_loaded
+            self.density_widget._roi_source_mode = "explicit"
+            if self._ctx is not None:
+                self._ctx.density_rois = list(rois_loaded)
+            self.density_widget._update_roi_status_label()
+            self.proportion_widget.set_rois(rois_loaded)
+
+        d_meta = manifest.get("density_result")
+        if isinstance(d_meta, dict) and (src_dir / "density_summary.parquet").is_file():
+            meta_d = dict(d_meta.get("metadata") or {})
+            if (src_dir / "density_arrays.npz").is_file():
+                with np.load(str(src_dir / "density_arrays.npz"), allow_pickle=False) as zf:
+                    if "local_density" in zf.files:
+                        meta_d["local_density"] = zf["local_density"]
+            d_res = DensityResult(
+                summary_df=pd.read_parquet(src_dir / "density_summary.parquet"),
+                replicates_df=pd.read_parquet(src_dir / "density_replicates.parquet"),
+                roi_areas_df=pd.read_parquet(src_dir / "density_roi_areas.parquet"),
+                stats_df=pd.read_parquet(src_dir / "density_stats.parquet"),
+                cell_types=[str(c) for c in (d_meta.get("cell_types") or [])],
+                unit_label=str(d_meta.get("unit_label") or "cells/mm\u00b2"),
+                metadata=meta_d,
+            )
+            self.density_widget.last_result = d_res
+            self.density_widget._render_preview()
+
+        p_meta = manifest.get("proportion_result")
+        if isinstance(p_meta, dict) and (src_dir / "prop_summary.parquet").is_file():
+            meta_p = dict(p_meta.get("metadata") or {})
+            if (src_dir / "prop_arrays.npz").is_file():
+                with np.load(str(src_dir / "prop_arrays.npz"), allow_pickle=False) as zf:
+                    if "local_shannon" in zf.files:
+                        meta_p["local_shannon"] = zf["local_shannon"]
+            p_res = ProportionResult(
+                summary_df=pd.read_parquet(src_dir / "prop_summary.parquet"),
+                replicates_df=pd.read_parquet(src_dir / "prop_replicates.parquet"),
+                diversity_df=pd.read_parquet(src_dir / "prop_diversity.parquet"),
+                clr_df=pd.read_parquet(src_dir / "prop_clr.parquet"),
+                stats_df=pd.read_parquet(src_dir / "prop_stats.parquet"),
+                cell_types=[str(c) for c in (p_meta.get("cell_types") or [])],
+                denominator_mode=str(p_meta.get("denominator_mode") or "total"),
+                metadata=meta_p,
+            )
+            self.proportion_widget.last_result = p_res
+            self.proportion_widget._render_preview()
+
+        i_meta = manifest.get("interactions_result")
+        if (
+            isinstance(i_meta, dict)
+            and (src_dir / "inter_pairwise.parquet").is_file()
+            and (src_dir / "inter_adj.npz").is_file()
+        ):
+            g_info = i_meta.get("graph") or {}
+            adj = sp.load_npz(str(src_dir / "inter_adj.npz")).tocsr()
+            sample_slices: Dict[str, np.ndarray] = {}
+            edge_lengths = None
+            coords_yx = None
+            if (src_dir / "inter_graph_arrays.npz").is_file():
+                with np.load(str(src_dir / "inter_graph_arrays.npz"), allow_pickle=False) as zf:
+                    for idx_s, s_key in enumerate(g_info.get("slice_keys") or []):
+                        arr_k = f"slice_{idx_s}"
+                        if arr_k in zf.files:
+                            sample_slices[str(s_key)] = zf[arr_k]
+                    if "edge_lengths_um" in zf.files:
+                        edge_lengths = zf["edge_lengths_um"]
+                    if "coords_yx" in zf.files:
+                        coords_yx = zf["coords_yx"]
+            g_res = SpatialGraphResult(
+                adjacency=adj,
+                n_cells=int(g_info.get("n_cells", adj.shape[0])),
+                mode=str(g_info.get("mode", "delaunay")),
+                params=dict(g_info.get("params") or {}),
+                mean_degree=float(g_info.get("mean_degree", 0.0)),
+                edge_count=int(g_info.get("edge_count", adj.nnz // 2)),
+                sample_slices=sample_slices,
+                edge_lengths_um=edge_lengths,
+                coords_yx=coords_yx,
+            )
+            ccr_df = (
+                pd.read_parquet(src_dir / "inter_ccr.parquet")
+                if i_meta.get("has_ccr") and (src_dir / "inter_ccr.parquet").is_file()
+                else None
+            )
+            i_res = InteractionResult(
+                pairwise_df=pd.read_parquet(src_dir / "inter_pairwise.parquet"),
+                z_matrix=pd.read_parquet(src_dir / "inter_z.parquet"),
+                log2fc_matrix=pd.read_parquet(src_dir / "inter_log2fc.parquet"),
+                q_matrix=pd.read_parquet(src_dir / "inter_q.parquet"),
+                mean_count_matrix=pd.read_parquet(src_dir / "inter_counts.parquet"),
+                replicates_df=pd.read_parquet(src_dir / "inter_replicates.parquet"),
+                cohort_stats_df=pd.read_parquet(src_dir / "inter_stats.parquet"),
+                cell_types=[str(c) for c in (i_meta.get("cell_types") or [])],
+                graph_result=g_res,
+                metadata=dict(i_meta.get("metadata") or {}),
+                ccr_matrix=ccr_df,
+            )
+            self.interactions_widget.last_result = i_res
+            self.interactions_widget.last_graph = g_res
+            self.interactions_widget._render_compact_heatmap(i_res)
+            n_attr = int((i_res.pairwise_df["interaction_class"] == "Attraction").sum())
+            n_avoid = int((i_res.pairwise_df["interaction_class"] == "Avoidance").sum())
+            self.interactions_widget.lbl_status.setText(
+                f"{g_res.n_cells} cells | {g_res.edge_count} edges | "
+                f"{n_attr} Attraction, {n_avoid} Avoidance pairs"
+            )
+            iw_ui = (ui_cfg or {}).get("interactions") if isinstance(ui_cfg, dict) else None
+            if isinstance(iw_ui, dict):
+                for k_c, combo in (
+                    ("source_type", self.interactions_widget.combo_source_type),
+                    ("target_type", self.interactions_widget.combo_target_type),
+                ):
+                    val_c = str(iw_ui.get(k_c) or "")
+                    if val_c and combo.findText(val_c) >= 0:
+                        combo.blockSignals(True)
+                        combo.setCurrentText(val_c)
+                        combo.blockSignals(False)
+
+        n_meta = manifest.get("neighborhoods_result")
+        if (
+            isinstance(n_meta, dict)
+            and (src_dir / "cn_updated_df.parquet").is_file()
+            and (src_dir / "cn_arrays.npz").is_file()
+        ):
+            upd_df = pd.read_parquet(src_dir / "cn_updated_df.parquet")
+            meta_n = dict(n_meta.get("metadata") or {})
+            coord_df = (
+                pd.read_parquet(src_dir / "cn_coord.parquet")
+                if (src_dir / "cn_coord.parquet").is_file()
+                else None
+            )
+            ccr_cn_df = (
+                pd.read_parquet(src_dir / "cn_ccr.parquet")
+                if (src_dir / "cn_ccr.parquet").is_file()
+                else None
+            )
+            stats_cn_df = (
+                pd.read_parquet(src_dir / "cn_stats.parquet")
+                if (src_dir / "cn_stats.parquet").is_file()
+                else None
+            )
+            if stats_cn_df is not None:
+                meta_n["cohort_stats_df"] = stats_cn_df
+                meta_n["stats_df"] = stats_cn_df
+            with np.load(str(src_dir / "cn_arrays.npz"), allow_pickle=False) as zf:
+                arrays_cn = {k: zf[k] for k in zf.files}
+            if n_meta.get("kind") == "spatial_lda":
+                if "log2_enrichment" in arrays_cn:
+                    meta_n["log2_enrichment"] = arrays_cn["log2_enrichment"]
+                if coord_df is not None:
+                    meta_n["inter_cn_coordination"] = coord_df
+                if ccr_cn_df is not None:
+                    meta_n["inter_cn_ccr"] = ccr_cn_df
+                if (src_dir / "cn_replicates.parquet").is_file():
+                    meta_n["replicates_df"] = pd.read_parquet(src_dir / "cn_replicates.parquet")
+                n_res_obj: Any = SpatialLDAResult(
+                    updated_df=upd_df,
+                    topic_probabilities=arrays_cn["topic_probabilities"],
+                    topic_word_matrix=arrays_cn["topic_word_matrix"],
+                    cell_types=[str(c) for c in (n_meta.get("cell_types") or [])],
+                    topic_entropy=arrays_cn["topic_entropy"],
+                    difference_l1_norm=float(n_meta.get("difference_l1_norm", 0.0)),
+                    elbo_history=[float(v) for v in (n_meta.get("elbo_history") or [])],
+                    metadata=meta_n,
+                )
+            else:
+                rep_cn_df = (
+                    pd.read_parquet(src_dir / "cn_replicates.parquet")
+                    if (src_dir / "cn_replicates.parquet").is_file()
+                    else pd.DataFrame()
+                )
+                n_res_obj = MovingWindowCNResult(
+                    updated_df=upd_df,
+                    centers=arrays_cn["centers"],
+                    log2_enrichment=arrays_cn["log2_enrichment"],
+                    cell_types=[str(c) for c in (n_meta.get("cell_types") or [])],
+                    replicates_df=rep_cn_df,
+                    inter_cn_coordination=coord_df,
+                    metadata=meta_n,
+                    baseline_proportions=arrays_cn.get("baseline_proportions"),
+                    inter_cn_ccr=ccr_cn_df,
+                )
+            nw = self.neighborhoods_widget
+            nw.last_result = n_res_obj
+            nw._populate_metadata_table(n_res_obj)
+            nw_ui = (ui_cfg or {}).get("neighborhoods") if isinstance(ui_cfg, dict) else None
+            if isinstance(nw_ui, dict):
+                saved_nm = nw_ui.get("niche_metadata")
+                if isinstance(saved_nm, dict):
+                    nw._table_updating = True
+                    try:
+                        for k_str, v_dict in saved_nm.items():
+                            cid = int(k_str)
+                            if cid in nw.niche_metadata and isinstance(v_dict, dict):
+                                cname = str(v_dict.get("name") or nw.niche_metadata[cid]["name"])
+                                chex = str(v_dict.get("color") or nw.niche_metadata[cid]["color"])
+                                nw.niche_metadata[cid] = {"name": cname, "color": chex}
+                                item_n = nw.table_meta.item(cid, 1)
+                                if item_n is not None:
+                                    item_n.setText(cname)
+                                nw._update_table_swatch_silent(cid, chex)
+                    finally:
+                        nw._table_updating = False
+                if isinstance(nw_ui.get("hidden_cn_ids"), list):
+                    nw._hidden_cn_ids = {int(x) for x in nw_ui["hidden_cn_ids"]}
+            nw._populate_topic_selector(n_res_obj)
+            if isinstance(nw_ui, dict) and nw_ui.get("overlay_topic"):
+                t_txt = str(nw_ui["overlay_topic"])
+                if nw.combo_overlay_topic.findText(t_txt) >= 0:
+                    nw.combo_overlay_topic.blockSignals(True)
+                    nw.combo_overlay_topic.setCurrentText(t_txt)
+                    nw.combo_overlay_topic.blockSignals(False)
+            nw._render_compact_preview(n_res_obj)
+
+        ov_spec = manifest.get("active_overlay")
+        if isinstance(ov_spec, dict) and ov_spec.get("tab"):
+            tab_name = str(ov_spec["tab"])
+            created_layers: List[Any] = []
+            if tab_name == "density":
+                created_layers = self.density_widget.show_overlay_on_canvas()
+            elif tab_name == "proportion":
+                created_layers = self.proportion_widget.show_overlay_on_canvas()
+            elif tab_name == "interactions":
+                created_layers = self.interactions_widget.highlight_edges_on_canvas()
+            elif tab_name == "neighborhoods":
+                created_layers = self.neighborhoods_widget.render_canvas_overlay()
+            for lyr in created_layers or []:
+                try:
+                    if "visible" in ov_spec:
+                        lyr.visible = bool(ov_spec["visible"])
+                    if "opacity" in ov_spec and ov_spec["opacity"] is not None:
+                        lyr.opacity = float(ov_spec["opacity"])
+                except Exception:
+                    pass
 
 
 __all__ = ["IrisAnalyzerPanelWidget"]

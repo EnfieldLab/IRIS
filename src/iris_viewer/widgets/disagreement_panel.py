@@ -2846,3 +2846,88 @@ class DisagreementPanelWidget(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Step 3 Disagreement & Curation UI state."""
+        return {
+            "compare_mode": str(self.combo_compare.currentText()),
+            "reference_method": str(self.combo_ref_method.currentText()),
+            "selected_methods": list(self.selected_methods),
+            "method_colors": dict(self.method_colors),
+            "overlay_color_mode": str(self.combo_overlay_color.currentText()),
+            "show_contours": bool(self.chk_show_contours.isChecked()),
+            "show_heatmap": bool(self.chk_show_heatmap.isChecked()),
+            "contour_width": int(self.spin_contour_width.value()),
+            "keep_filled_mask": bool(self.chk_keep_filled_mask.isChecked()),
+            "threshold": float(self.get_threshold()) if hasattr(self, "get_threshold") else float(self.spin_threshold.value()),
+            "category_filter": str(self.combo_category_filter.currentText()),
+            "enable_review": bool(self.chk_enable_review.isChecked()),
+            "manual_cyto_radius": float(self.spin_manual_cyto_radius.value()),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Step 3 Disagreement & Curation UI state from *cfg*."""
+        if not isinstance(cfg, dict):
+            return
+        raw_colors = cfg.get("method_colors")
+        if isinstance(raw_colors, dict):
+            for m_k, hex_v in raw_colors.items():
+                if isinstance(hex_v, str) and hex_v.strip():
+                    self.method_colors[str(m_k)] = hex_v.strip()
+        raw_sel = cfg.get("selected_methods")
+        if isinstance(raw_sel, (list, tuple)) and raw_sel:
+            wanted = [str(m) for m in raw_sel if str(m).strip()]
+            for m_name, row_info in self._method_row_widgets.items():
+                chk = row_info.get("checkbox") if isinstance(row_info, dict) else None
+                if chk is not None:
+                    chk.blockSignals(True)
+                    chk.setChecked(m_name in wanted)
+                    chk.blockSignals(False)
+            if self._methods:
+                self.selected_methods = [m for m in self._methods if m in wanted] or list(self.selected_methods)
+            else:
+                self.selected_methods = wanted
+        if self._methods and hasattr(self, "update_available_methods"):
+            self.update_available_methods(self._methods)
+        cmp_mode = str(cfg.get("compare_mode") or "").strip()
+        if cmp_mode and self.combo_compare.findText(cmp_mode) >= 0:
+            self.combo_compare.blockSignals(True)
+            self.combo_compare.setCurrentText(cmp_mode)
+            self.combo_compare.blockSignals(False)
+        ref_m = str(cfg.get("reference_method") or "").strip()
+        if ref_m and self.combo_ref_method.findText(ref_m) >= 0:
+            self.combo_ref_method.blockSignals(True)
+            self.combo_ref_method.setCurrentText(ref_m)
+            self.combo_ref_method.blockSignals(False)
+        ov_mode = str(cfg.get("overlay_color_mode") or "").strip()
+        if ov_mode and self.combo_overlay_color.findText(ov_mode) >= 0:
+            self.combo_overlay_color.blockSignals(True)
+            self.combo_overlay_color.setCurrentText(ov_mode)
+            self.combo_overlay_color.blockSignals(False)
+        if "show_contours" in cfg:
+            self.chk_show_contours.blockSignals(True)
+            self.chk_show_contours.setChecked(bool(cfg["show_contours"]))
+            self.chk_show_contours.blockSignals(False)
+        if "show_heatmap" in cfg:
+            self.chk_show_heatmap.blockSignals(True)
+            self.chk_show_heatmap.setChecked(bool(cfg["show_heatmap"]))
+            self.chk_show_heatmap.blockSignals(False)
+        if "contour_width" in cfg and cfg["contour_width"] is not None:
+            self.spin_contour_width.blockSignals(True)
+            self.spin_contour_width.setValue(int(cfg["contour_width"]))
+            self.spin_contour_width.blockSignals(False)
+        if "keep_filled_mask" in cfg:
+            self.chk_keep_filled_mask.blockSignals(True)
+            self.chk_keep_filled_mask.setChecked(bool(cfg["keep_filled_mask"]))
+            self.chk_keep_filled_mask.blockSignals(False)
+        cat_f = str(cfg.get("category_filter") or "").strip()
+        if cat_f and self.combo_category_filter.findText(cat_f) >= 0:
+            self.combo_category_filter.blockSignals(True)
+            self.combo_category_filter.setCurrentText(cat_f)
+            self.combo_category_filter.blockSignals(False)
+        if "enable_review" in cfg:
+            self.chk_enable_review.setChecked(bool(cfg["enable_review"]))
+        if "manual_cyto_radius" in cfg and cfg["manual_cyto_radius"] is not None:
+            self.spin_manual_cyto_radius.blockSignals(True)
+            self.spin_manual_cyto_radius.setValue(float(cfg["manual_cyto_radius"]))
+            self.spin_manual_cyto_radius.blockSignals(False)

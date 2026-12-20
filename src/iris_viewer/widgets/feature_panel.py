@@ -679,3 +679,66 @@ class FeaturePanelWidget(QWidget):
         self.lbl_extract_status.setStyleSheet(SECTION_SUBTITLE_STYLE)
         self.lbl_feature_preview.setText("")
         self.lbl_feature_preview.hide()
+
+    def export_ui_state(self) -> Dict[str, object]:
+        """Export Step 4 Feature Extraction compartment, ring, morphology, and intensity settings."""
+        return {
+            "active_mask": self.get_selected_mask_source(),
+            "scope_mode": str(self.sample_scope_bar.get_scope_mode()),
+            "checked_samples": list(self.sample_scope_bar.get_checked_samples()),
+            "compartments": {
+                k: bool(chk.isChecked()) for k, chk in self.compartment_checkboxes.items()
+            },
+            "ring_width_px": int(self.get_ring_width_px()),
+            "ring_width_um": float(self.get_ring_width_um()),
+            "morphology": {
+                k: bool(chk.isChecked()) for k, chk in self.morph_checkboxes.items()
+            },
+            "intensity": {
+                k: bool(chk.isChecked()) for k, chk in self.intensity_checkboxes.items()
+            },
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, object]) -> None:
+        """Restore Step 4 Feature Extraction settings from *cfg*."""
+        if not isinstance(cfg, dict):
+            return
+        active_m = str(cfg.get("active_mask") or "").strip()
+        if active_m and self.combo_active_mask.findText(active_m) >= 0:
+            self.combo_active_mask.blockSignals(True)
+            self.combo_active_mask.setCurrentText(active_m)
+            self.combo_active_mask.blockSignals(False)
+        checked_s = cfg.get("checked_samples")
+        if isinstance(checked_s, (list, tuple)):
+            self.sample_scope_bar.set_checked_samples([str(s) for s in checked_s], emit=False)
+        s_mode = str(cfg.get("scope_mode") or "").strip()
+        if s_mode:
+            self.sample_scope_bar.set_scope_mode(s_mode, emit=False)
+        if "ring_width_px" in cfg and cfg["ring_width_px"] is not None:
+            self._ring_width_px = max(1, int(round(float(cfg["ring_width_px"]))))  # type: ignore[arg-type]
+        if "ring_width_um" in cfg and cfg["ring_width_um"] is not None:
+            self._ring_width_um = max(0.1, float(cfg["ring_width_um"]))  # type: ignore[arg-type]
+        self.spin_ring_width.blockSignals(True)
+        self.spin_ring_width.setValue(
+            float(self._ring_width_um) if self._scale_calibrated else float(self._ring_width_px)
+        )
+        self.spin_ring_width.blockSignals(False)
+
+        comp_map = cfg.get("compartments")
+        if isinstance(comp_map, dict):
+            if any(bool(comp_map.get(k)) for k in ("cytoplasm", "membrane", "nc_ratio")):
+                if not self._has_cytoplasm_mask:
+                    self.set_has_cytoplasm_mask(True)
+            for k, chk in self.compartment_checkboxes.items():
+                if k in comp_map:
+                    chk.setChecked(bool(comp_map[k]) and chk.isEnabled())
+        morph_map = cfg.get("morphology")
+        if isinstance(morph_map, dict):
+            for k, chk in self.morph_checkboxes.items():
+                if k in morph_map:
+                    chk.setChecked(bool(morph_map[k]))
+        int_map = cfg.get("intensity")
+        if isinstance(int_map, dict):
+            for k, chk in self.intensity_checkboxes.items():
+                if k in int_map:
+                    chk.setChecked(bool(int_map[k]))

@@ -87,6 +87,39 @@ except ImportError:
     FINAL_CURATED_MASK_NAME = "Final Curated Mask"
 
 
+def _sanitize_attrs_val(val: Any) -> Any:
+    if isinstance(val, np.ndarray):
+        return val.tolist()
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, dict):
+        return {k: _sanitize_attrs_val(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_attrs_val(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_attrs_val(v) for v in val)
+    return val
+
+
+def _concat_dfs_safe(dfs: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate DataFrames without crashing on multi-element ``np.ndarray`` values in ``.attrs``."""
+    if not dfs:
+        return pd.DataFrame()
+    saved_attrs = _sanitize_attrs_val(dict(getattr(dfs[0], "attrs", {}) or {}))
+    cleaned: List[pd.DataFrame] = []
+    for d in dfs:
+        if getattr(d, "attrs", None):
+            c = d.copy(deep=False)
+            c.attrs = {}
+            cleaned.append(c)
+        else:
+            cleaned.append(d)
+    out = pd.concat(cleaned, ignore_index=True)
+    if isinstance(saved_attrs, dict) and saved_attrs:
+        out.attrs.update(saved_attrs)
+    return out
+
+
 def _hex_to_rgba(hex_color: str, alpha: float = 1.0) -> List[float]:
     try:
         rgb = list(mcolors.to_rgb(hex_color))
@@ -1314,7 +1347,12 @@ class MultiSampleService:
             ct: (type_colors.get(ct) or self._resolve_celltype_hex(ct))
             for ct in dict.fromkeys(ct for ct in cell_types_list if ct)
         }
-        vis_map = {ct: True for ct in legend_map}
+        vis_map = self._resolve_phenotype_visible_map(legend_map.keys())
+        if len(coords) > 0 and isinstance(face_rgba, np.ndarray) and face_rgba.ndim == 2:
+            for row_i, ct_i in enumerate(cell_types_list):
+                if not vis_map.get(ct_i, True):
+                    face_rgba[row_i, 3] = 0.0
+            face_arg = face_rgba
 
         xs = pd.to_numeric(sub_df["Pos_X"], errors="coerce").to_numpy(dtype=np.float64)
         ys = pd.to_numeric(sub_df["Pos_Y"], errors="coerce").to_numpy(dtype=np.float64)
@@ -1592,11 +1630,17 @@ class MultiSampleService:
                 .tolist()
             ]
             phenos_list = valid_labels.tolist()
+            vis_map = self._resolve_phenotype_visible_map(unique_types)
             face_rgba = np.array(
-                [hex_to_rgba_tuple(type_colors.get(ct, "#CCCCCC"), alpha=0.7) for ct in phenos_list],
+                [
+                    hex_to_rgba_tuple(
+                        type_colors.get(ct, "#CCCCCC"),
+                        alpha=0.7 if vis_map.get(ct, True) else 0.0,
+                    )
+                    for ct in phenos_list
+                ],
                 dtype=np.float32,
             )
-            vis_map = {ct: True for ct in unique_types}
             c_kwargs = {
                 "name": "Centroids",
                 "size": float(pt_size),
@@ -2146,6 +2190,29 @@ class MultiSampleService:
         crop_w = max(64, int(math.ceil(x1_f - x0_f)))
         return float(y0_f), float(x0_f), crop_h, crop_w, None
 
+    def _resolve_phenotype_visible_map(self, types: Any) -> Dict[str, bool]:
+        """Resolve per-phenotype visibility preferring live legend rows, then saved state."""
+        ctx = self.ctx
+        state = getattr(ctx, "state", None)
+        saved_pvis = getattr(state, "phenotype_visible", None) or {}
+        ps = getattr(state, "persistent_settings", None) or {}
+        existing_vis: Dict[str, bool] = {}
+        lw = getattr(ctx, "legend_widget", None)
+        if lw is not None and hasattr(lw, "ref_ct_rows"):
+            for row in lw.ref_ct_rows:
+                existing_vis[str(getattr(row, "name", ""))] = bool(
+                    row.checkbox.isChecked()
+                )
+        out: Dict[str, bool] = {}
+        for ct in types:
+            if ct in existing_vis:
+                out[ct] = existing_vis[ct]
+            elif ct in saved_pvis:
+                out[ct] = bool(saved_pvis[ct])
+            else:
+                out[ct] = bool(ps.get(ct, {}).get("visible", True))
+        return out
+
     def _add_consolidated_phenotype_layer(
         self,
         *,
@@ -2208,21 +2275,7 @@ class MultiSampleService:
         type_to_rgba: Dict[str, Tuple[float, float, float, float]] = {
             ct: hex_to_rgba_tuple(hx) for ct, hx in type_hex_map.items()
         }
-
-        existing_vis: Dict[str, bool] = {}
-        lw = getattr(ctx, "legend_widget", None)
-        if lw is not None and hasattr(lw, "ref_ct_rows"):
-            for row in lw.ref_ct_rows:
-                existing_vis[str(getattr(row, "name", ""))] = bool(
-                    row.checkbox.isChecked()
-                )
-        phenotype_visible: Dict[str, bool] = {
-            ct: existing_vis.get(
-                ct,
-                bool(ctx.state.persistent_settings.get(ct, {}).get("visible", True)),
-            )
-            for ct in type_hex_map
-        }
+        phenotype_visible = self._resolve_phenotype_visible_map(type_hex_map.keys())
 
         meta: Dict[str, Any] = {
             "layer_kind": "phenotype_labels",
@@ -2556,7 +2609,7 @@ class MultiSampleService:
         new_names: set[str] = set()
         lw = getattr(ctx, "legend_widget", None)
         if nuc_lyr is not None and global_dfs:
-            combined_g_df = pd.concat(global_dfs, ignore_index=True)
+            combined_g_df = _concat_dfs_safe(global_dfs)
             p_lyr, _, hex_map = self._add_consolidated_phenotype_layer(
                 mask_or_pyramid=nuc_lyr.data,
                 df=combined_g_df,
@@ -2597,6 +2650,13 @@ class MultiSampleService:
                 ct: str(all_type_colors.get(ct) or self._resolve_celltype_hex(ct))
                 for ct in dict.fromkeys(ct for ct in centroid_pheno_list if ct)
             }
+            c_vis_map = self._resolve_phenotype_visible_map(legend_map.keys())
+            if len(c_rgba) == len(centroid_pheno_list) and any(
+                not v for v in c_vis_map.values()
+            ):
+                for row_i, ct_i in enumerate(centroid_pheno_list):
+                    if not c_vis_map.get(ct_i, True):
+                        c_rgba[row_i, 3] = 0.0
             c_kw = {
                 "name": "Centroids",
                 "size": float(pt_sz),
@@ -2604,7 +2664,7 @@ class MultiSampleService:
                 "border_width": 0.05,
                 "border_width_is_relative": True,
                 "border_color": "transparent",
-                "visible": True,
+                "visible": any(c_vis_map.values()) if c_vis_map else True,
                 "scale": (scale_val, scale_val),
                 "metadata": {
                     "base_name": "Centroids",
@@ -2612,7 +2672,7 @@ class MultiSampleService:
                     "representation": "centroid",
                     "cell_phenotypes": centroid_pheno_list,
                     "_iris_phenotype_legend": legend_map,
-                    "phenotype_visible": {ct: True for ct in legend_map},
+                    "phenotype_visible": c_vis_map,
                     "phenotype_alpha": 0.7,
                     "mosaic": True,
                     "consolidated_mosaic_centroids": True,
@@ -2654,7 +2714,7 @@ class MultiSampleService:
 
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in slots.keys() if sn in ctx.state.resolved_dfs]
         if all_dfs:
-            ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
+            ctx.state.current_mapped_df = _concat_dfs_safe(all_dfs)
         self._sync_centroid_legend_mode()
 
     def refresh_canvas_after_coordinate_reconcile(self, *, has_raster: bool) -> None:
@@ -3020,7 +3080,7 @@ class MultiSampleService:
         # Rebuild the unified mapped DataFrame
         all_dfs = [ctx.state.resolved_dfs[sn] for sn in ctx.state.sample_layers_map.keys() if sn in ctx.state.resolved_dfs]
         if all_dfs:
-            ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
+            ctx.state.current_mapped_df = _concat_dfs_safe(all_dfs)
 
         if getattr(ctx, "expression_widget", None) is not None:
             active_df = (
@@ -3140,9 +3200,10 @@ class MultiSampleService:
 
         sample_names = pending_names
 
-        if not bool(getattr(ctx.state, "scale_calibrated", False)) or bool(
-            getattr(ctx.state, "scale_placeholder_from_table", False)
-        ):
+        if (
+            not bool(getattr(ctx.state, "scale_calibrated", False))
+            or bool(getattr(ctx.state, "scale_placeholder_from_table", False))
+        ) and not bool(getattr(ctx.state, "scale_user_overridden", False)):
             img_svc = getattr(ctx, "image_svc", None)
             apply_mpp_fn = getattr(img_svc, "_apply_detected_pixel_size_um", None)
             if callable(apply_mpp_fn):
@@ -4840,7 +4901,7 @@ class MultiSampleService:
                         centroid_oid_list.extend(_centroid_object_ids(sub_df, valid))
 
             if nuc_mosaic_pyr and all_global_dfs:
-                combined_g_df = pd.concat(all_global_dfs, ignore_index=True)
+                combined_g_df = _concat_dfs_safe(all_global_dfs)
                 p_lyr, _res_g_df, hex_map = self._add_consolidated_phenotype_layer(
                     mask_or_pyramid=nuc_mosaic_pyr,
                     df=combined_g_df,
@@ -4868,6 +4929,13 @@ class MultiSampleService:
                     ct: str(all_type_colors.get(ct) or self._resolve_celltype_hex(ct))
                     for ct in dict.fromkeys(ct for ct in centroid_pheno_list if ct)
                 }
+                c_vis_map = self._resolve_phenotype_visible_map(legend_map.keys())
+                if len(c_rgba) == len(centroid_pheno_list) and any(
+                    not v for v in c_vis_map.values()
+                ):
+                    for row_i, ct_i in enumerate(centroid_pheno_list):
+                        if not c_vis_map.get(ct_i, True):
+                            c_rgba[row_i, 3] = 0.0
                 c_kw = {
                     "name": "Centroids",
                     "size": float(pt_sz),
@@ -4875,7 +4943,7 @@ class MultiSampleService:
                     "border_width": 0.05,
                     "border_width_is_relative": True,
                     "border_color": "transparent",
-                    "visible": True,
+                    "visible": any(c_vis_map.values()) if c_vis_map else True,
                     "scale": (scale_val, scale_val),
                     "metadata": {
                         "base_name": "Centroids",
@@ -4883,7 +4951,7 @@ class MultiSampleService:
                         "representation": "centroid",
                         "cell_phenotypes": centroid_pheno_list,
                         "_iris_phenotype_legend": legend_map,
-                        "phenotype_visible": {ct: True for ct in legend_map},
+                        "phenotype_visible": c_vis_map,
                         "phenotype_alpha": 0.7,
                         "mosaic": True,
                         "consolidated_mosaic_centroids": True,
@@ -4998,7 +5066,11 @@ class MultiSampleService:
                 lw.set_channel_groups(ctx.state.channel_groups, emit=False)
 
             self._finalize_canvas(target_sample_names, skip_align=True)
-            if is_fresh_load and hasattr(ctx.viewer, "reset_view"):
+            if (
+                is_fresh_load
+                and hasattr(ctx.viewer, "reset_view")
+                and not bool(getattr(ctx.state, "_restoring_session_camera", False))
+            ):
                 cam = getattr(ctx.viewer, "camera", None)
                 if cam is None or bool(getattr(cam, "mouse_zoom", True)):
                     try:
@@ -5916,7 +5988,7 @@ class MultiSampleService:
                 all_dfs.append(df)
 
         if all_dfs:
-            ctx.state.current_mapped_df = pd.concat(all_dfs, ignore_index=True)
+            ctx.state.current_mapped_df = _concat_dfs_safe(all_dfs)
 
         active_df = (
             source_df
@@ -5959,8 +6031,14 @@ class MultiSampleService:
     def _resolve_saved_boundary_path(
         self, sample_name: str, img_path: Optional[Path] = None
     ) -> Optional[Path]:
-        """Locate ``{sample_name}_boundary.json`` alongside image or in workspace cache."""
+        """Locate ``{sample_name}_boundary.json`` in session bundle, alongside image, or in cache."""
         ctx = self.ctx
+        boundary_name = f"{sample_name}_boundary.json"
+        bundle_dir = getattr(ctx.state, "session_bundle_dir", None)
+        if bundle_dir is not None:
+            b_cand = Path(bundle_dir) / "boundaries" / boundary_name
+            if b_cand.is_file():
+                return b_cand
         eff_img_path = img_path
         if eff_img_path is None:
             eff_img_path = (getattr(ctx.state, "file_map", None) or {}).get(sample_name)
@@ -5968,7 +6046,6 @@ class MultiSampleService:
             eff_img_path = Path(ctx.state.image_dir) / f"{sample_name}_image.tiff"
         if eff_img_path is None:
             return None
-        boundary_name = f"{sample_name}_boundary.json"
         boundary_json = None
         try:
             from iris_viewer.io.mask_store import resolve_sidecar_read_path

@@ -4098,6 +4098,92 @@ class PairwiseInteractionsWidget(QWidget):
         self.figure.clear()
         super().closeEvent(event)
 
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Pairwise Interactions graph parameters, permutation settings, and overlay controls."""
+        return {
+            "interaction_method": self.combo_interaction_method.currentText(),
+            "graph_mode_key": str(self.combo_graph_mode.currentData() or ""),
+            "graph_mode_text": self.combo_graph_mode.currentText(),
+            "exact_ring": bool(self.chk_exact_ring.isChecked()),
+            "max_edge": float(self.spin_max_edge.value()),
+            "k": int(self.spin_k.value()),
+            "radius": float(self.spin_radius.value()),
+            "permutations": int(self.spin_permutations.value()),
+            "fdr": float(self.spin_fdr.value()),
+            "overlay_kind": self.combo_overlay_kind.currentText(),
+            "shell_layers": self.combo_shell_layers.currentText(),
+            "shell_geometry": self.combo_shell_geometry.currentText(),
+            "nnd_geometry": self.combo_nnd_geometry.currentText(),
+            "user_selected_geometry": bool(self._user_selected_geometry),
+            "voronoi_radius": float(self.spin_voronoi_radius.value()),
+            "source_type": self.combo_source_type.currentText(),
+            "target_type": self.combo_target_type.currentText(),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Pairwise Interactions graph parameters, permutation settings, and overlay controls."""
+        if not isinstance(cfg, dict):
+            return
+        if (
+            "interaction_method" in cfg
+            and self.combo_interaction_method.findText(str(cfg["interaction_method"])) >= 0
+        ):
+            self.combo_interaction_method.setCurrentText(str(cfg["interaction_method"]))
+
+        g_key = str(cfg.get("graph_mode_key") or "")
+        g_idx = self.combo_graph_mode.findData(g_key) if g_key else -1
+        if g_idx >= 0:
+            self.combo_graph_mode.setCurrentIndex(g_idx)
+        elif cfg.get("graph_mode_text"):
+            self.combo_graph_mode.setCurrentText(str(cfg["graph_mode_text"]))
+
+        if "exact_ring" in cfg:
+            self.chk_exact_ring.setChecked(bool(cfg["exact_ring"]))
+        for key, spin, cast_fn in (
+            ("max_edge", self.spin_max_edge, float),
+            ("k", self.spin_k, int),
+            ("radius", self.spin_radius, float),
+            ("permutations", self.spin_permutations, int),
+            ("fdr", self.spin_fdr, float),
+            ("voronoi_radius", self.spin_voronoi_radius, float),
+        ):
+            if key in cfg and cfg[key] is not None:
+                spin.blockSignals(True)
+                spin.setValue(cast_fn(cfg[key]))
+                spin.blockSignals(False)
+
+        if "overlay_kind" in cfg and self.combo_overlay_kind.findText(str(cfg["overlay_kind"])) >= 0:
+            self.combo_overlay_kind.setCurrentText(str(cfg["overlay_kind"]))
+        if "shell_layers" in cfg and self.combo_shell_layers.findText(str(cfg["shell_layers"])) >= 0:
+            self.combo_shell_layers.setCurrentText(str(cfg["shell_layers"]))
+
+        if "user_selected_geometry" in cfg:
+            self._user_selected_geometry = bool(cfg["user_selected_geometry"])
+        if self._user_selected_geometry:
+            if "shell_geometry" in cfg and cfg["shell_geometry"]:
+                self.combo_shell_geometry.blockSignals(True)
+                self.combo_shell_geometry.setCurrentText(str(cfg["shell_geometry"]))
+                self.combo_shell_geometry.blockSignals(False)
+            if "nnd_geometry" in cfg and cfg["nnd_geometry"]:
+                self.combo_nnd_geometry.blockSignals(True)
+                self.combo_nnd_geometry.setCurrentText(str(cfg["nnd_geometry"]))
+                self.combo_nnd_geometry.blockSignals(False)
+        else:
+            self._auto_select_shell_geometry()
+
+        for key, combo in (
+            ("source_type", self.combo_source_type),
+            ("target_type", self.combo_target_type),
+        ):
+            val = str(cfg.get(key) or "")
+            if val and combo.findText(val) >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentText(val)
+                combo.blockSignals(False)
+
+        self._sync_parameter_visibility()
+        self._sync_overlay_controls()
+
 
 __all__ = [
     "ATTRACTION_EDGE_COLOR",

@@ -1870,6 +1870,44 @@ class CellProportionWidget(QWidget):
         self.figure.clear()
         super().closeEvent(event)
 
+    def export_ui_state(self) -> Dict[str, Any]:
+        """Export Proportions denominator mode, parent subset, pseudocount, and geometry."""
+        return {
+            "denominator": self.combo_denominator.currentText(),
+            "include_unassigned": bool(self.chk_include_unassigned.isChecked()),
+            "pseudocount": float(self.spin_pseudocount.value()),
+            "parent_subset": self.get_parent_subset(),
+            "render_geometry": self.combo_render_geometry.currentText(),
+            "user_selected_geometry": bool(self._user_selected_geometry),
+            "voronoi_radius": float(self.spin_voronoi_radius.value()),
+        }
+
+    def apply_ui_state(self, cfg: Dict[str, Any]) -> None:
+        """Restore Proportions denominator mode, parent subset, pseudocount, and geometry."""
+        if not isinstance(cfg, dict):
+            return
+        if "denominator" in cfg and self.combo_denominator.findText(str(cfg["denominator"])) >= 0:
+            self.combo_denominator.setCurrentText(str(cfg["denominator"]))
+        if "include_unassigned" in cfg:
+            self.chk_include_unassigned.setChecked(bool(cfg["include_unassigned"]))
+        if "pseudocount" in cfg and cfg["pseudocount"] is not None:
+            self.spin_pseudocount.setValue(float(cfg["pseudocount"]))
+        if isinstance(cfg.get("parent_subset"), list) and self.list_parent_types.count() > 0:
+            self.set_parent_subset([str(x) for x in cfg["parent_subset"]])
+        if "user_selected_geometry" in cfg:
+            self._user_selected_geometry = bool(cfg["user_selected_geometry"])
+        if "render_geometry" in cfg and cfg["render_geometry"]:
+            if self._user_selected_geometry:
+                self.combo_render_geometry.blockSignals(True)
+                self.combo_render_geometry.setCurrentText(str(cfg["render_geometry"]))
+                self.combo_render_geometry.blockSignals(False)
+            else:
+                self._auto_select_render_geometry()
+        if "voronoi_radius" in cfg and cfg["voronoi_radius"] is not None:
+            self.spin_voronoi_radius.blockSignals(True)
+            self.spin_voronoi_radius.setValue(float(cfg["voronoi_radius"]))
+            self.spin_voronoi_radius.blockSignals(False)
+
 
 __all__ = [
     "DENOMINATOR_MODE_CHOICES",

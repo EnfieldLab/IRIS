@@ -195,7 +195,7 @@ class TestSessionPersistence:
         st = _make_populated_state()
         d = st.to_session_dict(disagreement_threshold=0.75)
 
-        assert d["version"] == 2
+        assert d["version"] == 3
         assert d["image_dir"] == str(Path("/some/dir"))
         assert d["markers"] == ["DAPI", "CD45", "CK"]
         assert d["current_sample_name"] == "sample_01"
@@ -256,6 +256,8 @@ class TestSessionPersistence:
         restored = ViewerAppState.from_session_dict(data)
         assert restored.image_dir == Path("/nonexistent/path")
         assert restored.active_segmentation_method is None
+        v1_restored = ViewerAppState.from_session_dict({**data, "version": 1})
+        assert v1_restored.image_dir == Path("/nonexistent/path")
 
     def test_viewer_app_state_empty_state_session_roundtrip(self):
         st = ViewerAppState()

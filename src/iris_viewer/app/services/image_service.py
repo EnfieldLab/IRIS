@@ -559,8 +559,12 @@ class ImageService:
         qc_hook = getattr(ctx, "on_directory_loaded_artifact_qc", None)
         if callable(qc_hook):
             qc_hook(str(dir_path))
+        if hasattr(state, "session_bundle_dir"):
+            state.session_bundle_dir = None
 
         if not preserve_cli_scale:
+            if hasattr(state, "scale_user_overridden"):
+                state.scale_user_overridden = False
             if hasattr(state, "scale_placeholder_from_table"):
                 state.scale_placeholder_from_table = False
             if hasattr(state, "set_scale_calibration"):
@@ -744,6 +748,7 @@ class ImageService:
         ctx.state.markers = resolved_markers
         ctx.state._markers_from_annotation_only = False
         ctx.state._directory_loaded_once = True
+        ctx.state.single_image_mode = False
         ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
         virtual_sel_map: Dict[str, List[int]] = {}
@@ -922,6 +927,7 @@ class ImageService:
         ctx.state.markers = resolved_markers
         ctx.state._markers_from_annotation_only = False
         ctx.state._directory_loaded_once = True
+        ctx.state.single_image_mode = True
         ctx.state.file_map = file_map
         ctx.state.sample_sources = sources
         virtual_sel_map: Dict[str, List[int]] = {}
@@ -1041,9 +1047,10 @@ class ImageService:
         setattr(ctx.state, "raw_image_pyramid", [])
         ctx.state.current_sample_name = sample_name
         img_path = ctx.state.file_map[sample_name]
-        if not bool(getattr(ctx.state, "scale_calibrated", False)) or bool(
-            getattr(ctx.state, "scale_placeholder_from_table", False)
-        ):
+        if (
+            not bool(getattr(ctx.state, "scale_calibrated", False))
+            or bool(getattr(ctx.state, "scale_placeholder_from_table", False))
+        ) and not bool(getattr(ctx.state, "scale_user_overridden", False)):
             src_map = getattr(ctx.state, "sample_sources", {}) or {}
             probe_src = src_map.get(sample_name) or img_path
             try:
@@ -1358,18 +1365,31 @@ class ImageService:
         if mask_path.exists() and not skip_companion_load:
             self.load_and_display_mask(mask_path, sample_name, scale_val)
 
-        # Auto-load companion tissue boundary if it exists alongside image or in workspace cache
-        boundary_name = f"{sample_name}_boundary.json"
-        boundary_path = img_path.with_name(boundary_name)
-        if not boundary_path.exists():
-            try:
-                from iris_viewer.io.mask_store import resolve_sidecar_read_path
+        # Auto-load saved Artifact QC annotations, annotated region masks, and exclusion masks
+        # before boundary area computation so viable tissue area subtracts active exclusions.
+        self._load_saved_artifact_qc_for_sample(sample_name, img_path, scale_val)
 
-                ws_bnd = resolve_sidecar_read_path(img_path.parent, boundary_name)
-                if ws_bnd is not None and ws_bnd.exists():
-                    boundary_path = ws_bnd
-            except ImportError:
-                pass
+        # Auto-load companion tissue boundary if it exists in session bundle, alongside image, or in workspace cache
+        boundary_name = f"{sample_name}_boundary.json"
+        bundle_dir = getattr(ctx.state, "session_bundle_dir", None)
+        bundle_bnd = (
+            Path(bundle_dir) / "boundaries" / boundary_name
+            if bundle_dir is not None
+            else None
+        )
+        if bundle_bnd is not None and bundle_bnd.is_file():
+            boundary_path = bundle_bnd
+        else:
+            boundary_path = img_path.with_name(boundary_name)
+            if not boundary_path.exists():
+                try:
+                    from iris_viewer.io.mask_store import resolve_sidecar_read_path
+
+                    ws_bnd = resolve_sidecar_read_path(img_path.parent, boundary_name)
+                    if ws_bnd is not None and ws_bnd.exists():
+                        boundary_path = ws_bnd
+                except ImportError:
+                    pass
         if boundary_path.exists():
             try:
                 import json
@@ -1481,9 +1501,6 @@ class ImageService:
 
         # Lazy-load saved pipeline masks for this sample if indexed or on disk
         self._load_saved_pipelines_for_sample(sample_name, img_path, mask_path, scale_val)
-
-        # Auto-load saved Artifact QC annotations, annotated region masks, and exclusion masks
-        self._load_saved_artifact_qc_for_sample(sample_name, img_path, scale_val)
 
         if hasattr(ctx, "segmentation_panel") and hasattr(ctx.segmentation_panel, "sync_sample_scope"):
             all_samples = sorted(ctx.state.file_map.keys()) if ctx.state.file_map else [sample_name]
@@ -1860,6 +1877,12 @@ class ImageService:
 
         image_dir = getattr(state, "image_dir", None) or img_path.parent
         mask_root = getattr(state, "saved_masks_dir", None)
+        raw_bdir = getattr(state, "session_bundle_dir", None)
+        bundle_mask_root = (
+            Path(raw_bdir) / "iris_masks"
+            if raw_bdir is not None and (Path(raw_bdir) / "iris_masks").is_dir()
+            else None
+        )
         fallback_dir = img_path.parent if (mask_root is None and Path(image_dir) != img_path.parent) else None
 
         loaded_classes: List[Dict[str, Any]] = []
@@ -1870,6 +1893,10 @@ class ImageService:
                 loaded_anns, ann_cls = load_region_annotations_for_sample(
                     image_dir, sample_name, mask_root=mask_root
                 )
+                if not loaded_anns and not ann_cls and bundle_mask_root is not None:
+                    loaded_anns, ann_cls = load_region_annotations_for_sample(
+                        image_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if not loaded_anns and not ann_cls and fallback_dir is not None:
                     loaded_anns, ann_cls = load_region_annotations_for_sample(
                         fallback_dir,
@@ -1888,6 +1915,10 @@ class ImageService:
                 loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
                     image_dir, sample_name, mask_root=mask_root
                 )
+                if loaded_ann_mask is None and bundle_mask_root is not None:
+                    loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
+                        image_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if loaded_ann_mask is None and fallback_dir is not None:
                     loaded_ann_mask, mask_cls = load_annotated_regions_mask_for_sample(
                         fallback_dir,
@@ -1911,6 +1942,10 @@ class ImageService:
                 loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
                     image_dir, sample_name, mask_root=mask_root
                 )
+                if loaded_excl is None and bundle_mask_root is not None:
+                    loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
+                        image_dir, sample_name, mask_root=bundle_mask_root
+                    )
                 if loaded_excl is None and fallback_dir is not None:
                     loaded_excl, loaded_cls = load_exclusion_mask_for_sample(
                         fallback_dir,
@@ -2120,9 +2155,13 @@ class ImageService:
         """Auto-apply finite positive TIFF/OME physical pixel size when uncalibrated."""
         ctx = self.ctx
         state = getattr(ctx, "state", None)
-        if state is None or (
-            bool(getattr(state, "scale_calibrated", False))
-            and not bool(getattr(state, "scale_placeholder_from_table", False))
+        if (
+            state is None
+            or bool(getattr(state, "scale_user_overridden", False))
+            or (
+                bool(getattr(state, "scale_calibrated", False))
+                and not bool(getattr(state, "scale_placeholder_from_table", False))
+            )
         ):
             return
         try:
