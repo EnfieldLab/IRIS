@@ -130,13 +130,11 @@ def _iter_import_targets(node: ast.AST) -> List[str]:
     return []
 
 
-def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) -> None:
+def test_static_hygiene_emojis_dividers_underlines_and_paths(
+    repo_root: Path,
+    repo_ast_cache: tuple[tuple[Path, str, ast.Module], ...],
+) -> None:
     """Single consolidated scan across src/, tests/, scripts/, README, and metadata files."""
-    py_files = (
-        sorted((repo_root / "src").rglob("*.py"))
-        + sorted((repo_root / "tests").rglob("*.py"))
-        + sorted((repo_root / "scripts").glob("*.py"))
-    )
     md_files = [
         p
         for p in (
@@ -167,9 +165,8 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
     hardcoded_user_hits: List[str] = []
     md_rule_hits: List[str] = []
 
-    for py_path in py_files:
+    for py_path, text, tree in repo_ast_cache:
         rel = str(py_path.relative_to(repo_root))
-        text = py_path.read_text(encoding="utf-8")
         if _EMOJI_RE.search(text):
             emoji_hits.append(rel)
         if _FORBIDDEN_HOME_RE.search(text):
@@ -178,7 +175,6 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
             if _DIVIDER_RE.match(line):
                 divider_hits.append(f"{rel}:{lineno}")
 
-        tree = ast.parse(text, filename=str(py_path))
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 doc = ast.get_docstring(node, clean=False)
@@ -223,9 +219,13 @@ def test_static_hygiene_emojis_dividers_underlines_and_paths(repo_root: Path) ->
     assert hardcoded_user_hits == [], f"Hardcoded user path in: {hardcoded_user_hits}"
 
 
-def test_headless_ast_and_subprocess_isolation(repo_root: Path) -> None:
+def test_headless_ast_and_subprocess_isolation(
+    repo_root: Path,
+    repo_ast_cache: tuple[tuple[Path, str, ast.Module], ...],
+) -> None:
     """Verify headless engine, phenotyper, analyzer, common, io, state, and script AST purity."""
     src_root = repo_root / "src"
+    ast_by_path = {py_path: tree for py_path, _text, tree in repo_ast_cache}
 
     # Modules strictly forbidden from importing Qt/Napari anywhere in their AST
     strict_headless = (
@@ -244,7 +244,9 @@ def test_headless_ast_and_subprocess_isolation(repo_root: Path) -> None:
 
     ast_violations: List[str] = []
     for fpath in strict_headless:
-        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+        tree = ast_by_path.get(fpath) or ast.parse(
+            fpath.read_text(encoding="utf-8"), filename=str(fpath)
+        )
         for node in ast.walk(tree):
             for mod_name in _iter_import_targets(node):
                 if any(tok in mod_name.lower() for tok in (*_GUI_IMPORT_TOKENS, "backend_qt")):
@@ -252,7 +254,9 @@ def test_headless_ast_and_subprocess_isolation(repo_root: Path) -> None:
 
     # Engine modules (including pipeline.py) must never import Qt/Napari at module top level
     for fpath in sorted((src_root / "iris_viewer" / "engine").rglob("*.py")):
-        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+        tree = ast_by_path.get(fpath) or ast.parse(
+            fpath.read_text(encoding="utf-8"), filename=str(fpath)
+        )
         for node in tree.body:
             for mod_name in _iter_import_targets(node):
                 if any(tok in mod_name.lower() for tok in _GUI_IMPORT_TOKENS):
@@ -407,7 +411,13 @@ def test_version_parity_cli_entrypoint_and_dead_assets_removed(repo_root: Path) 
     assert "E722" not in pyproject_text
 
 
-def test_canonical_3_module_terminal_logging(qapp, capsys, monkeypatch, repo_root: Path) -> None:
+def test_canonical_3_module_terminal_logging(
+    qapp,
+    capsys,
+    monkeypatch,
+    repo_root: Path,
+    repo_ast_cache: tuple[tuple[Path, str, ast.Module], ...],
+) -> None:
     """Verify strict 3-module logging API, live emissions, and AST zero stray print()."""
     assert ALLOWED_MODULES == ("IRIS-Viewer", "IRIS-Phenotyper", "IRIS-Analyzer")
 
@@ -477,12 +487,14 @@ def test_canonical_3_module_terminal_logging(qapp, capsys, monkeypatch, repo_roo
             for p in (repo_root / "src" / "iris_phenotyper").glob("*/reproduce_paper.py")
         },
     }
+    src_root = repo_root / "src"
     stray_prints: List[str] = []
-    for fpath in sorted((repo_root / "src").rglob("*.py")):
+    for fpath, _text, tree in repo_ast_cache:
+        if src_root not in fpath.parents:
+            continue
         rel = str(fpath.relative_to(repo_root)).replace("\\", "/")
         if rel in allowed_print_rel:
             continue
-        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 if node.func.id == "print":
@@ -490,7 +502,11 @@ def test_canonical_3_module_terminal_logging(qapp, capsys, monkeypatch, repo_roo
     assert stray_prints == [], f"Stray print() calls in src/: {stray_prints}"
 
 
-def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: Path) -> None:
+def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(
+    qapp,
+    repo_root: Path,
+    repo_ast_cache: tuple[tuple[Path, str, ast.Module], ...],
+) -> None:
     """Verify theme tokens, zero branding, UI titles, empty QGroupBox titles, and zero QSS errors."""
     expected_themes = ("IRIS Dark", "Classic White", "Boxed White", "Minimal Grid")
     assert tuple(THEME_PRESETS.keys()) == expected_themes
@@ -526,9 +542,15 @@ def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: 
     assert FigureStyleSidebar is PublicationStyleSidebar
 
     # AST check for concatenated QSS selectors across all src/ modules
+    src_root = repo_root / "src"
+    ctrl_path = src_root / "iris_viewer" / "app" / "controller.py"
+    ctrl_tree = None
     bad_qss: List[str] = []
-    for py_path in sorted((repo_root / "src").rglob("*.py")):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    for py_path, _text, tree in repo_ast_cache:
+        if src_root not in py_path.parents:
+            continue
+        if py_path == ctrl_path:
+            ctrl_tree = tree
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 text = node.value
@@ -543,6 +565,20 @@ def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: 
             if re.search(r"\}(?:QPushButton|QToolButton|QLabel|QComboBox|QTabBar)", text):
                 bad_qss.append(f"{py_path.relative_to(repo_root)}:{node.lineno}")
     assert bad_qss == [], f"Found concatenated QSS rules: {bad_qss}"
+    assert callable(ViewerController)
+    assert ctrl_tree is not None
+    viewer_titles = [
+        kw.value.value
+        for node in ast.walk(ctrl_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "Viewer"
+        for kw in node.keywords
+        if kw.arg == "title"
+        and isinstance(kw.value, ast.Constant)
+        and isinstance(kw.value.value, str)
+    ]
+    assert viewer_titles == ["IRIS"], f"Expected Viewer(title='IRIS'), got {viewer_titles}"
 
     # Runtime QGroupBox, QSS parse warning, and zero legacy branding sweep
     qss_warnings: List[str] = []
@@ -556,7 +592,6 @@ def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: 
     prev_handler = qInstallMessageHandler(_msg_handler)
     cohort_df = _make_sample_cohort_df()
     widgets_to_close = []
-    ctrl = None
     try:
         nw = CellularNeighborhoodsWidget()
         widgets_to_close.append(nw)
@@ -680,20 +715,8 @@ def test_theme_tokens_branding_qgroupbox_and_zero_qss_warnings(qapp, repo_root: 
             assert "\u26a0" not in txt
             assert "Nature Communications" not in txt
 
-        ctrl = ViewerController()
-        assert ctrl.viewer.title == "IRIS"
         qapp.processEvents()
     finally:
-        if ctrl is not None:
-            for worker in list(getattr(ctrl, "_active_workers", [])):
-                try:
-                    worker.quit()
-                except Exception:
-                    pass
-            try:
-                ctrl.viewer.close()
-            except Exception:
-                pass
         for w in reversed(widgets_to_close):
             try:
                 w.close()

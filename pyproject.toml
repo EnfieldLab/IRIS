@@ -135,11 +135,15 @@ dev = [
 
 # Tool config
 [tool.pytest.ini_options]
-qt_api = "pyqt6"
 testpaths = ["tests"]
 markers = [
     "external_phenotyper: External phenotyping methods excluded from CI (ASTIR, MAPS, STELLAR, CellSighter, Nimbus)",
     "slow_regression: Heavy historical regression, multi-pass stress, or external-cohort tests excluded from quick essential CI",
+    "mod_core: Module 1 - Core I/O, schema, CLI, and cross-platform hygiene",
+    "mod_segmentation: Module 2 - Segmentation engine, model parity, curation, and tissue QC",
+    "mod_phenotyping: Module 3 - Cell phenotyping (manual gating, clustering, and HITL ensemble)",
+    "mod_spatial: Module 4 - Spatial analyzer, figure studio, and analytical ground truth",
+    "mod_viewer: Module 5 - Interactive desktop viewer, virtual mosaic, Napari sync, and sessions",
 ]
 
 [tool.ruff]

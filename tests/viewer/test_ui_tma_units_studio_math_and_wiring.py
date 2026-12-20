@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 import tifffile
 from qtpy.QtCore import QEvent, QRect, QSize, Qt
-from qtpy.QtGui import QPalette
+from qtpy.QtGui import QImage, QPalette
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QDialog, QFileDialog, QMessageBox, QSizePolicy, QToolTip, QWidget
 from sklearn.preprocessing import LabelEncoder
@@ -198,14 +198,17 @@ class _SyntheticMaskBackend(SegmentationBackend):
 
 
 def _count_nonblack_grab_pixels(widget: QWidget, threshold: int = 10) -> int:
-    """Grab *widget* into an RGB32 buffer and count non-black rendered pixels."""
-    img = widget.grab().toImage().convertToFormat(4)
+    """Grab *widget* into an RGB32 buffer and count non-black rendered pixels (Qt5 & Qt6 safe)."""
+    fmt = getattr(QImage, "Format_RGB32", None) or QImage.Format.Format_RGB32
+    img = widget.grab().toImage().convertToFormat(fmt)
     w, h = int(img.width()), int(img.height())
     if w <= 0 or h <= 0:
         return 0
+    nbytes = img.sizeInBytes() if hasattr(img, "sizeInBytes") else img.byteCount()
+    bpl = int(img.bytesPerLine())
     ptr = img.bits()
-    ptr.setsize(img.byteCount())
-    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, w, 4)
+    ptr.setsize(nbytes)
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, bpl)[:, : w * 4].reshape(h, w, 4)
     return int(np.any(arr[:, :, :3] > threshold, axis=-1).sum())
 
 
@@ -303,7 +306,7 @@ def test_laptop_welcome_eye_and_studio_window_geometry(qapp: Any, monkeypatch: A
 
 
 def test_tma_coord_units_reconciliation_bounds_rebasing_and_multiblock_anndata(
-    qapp: Any, tmp_path: Path
+    qapp: Any, tmp_path: Path, viewer_ctrl: ViewerController
 ) -> None:
     """Verify table-first um reconciliation, live unit/scale updates, full TMA bounds, maskless rebasing, and multi-block h5ad."""
     # 1. Multi-block .h5ad pixel conversion via voron_x_px and block_pixel_size_um
@@ -457,8 +460,8 @@ def test_tma_coord_units_reconciliation_bounds_rebasing_and_multiblock_anndata(
     csv_um = tmp_path / "table_first_um.csv"
     table_um.to_csv(csv_um, index=False, encoding="utf-8")
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         qapp.processEvents()
         # Load um table BEFORE any image directory
         ctrl.annotation_svc.load_annotation_file(str(csv_um), show_dialog=False)
@@ -536,12 +539,10 @@ def test_tma_coord_units_reconciliation_bounds_rebasing_and_multiblock_anndata(
         np.testing.assert_allclose(
             ctrl.state.master_df["Pos_X"].to_numpy(dtype=float), [40.0, 80.0, 40.0, 80.0]
         )
-    finally:
-        _close_controller(qapp, ctrl)
 
 
 def test_default_hidden_loaded_tissue_boundaries_and_hole_island_fidelity(
-    qapp: Any, tmp_path: Path, monkeypatch: Any
+    qapp: Any, tmp_path: Path, monkeypatch: Any, viewer_ctrl: ViewerController
 ) -> None:
     """Verify loaded *_boundary.json layers default to visible=False with island+hole net area, and auto_segment_boundary reveals them."""
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
@@ -582,8 +583,8 @@ def test_default_hidden_loaded_tissue_boundaries_and_hole_island_fidelity(
             json.dumps(payload, indent=2), encoding="utf-8"
         )
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         qapp.processEvents()
         _bind_directory(ctrl, img_dir, ("CD3", "CD8"))
 
@@ -629,8 +630,6 @@ def test_default_hidden_loaded_tissue_boundaries_and_hole_island_fidelity(
             assert b_lyr.visible is True
             assert ctrl.state.areas_map[sname] > 0.0
         assert tb_row.checkbox.isChecked() is True
-    finally:
-        _close_controller(qapp, ctrl)
 
 
 def test_global_dark_qtooltip_and_elided_only_channel_tooltips(qapp: Any) -> None:
@@ -1253,7 +1252,7 @@ def test_spatial_analyzer_midp_stouffer_roi_frames_cozi_and_clr() -> None:
 
 
 def test_image_first_features_df_wiring_export_guard_cluster_and_batch_regions(
-    qapp: Any, tmp_path: Path, monkeypatch: Any
+    qapp: Any, tmp_path: Path, monkeypatch: Any, viewer_ctrl: ViewerController
 ) -> None:
     """Verify image-first features_df canvas rendering, export Verified_CellType protection, Cluster propagation, and BatchService regions."""
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
@@ -1275,8 +1274,8 @@ def test_image_first_features_df_wiring_export_guard_cluster_and_batch_regions(
     mask_sub.mkdir(parents=True, exist_ok=True)
     tifffile.imwrite(mask_sub / "Core1_mask.tiff", mask_2d)
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         qapp.processEvents()
         _bind_directory(ctrl, img_dir, ("CD3", "CD8"))
         ctrl.multi_sample_svc.add_samples_to_canvas(["Core1"])
@@ -1437,12 +1436,10 @@ def test_image_first_features_df_wiring_export_guard_cluster_and_batch_regions(
         batch_feat_df = pd.read_csv(batch_feat_candidates[0], encoding="utf-8")
         assert "Annotated_Region" in batch_feat_df.columns
         assert batch_feat_df["Annotated_Region"].tolist() == ["Germinal_Center", "Valid Tissue"]
-    finally:
-        _close_controller(qapp, ctrl)
 
 
 def test_outer_edge_tma_alignment_disjoint_sync_and_virtual_mosaic(
-    qapp: Any, tmp_path: Path
+    qapp: Any, tmp_path: Path, viewer_ctrl: ViewerController
 ) -> None:
     """Verify off-center TMA outer-edge cell alignment (table-first, image-first, scale change), disjoint master_df sync, and >16-core Virtual Mosaic spatial registration."""
     # 1. Off-center partial TMA punches: table-first, live um/px scale update, and image-first
@@ -1470,8 +1467,8 @@ def test_outer_edge_tma_alignment_disjoint_sync_and_virtual_mosaic(
     punch_csv = tmp_path / "partial_punches_um.csv"
     punch_um_df.to_csv(punch_csv, index=False, encoding="utf-8")
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         qapp.processEvents()
         ctrl.comparison_widget.spin_gap.setValue(10)
 
@@ -1710,5 +1707,3 @@ def test_outer_edge_tma_alignment_disjoint_sync_and_virtual_mosaic(
         assert tuple(ctrl.viewer.layers["Boundary - Mos_r2c3"].translate) == pytest.approx(
             expected_tr
         )
-    finally:
-        _close_controller(qapp, ctrl)

@@ -192,23 +192,33 @@ jobs:
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Configure pip and segmentation cache directories
+        shell: bash
+        run: |
+          HOME_DIR="$(cd ~ && (pwd -W 2>/dev/null || pwd))"
+          PIP_DIR="${HOME_DIR}/.cache/pip_iris"
+          SEG_DIR="${HOME_DIR}/.cache/iris_ci"
+          mkdir -p "${PIP_DIR}" "${SEG_DIR}"
+          echo "PIP_CACHE_DIR=${PIP_DIR}" >> "${GITHUB_ENV}"
+          echo "IRIS_DATA_DIR=${SEG_DIR}" >> "${GITHUB_ENV}"
+      - name: Cache PyPI wheel downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip_iris
+          key: iris-pip-py310-v1-${{ runner.os }}-${{ hashFiles('environment.yml', 'requirements.txt', 'pyproject.toml') }}
+          restore-keys: iris-pip-py310-v1-${{ runner.os }}-
       - name: Create iris Python 3.10 environment from environment.yml
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-file: environment.yml
           environment-name: iris
-          init-shell: ${{ runner.os == 'Windows' && 'bash powershell' || 'bash' }}
+          init-shell: bash
           cache-downloads: true
       - name: Setup headless OpenGL on Windows
         if: runner.os == 'Windows'
         uses: pyvista/setup-headless-display-action@v5
         with:
           pyvista: false
-      - name: Set Windows display resolution
-        if: runner.os == 'Windows'
-        shell: powershell
-        continue-on-error: true
-        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
       - name: Increase Windows python.exe stack reserve to 8 MB
         if: runner.os == 'Windows'
         shell: powershell
@@ -258,11 +268,8 @@ jobs:
             }
             Write-Host "Patched SizeOfStackReserve on ${pyPath}: $before -> $after"
           }
-      - name: Configure segmentation cache directory
-        run: |
-          CACHE_DIR="$(python -c "import sys; from pathlib import Path; p = Path.home() / '.cache' / 'iris_ci'; p.mkdir(parents=True, exist_ok=True); sys.stdout.write(p.as_posix())")"
-          echo "IRIS_DATA_DIR=${CACHE_DIR}" >> "${GITHUB_ENV}"
       - name: Cache segmentation weights
+        id: seg-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/iris_ci
@@ -275,18 +282,83 @@ jobs:
             python -c "import struct, sys; b = open(sys.executable, 'rb').read(1024); pe = struct.unpack_from('<I', b, 0x3C)[0]; sr = struct.unpack_from('<Q', b, pe + 24 + 72)[0]; assert sr == 8388608, f'Expected 8 MB stack on {sys.executable}, got {sr}'"
           fi
           python -m pip install --no-build-isolation -e ".[hitl,segmentation,dev]"
-      - name: Verify CLI and segmentation models
+      - name: Pre-cache segmentation weights on cache miss
+        if: steps.seg-cache.outputs.cache-hit != 'true'
+        run: iris setup-segmentation --download-weights --strict --device cpu
+      - name: Verify CLI, Qt6, Torch, and segmentation readiness
         run: |
           set -x
           iris --version
-          python -c "import iris_common, PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets; assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.')"
+          python -c "import iris_common, PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets, numpy, scipy, sklearn, lightgbm, xgboost, anndata, torch; assert PyQt6.QtCore.QT_VERSION_STR.startswith('6.'); assert int(torch.ones(2).sum().item()) == 2"
           iris setup-segmentation --check-only --strict
-          iris setup-segmentation --download-weights --verify-inference --strict --device cpu
           iris info
-          iris verify-ground-truth --strict
-      - name: Import sanity check (Qt6 + Torch + ML stack)
-        run: python -c "import iris_common, PyQt6.QtCore, numpy, scipy, sklearn, lightgbm, xgboost, anndata, torch; assert int(torch.ones(2).sum().item()) == 2"
-      - name: Run core, analyzer, phenotyper, and verification pytest suite
-        run: python -m pytest tests/common tests/analyzer tests/phenotyper tests/verification --ignore=tests/phenotyper/test_astir.py --ignore=tests/phenotyper/test_maps.py --ignore=tests/phenotyper/test_stellar.py --ignore=tests/phenotyper/test_cellsighter.py --ignore=tests/phenotyper/test_nimbus.py -m "not external_phenotyper and not slow_regression" -ra --durations=10 -q
-      - name: Run interactive viewer and desktop GUI pytest suite
-        run: python -m pytest tests/viewer -m "not external_phenotyper and not slow_regression" -ra --durations=15 -q
+      - name: "Module 1: Core I/O, Schema & Cross-Platform Hygiene"
+        run: python -m pytest -m "mod_core and not external_phenotyper and not slow_regression" --junitxml="${RUNNER_TEMP}/junit_mod1.xml" -ra --durations=10 -q
+      - name: "Module 2: Segmentation Engine, Model Parity & Tissue QC"
+        run: python -m pytest -m "mod_segmentation and not external_phenotyper and not slow_regression" --junitxml="${RUNNER_TEMP}/junit_mod2.xml" -ra --durations=10 -q
+      - name: "Module 3: Cell Phenotyping (Manual Gating, Clustering & HITL)"
+        run: python -m pytest -m "mod_phenotyping and not external_phenotyper and not slow_regression" --junitxml="${RUNNER_TEMP}/junit_mod3.xml" -ra --durations=10 -q
+      - name: "Module 4: Spatial Analyzer, Figure Studio & Ground Truth"
+        run: python -m pytest -m "mod_spatial and not external_phenotyper and not slow_regression" --junitxml="${RUNNER_TEMP}/junit_mod4.xml" -ra --durations=10 -q
+      - name: "Module 5: Interactive Desktop Viewer, Virtual Mosaic & Sessions"
+        run: python -m pytest -m "mod_viewer and not external_phenotyper and not slow_regression" --junitxml="${RUNNER_TEMP}/junit_mod5.xml" -ra --durations=15 -q
+      - name: Publish Modular Pytest Summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
+          modules = [
+              ("junit_mod1.xml", "Module 1: Core I/O, Schema & Cross-Platform Hygiene"),
+              ("junit_mod2.xml", "Module 2: Segmentation Engine, Model Parity & Tissue QC"),
+              ("junit_mod3.xml", "Module 3: Cell Phenotyping (Manual Gating, Clustering & HITL)"),
+              ("junit_mod4.xml", "Module 4: Spatial Analyzer, Figure Studio & Ground Truth"),
+              ("junit_mod5.xml", "Module 5: Interactive Desktop Viewer, Virtual Mosaic & Sessions"),
+          ]
+
+          lines = [
+              "### Modular Pytest Summary",
+              "",
+              "| Module | Tests | Passed | Failed | Skipped | Duration |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          tot_tests = tot_passed = tot_failed = tot_skipped = 0
+          tot_time = 0.0
+
+          for fname, label in modules:
+              xml_path = temp_dir / fname
+              if not xml_path.is_file():
+                  lines.append(f"| {label} | 0 | 0 | 0 | 0 | not run |")
+                  continue
+              root = ET.parse(xml_path).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+              n_tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              n_fail = sum(
+                  int(s.attrib.get("failures", 0)) + int(s.attrib.get("errors", 0))
+                  for s in suites
+              )
+              n_skip = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              n_pass = max(0, n_tests - n_fail - n_skip)
+              dt = sum(float(s.attrib.get("time", 0.0)) for s in suites)
+              tot_tests += n_tests
+              tot_passed += n_pass
+              tot_failed += n_fail
+              tot_skipped += n_skip
+              tot_time += dt
+              lines.append(
+                  f"| {label} | {n_tests} | {n_pass} | {n_fail} | {n_skip} | {dt:.1f}s |"
+              )
+
+          lines.append(
+              f"| **Total** | **{tot_tests}** | **{tot_passed}** | **{tot_failed}** | **{tot_skipped}** | **{tot_time:.1f}s** |"
+          )
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY

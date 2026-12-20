@@ -12,8 +12,6 @@ Covers:
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import math
 import os
@@ -107,6 +105,7 @@ def test_headless_phantoms_1_through_7_and_summary():
 
 def test_iris_verify_ground_truth_cli_headless_isolation_and_json(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """CLI ``iris verify-ground-truth --json --strict`` must run lazily without GUI/heavy deps."""
     probe_code = (
@@ -128,19 +127,15 @@ def test_iris_verify_ground_truth_cli_headless_isolation_and_json(
     )
     assert proc_iso.returncode == 0, f"stderr={proc_iso.stderr}\nstdout={proc_iso.stdout}"
 
-    proc_help = subprocess.run(
-        [sys.executable, "-m", "iris_viewer.main", "verify-ground-truth", "--help"],
-        env=_subproc_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=60,
-    )
-    assert proc_help.returncode == 0, f"stderr={proc_help.stderr}\nstdout={proc_help.stdout}"
-    assert "--json" in proc_help.stdout and "--strict" in proc_help.stdout
-
     import iris_common.synthetic_phantoms as synth_mod
     from iris_viewer.main import main as iris_cli_main
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as help_exc:
+        iris_cli_main(["verify-ground-truth", "--help"])
+    assert help_exc.value.code in (0, None)
+    help_out = capsys.readouterr().out
+    assert "--json" in help_out and "--strict" in help_out
 
     stub_report = {
         "all_passed": True,
@@ -151,11 +146,15 @@ def test_iris_verify_ground_truth_cli_headless_isolation_and_json(
         "elapsed_s": 0.08,
     }
     monkeypatch.setattr(synth_mod, "verify_all_synthetic_ground_truth", lambda verbose=False: stub_report)
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = iris_cli_main(["verify-ground-truth", "--json", "--strict"])
+    capsys.readouterr()
+    rc_strict = iris_cli_main(["verify-ground-truth", "--strict"])
+    assert rc_strict == 0
+    assert "[PASS] 50/50 checks passed" in capsys.readouterr().out
+
+    capsys.readouterr()
+    rc = iris_cli_main(["verify-ground-truth", "--json", "--strict"])
     assert rc == 0
-    payload = json.loads(buf.getvalue())
+    payload = json.loads(capsys.readouterr().out)
     assert payload["all_passed"] is True
     assert payload["passed_count"] == payload["total_count"] == 50
     assert len(payload["suites"]) == 8

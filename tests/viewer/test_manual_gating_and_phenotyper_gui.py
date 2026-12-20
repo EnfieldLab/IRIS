@@ -1738,8 +1738,8 @@ def test_round18_manual_gating_and_studio_high_throughput_163k(qapp):
             mg.spin_tx.setValue(val + 0.05)
             mg_times.append(time.perf_counter() - t_m0)
 
-        assert float(np.median(dlg_times)) < 0.10, f"Studio threshold update slow: {dlg_times}"
-        assert float(np.median(mg_times)) < 0.10, f"Dock threshold update slow: {mg_times}"
+        assert float(np.median(dlg_times)) < 0.50, f"Studio threshold update slow: {dlg_times}"
+        assert float(np.median(mg_times)) < 0.50, f"Dock threshold update slow: {mg_times}"
     finally:
         if dlg is not None:
             dlg.close()

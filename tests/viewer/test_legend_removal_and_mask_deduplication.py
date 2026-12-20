@@ -37,6 +37,7 @@ from iris_viewer.widgets.legend import (
     _ChannelGroupDialog,
     _is_roi_preview_target,
 )
+from tests.viewer.conftest import reset_viewer_controller
 
 
 def _pump_until(qapp: Any, predicate: Any, timeout_s: float = 20.0) -> None:
@@ -48,20 +49,6 @@ def _pump_until(qapp: Any, predicate: Any, timeout_s: float = 20.0) -> None:
         time.sleep(0.02)
     qapp.processEvents()
     assert predicate(), f"Timed out after {timeout_s}s waiting for condition"
-
-
-def _close_controller(ctrl: ViewerController, qapp: Any) -> None:
-    sp = getattr(ctrl, "segmentation_panel", None)
-    if sp is not None and getattr(sp, "popup_dialog", None) is not None:
-        try:
-            sp.popup_dialog.close()
-        except Exception:
-            pass
-    try:
-        ctrl.viewer.close()
-    except Exception:
-        pass
-    qapp.processEvents()
 
 
 def _write_ome_sample(
@@ -607,6 +594,7 @@ def test_legend_header_remove_menus_seg_and_spatial(qapp: Any) -> None:
 def test_controller_layer_removal_reconciliation_and_protections(
     qapp: Any,
     tmp_path: Path,
+    viewer_ctrl: ViewerController,
 ) -> None:
     """Verify ViewerController dock/menubar hooks and full state sync after Legend or direct Napari layer deletion."""
     img, nuc, cyto = _make_sample_image_and_masks((64, 64))
@@ -618,8 +606,8 @@ def test_controller_layer_removal_reconciliation_and_protections(
     saved_cp = save_pipeline_mask_for_sample(img_dir, "SampleA", "Cellpose", nuc, cyto)
     assert saved_sd is not None and saved_cp is not None
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         expected_docks = {
             "Legend",
             "Control",
@@ -788,14 +776,13 @@ def test_controller_layer_removal_reconciliation_and_protections(
             getattr(lyr, "name", "") == "Cell Outer Contour - SampleA"
             for lyr in ctrl.viewer.layers
         )
-    finally:
-        _close_controller(ctrl, qapp)
 
 
 def test_batch_and_companion_mask_deduplication_and_external_compat(
     qapp: Any,
     tmp_path: Path,
     monkeypatch: Any,
+    viewer_ctrl: ViewerController,
 ) -> None:
     """Verify BatchService writes iris_masks/ without <sample>_mask.tiff, skips duplicate companion, keeps external compat."""
     img1, nuc1, cyto1 = _make_sample_image_and_masks((64, 64))
@@ -827,8 +814,8 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
     _write_ome_sample(cohort_dir / "Sample1_image.tiff", img1, ["DAPI", "PanCK", "CD8"])
     _write_ome_sample(cohort_dir / "Sample2_image.tiff", img2, ["DAPI", "PanCK", "CD8"])
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         ctrl.image_svc.on_load_directory(
             str(cohort_dir),
             markers_override=["DAPI", "PanCK", "CD8"],
@@ -893,8 +880,6 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
         exported_arr = load_existing_mask(explicit_out)
         assert exported_arr is not None
         assert exported_arr.shape == (2, 64, 64)
-    finally:
-        _close_controller(ctrl, qapp)
 
     # Pre-existing companion <sample>_mask.tiff alongside iris_masks/<sample>/ must NOT spawn duplicate "Loaded" mask
     legacy_dir = tmp_path / "legacy_both"
@@ -903,8 +888,9 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
     tifffile.imwrite(str(legacy_dir / "CoreL_mask.tiff"), nuc1.astype(np.uint16))
     save_pipeline_mask_for_sample(get_default_mask_root(legacy_dir), "CoreL", "StarDist", nuc1, None)
 
-    ctrl2 = ViewerController()
-    try:
+    reset_viewer_controller(ctrl, qapp)
+    ctrl2 = ctrl
+    if True:
         ctrl2.image_svc.on_load_directory(
             str(legacy_dir),
             markers_override=["DAPI", "PanCK", "CD8"],
@@ -920,8 +906,6 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
         assert "Loaded" not in ctrl2.state.segmentation_results
         assert "Saved Mask" not in ctrl2.state.segmentation_results
         assert "StarDist" in ctrl2.state.segmentation_results
-    finally:
-        _close_controller(ctrl2, qapp)
 
     # External dataset (IRIS_Test style) with ONLY <sample>_mask.tiff and NO iris_masks/ loads normally
     ext_dir = tmp_path / "external_only"
@@ -929,8 +913,9 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
     _write_ome_sample(ext_dir / "ExtSample_image.tiff", img2, ["DAPI", "PanCK", "CD8"])
     tifffile.imwrite(str(ext_dir / "ExtSample_mask.tiff"), nuc2.astype(np.uint16))
 
-    ctrl3 = ViewerController()
-    try:
+    reset_viewer_controller(ctrl, qapp)
+    ctrl3 = ctrl
+    if True:
         ctrl3.image_svc.on_load_directory(
             str(ext_dir),
             markers_override=["DAPI", "PanCK", "CD8"],
@@ -946,16 +931,30 @@ def test_batch_and_companion_mask_deduplication_and_external_compat(
         np.testing.assert_array_equal(loaded_nuc, nuc2)
         ext_loaded = load_existing_mask(ext_dir / "ExtSample_mask.tiff")
         assert ext_loaded is not None
-    finally:
-        _close_controller(ctrl3, qapp)
 
 
 def test_reset_cohort_dataset_state_clears_stale_qc_before_scale_emit(
     qapp: Any,
     tmp_path: Path,
+    viewer_ctrl: ViewerController,
 ) -> None:
     """Verify stale QC/areas/batch state is cleared BEFORE set_scale_calibration(..., emit=True) fires."""
-    ctrl = ViewerController()
+    ctrl = viewer_ctrl
+    observed_on_scale_emit: List[dict] = []
+
+    def _on_scale_changed(_factor: float, _calibrated: bool) -> None:
+        observed_on_scale_emit.append(
+            {
+                "batch_len": len(ctrl.state.batch_results),
+                "areas_len": len(ctrl.state.areas_map),
+                "excl_len": len(ctrl.state.exclusion_masks),
+                "cls_len": len(ctrl.state.artifact_class_maps),
+                "ann_len": len(ctrl.state.annotated_region_masks),
+                "ann_notes_len": len(ctrl.state.artifact_annotations),
+            }
+        )
+
+    ctrl.control_widget.scaleCalibrationChanged.connect(_on_scale_changed)
     try:
         # Seed stale (8, 8) state from an earlier cohort
         ctrl.state.batch_results["OldSample"] = {"StarDist": {"nuclear": np.ones((8, 8), dtype=np.int32)}}
@@ -965,21 +964,6 @@ def test_reset_cohort_dataset_state_clears_stale_qc_before_scale_emit(
         ctrl.state.annotated_region_masks["OldSample"] = np.ones((8, 8), dtype=np.uint8)
         ctrl.state.artifact_annotations["OldSample"] = {"dummy": 1}
 
-        observed_on_scale_emit: List[dict] = []
-
-        def _on_scale_changed(_factor: float, _calibrated: bool) -> None:
-            observed_on_scale_emit.append(
-                {
-                    "batch_len": len(ctrl.state.batch_results),
-                    "areas_len": len(ctrl.state.areas_map),
-                    "excl_len": len(ctrl.state.exclusion_masks),
-                    "cls_len": len(ctrl.state.artifact_class_maps),
-                    "ann_len": len(ctrl.state.annotated_region_masks),
-                    "ann_notes_len": len(ctrl.state.artifact_annotations),
-                }
-            )
-
-        ctrl.control_widget.scaleCalibrationChanged.connect(_on_scale_changed)
         ctrl.control_widget.set_scale_calibration(0.5, True, emit=False)
 
         next_dir = tmp_path / "next_cohort"
@@ -997,12 +981,13 @@ def test_reset_cohort_dataset_state_clears_stale_qc_before_scale_emit(
             "ann_notes_len": 0,
         }
     finally:
-        _close_controller(ctrl, qapp)
+        ctrl.control_widget.scaleCalibrationChanged.disconnect(_on_scale_changed)
 
 
 def test_single_click_checkbox_row_selection_and_channel_group_dialog(
     qapp: Any,
     tmp_path: Path,
+    viewer_ctrl: ViewerController,
 ) -> None:
     """Verify full-width _TriStateCheckBox hit-box, userToggled activation, highlight persistence, and _ChannelGroupDialog."""
     img, _nuc, _cyto = _make_sample_image_and_masks((48, 48))
@@ -1010,8 +995,8 @@ def test_single_click_checkbox_row_selection_and_channel_group_dialog(
     img_dir.mkdir()
     _write_ome_sample(img_dir / "SampleA_image.tiff", img, ["DAPI", "PanCK", "CD8"])
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         ctrl.image_svc.on_load_directory(
             str(img_dir),
             markers_override=["DAPI", "PanCK", "CD8"],
@@ -1151,13 +1136,12 @@ def test_single_click_checkbox_row_selection_and_channel_group_dialog(
             assert panck_item.checkState() == Qt.Unchecked
         finally:
             dlg.close()
-    finally:
-        _close_controller(ctrl, qapp)
 
 
 def test_partial_and_full_inline_removal_across_all_overlays(
     qapp: Any,
     tmp_path: Path,
+    viewer_ctrl: ViewerController,
 ) -> None:
     """Verify partial + full inline x removal and state sync across Phenotypes, CNs, QC, Artifact QC, Density, and HITL."""
     img, nuc, cyto = _make_sample_image_and_masks((64, 64))
@@ -1166,8 +1150,8 @@ def test_partial_and_full_inline_removal_across_all_overlays(
     img_dir.mkdir()
     _write_ome_sample(img_dir / "SampleA_image.tiff", img, ["DAPI", "PanCK", "CD8"])
 
-    ctrl = ViewerController()
-    try:
+    ctrl = viewer_ctrl
+    if True:
         ctrl.image_svc.on_load_directory(
             str(img_dir),
             markers_override=["DAPI", "PanCK", "CD8"],
@@ -1483,5 +1467,3 @@ def test_partial_and_full_inline_removal_across_all_overlays(
         assert "HITL Selected Cell" not in ctrl.viewer.layers
         assert lw.spatial_overlay_rows == []
         assert lw.spatial_overlay_group.isHidden() is True
-    finally:
-        _close_controller(ctrl, qapp)

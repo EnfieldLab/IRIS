@@ -675,12 +675,13 @@ def test_ometiff_units_readonly_ws_portable_session_adapter_and_anndata(
 
 
 def test_cli_verify_ground_truth_and_inspect_json(
-    repo_root: Path,
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify iris inspect --json emits pure stdout JSON without GUI launch."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    """Verify iris verify-ground-truth --strict and iris inspect --json via in-process CLI entrypoint."""
+    import iris_common.synthetic_phantoms as synth_mod
+    from iris_viewer.main import main as iris_cli_main
 
     csv_path = tmp_path / "cohort.csv"
     pd.DataFrame(
@@ -694,20 +695,33 @@ def test_cli_verify_ground_truth_and_inspect_json(
         }
     ).to_csv(csv_path, index=False, encoding="utf-8")
 
-    proc_ins = subprocess.run(
-        [sys.executable, "-m", "iris_viewer.main", "inspect", str(csv_path), "--json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        check=True,
-    )
-    payload_ins = json.loads(proc_ins.stdout)
+    capsys.readouterr()
+    rc_ins = iris_cli_main(["inspect", str(csv_path), "--json"])
+    assert rc_ins == 0
+    payload_ins = json.loads(capsys.readouterr().out)
     assert payload_ins["format"] == "CSV table"
     assert payload_ins["cells"] == 2
     assert payload_ins["samples"] == ["S1", "S2"]
     assert "CD3" in payload_ins["markers"]
     assert payload_ins["top_cell_types"] == {"Tumor": 1, "CD8_T": 1}
+
+    stub_report = {
+        "all_passed": True,
+        "passed_count": 50,
+        "total_count": 50,
+        "suites": [{"name": "phantom_suite", "passed": True, "elapsed_s": 0.01}],
+        "checks": [],
+        "elapsed_s": 0.01,
+    }
+    monkeypatch.setattr(
+        synth_mod, "verify_all_synthetic_ground_truth", lambda verbose=False: stub_report
+    )
+    capsys.readouterr()
+    rc_gt = iris_cli_main(["verify-ground-truth", "--strict"])
+    gt_out = capsys.readouterr().out
+    assert rc_gt == 0
+    assert "IRIS Analytical Ground-Truth Verification" in gt_out
+    assert "[PASS] 50/50 checks passed" in gt_out
 
 
 def test_headless_qt_free_imports_and_ipykernel_omp_unclamped(repo_root: Path) -> None:

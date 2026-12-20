@@ -319,12 +319,13 @@ def _run_gating_clustering_hitl_pipeline(
     return canon_df, panel, pred
 
 
-def test_static_cross_platform_ast_and_hygiene_audit(repo_root: Path) -> None:
+def test_static_cross_platform_ast_and_hygiene_audit(
+    repo_root: Path,
+    repo_ast_cache: tuple[tuple[Path, str, ast.Module], ...],
+) -> None:
     """Audit src/, scripts/, and tests/ for POSIX-only APIs, encoding, OpenMP guards, and hygiene."""
-    src_and_scripts = sorted((repo_root / "src").rglob("*.py")) + sorted(
-        (repo_root / "scripts").rglob("*.py")
-    )
-    all_py = src_and_scripts + sorted((repo_root / "tests").rglob("*.py"))
+    src_root = repo_root / "src"
+    scripts_root = repo_root / "scripts"
 
     posix_hits: List[str] = []
     missing_encoding_hits: List[str] = []
@@ -334,10 +335,9 @@ def test_static_cross_platform_ast_and_hygiene_audit(repo_root: Path) -> None:
     underline_hits: List[str] = []
     emoji_hits: List[str] = []
 
-    for py_path in all_py:
+    for py_path, text, tree in repo_ast_cache:
         rel = str(py_path.relative_to(repo_root))
-        is_src_or_script = py_path in src_and_scripts
-        text = py_path.read_text(encoding="utf-8")
+        is_src_or_script = src_root in py_path.parents or scripts_root in py_path.parents
 
         if _EMOJI_RE.search(text):
             emoji_hits.append(rel)
@@ -348,7 +348,6 @@ def test_static_cross_platform_ast_and_hygiene_audit(repo_root: Path) -> None:
             if _DIVIDER_RE.match(line):
                 divider_hits.append(f"{rel}:{lineno}")
 
-        tree = ast.parse(text, filename=str(py_path))
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 doc = ast.get_docstring(node, clean=False)
@@ -547,7 +546,7 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         project["entry-points"]["pytest11"]["iris_win32_qt_guard"]
         == "iris_common._win32_qt_dll_guard"
     )
-    assert pyproject_data["tool"]["pytest"]["ini_options"]["qt_api"] == "pyqt6"
+    assert "qt_api" not in pyproject_data["tool"]["pytest"]["ini_options"]
 
     core_reqs = [Requirement(spec) for spec in project["dependencies"]]
     assert any(r.name.lower() == "napari" for r in core_reqs)
@@ -790,9 +789,19 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert len(mamba_steps) == 1
     assert mamba_steps[0]["with"]["environment-file"] == "environment.yml"
     assert mamba_steps[0]["with"]["environment-name"] == "iris"
+    assert mamba_steps[0]["with"]["init-shell"] == "bash"
     assert any(u.startswith("pyvista/setup-headless-display-action") for u in uses_steps)
+    seg_cache_steps = [step for step in test_steps if step.get("id") == "seg-cache"]
+    assert len(seg_cache_steps) == 1
+    assert any(
+        step.get("uses", "").startswith("actions/cache@")
+        and "pip_iris" in str(step.get("with", {}).get("path", ""))
+        for step in test_steps
+    )
 
     test_runs = "\n".join(step.get("run", "") for step in test_steps)
+    assert "Set-DisplayResolution" not in test_runs
+    assert "PIP_CACHE_DIR=" in test_runs
     install_lines = [
         line for line in test_runs.splitlines() if "pip install" in line and "-e" in line
     ]
@@ -804,27 +813,29 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
     assert "cellsighter" not in install_cmd
     assert "nimbus" not in install_cmd
 
-    assert "--verify-inference" in test_runs
+    assert "--download-weights" in test_runs
+    assert "--check-only" in test_runs
     assert "SizeOfStackReserve" in test_runs
     assert "PyQt6.QtCore" in test_runs
+    assert "GITHUB_STEP_SUMMARY" in test_runs
     assert "test_segmentation_backends_and_pipeline.py" not in test_runs
     pytest_line_re = re.compile(r"^\s*(?:python(?:3)?\s+-m\s+)?pytest(?:\s|$)")
     pytest_lines = [
         line for line in test_runs.splitlines() if pytest_line_re.match(line)
     ]
-    assert pytest_lines, "Expected pytest run step in jobs.test"
+    assert len(pytest_lines) == 5, f"Expected 5 modular pytest steps, got {len(pytest_lines)}"
     pytest_cmd = "\n".join(pytest_lines)
     assert "python -m pytest" in pytest_cmd
     assert "not external_phenotyper" in pytest_cmd
     assert "not slow_regression" in pytest_cmd
-    for pheno_test in (
-        "tests/phenotyper/test_astir.py",
-        "tests/phenotyper/test_maps.py",
-        "tests/phenotyper/test_stellar.py",
-        "tests/phenotyper/test_cellsighter.py",
-        "tests/phenotyper/test_nimbus.py",
+    for mod_marker in (
+        "mod_core",
+        "mod_segmentation",
+        "mod_phenotyping",
+        "mod_spatial",
+        "mod_viewer",
     ):
-        assert f"--ignore={pheno_test}" in pytest_cmd
+        assert mod_marker in pytest_cmd
 
     pytest_markers = (
         pyproject_data.get("tool", {})
@@ -832,8 +843,16 @@ def test_packaging_configs_and_ci_workflow_valid(repo_root: Path) -> None:
         .get("ini_options", {})
         .get("markers", [])
     )
-    assert any(str(m).startswith("external_phenotyper:") for m in pytest_markers)
-    assert any(str(m).startswith("slow_regression:") for m in pytest_markers)
+    for expected_marker in (
+        "external_phenotyper:",
+        "slow_regression:",
+        "mod_core:",
+        "mod_segmentation:",
+        "mod_phenotyping:",
+        "mod_spatial:",
+        "mod_viewer:",
+    ):
+        assert any(str(m).startswith(expected_marker) for m in pytest_markers)
 
 
 def test_ci_changes_filter_docs_only_vs_code(repo_root: Path, tmp_path: Path) -> None:
